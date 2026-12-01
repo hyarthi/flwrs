@@ -169,19 +169,13 @@ impl Shared {
 
     /// Waits until `deadline` or a stop; false when stopping.
     fn sleep_until(&self, deadline: Instant) -> bool {
-        let mut state = self.lock();
-        while !self.stopping() {
-            let now = Instant::now();
-            if now >= deadline {
-                return true;
-            }
-            state = self
-                .changed
-                .wait_timeout(state, deadline - now)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
-        false
+        let wait = deadline.saturating_duration_since(Instant::now());
+        // Spurious wake-ups and the time left are the condvar's business.
+        let _state = self
+            .changed
+            .wait_timeout_while(self.lock(), wait, |_| !self.stopping())
+            .unwrap_or_else(|e| e.into_inner());
+        !self.stopping()
     }
 
     /// Hands over a frame; false when stopping.
@@ -307,28 +301,24 @@ impl Ingest {
 
     /// The newest frame not taken yet, waiting up to `wait`.
     pub fn next(&self, wait: Duration) -> Next {
-        let deadline = Instant::now() + wait;
-        let mut state = self.shared.lock();
-        loop {
-            if let Some(item) = state.slot.take() {
-                state.stats.taken += 1;
-                drop(state);
-                self.shared.changed.notify_all();
-                return Next::Frame(item);
-            }
-            if let Some(end) = &state.end {
-                return end.clone().map_or(Next::Ended, Next::Failed);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Next::Timeout;
-            }
-            state = self
-                .shared
-                .changed
-                .wait_timeout(state, deadline - now)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
+        // Until a frame or the end; spurious wake-ups and the time left are
+        // the condvar's business.
+        let (mut state, _) = self
+            .shared
+            .changed
+            .wait_timeout_while(self.shared.lock(), wait, |s| {
+                s.slot.is_none() && s.end.is_none()
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(item) = state.slot.take() {
+            state.stats.taken += 1;
+            drop(state);
+            self.shared.changed.notify_all();
+            return Next::Frame(item);
+        }
+        match &state.end {
+            Some(end) => end.clone().map_or(Next::Ended, Next::Failed),
+            None => Next::Timeout,
         }
     }
 

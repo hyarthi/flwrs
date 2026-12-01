@@ -195,6 +195,7 @@ pub(crate) const DEFAULT_SPILL_DISK_MAX_EVENTS: u64 = 1_000_000;
 pub(crate) const DEFAULT_SPILL_DISK_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 pub(crate) const DEFAULT_SPILL_REFILL_WATERMARK: f64 = 0.25;
 pub(crate) const DEFAULT_SPILL_WRITE_BATCH: usize = 256;
+pub(crate) const DEFAULT_SPILL_INDEX_MAX_EVENTS: usize = 65_536;
 
 /// A spilling queue's limits (`runtime.queue.spill`).
 #[derive(Debug, Clone, PartialEq)]
@@ -209,6 +210,9 @@ pub(crate) struct SpillSpec {
     pub refill_watermark: f64,
     /// Events per disk write transaction.
     pub write_batch: usize,
+    /// Rows on disk only listed in memory (seq and size: 16 bytes each);
+    /// more are read from the file once the list is below the watermark.
+    pub index_max_events: usize,
 }
 
 /// The manifest's `runtime_defaults` (none = the built-in defaults).
@@ -257,6 +261,8 @@ impl QueueSpec {
                     .unwrap_or(DEFAULT_SPILL_REFILL_WATERMARK),
                 write_batch: spill_field(n, d, |s| s.write_batch)
                     .map_or(DEFAULT_SPILL_WRITE_BATCH, to_usize),
+                index_max_events: spill_field(n, d, |s| s.index_max_events)
+                    .map_or(DEFAULT_SPILL_INDEX_MAX_EVENTS, to_usize),
             },
         }
     }

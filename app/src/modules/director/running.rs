@@ -462,7 +462,7 @@ pub(crate) struct RunningScene {
     /// The hop limit in effect: the scene's own, or the server default.
     max_hops: u32,
     /// `<spool_dir>/<scene-id>`: removed when the scene stops.
-    spool_dir: std::path::PathBuf,
+    spool_dir: PathBuf,
     nodes: Vec<RunningNode>,
     /// Nodes just started, until they're watched; `true`: a reload replaced
     /// or added this local node.

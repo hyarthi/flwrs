@@ -21,7 +21,8 @@
 //! opens a fresh one. It's also how a queue whose file wouldn't open (it
 //! refuses every event meanwhile) gets going again.
 
-use super::{Counters, Evictions, Hold, Next, Queued, SoftShare, SpillShared, evict_oldest};
+use super::index::{DiskIndex, list_rows};
+use super::{Counters, Evictions, Hold, Next, Queued, SoftShare, SpillShared, evict_oldest, sizes};
 use crate::modules::hub::wire::DataEvent;
 use crate::modules::node_config::WhenFull;
 use crate::modules::rate_limit::RateLimit;
@@ -39,7 +40,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
-use tokio::time::Instant;
 
 /// How long to wait for more events before writing a partial batch.
 const BATCH_WINDOW: Duration = Duration::from_millis(5);
@@ -80,10 +80,10 @@ struct State {
     /// Every row in the file (cached, on disk only, or in flight).
     rows: u64,
     rows_bytes: u64,
-    /// Rows after the cache that aren't in memory yet.
-    not_loaded: u64,
-    /// The highest row loaded into memory (or handed out) so far.
-    last_loaded: i64,
+    /// Rows after the cache that aren't in memory yet: the oldest listed by
+    /// `seq` and size, so refills and `drop_oldest` plan without reading the
+    /// file (see [`super::index`]).
+    index: DiskIndex,
     /// Rows that were in the file when it was opened: they may have been
     /// delivered before the restart.
     replay_until: i64,
@@ -175,11 +175,19 @@ impl DurableCore {
             && self.settings.shared.disk.used() + size as u64 <= self.settings.shared.disk.limit
     }
 
-    /// How many cached events `drop_oldest` must evict for one more of
-    /// `size` to fit this queue's disk limits and the hub-wide one. Rows
-    /// already waiting to be deleted (acked or evicted) count as gone, so
-    /// pushes right after an eviction don't evict again for the same room.
-    fn evictions_for(&self, state: &State, size: usize, max: Option<usize>) -> Option<Evictions> {
+    /// How many of the oldest events (cached, then listed rows on disk only)
+    /// `drop_oldest` must evict for one more of `size` to fit this queue's
+    /// disk limits and the hub-wide one: `Err(true)` if none would do but
+    /// the unlisted rows would (the task lists more first), `Err(false)` if
+    /// nothing would. Rows already waiting to be deleted (acked or evicted)
+    /// count as gone, so pushes right after an eviction don't evict again for
+    /// the same room.
+    fn evictions_for(
+        &self,
+        state: &State,
+        size: usize,
+        max: Option<usize>,
+    ) -> Result<Evictions, bool> {
         let spec = self.spec();
         let disk = &self.settings.shared.disk;
         let gone = state.deletes.len() as u64;
@@ -187,10 +195,15 @@ impl DurableCore {
         let events = state.rows + (state.writing + state.pending.len()) as u64;
         let bytes = state.rows_bytes + (state.writing_bytes + state.pending_bytes) as u64;
         let size = size as u64;
-        super::evictions_needed(&state.items, max, |n, freed| {
+        let fits = |n: u64, freed: u64| {
             events < spec.disk_max_events + gone + n
                 && bytes + size <= spec.disk_max_bytes + gone_bytes + freed
                 && disk.used() + size <= disk.limit + gone_bytes + freed
+        };
+        let candidates = sizes(&state.items).chain(state.index.sizes());
+        super::evictions_needed(candidates, max, fits).ok_or_else(|| {
+            let in_memory = (state.items.len(), state.bytes as u64);
+            state.index.unlisted_would_help(in_memory, max, fits)
         })
     }
 
@@ -202,69 +215,94 @@ impl DurableCore {
         block_timeout: Duration,
         max_evictions: Option<usize>,
     ) -> Push {
-        let deadline = Instant::now() + block_timeout;
         let mut event = Some(event);
-        loop {
-            let room = self.room.notified();
-            tokio::pin!(room);
-            room.as_mut().enable();
-            // Decide under the lock (`None`: wait for room); act after releasing it.
-            let decided = 'locked: {
-                // Declared before the lock, so it's dropped after it.
-                let evicted: Vec<Queued>;
-                let mut state = self.state();
-                if state.closed {
-                    break 'locked Some(Push::Closed);
+        // Retries until there's room; one timeout bounds the whole wait.
+        let attempt = async {
+            loop {
+                let room = self.room.notified();
+                tokio::pin!(room);
+                room.as_mut().enable();
+                // Decide under the lock (`None`: wait for room); act after releasing it.
+                let decided = 'locked: {
+                    // Declared before the lock, so it's dropped after it.
+                    let evicted: Vec<Queued>;
+                    let mut state = self.state();
+                    if state.closed {
+                        break 'locked Some(Push::Closed);
+                    }
+                    let disk = &self.settings.shared.disk;
+                    let mut reserved = self.has_room(&state, size) && disk.try_add(size as u64);
+                    let plan = if !reserved
+                        && when_full == WhenFull::DropOldest
+                        && !state.disk_blocked
+                        && state.pending.len() < pending_cap(self.spec())
+                    {
+                        Some(self.evictions_for(&state, size, max_evictions))
+                    } else {
+                        None
+                    };
+                    if let Some(Err(true)) = plan {
+                        // Short of listed candidates, but the unlisted rows would
+                        // do: the task lists more, then this push tries again.
+                        state.index.want(size as u64);
+                        break 'locked None;
+                    }
+                    if let Some(Ok(plan)) = plan {
+                        // The oldest undelivered events are in memory (each with
+                        // its row), then on disk only: evict them. Their rows, and
+                        // their bytes in the hub-wide gauge, go when the task
+                        // deletes them; the plan already counted them as gone, so
+                        // take the bytes without the limit check (the gauge is
+                        // over its limit until then).
+                        let (cached, on_disk) = plan.split(&state.items);
+                        evicted = evict_oldest(&mut state.items, cached, &self.counters.evicted);
+                        state.bytes -= cached.bytes as usize;
+                        let rows = evicted
+                            .iter()
+                            .map(|q| (q.row.expect("cached events have a row"), q.size));
+                        state.deletes.extend(rows);
+                        let rows = state.index.drain_front(on_disk.events);
+                        state.deletes.extend(rows);
+                        self.counters
+                            .evicted
+                            .fetch_add(on_disk.events as u64, Relaxed);
+                        disk.add(size as u64);
+                        reserved = true;
+                    }
+                    if reserved {
+                        let ticket = state.next_ticket;
+                        state.next_ticket += 1;
+                        state.pending_bytes += size;
+                        state.pending.push_back(Pending {
+                            event: event.take().expect("pushed once"),
+                            size,
+                            ticket,
+                        });
+                        break 'locked Some(Push::Queued(ticket));
+                    }
+                    if when_full != WhenFull::Block {
+                        break 'locked Some(Push::Full);
+                    }
+                    None
+                };
+                match decided {
+                    Some(result) => {
+                        if matches!(result, Push::Queued(_)) {
+                            // The task writes it (and deletes what was evicted).
+                            self.work.notify_one();
+                        }
+                        return result;
+                    }
+                    // `drop_oldest` waits for the task to list more rows.
+                    None if when_full == WhenFull::DropOldest => self.work.notify_one(),
+                    None => {}
                 }
-                let disk = &self.settings.shared.disk;
-                let mut reserved = self.has_room(&state, size) && disk.try_add(size as u64);
-                if !reserved
-                    && when_full == WhenFull::DropOldest
-                    && !state.disk_blocked
-                    && state.pending.len() < pending_cap(self.spec())
-                    && let Some(plan) = self.evictions_for(&state, size, max_evictions)
-                {
-                    // The oldest undelivered events are in memory (each with
-                    // its row): evict them. Their rows, and their bytes in the
-                    // hub-wide gauge, go when the task deletes them; the plan
-                    // already counted them as gone, so take the bytes without
-                    // the limit check (the gauge is over its limit until then).
-                    evicted = evict_oldest(&mut state.items, plan, &self.counters.evicted);
-                    state.bytes -= plan.bytes as usize;
-                    let rows = evicted
-                        .iter()
-                        .map(|q| (q.row.expect("cached events have a row"), q.size));
-                    state.deletes.extend(rows);
-                    disk.add(size as u64);
-                    reserved = true;
-                }
-                if reserved {
-                    let ticket = state.next_ticket;
-                    state.next_ticket += 1;
-                    state.pending_bytes += size;
-                    state.pending.push_back(Pending {
-                        event: event.take().expect("pushed once"),
-                        size,
-                        ticket,
-                    });
-                    break 'locked Some(Push::Queued(ticket));
-                }
-                if when_full != WhenFull::Block {
-                    break 'locked Some(Push::Full);
-                }
-                None
-            };
-            if let Some(result) = decided {
-                if matches!(result, Push::Queued(_)) {
-                    // The task writes it (and deletes what was evicted).
-                    self.work.notify_one();
-                }
-                return result;
+                room.await;
             }
-            if tokio::time::timeout_at(deadline, room).await.is_err() {
-                return Push::Timeout;
-            }
-        }
+        };
+        tokio::time::timeout(block_timeout, attempt)
+            .await
+            .unwrap_or(Push::Timeout)
     }
 
     /// Waits until `ticket`'s event is committed. `false` if its write failed
@@ -303,7 +341,7 @@ impl DurableCore {
                     (Next::Item(item), refill)
                 } else {
                     // Empty: the task loads rows still on disk, if any.
-                    (Next::Wait, state.not_loaded > 0)
+                    (Next::Wait, !state.index.is_empty())
                 }
             };
             // The lock is released, so the task doesn't wake up just to wait for it.
@@ -320,7 +358,7 @@ impl DurableCore {
 
     fn needs_refill(&self, state: &State) -> bool {
         let spec = self.spec();
-        state.not_loaded > 0
+        !state.index.is_empty()
             && (state.items.len() as f64 <= spec.memory_max_events as f64 * spec.refill_watermark
                 || state.bytes as f64 <= spec.memory_max_bytes as f64 * spec.refill_watermark)
     }
@@ -423,7 +461,7 @@ async fn run(core: Arc<DurableCore>) {
                 let mut state = core.state();
                 state.rows = store.rows;
                 state.rows_bytes = store.rows_bytes;
-                state.not_loaded = store.rows;
+                state.index.opened(store.rows, store.rows_bytes);
                 state.replay_until = store.max_seq;
                 state.ready = true;
             }
@@ -474,6 +512,7 @@ async fn run(core: Arc<DurableCore>) {
         };
         let mut progressed = false;
         progressed |= delete(&core, store).await;
+        progressed |= list(&core, store).await;
         progressed |= refill(&core, store).await;
         let partial = {
             let state = core.state();
@@ -543,95 +582,97 @@ fn refuse_pending(core: &DurableCore) {
     core.room.notify_waiters();
 }
 
-/// Writes pending events in batches (free space permitting).
+/// Writes one batch of pending events (free space permitting). One per call,
+/// so the task deletes and refills between batches: a steady stream of
+/// pushes can't hold up delivery. Returns whether a batch was written (or
+/// dropped by a disk error).
 async fn write(core: &DurableCore, store: &Store, guard_log: &RateLimit) -> bool {
     let s = &core.settings;
     let counts = &core.counters;
-    let mut progressed = false;
-    loop {
-        let batch: Vec<Pending> = {
-            let mut state = core.state();
-            if state.pending.is_empty() {
-                return progressed;
-            }
-            let n = state.pending.len().min(s.spec.write_batch.max(1));
-            let batch: Vec<Pending> = state.pending.drain(..n).collect();
-            let bytes: usize = batch.iter().map(|p| p.size).sum();
-            state.pending_bytes -= bytes;
-            state.writing = batch.len();
-            state.writing_bytes = bytes;
-            batch
-        };
+    let batch: Vec<Pending> = {
+        let mut state = core.state();
+        if state.pending.is_empty() {
+            return false;
+        }
+        let n = state.pending.len().min(s.spec.write_batch.max(1));
+        let batch: Vec<Pending> = state.pending.drain(..n).collect();
         let bytes: usize = batch.iter().map(|p| p.size).sum();
-        let enough = match available_space(&s.dir).await {
-            Ok(free) => free >= s.shared.min_free_bytes.saturating_add(bytes as u64),
-            Err(err) => {
-                log::error!("Spool {}: can't check free space: {err}", s.dir.display());
-                false
-            }
-        };
-        if !enough {
-            if guard_log.allow() {
-                log::warn!(
-                    "Spool {}: less than {} bytes would be left free; durable events wait",
-                    s.dir.display(),
-                    s.shared.min_free_bytes
-                );
-            }
-            let mut state = core.state();
-            for p in batch.into_iter().rev() {
-                state.pending_bytes += p.size;
-                state.pending.push_front(p);
-            }
-            state.writing = 0;
-            state.writing_bytes = 0;
-            state.disk_blocked = true;
-            return progressed;
+        state.pending_bytes -= bytes;
+        state.writing = batch.len();
+        state.writing_bytes = bytes;
+        batch
+    };
+    let bytes: usize = batch.iter().map(|p| p.size).sum();
+    let enough = match available_space(&s.dir).await {
+        Ok(free) => free >= s.shared.min_free_bytes.saturating_add(bytes as u64),
+        Err(err) => {
+            log::error!("Spool {}: can't check free space: {err}", s.dir.display());
+            false
         }
-        progressed = true;
-        let last_ticket = batch.last().map_or(0, |p| p.ticket);
-        let written = store.append(&batch).await;
-        {
-            let mut state = core.state();
-            state.disk_blocked = false;
-            state.writing = 0;
-            state.writing_bytes = 0;
-            match written {
-                Ok(rows) => {
-                    state.rows += rows.len() as u64;
-                    state.rows_bytes += bytes as u64;
-                    counts.spilled.fetch_add(rows.len() as u64, Relaxed);
-                    counts.disk_bytes_written.fetch_add(bytes as u64, Relaxed);
-                    // Straight into memory while nothing older is on disk only
-                    // and there's room; otherwise a refill brings them in.
-                    for (p, row) in batch.into_iter().zip(rows) {
-                        if state.not_loaded == 0 && fits_memory(core, &state, p.size) {
-                            push_memory(core, &mut state, p.event, p.size, row);
-                        } else {
-                            state.not_loaded += 1;
-                        }
-                    }
-                }
-                Err(err) => {
-                    log::error!(
-                        "Spool {}: couldn't write {} durable events (their producers are told): {err}",
-                        s.dir.display(),
-                        batch.len()
-                    );
-                    s.shared.disk.sub(bytes as u64);
-                    counts
-                        .dropped_disk_error
-                        .fetch_add(batch.len() as u64, Relaxed);
-                    for p in &batch {
-                        state.failed.insert(p.ticket);
-                    }
-                }
-            }
+    };
+    if !enough {
+        if guard_log.allow() {
+            log::warn!(
+                "Spool {}: less than {} bytes would be left free; durable events wait",
+                s.dir.display(),
+                s.shared.min_free_bytes
+            );
         }
-        core.committed.send_replace(last_ticket);
-        core.pushed.notify_waiters();
-        core.room.notify_waiters();
+        let mut state = core.state();
+        for p in batch.into_iter().rev() {
+            state.pending_bytes += p.size;
+            state.pending.push_front(p);
+        }
+        state.writing = 0;
+        state.writing_bytes = 0;
+        state.disk_blocked = true;
+        return false;
     }
+    let last_ticket = batch.last().map_or(0, |p| p.ticket);
+    let written = store.append(&batch).await;
+    {
+        let mut state = core.state();
+        state.disk_blocked = false;
+        state.writing = 0;
+        state.writing_bytes = 0;
+        match written {
+            Ok(rows) => {
+                state.rows += rows.len() as u64;
+                state.rows_bytes += bytes as u64;
+                counts.spilled.fetch_add(rows.len() as u64, Relaxed);
+                counts.disk_bytes_written.fetch_add(bytes as u64, Relaxed);
+                // Straight into memory while nothing older is on disk only
+                // and there's room; otherwise a refill brings them in.
+                let max = s.spec.index_max_events;
+                for (p, row) in batch.into_iter().zip(rows) {
+                    if state.index.is_empty() && fits_memory(core, &state, p.size) {
+                        push_memory(core, &mut state, p.event, p.size, row);
+                        state.index.passed(row);
+                    } else {
+                        state.index.written(row, p.size, max);
+                    }
+                }
+            }
+            Err(err) => {
+                log::error!(
+                    "Spool {}: couldn't write {} durable events (their producers are told): {err}",
+                    s.dir.display(),
+                    batch.len()
+                );
+                s.shared.disk.sub(bytes as u64);
+                counts
+                    .dropped_disk_error
+                    .fetch_add(batch.len() as u64, Relaxed);
+                for p in &batch {
+                    state.failed.insert(p.ticket);
+                }
+            }
+        }
+    }
+    core.committed.send_replace(last_ticket);
+    core.pushed.notify_waiters();
+    core.room.notify_waiters();
+    true
 }
 
 fn fits_memory(core: &DurableCore, state: &State, size: usize) -> bool {
@@ -644,7 +685,6 @@ fn push_memory(core: &DurableCore, state: &mut State, event: DataEvent, size: us
     let gauge = core.settings.shared.memory.clone();
     gauge.add(size as u64);
     state.bytes += size;
-    state.last_loaded = state.last_loaded.max(row);
     let epoch = state.epoch;
     state.items.push_back(Queued {
         event,
@@ -658,30 +698,30 @@ fn push_memory(core: &DurableCore, state: &mut State, event: DataEvent, size: us
     });
 }
 
-/// Loads the next rows into memory while it's below the watermark.
+/// Loads the next rows into memory if it's below the watermark. One read per
+/// call: the task calls again while it makes progress.
 async fn refill(core: &DurableCore, store: &Store) -> bool {
     let counts = &core.counters;
-    let (after, room_events, room_bytes, at_least_one, replay_until) = {
+    let (first, last, replay_until) = {
         let state = core.state();
         if state.closed || !core.needs_refill(&state) {
             return false;
         }
         let spec = core.spec();
-        (
-            state.last_loaded,
-            spec.memory_max_events.saturating_sub(state.items.len()),
-            spec.memory_max_bytes.saturating_sub(state.bytes),
-            state.items.is_empty(),
-            state.replay_until,
-        )
+        let room_events = spec.memory_max_events.saturating_sub(state.items.len());
+        let room_bytes = spec.memory_max_bytes.saturating_sub(state.bytes);
+        let at_least_one = state.items.is_empty();
+        if room_events == 0 && !at_least_one {
+            return false;
+        }
+        // The listed rows that fit: only those are read.
+        match state.index.fitting(room_events, room_bytes, at_least_one) {
+            Some((first, last)) => (first, last, state.replay_until),
+            // None fits yet, or none is listed yet (the next pass lists them).
+            None => return false,
+        }
     };
-    if room_events == 0 && !at_least_one {
-        return false;
-    }
-    let rows = match store
-        .load(after, room_events.max(1), room_bytes, at_least_one)
-        .await
-    {
+    let rows = match store.load(first, last).await {
         Ok(rows) => rows,
         Err(err) => {
             log::error!(
@@ -691,14 +731,16 @@ async fn refill(core: &DurableCore, store: &Store) -> bool {
             return false;
         }
     };
-    if rows.is_empty() {
-        return false;
-    }
     {
         let mut state = core.state();
         for (row, size, event) in rows {
-            state.not_loaded = state.not_loaded.saturating_sub(1);
-            state.last_loaded = state.last_loaded.max(row);
+            // A row `drop_oldest` evicted while this read ran is skipped: it's
+            // already among the deletes.
+            if state.index.front().is_none_or(|next| row < next) {
+                continue;
+            }
+            forget_missing(&mut state, row - 1);
+            state.index.pop_front();
             match event {
                 Some(mut event) => {
                     if row <= replay_until {
@@ -714,8 +756,61 @@ async fn refill(core: &DurableCore, store: &Store) -> bool {
                 }
             }
         }
+        // Listed rows up to `last` that the read didn't return.
+        forget_missing(&mut state, last);
     }
     core.pushed.notify_waiters();
+    true
+}
+
+/// Listed rows up to `through` that the file no longer has (can't happen for
+/// files we wrote): the deletes count them gone rather than wait for them
+/// forever.
+fn forget_missing(state: &mut State, through: i64) {
+    while let Some(next) = state.index.front()
+        && next <= through
+    {
+        log::error!("Spool: an event is missing from the file");
+        let missing = state.index.pop_front().expect("peeked");
+        state.deletes.push(missing);
+    }
+}
+
+/// Lists more of the rows on disk only in memory: a top-up once the list is
+/// low, or what `drop_oldest` asked for. Returns whether it listed any.
+async fn list(core: &DurableCore, store: &Store) -> bool {
+    let spec = core.spec();
+    let listing = {
+        let mut state = core.state();
+        if state.closed {
+            return false;
+        }
+        state
+            .index
+            .listing(spec.index_max_events, spec.refill_watermark)
+    };
+    let Some(listing) = listing else {
+        return false;
+    };
+    let rows = match list_rows(&store.pool, &listing).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            log::error!(
+                "Spool {}: couldn't read: {err}",
+                core.settings.dir.display()
+            );
+            return false;
+        }
+    };
+    {
+        let mut state = core.state();
+        let (missing, missing_bytes) = state.index.listed(rows, &listing);
+        state.rows = state.rows.saturating_sub(missing);
+        state.rows_bytes = state.rows_bytes.saturating_sub(missing_bytes);
+        core.settings.shared.disk.sub(missing_bytes);
+    }
+    // A `drop_oldest` push waiting for candidates tries again.
+    core.room.notify_waiters();
     true
 }
 
@@ -784,13 +879,12 @@ async fn purge(
         state.pending_bytes = 0;
         state.rows = 0;
         state.rows_bytes = 0;
-        state.not_loaded = 0;
+        state.index.clear();
         state.deletes.clear();
         // The old file's rows are gone, in flight or not: a new epoch, so a
         // late ack or requeue of one is ignored (the fresh file numbers its
         // rows from 1 again).
         state.epoch += 1;
-        state.last_loaded = 0;
         state.replay_until = 0;
         (purged, held_bytes, std::mem::take(&mut state.unopened))
     };
@@ -930,17 +1024,18 @@ impl Store {
                 ),
             }
         }
-        let row = sqlx::query(
-            "SELECT count(*) AS n, coalesce(sum(size), 0) AS bytes, coalesce(max(seq), 0) AS max_seq FROM events",
+        // Only the totals: the queue lists the rows themselves as it goes.
+        let totals = sqlx::query(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes, COALESCE(MAX(seq), 0) AS last FROM events",
         )
         .fetch_one(&pool)
         .await?;
         Ok(Self {
             pool,
             file,
-            rows: u64::try_from(row.get::<i64, _>("n")).unwrap_or(0),
-            rows_bytes: u64::try_from(row.get::<i64, _>("bytes")).unwrap_or(0),
-            max_seq: row.get("max_seq"),
+            rows: u64::try_from(totals.get::<i64, _>("n")).unwrap_or(0),
+            rows_bytes: u64::try_from(totals.get::<i64, _>("bytes")).unwrap_or(0),
+            max_seq: totals.get::<i64, _>("last"),
         })
     }
 
@@ -973,31 +1068,23 @@ impl Store {
         Ok(rows)
     }
 
-    /// The rows after `after`, oldest first, that fit (at least one with
-    /// `at_least_one`). They stay in the file.
+    /// The rows from `first` to `last` (what a refill planned from the
+    /// index), oldest first. They stay in the file.
     async fn load(
         &self,
-        after: i64,
-        max_events: usize,
-        max_bytes: usize,
-        at_least_one: bool,
+        first: i64,
+        last: i64,
     ) -> Result<Vec<(i64, usize, Option<DataEvent>)>, sqlx::Error> {
-        let limit = i64::try_from(max_events.max(1)).unwrap_or(i64::MAX);
         let rows = sqlx::query(
-            "SELECT seq, size, header, event FROM events WHERE seq > $1 ORDER BY seq LIMIT $2",
+            "SELECT seq, size, header, event FROM events WHERE seq >= $1 AND seq <= $2 ORDER BY seq",
         )
-        .bind(after)
-        .bind(limit)
+        .bind(first)
+        .bind(last)
         .fetch_all(&self.pool)
         .await?;
         let mut out = vec![];
-        let mut bytes = 0usize;
         for row in rows {
             let size = usize::try_from(row.get::<i64, _>("size")).unwrap_or(usize::MAX);
-            if !(out.is_empty() && at_least_one) && bytes + size > max_bytes {
-                break;
-            }
-            bytes += size;
             let header: Vec<u8> = row.get("header");
             let body: Vec<u8> = row.get("event");
             let event = FrameHeader::decode(header.as_slice())
@@ -1112,6 +1199,7 @@ mod tests {
                     disk_max_bytes: 1 << 20,
                     refill_watermark: 0.25,
                     write_batch: 4,
+                    index_max_events: 1 << 16,
                 },
                 dir: shared.scene_dir("scene"),
                 node_id: "node".into(),
@@ -1348,6 +1436,7 @@ mod tests {
                     disk_max_bytes: 1 << 20,
                     refill_watermark: 0.25,
                     write_batch: 4,
+                    index_max_events: 1 << 16,
                 },
                 dir: shared.scene_dir("scene"),
                 node_id: "node".into(),
@@ -1399,7 +1488,33 @@ mod tests {
         disk_bytes: u64,
         max_evictions: Option<usize>,
     ) -> Arc<NodeQueue> {
-        let q = NodeQueue::new_durable(
+        let q = drop_oldest_queue(
+            shared,
+            8,
+            disk_events,
+            disk_bytes,
+            max_evictions,
+            false,
+            1 << 16,
+        );
+        for n in 0..4 {
+            push(&q, n).await;
+        }
+        assert_eq!(q.stats().len, 4, "all cached");
+        q
+    }
+
+    /// A `drop_oldest` durable queue with `memory_events` cached at most.
+    fn drop_oldest_queue(
+        shared: &SpillShared,
+        memory_events: usize,
+        disk_events: u64,
+        disk_bytes: u64,
+        max_evictions: Option<usize>,
+        adopt: bool,
+        index_max_events: usize,
+    ) -> Arc<NodeQueue> {
+        NodeQueue::new_durable(
             QueueSettings {
                 capacity: 0,
                 max_bytes: 0,
@@ -1410,24 +1525,134 @@ mod tests {
             Budget::new(1 << 30),
             DurableSettings {
                 spec: SpillSpec {
-                    memory_max_events: 8,
+                    memory_max_events: memory_events,
                     memory_max_bytes: 1 << 20,
                     disk_max_events: disk_events,
                     disk_max_bytes: disk_bytes,
                     refill_watermark: 0.25,
                     write_batch: 4,
+                    index_max_events,
                 },
                 dir: shared.scene_dir("scene"),
                 node_id: "node".into(),
                 shared: shared.clone(),
-                adopt: false,
+                adopt,
             },
-        );
-        for n in 0..4 {
+        )
+    }
+
+    /// The index sizes the `drop_oldest` tests run with: every row listed,
+    /// and one at a time (pushes wait for the task to list more).
+    const INDEXES: [usize; 2] = [1 << 16, 1];
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drop_oldest_evicts_past_the_cache_into_rows_on_disk_only() {
+        for index in INDEXES {
+            let dir = tempfile::tempdir().unwrap();
+            let shared = shared(dir.path());
+            // Two cached, four on disk only; 35 bytes on a full 60-byte disk
+            // need four gone: both cached and the two oldest on disk.
+            let q = drop_oldest_queue(&shared, 2, 6, 60, None, false, index);
+            for n in 0..6 {
+                push(&q, n).await;
+            }
+            assert_eq!((q.stats().len, q.stats().disk_len), (2, 6));
+            let (pushed, ticket) = q.push_tracked(event(9), 35).await;
+            assert_eq!(pushed, Pushed::Queued, "index {index}");
+            assert!(q.committed(ticket.unwrap()).await);
+            assert_eq!(q.stats().evicted, 4);
+            wait_rows(&q, 3).await;
+            assert_eq!(labels(&q, 3).await, ["4", "5", "9"]);
+            wait_rows(&q, 0).await;
+            assert_eq!(shared.disk.used(), 0, "disk gauge released");
+            q.finish(true).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drop_oldest_evicts_rows_kept_from_before_a_restart() {
+        for index in INDEXES {
+            let dir = tempfile::tempdir().unwrap();
+            let shared = shared(dir.path());
+            let q = drop_oldest_queue(&shared, 2, 6, 60, None, false, index);
+            for n in 0..6 {
+                push(&q, n).await;
+            }
+            q.finish(false).await;
+            // The replayed rows' sizes come from the file.
+            let q = drop_oldest_queue(&shared, 2, 6, 60, None, true, index);
+            wait_rows(&q, 6).await;
+            let (pushed, ticket) = q.push_tracked(event(9), 35).await;
+            assert_eq!(pushed, Pushed::Queued, "index {index}");
+            assert!(q.committed(ticket.unwrap()).await);
+            assert_eq!(q.stats().evicted, 4);
+            wait_rows(&q, 3).await;
+            assert_eq!(labels(&q, 3).await, ["4", "5", "9"]);
+            wait_rows(&q, 0).await;
+            assert_eq!(shared.disk.used(), 0, "disk gauge released");
+            q.finish(true).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drop_oldest_beyond_every_row_evicts_nothing() {
+        for index in INDEXES {
+            let dir = tempfile::tempdir().unwrap();
+            let shared = shared(dir.path());
+            let q = drop_oldest_queue(&shared, 2, 6, 60, None, false, index);
+            for n in 0..6 {
+                push(&q, n).await;
+            }
+            // 61 bytes don't fit even with all six gone: refused at once,
+            // without listing the rest.
+            let started = std::time::Instant::now();
+            let (pushed, _) = q.push_tracked(event(9), 61).await;
+            assert_eq!(pushed, Pushed::Dropped(super::super::DropReason::Full));
+            assert!(
+                started.elapsed() < Duration::from_millis(100),
+                "didn't wait"
+            );
+            assert_eq!(q.stats().evicted, 0);
+            assert_eq!(labels(&q, 6).await, ["0", "1", "2", "3", "4", "5"]);
+            q.finish(true).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rows_missing_from_the_file_are_skipped_not_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared(dir.path());
+        let q = drop_oldest_queue(&shared, 1, 100, 1 << 20, None, false, 1 << 16);
+        for n in 0..6 {
             push(&q, n).await;
         }
-        assert_eq!(q.stats().len, 4, "all cached");
-        q
+        // Event n is row n + 1; event 0 is cached. Rows 2 and 3 are the
+        // first a refill reads, row 6 the last.
+        let file = files(&shared).pop().expect("the queue's file");
+        super::super::spill::tests::delete_rows(&file, &[2, 3, 6]).await;
+        assert_eq!(labels(&q, 3).await, ["0", "3", "4"]);
+        wait_rows(&q, 0).await;
+        assert_eq!(shared.disk.used(), 0, "disk gauge released");
+        q.finish(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_small_index_replays_a_long_backlog_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared(dir.path());
+        let q = drop_oldest_queue(&shared, 2, 100, 1 << 20, None, false, 3);
+        for n in 0..30 {
+            push(&q, n).await;
+        }
+        q.finish(false).await;
+        // A fresh start reads only the totals, then lists three rows at a time.
+        let q = drop_oldest_queue(&shared, 2, 100, 1 << 20, None, true, 3);
+        wait_rows(&q, 30).await;
+        let expected: Vec<String> = (0..30).map(|n| n.to_string()).collect();
+        assert_eq!(labels(&q, 30).await, expected);
+        wait_rows(&q, 0).await;
+        assert_eq!(shared.disk.used(), 0, "disk gauge released");
+        q.finish(true).await;
     }
 
     async fn labels(q: &NodeQueue, n: usize) -> Vec<String> {
@@ -1504,6 +1729,68 @@ mod tests {
         assert_eq!(q.stats().evicted, 2);
         wait_rows(&q, 4).await;
         assert_eq!(labels(&q, 4).await, ["2", "3", "8", "9"]);
+        q.finish(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_steady_stream_of_pushes_doesnt_hold_up_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared(dir.path());
+        // Two cached at most, one event per write: everything else comes
+        // back from disk, between the producer's writes.
+        let q = NodeQueue::new_durable(
+            QueueSettings {
+                capacity: 0,
+                max_bytes: 0,
+                when_full: WhenFull::Block,
+                block_timeout: WAIT,
+                max_evictions: None,
+            },
+            Budget::new(1 << 30),
+            DurableSettings {
+                spec: SpillSpec {
+                    memory_max_events: 2,
+                    memory_max_bytes: 1 << 20,
+                    disk_max_events: 1 << 20,
+                    disk_max_bytes: 1 << 30,
+                    refill_watermark: 0.25,
+                    write_batch: 1,
+                    index_max_events: 1 << 16,
+                },
+                dir: shared.scene_dir("scene"),
+                node_id: "node".into(),
+                shared: shared.clone(),
+                adopt: false,
+            },
+        );
+        // The producer keeps the writer busy until the consumer has had its
+        // events (or far longer than a pop may wait).
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let producer = {
+            let (q, done) = (q.clone(), done.clone());
+            tokio::spawn(async move {
+                let mut n = 0;
+                while !done.load(Relaxed) && n < 1_000_000 {
+                    assert_eq!(q.push(event(n), SIZE).await, Pushed::Queued);
+                    n += 1;
+                }
+                n
+            })
+        };
+        // The consumer starts late: the cache is full and rows wait on disk
+        // only, so it gets them only through refills.
+        let deadline = std::time::Instant::now() + WAIT;
+        while !(q.stats().len == 2 && q.stats().disk_len >= 8) {
+            assert!(std::time::Instant::now() < deadline, "{:?}", q.stats());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for n in 0..10 {
+            let item = pop(&q).await;
+            assert_eq!(item.event.label(), n.to_string());
+            q.delivered(item);
+        }
+        done.store(true, Relaxed);
+        assert!(producer.await.unwrap() >= 10);
         q.finish(true).await;
     }
 }

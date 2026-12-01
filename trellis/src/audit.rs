@@ -259,28 +259,32 @@ async fn answers_ping(f: &mut Fixture) -> CaseResultInner {
         conn.writer.send(&Credit { events: 0 }).await?;
     }
     conn.writer.send(&Ping { nonce: 4242 }).await?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let frame = conn
-            .reader
-            .next(left)
-            .await
-            .map_err(|_| "no PONG within 3 s".to_string())?
-            .ok_or("the plugin closed the connection")?;
-        match frame.code() {
-            MsgCode::Pong => {
-                let pong: Pong = decode(&frame)?;
-                return if pong.nonce == 4242 {
-                    Ok(Outcome::Pass)
-                } else {
-                    Err(format!("PONG with nonce {}, expected 4242", pong.nonce))
-                };
+    let produces = f.target.produces();
+    let pong = async {
+        loop {
+            let frame = conn
+                .reader
+                .read_next()
+                .await
+                .map_err(|_| "no PONG within 3 s".to_string())?
+                .ok_or("the plugin closed the connection")?;
+            match frame.code() {
+                MsgCode::Pong => {
+                    let pong: Pong = decode(&frame)?;
+                    return if pong.nonce == 4242 {
+                        Ok(Outcome::Pass)
+                    } else {
+                        Err(format!("PONG with nonce {}, expected 4242", pong.nonce))
+                    };
+                }
+                MsgCode::Event if produces => continue, // a source's events
+                other => return Err(format!("unexpected {other:?} while waiting for PONG")),
             }
-            MsgCode::Event if f.target.produces() => continue, // a source's events
-            other => return Err(format!("unexpected {other:?} while waiting for PONG")),
         }
-    }
+    };
+    tokio::time::timeout(Duration::from_secs(3), pong)
+        .await
+        .unwrap_or_else(|_| Err("no PONG within 3 s".into()))
 }
 
 /// Credit given back for a source's first events (beyond the initial 3):
@@ -444,19 +448,21 @@ async fn shuts_down(f: &mut Fixture) -> CaseResultInner {
             reason: "trellis audit".into(),
         })
         .await?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match conn.reader.next(left).await {
-            Err(_) => return Err("no EXIT within 10 s of SHUTDOWN".into()),
-            Ok(None) => return Err("closed the connection without EXIT".into()),
-            Ok(Some(frame)) if frame.code() == MsgCode::Exit => {
-                decode::<Exit>(&frame)?;
-                break;
+    let exit = async {
+        loop {
+            match conn.reader.read_next().await {
+                Err(_) => return Err("no EXIT within 10 s of SHUTDOWN".to_string()),
+                Ok(None) => return Err("closed the connection without EXIT".into()),
+                Ok(Some(frame)) if frame.code() == MsgCode::Exit => {
+                    return decode::<Exit>(&frame).map(|_| ());
+                }
+                Ok(Some(_)) => {} // in-flight events, acks
             }
-            Ok(Some(_)) => {} // in-flight events, acks
         }
-    }
+    };
+    tokio::time::timeout(Duration::from_secs(10), exit)
+        .await
+        .unwrap_or_else(|_| Err("no EXIT within 10 s of SHUTDOWN".into()))?;
     // A remote plugin's process isn't ours to watch: its connection closes.
     if f.target.launched_remotely() {
         return conn
@@ -519,21 +525,22 @@ async fn live_feed(f: &mut Fixture) -> CaseResultInner {
     if !init.capabilities.contains(&(Capability::LiveFeed as i32)) {
         return Ok(Outcome::Pass); // nothing to break
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-    loop {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if left.is_zero() {
-            return Ok(Outcome::Pass);
-        }
-        match conn.reader.next(left).await {
-            Ok(Some(frame)) if frame.code() == MsgCode::LiveFeed => {
-                return Err("LIVE_FEED sent though the hub didn't enable it".into());
+    let watch = async {
+        loop {
+            match conn.reader.read_next().await {
+                Ok(Some(frame)) if frame.code() == MsgCode::LiveFeed => {
+                    return Err("LIVE_FEED sent though the hub didn't enable it".to_string());
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => return Err("the plugin closed the connection".into()),
+                Err(_) => return Ok(Outcome::Pass),
             }
-            Ok(Some(_)) => {}
-            Ok(None) => return Err("the plugin closed the connection".into()),
-            Err(_) => return Ok(Outcome::Pass), // quiet until the deadline
         }
-    }
+    };
+    // Quiet about it until the deadline: a pass.
+    tokio::time::timeout(Duration::from_millis(500), watch)
+        .await
+        .unwrap_or(Ok(Outcome::Pass))
 }
 
 /// A report for people: one line per case.

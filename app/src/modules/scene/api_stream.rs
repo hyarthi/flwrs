@@ -463,8 +463,8 @@ pub(super) mod tests {
         // Status, from the director.
         let mut commands = f.director.lock().await;
         let answer = async {
-            loop {
-                if let Some(DirectorCommand::Overview { reply }) = commands.recv().await {
+            while let Some(command) = commands.recv().await {
+                if let DirectorCommand::Overview { reply } = command {
                     let usage = Usage {
                         used_bytes: 0,
                         limit_bytes: 1,
@@ -491,7 +491,7 @@ pub(super) mod tests {
         };
         let status = tokio::select! {
             status = reader.next("status") => status,
-            () = answer => unreachable!(),
+            () = answer => panic!("the director's channel closed"),
         };
         assert!(status["time"].as_i64().unwrap() > 0);
         assert_eq!(
@@ -528,8 +528,8 @@ pub(super) mod tests {
         );
         let mut commands = f.director.lock().await;
         let answer = async {
-            loop {
-                if let Some(DirectorCommand::Overview { reply }) = commands.recv().await {
+            while let Some(command) = commands.recv().await {
+                if let DirectorCommand::Overview { reply } = command {
                     let _ = reply.send(Overview {
                         hub_address: "127.0.0.1:7400".into(),
                         hub_connections: Default::default(),
@@ -552,7 +552,7 @@ pub(super) mod tests {
         };
         let overview = tokio::select! {
             o = reader.next("overview") => o,
-            () = answer => unreachable!(),
+            () = answer => panic!("the director's channel closed"),
         };
         assert!(overview["time"].as_i64().unwrap() > 0);
         assert_eq!(overview["hub_address"], "127.0.0.1:7400");

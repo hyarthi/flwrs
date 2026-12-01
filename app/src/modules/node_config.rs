@@ -349,6 +349,10 @@ pub(crate) struct SpillConfig {
     pub refill_watermark: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_batch: Option<u64>,
+    /// Rows on disk listed in memory (seq and size), for refills and
+    /// `drop_oldest`; the rest are only counted, and listed as needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_max_events: Option<u64>,
 }
 
 /// How a remote node's plugin authenticates.
@@ -599,6 +603,7 @@ impl RuntimeConfig {
                 positive("queue.spill.disk_max_events", spill.disk_max_events);
                 positive("queue.spill.disk_max_bytes", spill.disk_max_bytes);
                 positive("queue.spill.write_batch", spill.write_batch);
+                positive("queue.spill.index_max_events", spill.index_max_events);
             }
         }
         if let Some(n) = self.threads
@@ -947,7 +952,7 @@ mod tests {
                           "when_full": "drop_oldest", "block_timeout_ms": 30000, "max_evictions": 16,
                           "spill": {"enabled": true, "memory_max_events": 256, "memory_max_bytes": 8388608,
                                     "disk_max_events": 1000000, "disk_max_bytes": 1073741824,
-                                    "refill_watermark": 0.25, "write_batch": 256}}
+                                    "refill_watermark": 0.25, "write_batch": 256, "index_max_events": 65536}}
             },
             "launch_args": {"http_timeout_seconds": 60}
         }))
@@ -1034,7 +1039,7 @@ mod tests {
         let cfg = NodeConfig::parse(&json!({"runtime": {
             "init_timeout_ms": 0, "reconnect_timeout_ms": 30000, "max_restarts": -2,
             "restart_backoff": {"multiplier": 1.0},
-            "queue": {"max_event_bytes": 10, "max_bytes": 5, "max_evictions": 0, "spill": {"refill_watermark": 1.5, "write_batch": 0}}
+            "queue": {"max_event_bytes": 10, "max_bytes": 5, "max_evictions": 0, "spill": {"refill_watermark": 1.5, "write_batch": 0, "index_max_events": 0}}
         }}))
         .unwrap();
         let errors = cfg.validate(&no_schema(), &SceneDefaults::default());
@@ -1049,6 +1054,7 @@ mod tests {
             "max_event_bytes can't exceed",
             "refill_watermark must be between 0 and 1",
             "spill.write_batch must be at least 1",
+            "spill.index_max_events must be at least 1",
             "queue.max_evictions must be at least 1",
         ] {
             assert!(

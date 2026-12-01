@@ -355,24 +355,18 @@ impl ConnWriter {
 }
 
 impl ConnReader {
-    /// The next frame; `None` if the plugin closed the connection.
-    pub async fn frame(&mut self, wait: Duration) -> Result<Option<Frame>, String> {
-        match tokio::time::timeout(wait, read_frame(&mut self.stream)).await {
-            Ok(Ok(frame)) => Ok(frame),
-            Ok(Err(e)) => Err(format!("invalid frame from the plugin: {e}")),
-            Err(_) => Err(format!(
-                "nothing from the plugin within {} ms",
-                wait.as_millis()
-            )),
-        }
+    /// The next frame, however long it takes; `None` if the plugin closed
+    /// the connection.
+    pub(crate) async fn read(&mut self) -> Result<Option<Frame>, String> {
+        read_frame(&mut self.stream)
+            .await
+            .map_err(|e| format!("invalid frame from the plugin: {e}"))
     }
 
-    /// The next frame that isn't a log or error record.
-    pub async fn next(&mut self, wait: Duration) -> Result<Option<Frame>, String> {
-        let deadline = tokio::time::Instant::now() + wait;
+    /// The next frame that isn't a log or error record, however long it takes.
+    pub(crate) async fn read_next(&mut self) -> Result<Option<Frame>, String> {
         loop {
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let Some(frame) = self.frame(left).await? else {
+            let Some(frame) = self.read().await? else {
                 return Ok(None);
             };
             if !matches!(frame.code(), MsgCode::Log | MsgCode::Error) {
@@ -381,23 +375,37 @@ impl ConnReader {
         }
     }
 
+    /// The next frame; `None` if the plugin closed the connection.
+    pub async fn frame(&mut self, wait: Duration) -> Result<Option<Frame>, String> {
+        tokio::time::timeout(wait, self.read())
+            .await
+            .unwrap_or_else(|_| Err(nothing_within(wait)))
+    }
+
+    /// The next frame that isn't a log or error record.
+    pub async fn next(&mut self, wait: Duration) -> Result<Option<Frame>, String> {
+        tokio::time::timeout(wait, self.read_next())
+            .await
+            .unwrap_or_else(|_| Err(nothing_within(wait)))
+    }
+
     /// Reads until the plugin closes the connection.
     pub async fn closed(&mut self, wait: Duration) -> Result<(), String> {
-        let deadline = tokio::time::Instant::now() + wait;
-        loop {
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            match tokio::time::timeout(left, read_frame(&mut self.stream)).await {
-                Ok(Ok(None)) | Ok(Err(_)) => return Ok(()),
-                Ok(Ok(Some(_))) => continue,
-                Err(_) => {
-                    return Err(format!(
-                        "the plugin kept the connection open for {} s",
-                        wait.as_secs()
-                    ));
-                }
-            }
-        }
+        let until_closed = async {
+            // An invalid frame ends the connection too.
+            while let Ok(Some(_)) = read_frame(&mut self.stream).await {}
+        };
+        tokio::time::timeout(wait, until_closed).await.map_err(|_| {
+            format!(
+                "the plugin kept the connection open for {} s",
+                wait.as_secs()
+            )
+        })
     }
+}
+
+fn nothing_within(wait: Duration) -> String {
+    format!("nothing from the plugin within {} ms", wait.as_millis())
 }
 
 pub(crate) fn decode<M: WireMessage>(frame: &Frame) -> Result<M, String> {

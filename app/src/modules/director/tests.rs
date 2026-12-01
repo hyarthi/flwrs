@@ -176,8 +176,6 @@ impl flwrs_plugin::transform::plugin::Transform for Mapper {
 struct Collector {
     id: String,
     out: PathBuf,
-    /// Per event, to make the sink slower than its source.
-    delay: Duration,
     misbehave: Misbehave,
 }
 
@@ -213,7 +211,6 @@ impl flwrs_plugin::sink::plugin::Sink for Collector {
     }
     async fn consume_event(&self, event: InboundEvent) -> Result<(), SinkError> {
         use std::io::Write;
-        tokio::time::sleep(self.delay).await;
         match self.misbehave {
             Misbehave::FailFirst if event.attempt == 1 => {
                 return Err(SinkError::retryable("not yet"));
@@ -303,16 +300,19 @@ async fn test_plugin() {
                 .run()
                 .await
         }
-        "sink" | "slow-sink" | "flaky-sink" | "failing-sink" | "crash-sink" | "gated-sink" => {
+        "sink" | "flaky-sink" | "failing-sink" | "crash-sink" | "gated-sink" | "late-sink" => {
             use flwrs_plugin::sink::runner::{SinkRunner, SinkRunnerConfig};
+            let out: PathBuf = std::env::var(OUT_ENV).unwrap().into();
+            if mode == "late-sink" {
+                // Doesn't connect until the file `out.open` exists, so its
+                // events wait in its queue meanwhile.
+                while !out.with_extension("open").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
             let collector = Collector {
                 id: id.clone(),
-                out: std::env::var(OUT_ENV).unwrap().into(),
-                delay: if mode == "slow-sink" {
-                    Duration::from_millis(100)
-                } else {
-                    Duration::ZERO
-                },
+                out,
                 misbehave: match mode.as_str() {
                     "flaky-sink" => Misbehave::FailFirst,
                     "failing-sink" => Misbehave::FailAlways,
@@ -411,7 +411,6 @@ const PLUGINS: [(&str, &str, &str, &str); 10] = [
         r#"{"in":"i.json","out":"o.json"}"#,
     ),
     ("t-sink", "SINK", "sink", r#"{"in":"i.json"}"#),
-    ("t-slow-sink", "SINK", "slow-sink", r#"{"in":"i.json"}"#),
     ("t-flaky-sink", "SINK", "flaky-sink", r#"{"in":"i.json"}"#),
     (
         "t-failing-sink",
@@ -421,6 +420,7 @@ const PLUGINS: [(&str, &str, &str, &str); 10] = [
     ),
     ("t-crash-sink", "SINK", "crash-sink", r#"{"in":"i.json"}"#),
     ("t-gated-sink", "SINK", "gated-sink", r#"{"in":"i.json"}"#),
+    ("t-late-sink", "SINK", "late-sink", r#"{"in":"i.json"}"#),
 ];
 
 /// Registers the test plugins (`PLUGINS`), their scripts in
@@ -1317,14 +1317,19 @@ async fn spill_enabled_queues_deliver_in_order_and_spool_files_are_cleaned_up() 
 
     let scene = s.enabled_scene().await;
     let source = s.node(&scene, "t-source").await;
+    // The sink connects only once the test opens its gate: until then the
+    // source's three events queue up, one in memory and two on disk.
     let sink = s
         .f
         .service
         .create_node(
             &scene,
             node_input(
-                "t-slow-sink",
-                json!({"runtime": {"queue": {"spill": {"enabled": true, "memory_max_events": 1, "write_batch": 1}}}}),
+                "t-late-sink",
+                json!({"runtime": {
+                    "init_timeout_ms": 20000,
+                    "queue": {"spill": {"enabled": true, "memory_max_events": 1, "write_batch": 1}},
+                }}),
             ),
         )
         .await
@@ -1333,23 +1338,32 @@ async fn spill_enabled_queues_deliver_in_order_and_spool_files_are_cleaned_up() 
     s.edge(&scene, &source, &sink).await;
     s.director.reload(&scene).await.unwrap();
 
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let queue = queue_of(&s, &scene, &sink).await;
+        if queue.len == 1 && queue.spilled == 2 && queue.disk_len == 2 {
+            assert!(queue.spill && queue.spilling, "{queue:?}");
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{queue:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    std::fs::write(s.dir.path().join("out.open"), "").unwrap();
+
     let lines = s.wait_lines(3).await;
     let order: Vec<&str> = lines.iter().map(|l| l[1].as_str()).collect();
     assert_eq!(order, ["a", "b", "c"], "delivered in order");
-    // The counters settle once the last delivery is acknowledged by the queue.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let status = s.status(&scene).await;
-    let queue = status
-        .nodes
-        .iter()
-        .find(|n| n.node_id == sink)
-        .and_then(|n| n.queue.clone())
-        .unwrap();
-    assert!(queue.spill, "{queue:?}");
-    assert_eq!(queue.delivered, 3);
-    // The sink is slower than the source: events went to disk and came back.
-    assert!(queue.spilled >= 1 && queue.refilled >= 1, "{queue:?}");
-    assert!(!queue.spilling && queue.disk_len == 0, "drained: {queue:?}");
+    // Back from disk, and drained, once the last delivery is acknowledged.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let queue = queue_of(&s, &scene, &sink).await;
+        if queue.delivered == 3 && !queue.spilling && queue.disk_len == 0 {
+            assert_eq!(queue.refilled, 2, "{queue:?}");
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{queue:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     s.director.request_stop(&scene);
     assert_eq!(s.status(&scene).await.state, SceneState::Stopped);

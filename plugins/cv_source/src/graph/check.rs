@@ -490,21 +490,25 @@ fn placement_problems(
                 ));
             }
             NodeConfig::Tracker(t) if t.control.is_some() => {
-                // Through filters, to the model that detects.
-                let mut at = id.clone();
-                let detector = loop {
-                    let from = graph
+                // Through filters, to the model that detects; at most one step per node,
+                // so a bad link that points back can't make this walk forever.
+                let feeder = |at: &str| {
+                    graph
                         .links
                         .iter()
                         .find(|l| l.to == format!("{at}.objects"))
                         .and_then(|l| l.from.split_once('.'))
-                        .map(|(n, _)| n);
-                    match from.and_then(|n| graph.nodes.get(n).map(|x| (n, x))) {
-                        Some((n, NodeConfig::Filter(_))) => at = n.to_string(),
-                        Some((n, NodeConfig::Model(m))) => break Some((n, m)),
-                        _ => break None,
-                    }
+                        .map(|(n, _)| n)
                 };
+                let detector = std::iter::successors(feeder(id), |at| match graph.nodes.get(*at) {
+                    Some(NodeConfig::Filter(_)) => feeder(at),
+                    _ => None,
+                })
+                .take(graph.nodes.len())
+                .find_map(|n| match graph.nodes.get(n) {
+                    Some(NodeConfig::Model(m)) => Some((n, m)),
+                    _ => None,
+                });
                 match detector {
                     None => out.push(format!(
                         "nodes.{id}: control needs a model feeding this tracker (directly or through filters)"
@@ -652,6 +656,43 @@ mod tests {
                 "links": [{"from": "f.objects", "to": "g.objects"}, {"from": "g.objects", "to": "f.objects"}]}),
             "a cycle through f, g",
         );
+    }
+
+    /// `problems` on a thread of its own, so a check that never ends fails the
+    /// test instead of stalling the run.
+    fn problems_in_time(graph: Value) -> Vec<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(problems(graph));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the check didn't finish")
+    }
+
+    #[test]
+    fn bad_links_that_loop_back_through_filters_end_the_detector_walk() {
+        // Invalid links are reported and left out of the cycle check, so the
+        // walk from a controlled tracker to its detector must end on its own.
+        let tracker = json!({"type": "tracker", "control": {"tracker_frames": 5}});
+        let self_link = problems_in_time(json!({"nodes": {
+                "camera": {"type": "source"}, "a": {"type": "filter"}, "t": tracker},
+            "links": [
+                {"from": "a.bogus", "to": "a.objects"},
+                {"from": "a.objects", "to": "t.objects"}]}));
+        let two_filters = problems_in_time(json!({"nodes": {
+                "camera": {"type": "source"}, "a": {"type": "filter"},
+                "b": {"type": "filter"}, "t": tracker},
+            "links": [
+                {"from": "a.bogus", "to": "b.objects"},
+                {"from": "b.bogus", "to": "a.objects"},
+                {"from": "a.objects", "to": "t.objects"}]}));
+        for p in [self_link, two_filters] {
+            assert!(p.iter().any(|p| p.contains("bogus")), "{p:?}");
+            assert!(
+                p.iter().any(|p| p.contains("control needs a model")),
+                "{p:?}"
+            );
+        }
     }
 
     #[test]

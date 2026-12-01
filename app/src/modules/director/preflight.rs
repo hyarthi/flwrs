@@ -44,9 +44,30 @@ pub(crate) async fn preflight_loop(
 ) -> WaitEnd {
     let started = tokio::time::Instant::now();
     let mut delay = retry.initial_delay;
-    let mut attempt = 0;
-    loop {
-        attempt += 1;
+    // The last check's problems, and how many checks ran.
+    let mut issues: Vec<PreflightIssue> = vec![];
+    let mut checks = 0;
+    // At least one check (`PreflightRetryConfig::resolve`); `max_wait` may end it sooner.
+    for attempt in 1..=retry.max_attempts {
+        if attempt > 1 {
+            let left = retry.max_wait.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            let pause = delay.min(left);
+            let next = chrono::Utc::now() + pause;
+            targets.retain(|t| issues.iter().any(|i| i.node_id == t.node_id));
+            progress.send_modify(|p| {
+                p.issues = std::mem::take(&mut issues);
+                p.retry.next_attempt_time = Some(next.timestamp_millis());
+            });
+            tokio::select! {
+                _ = cancel.cancelled() => return WaitEnd::Cancelled,
+                _ = tokio::time::sleep(pause) => {}
+            }
+            delay = delay.saturating_mul(2).min(retry.max_delay);
+        }
+        checks = attempt;
         progress.send_modify(|p| {
             p.retry = PreflightRetryStatus {
                 attempt,
@@ -60,7 +81,6 @@ pub(crate) async fn preflight_loop(
         if cancel.is_cancelled() {
             return WaitEnd::Cancelled;
         }
-        let mut issues = vec![];
         for (node_id, report) in &reports {
             for warning in &report.warnings {
                 log::debug!("Pre-flight: node [{node_id}]: {warning}");
@@ -80,24 +100,9 @@ pub(crate) async fn preflight_loop(
                 gave_up: None,
             };
         }
-        let left = retry.max_wait.saturating_sub(started.elapsed());
-        if attempt >= retry.max_attempts || left.is_zero() {
-            return WaitEnd::Problems {
-                issues,
-                gave_up: Some(attempt),
-            };
-        }
-        let pause = delay.min(left);
-        targets.retain(|t| issues.iter().any(|i| i.node_id == t.node_id));
-        let next = chrono::Utc::now() + pause;
-        progress.send_modify(|p| {
-            p.issues = issues;
-            p.retry.next_attempt_time = Some(next.timestamp_millis());
-        });
-        tokio::select! {
-            _ = cancel.cancelled() => return WaitEnd::Cancelled,
-            _ = tokio::time::sleep(pause) => {}
-        }
-        delay = delay.saturating_mul(2).min(retry.max_delay);
+    }
+    WaitEnd::Problems {
+        issues,
+        gave_up: Some(checks),
     }
 }

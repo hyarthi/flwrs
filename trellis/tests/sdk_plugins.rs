@@ -344,9 +344,13 @@ async fn a_remote_plugin_is_started_by_commands_and_configured_at_its_endpoint()
         while let Ok((mut stream, _)) = endpoint.accept().await {
             let mut buf = vec![0u8; 65536];
             let mut len = 0;
-            // Headers, then the body by Content-Length.
+            // Headers, then the body by Content-Length; a peer that closes
+            // early (or a full buffer: a read of nothing) ends the request.
             loop {
                 let n = stream.read(&mut buf[len..]).await.unwrap();
+                if n == 0 {
+                    break;
+                }
                 len += n;
                 let text = String::from_utf8_lossy(&buf[..len]).to_string();
                 if let Some(end) = text.find("\r\n\r\n") {
@@ -358,7 +362,7 @@ async fn a_remote_plugin_is_started_by_commands_and_configured_at_its_endpoint()
                                 .map(|v| v.trim().parse().unwrap())
                         })
                         .unwrap_or(0);
-                    if len >= end + 4 + length || n == 0 {
+                    if len >= end + 4 + length {
                         seen.lock().unwrap().push(text[end + 4..].to_string());
                         break;
                     }

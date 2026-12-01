@@ -579,15 +579,15 @@ mod tests {
             .unwrap();
         let mut commands = f.director.lock().await;
         let answer = async {
-            loop {
-                if let Some(DirectorCommand::Status { reply, .. }) = commands.recv().await {
+            while let Some(command) = commands.recv().await {
+                if let DirectorCommand::Status { reply, .. } = command {
                     let _ = reply.send(None);
                 }
             }
         };
         let status = tokio::select! {
             status = reader.next_any() => status,
-            () = answer => unreachable!(),
+            () = answer => panic!("the director's channel closed"),
         };
         assert_eq!(status.0, "status", "{status:?}");
         assert_eq!(status.1["state"], serde_json::json!(SceneState::Stopped));

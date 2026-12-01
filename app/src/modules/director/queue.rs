@@ -14,10 +14,12 @@
 //! [`spill`].
 
 mod durable;
+mod index;
 mod spill;
 
 use durable::{DurableCore, Push};
 pub(crate) use durable::{DurableSettings, delete_files, purge_files};
+use index::DiskIndex;
 
 use crate::modules::hub::wire::DataEvent;
 use crate::modules::node_config::WhenFull;
@@ -74,20 +76,16 @@ impl Gauge {
     }
 
     /// Adds `n` if that stays within the limit.
+    #[allow(
+        deprecated,
+        reason = "`try_update` / `update` replace it from Rust 1.95; rust-version is 1.94"
+    )]
     fn try_add(&self, n: u64) -> bool {
-        let mut used = self.used.load(Ordering::Acquire);
-        loop {
-            let Some(total) = used.checked_add(n).filter(|total| *total <= self.limit) else {
-                return false;
-            };
-            match self
-                .used
-                .compare_exchange_weak(used, total, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => return true,
-                Err(actual) => used = actual,
-            }
-        }
+        self.used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(n).filter(|total| *total <= self.limit)
+            })
+            .is_ok()
     }
 
     /// Adds `n` even past the limit (a soft limit, e.g. when refilling).
@@ -95,19 +93,17 @@ impl Gauge {
         self.used.fetch_add(n, Ordering::AcqRel);
     }
 
+    #[allow(
+        deprecated,
+        reason = "`try_update` / `update` replace it from Rust 1.95; rust-version is 1.94"
+    )]
     fn sub(&self, n: u64) {
-        let mut used = self.used.load(Ordering::Acquire);
-        loop {
-            match self.used.compare_exchange_weak(
-                used,
-                used.saturating_sub(n),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return,
-                Err(actual) => used = actual,
-            }
-        }
+        // Never fails: the closure always returns a value.
+        let _ = self
+            .used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                Some(used.saturating_sub(n))
+            });
     }
 
     pub(crate) fn used(&self) -> u64 {
@@ -345,6 +341,12 @@ struct State {
     /// In the spool file.
     disk_len: u64,
     disk_bytes: u64,
+    /// The same rows: the oldest listed by `seq` and size, so refills and
+    /// `drop_oldest` plan without reading the file (see [`index`]).
+    disk_index: DiskIndex,
+    /// Rows `drop_oldest` evicted from disk, for the spill task to delete;
+    /// their bytes stay in the hub-wide disk gauge until it has.
+    disk_evicted: Vec<(i64, usize)>,
     /// The free-space guard tripped; writes wait.
     disk_blocked: bool,
     /// The spill task should delete the file (a purge).
@@ -362,25 +364,50 @@ pub(super) struct Evictions {
 }
 
 /// Plans `drop_oldest`: the fewest of the oldest queued events (none
-/// included) for which `fits(events, bytes)` holds once they're gone. `None`
-/// if it would take more than `max` (`None` = no limit) or more than memory
-/// holds: then nothing is evicted, and the new event is dropped instead.
+/// included) for which `fits(events, bytes)` holds once they're gone.
+/// `sizes` are the candidates' sizes, oldest first: the events in memory,
+/// then (spilling and durable queues) the ones on disk only. `None` if it
+/// would take more than `max` (`None` = no limit) or more than all of them:
+/// then nothing is evicted, and the new event is dropped instead.
 pub(super) fn evictions_needed(
-    items: &VecDeque<Queued>,
+    sizes: impl IntoIterator<Item = u64>,
     max: Option<usize>,
     fits: impl Fn(u64, u64) -> bool,
 ) -> Option<Evictions> {
-    let max = max.unwrap_or(usize::MAX).min(items.len());
-    let mut plan = Evictions::default();
-    loop {
-        if fits(plan.events as u64, plan.bytes) {
-            return Some(plan);
-        }
-        if plan.events == max {
-            return None;
-        }
-        plan.bytes += items[plan.events].size as u64;
-        plan.events += 1;
+    let max = max.unwrap_or(usize::MAX);
+    // The candidates, fewest evictions first: none, then the oldest one, the
+    // oldest two, … up to `max` (or every queued event): one more candidate
+    // than events evicted, which `once(0)` adds.
+    let sizes = sizes.into_iter().take(max);
+    std::iter::once(0)
+        .chain(sizes)
+        .scan(0u64, |freed, size| {
+            *freed += size;
+            Some(*freed)
+        })
+        .enumerate()
+        .map(|(events, bytes)| Evictions { events, bytes })
+        .find(|plan| fits(plan.events as u64, plan.bytes))
+}
+
+/// The sizes of the events in memory, oldest first (`evictions_needed`'s
+/// candidates).
+pub(super) fn sizes(items: &VecDeque<Queued>) -> impl Iterator<Item = u64> + '_ {
+    items.iter().map(|q| q.size as u64)
+}
+
+impl Evictions {
+    /// The plan's part in memory (the oldest `items`) and the rest, which is
+    /// on disk only.
+    pub(super) fn split(self, items: &VecDeque<Queued>) -> (Evictions, Evictions) {
+        let events = self.events.min(items.len());
+        let bytes: u64 = sizes(items).take(events).sum();
+        let memory = Evictions { events, bytes };
+        let disk = Evictions {
+            events: self.events - events,
+            bytes: self.bytes - bytes,
+        };
+        (memory, disk)
     }
 }
 
@@ -603,58 +630,60 @@ impl NodeQueue {
         if settings.when_full == WhenFull::DropOldest {
             return self.push_memory_evicting(event, size, &settings);
         }
-        let deadline = Instant::now() + settings.block_timeout;
-        let semaphore = self.budget.semaphore.clone();
-        let permit = if settings.when_full == WhenFull::Block {
-            match tokio::time::timeout_at(deadline, semaphore.acquire_many_owned(permits)).await {
-                Ok(Ok(permit)) => permit,
-                Ok(Err(_)) => return Pushed::Dropped(DropReason::Closed),
-                Err(_) => return Pushed::Dropped(DropReason::Timeout),
-            }
-        } else {
-            match semaphore.try_acquire_many_owned(permits) {
-                Ok(permit) => permit,
-                Err(_) => return Pushed::Dropped(DropReason::Budget),
+        // Budget, then room: one timeout bounds the whole wait (only `block`
+        // waits at all).
+        let attempt = async {
+            let semaphore = self.budget.semaphore.clone();
+            let permit = if settings.when_full == WhenFull::Block {
+                match semaphore.acquire_many_owned(permits).await {
+                    Ok(permit) => permit,
+                    Err(_) => return Pushed::Dropped(DropReason::Closed),
+                }
+            } else {
+                match semaphore.try_acquire_many_owned(permits) {
+                    Ok(permit) => permit,
+                    Err(_) => return Pushed::Dropped(DropReason::Budget),
+                }
+            };
+            let mut item = Some(Queued {
+                event,
+                size,
+                row: None,
+                epoch: 0,
+                _hold: Hold::Budget(permit),
+            });
+            loop {
+                let popped = self.popped.notified();
+                tokio::pin!(popped);
+                popped.as_mut().enable();
+                // Decide under the lock (`None`: wait for room); act after releasing it.
+                let decided = 'locked: {
+                    let mut state = self.state();
+                    if state.closed {
+                        break 'locked Some((Pushed::Dropped(DropReason::Closed), Wake::Nobody));
+                    }
+                    if self.has_room(&state, size) {
+                        let mut item = item.take().expect("pushed once");
+                        state.bytes += size;
+                        item.epoch = state.epoch;
+                        state.items.push_back(item);
+                        break 'locked Some((Pushed::Queued, Wake::Consumer));
+                    }
+                    if settings.when_full != WhenFull::Block {
+                        break 'locked Some((Pushed::Dropped(DropReason::Full), Wake::Nobody));
+                    }
+                    None
+                };
+                if let Some((result, wake)) = decided {
+                    self.wake(wake);
+                    return result;
+                }
+                popped.await;
             }
         };
-        let mut item = Some(Queued {
-            event,
-            size,
-            row: None,
-            epoch: 0,
-            _hold: Hold::Budget(permit),
-        });
-
-        loop {
-            let popped = self.popped.notified();
-            tokio::pin!(popped);
-            popped.as_mut().enable();
-            // Decide under the lock (`None`: wait for room); act after releasing it.
-            let decided = 'locked: {
-                let mut state = self.state();
-                if state.closed {
-                    break 'locked Some((Pushed::Dropped(DropReason::Closed), Wake::Nobody));
-                }
-                if self.has_room(&state, size) {
-                    let mut item = item.take().expect("pushed once");
-                    state.bytes += size;
-                    item.epoch = state.epoch;
-                    state.items.push_back(item);
-                    break 'locked Some((Pushed::Queued, Wake::Consumer));
-                }
-                if settings.when_full != WhenFull::Block {
-                    break 'locked Some((Pushed::Dropped(DropReason::Full), Wake::Nobody));
-                }
-                None
-            };
-            if let Some((result, wake)) = decided {
-                self.wake(wake);
-                return result;
-            }
-            if tokio::time::timeout_at(deadline, popped).await.is_err() {
-                return Pushed::Dropped(DropReason::Timeout);
-            }
-        }
+        tokio::time::timeout(settings.block_timeout, attempt)
+            .await
+            .unwrap_or(Pushed::Dropped(DropReason::Timeout))
     }
 
     /// `drop_oldest` in a memory queue: evicts this queue's oldest events
@@ -686,12 +715,13 @@ impl NodeQueue {
             // A snapshot: another queue may take budget meanwhile, which the
             // reservation below catches.
             let available = semaphore.available_permits() as u64;
-            let evict = evictions_needed(&state.items, settings.max_evictions, |n, freed| {
-                own_limits(n, freed) && available + freed >= size as u64
-            });
+            let evict =
+                evictions_needed(sizes(&state.items), settings.max_evictions, |n, freed| {
+                    own_limits(n, freed) && available + freed >= size as u64
+                });
             let Some(plan) = evict else {
                 // Name the limit that refused it.
-                let own = evictions_needed(&state.items, settings.max_evictions, own_limits);
+                let own = evictions_needed(sizes(&state.items), settings.max_evictions, own_limits);
                 return Pushed::Dropped(match own {
                     Some(_) => DropReason::Budget,
                     None => DropReason::Full,
@@ -739,92 +769,145 @@ impl NodeQueue {
             return Pushed::Dropped(DropReason::Oversized);
         }
         let settings = self.settings();
-        let deadline = Instant::now() + settings.block_timeout;
         let mut event = Some(event);
-        loop {
-            let popped = self.popped.notified();
-            tokio::pin!(popped);
-            popped.as_mut().enable();
-            // Decide under the lock (`None`: wait for room); act after releasing it.
-            let decided = 'locked: {
-                // Declared before the lock, so it's dropped after it.
-                let mut _evicted = Vec::new();
-                let mut state = self.state();
-                if state.closed {
-                    break 'locked Some((Pushed::Dropped(DropReason::Closed), Wake::Nobody));
-                }
-                // Memory while nothing is on disk and there's room (both soft limits).
-                if !state.spilling
-                    && state.items.len() < spec.memory_max_events
-                    && (state.bytes + size <= spec.memory_max_bytes || state.items.is_empty())
-                    && spill.shared.memory.try_add(bytes)
-                {
-                    let hold = Hold::Soft(SoftShare {
-                        gauge: spill.shared.memory.clone(),
-                        bytes,
-                    });
-                    state.bytes += size;
-                    let epoch = state.epoch;
-                    state.items.push_back(Queued {
-                        event: event.take().expect("pushed once"),
-                        size,
-                        row: None,
-                        epoch,
-                        _hold: hold,
-                    });
-                    break 'locked Some((Pushed::Queued, Wake::Consumer));
-                }
-                // Disk from now on, until it's empty again (keeps the order).
-                state.spilling = true;
-                let mut room = self.disk_room(spill, &state, size);
-                let mut plan = Evictions::default();
-                // The oldest events are in memory, so evicting frees memory,
-                // not disk: the hub-wide disk limit must take the event as it
-                // is. What's freed in memory counts against this queue's disk
-                // limits (the next refill moves that much off the disk), so
-                // the disk may hold up to the memory limit more than its own.
-                if !room
-                    && settings.when_full == WhenFull::DropOldest
-                    && self.writable(spill, &state)
-                    && spill.shared.disk.used() + bytes <= spill.shared.disk.limit
-                {
-                    let events = state.disk_len + (state.writing + state.pending.len()) as u64;
-                    let on_disk =
-                        state.disk_bytes + (state.writing_bytes + state.pending_bytes) as u64;
-                    let fits = |n: u64, freed: u64| {
-                        events < spec.disk_max_events + n
-                            && on_disk + bytes <= spec.disk_max_bytes + freed
-                    };
-                    if let Some(needed) =
-                        evictions_needed(&state.items, settings.max_evictions, fits)
-                    {
-                        plan = needed;
-                        room = true;
+        // Retries until there's room; one timeout bounds the whole wait.
+        let attempt = async {
+            loop {
+                let popped = self.popped.notified();
+                tokio::pin!(popped);
+                popped.as_mut().enable();
+                // Decide under the lock (`None`: wait for room); act after releasing it.
+                let decided = 'locked: {
+                    // Declared before the lock, so it's dropped after it.
+                    let mut _evicted = Vec::new();
+                    let mut state = self.state();
+                    if state.closed {
+                        break 'locked Some((Pushed::Dropped(DropReason::Closed), Wake::Nobody));
                     }
+                    // Memory while nothing is on disk and there's room (both soft limits).
+                    if !state.spilling
+                        && state.items.len() < spec.memory_max_events
+                        && (state.bytes + size <= spec.memory_max_bytes || state.items.is_empty())
+                        && spill.shared.memory.try_add(bytes)
+                    {
+                        let hold = Hold::Soft(SoftShare {
+                            gauge: spill.shared.memory.clone(),
+                            bytes,
+                        });
+                        state.bytes += size;
+                        let epoch = state.epoch;
+                        state.items.push_back(Queued {
+                            event: event.take().expect("pushed once"),
+                            size,
+                            row: None,
+                            epoch,
+                            _hold: hold,
+                        });
+                        break 'locked Some((Pushed::Queued, Wake::Consumer));
+                    }
+                    // Disk from now on, until it's empty again (keeps the order).
+                    state.spilling = true;
+                    let disk = &spill.shared.disk;
+                    let mut reserved = self.disk_room(spill, &state, size) && disk.try_add(bytes);
+                    // The oldest events are in memory, then on disk. Evicting from
+                    // memory frees memory, not disk, so it counts against this
+                    // queue's disk limits only (the next refill moves that much off
+                    // the disk: the disk may hold up to the memory limit more than
+                    // its own); evicting from disk frees the hub-wide disk too.
+                    let mut plan = None;
+                    let mut list_more = false;
+                    if !reserved
+                        && settings.when_full == WhenFull::DropOldest
+                        && self.writable(spill, &state)
+                    {
+                        let events = state.disk_len + (state.writing + state.pending.len()) as u64;
+                        let on_disk =
+                            state.disk_bytes + (state.writing_bytes + state.pending_bytes) as u64;
+                        // Rows already evicted count as gone, as their bytes do in
+                        // the gauge once the task has deleted them.
+                        let evicting: u64 = state.disk_evicted.iter().map(|(_, s)| *s as u64).sum();
+                        let (in_memory, memory_bytes) =
+                            (state.items.len() as u64, state.bytes as u64);
+                        let fits = |n: u64, freed: u64| {
+                            let disk_freed = if n > in_memory {
+                                freed - memory_bytes
+                            } else {
+                                0
+                            };
+                            events < spec.disk_max_events + n
+                                && on_disk + bytes <= spec.disk_max_bytes + freed
+                                && disk.used() + bytes <= disk.limit + evicting + disk_freed
+                        };
+                        let candidates = sizes(&state.items).chain(state.disk_index.sizes());
+                        plan = evictions_needed(candidates, settings.max_evictions, fits);
+                        // Short of listed candidates, but the unlisted rows would
+                        // do: the task lists more, then this push tries again.
+                        if plan.is_none()
+                            && state.disk_index.unlisted_would_help(
+                                (state.items.len(), memory_bytes),
+                                settings.max_evictions,
+                                fits,
+                            )
+                        {
+                            state.disk_index.want(bytes);
+                            list_more = true;
+                        }
+                        reserved = match plan {
+                            // Rows evicted from disk (now or before) are counted as
+                            // gone: take the bytes without the limit check (the
+                            // gauge is over its limit until the task deletes them).
+                            Some(p) if p.events as u64 > in_memory || evicting > 0 => {
+                                disk.add(bytes);
+                                true
+                            }
+                            Some(_) => disk.try_add(bytes),
+                            None => false,
+                        };
+                    }
+                    if reserved {
+                        if let Some(plan) = plan {
+                            let (memory, on_disk) = plan.split(&state.items);
+                            _evicted =
+                                evict_oldest(&mut state.items, memory, &self.counters.evicted);
+                            state.bytes -= memory.bytes as usize;
+                            let rows = state.disk_index.drain_front(on_disk.events);
+                            self.counters
+                                .evicted
+                                .fetch_add(on_disk.events as u64, Ordering::Relaxed);
+                            state.disk_len -= on_disk.events as u64;
+                            state.disk_bytes -= on_disk.bytes;
+                            state.disk_evicted.extend(rows);
+                        }
+                        state.pending_bytes += size;
+                        state.pending.push_back(Pending {
+                            event: event.take().expect("pushed once"),
+                            size,
+                        });
+                        break 'locked Some((Pushed::Queued, Wake::Task));
+                    }
+                    if list_more {
+                        break 'locked None;
+                    }
+                    if settings.when_full != WhenFull::Block {
+                        break 'locked Some((Pushed::Dropped(DropReason::Full), Wake::Nobody));
+                    }
+                    None
+                };
+                match decided {
+                    Some((result, wake)) => {
+                        self.wake(wake);
+                        return result;
+                    }
+                    // `drop_oldest` waits for the task to list more rows.
+                    None if settings.when_full == WhenFull::DropOldest => self.wake(Wake::Task),
+                    None => {}
                 }
-                if room && spill.shared.disk.try_add(bytes) {
-                    _evicted = evict_oldest(&mut state.items, plan, &self.counters.evicted);
-                    state.bytes -= plan.bytes as usize;
-                    state.pending_bytes += size;
-                    state.pending.push_back(Pending {
-                        event: event.take().expect("pushed once"),
-                        size,
-                    });
-                    break 'locked Some((Pushed::Queued, Wake::Task));
-                }
-                if settings.when_full != WhenFull::Block {
-                    break 'locked Some((Pushed::Dropped(DropReason::Full), Wake::Nobody));
-                }
-                None
-            };
-            if let Some((result, wake)) = decided {
-                self.wake(wake);
-                return result;
+                popped.await;
             }
-            if tokio::time::timeout_at(deadline, popped).await.is_err() {
-                return Pushed::Dropped(DropReason::Timeout);
-            }
-        }
+        };
+        tokio::time::timeout(settings.block_timeout, attempt)
+            .await
+            .unwrap_or(Pushed::Dropped(DropReason::Timeout))
     }
 
     /// Whether a write could happen now at all (no guard, no write backlog).

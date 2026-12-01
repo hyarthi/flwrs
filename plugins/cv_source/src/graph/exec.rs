@@ -937,13 +937,14 @@ fn run_parallel(
         for session in replicas.iter_mut().take(units.len()) {
             let (next, slots) = (&next, &slots);
             scope.spawn(move || {
-                loop {
+                // The next item and its slot, until none are left.
+                let claim = || {
                     let k = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(unit) = units.get(k) else {
-                        break;
-                    };
+                    units.get(k).zip(slots.get(k))
+                };
+                while let Some((unit, slot)) = claim() {
                     let out = run_one(session, tensor, unit, frame, output);
-                    *slots[k].lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
                 }
             });
         }
