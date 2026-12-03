@@ -1,66 +1,59 @@
-//! The node's state: a SQLite file in its folder (`state.db`), and the
-//! **outbox** that makes state changes happen exactly once per input event.
+//! The node's state, and the **outbox** that makes state changes happen
+//! exactly once per input event.
 //!
 //! The hub delivers an unacknowledged event again (after a crash or a lost
 //! connection) with the same `event_id`. Running the script again would apply
 //! its `store`s twice. So each input's state changes, its outputs and its
-//! event id are committed in one transaction; a redelivered input is answered
-//! from the outbox without running the script. State changes are exactly
-//! once; outputs at least once (the redelivered outputs are the stored ones).
+//! event id are committed at once; a redelivered input is answered from the
+//! outbox without running the script (`host::process_once`). State changes
+//! are exactly once; outputs at least once (the redelivered outputs are the
+//! stored ones).
 //!
-//! **Space.** The outbox is partitioned into tables of the same file
-//! (`outbox_1`, `outbox_2`, …; one file, so a commit stays atomic): old
-//! partitions are retired whole (`DROP TABLE`) once they're outside
-//! `applied_window`, and also when the file (with its WAL) reaches 90 % of
-//! `max_file_bytes`. The file uses incremental auto-vacuum, so the space goes
-//! back to the OS. The node's own keys are never dropped: when they alone
-//! fill the file, commits that would add data fail.
+//! [`Store`] is backend-neutral: it keeps the input's changes ([`Writes`]),
+//! checks keys and values, encodes them, and turns TTLs into expiry times.
+//! Where the state lives is a [`StateBackend`]'s (`state.backend`): SQLite,
+//! a file in the node's folder (`sqlite`), is the only one so far.
+
+mod sqlite;
 
 use flwrs_plugin::schema::payload::{FieldValue, PluginPayload};
 use flwrs_types::value::{self, Value};
 use prost::Message;
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
-use std::collections::{BTreeMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::path::Path;
 
 /// The longest key.
 pub const MAX_KEY_BYTES: usize = 256;
-/// How often expired keys are swept (in commits).
-const SWEEP_EVERY: u64 = 1_000;
-/// Outbox partitions per `applied_window` (each holds a share of it).
-const PARTITIONS_PER_WINDOW: u64 = 8;
-/// A partition is also closed at this share of `max_file_bytes`, so the size
-/// limit always has old partitions to drop.
-const PARTITIONS_PER_FILE: u64 = 16;
-/// Old outbox partitions start going at this share of `max_file_bytes`.
-const RECLAIM_AT_PERCENT: u64 = 90;
 
 /// `state` settings of a node.
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct StateSettings {
+    /// Where the state lives.
+    pub backend: Backend,
     /// Most keys at once; a `store` past it fails the event.
     pub max_keys: u64,
     /// Largest stored value (encoded).
     pub max_value_bytes: usize,
     /// Largest total of stored values.
     pub max_bytes: u64,
-    /// `normal` (fast; a power loss can lose the last commits) or `full`
-    /// (every commit on disk before the input is acknowledged).
+    /// SQLite only: `normal` (fast; a power loss can lose the last commits)
+    /// or `full` (every commit on disk before the input is acknowledged).
     pub sync: Sync,
     /// How many recent inputs' outputs are kept for redeliveries.
     pub applied_window: u64,
-    /// Largest size on disk of the state file (with its WAL). At 90 % the
-    /// oldest outbox records go (the redelivery window shrinks); the node's
-    /// keys are never dropped, so when they alone fill it, commits that add
-    /// data fail.
+    /// SQLite only: largest size on disk of the state file (with its WAL).
+    /// At 90 % the oldest outbox records go (the redelivery window shrinks);
+    /// the node's keys are never dropped, so when they alone fill it,
+    /// commits that add data fail.
     pub max_file_bytes: u64,
 }
 
 impl Default for StateSettings {
     fn default() -> Self {
         Self {
+            backend: Backend::Sqlite,
             max_keys: 100_000,
             max_value_bytes: 64 * 1024,
             max_bytes: 256 * 1024 * 1024,
@@ -71,6 +64,32 @@ impl Default for StateSettings {
     }
 }
 
+impl StateSettings {
+    /// Settings that only some backends take, set for one that doesn't.
+    pub fn problems(&self) -> Vec<String> {
+        let defaults = Self::default();
+        let mut problems = vec![];
+        if self.backend != Backend::Sqlite {
+            if self.sync != defaults.sync {
+                problems.push("state.sync is a SQLite setting".into());
+            }
+            if self.max_file_bytes != defaults.max_file_bytes {
+                problems.push("state.max_file_bytes is a SQLite setting".into());
+            }
+        }
+        problems
+    }
+}
+
+/// Where a node's state lives.
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Backend {
+    /// A SQLite file in the node's folder.
+    #[default]
+    Sqlite,
+}
+
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Sync {
@@ -79,18 +98,21 @@ pub enum Sync {
     Full,
 }
 
+/// A value as stored: encoded, with its expiry.
+#[derive(Debug, Clone)]
+pub struct Stored {
+    pub bytes: Vec<u8>,
+    /// Epoch ms; `None` = kept until deleted.
+    pub expire_time: Option<i64>,
+}
+
+/// An input's changes, by key (`None` = deleted).
+pub type Changes = BTreeMap<String, Option<Stored>>;
+
 /// One input's changes, not committed yet. Reads see them.
 #[derive(Debug, Default)]
 pub struct Writes {
-    /// `None` = deleted.
-    changes: BTreeMap<String, Option<Stored>>,
-}
-
-#[derive(Debug, Clone)]
-struct Stored {
-    bytes: Vec<u8>,
-    /// Epoch ms; `None` = kept until deleted.
-    expire_time: Option<i64>,
+    changes: Changes,
 }
 
 impl Writes {
@@ -108,202 +130,107 @@ impl Writes {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Partition {
-    number: u64,
-    rows: u64,
-    /// Bytes of its stored outputs.
-    bytes: u64,
+/// Why a commit didn't happen.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CommitError {
+    /// The event was committed before (another delivery got there first):
+    /// nothing of this one is applied; its stored outputs stand.
+    AlreadyApplied,
+    /// A limit, or the backend, refused it: nothing is applied.
+    Failed(String),
+}
+
+impl std::fmt::Display for CommitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CommitError::AlreadyApplied => f.write_str("the event was already applied"),
+            CommitError::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+impl From<CommitError> for String {
+    fn from(e: CommitError) -> Self {
+        e.to_string()
+    }
+}
+
+impl From<String> for CommitError {
+    fn from(e: String) -> Self {
+        CommitError::Failed(e)
+    }
+}
+
+/// Where a node's state lives: keys with encoded values (and expiry), and
+/// the outbox of recent inputs' outputs. Synchronous, as the plugin
+/// processes an event. Each backend enforces the common limits
+/// (`max_keys`, `max_bytes`, `applied_window`) in [`commit`](Self::commit).
+pub trait StateBackend: Send {
+    /// Once at plugin start, before the first event: whatever the backend
+    /// needs to be ready (SQLite: its tables are created on open, and expired
+    /// keys swept).
+    fn init(&mut self) -> Result<(), String>;
+
+    /// A committed, unexpired value.
+    fn get(&self, key: &str, now: i64) -> Result<Option<Vec<u8>>, String>;
+
+    /// Committed, unexpired keys in `[from, to)`, in key order, at most `limit`.
+    fn scan(
+        &self,
+        from: &str,
+        to: &str,
+        limit: usize,
+        now: i64,
+    ) -> Result<Vec<(String, Vec<u8>)>, String>;
+
+    /// The outputs an earlier delivery of `event_id` committed (encoded).
+    fn applied(&self, event_id: &str) -> Result<Option<Vec<u8>>, String>;
+
+    /// Applies `changes` and records `outbox` (event id, encoded outputs) at
+    /// once, or nothing: on a broken limit, or [`CommitError::AlreadyApplied`]
+    /// if the event id is already recorded.
+    fn commit(
+        &mut self,
+        changes: &Changes,
+        outbox: Option<(&str, &[u8])>,
+        now: i64,
+    ) -> Result<(), CommitError>;
+
+    /// Tests: the backend itself.
+    #[cfg(test)]
+    fn as_any(&self) -> &dyn std::any::Any;
 }
 
 /// The node's state store.
 pub struct Store {
-    conn: Connection,
-    /// The file (`None` in memory), to measure its size.
-    path: Option<PathBuf>,
+    backend: Box<dyn StateBackend>,
     settings: StateSettings,
-    /// Outbox partitions, oldest first.
-    partitions: VecDeque<Partition>,
-    /// The file is at its limit and nothing more can be reclaimed.
-    full: bool,
-    /// Live keys and their bytes (expired ones until swept), kept in step
-    /// with the file so the limits don't need a full count per commit.
-    keys: u64,
-    bytes: u64,
-    commits: u64,
-}
-
-fn sql(e: rusqlite::Error) -> String {
-    format!("state store: {e}")
 }
 
 impl Store {
-    /// Opens (or creates) the store at `path`.
+    /// Opens (or creates) the store `settings.backend` names; `path` is
+    /// where a file backend keeps it.
     pub fn open(path: &Path, settings: StateSettings) -> Result<Self, String> {
-        let conn = Connection::open(path).map_err(sql)?;
-        Self::with_connection(conn, Some(path.to_path_buf()), settings)
+        let backend: Box<dyn StateBackend> = match settings.backend {
+            Backend::Sqlite => Box::new(sqlite::SqliteState::open(path, &settings)?),
+        };
+        Self::with_backend(backend, settings)
     }
 
-    /// An in-memory store (tests).
+    /// An in-memory store (tests, template checks).
     pub fn memory(settings: StateSettings) -> Result<Self, String> {
-        Self::with_connection(Connection::open_in_memory().map_err(sql)?, None, settings)
+        Self::with_backend(Box::new(sqlite::SqliteState::memory(&settings)?), settings)
     }
 
-    fn with_connection(
-        conn: Connection,
-        path: Option<PathBuf>,
+    fn with_backend(
+        mut backend: Box<dyn StateBackend>,
         settings: StateSettings,
     ) -> Result<Self, String> {
-        let sync = match settings.sync {
-            Sync::Normal => "NORMAL",
-            Sync::Full => "FULL",
-        };
-        // auto_vacuum only takes effect before the first table is created.
-        conn.execute_batch(&format!(
-            "PRAGMA auto_vacuum = INCREMENTAL;
-             PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = {sync};
-             CREATE TABLE IF NOT EXISTS kv (
-                 key TEXT PRIMARY KEY,
-                 value BLOB NOT NULL,
-                 update_time INTEGER NOT NULL,
-                 expire_time INTEGER
-             );"
-        ))
-        .map_err(sql)?;
-        let mut numbers: Vec<u64> = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'outbox_%'")
-            .and_then(|mut stmt| {
-                stmt.query_map([], |r| r.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })
-            .map_err(sql)?
-            .iter()
-            .filter_map(|name| name.strip_prefix("outbox_")?.parse().ok())
-            .collect();
-        numbers.sort_unstable();
-        let mut partitions = VecDeque::new();
-        for number in numbers {
-            let (rows, bytes): (i64, Option<i64>) = conn
-                .query_row(
-                    &format!("SELECT COUNT(*), SUM(length(outputs)) FROM outbox_{number}"),
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map_err(sql)?;
-            partitions.push_back(Partition {
-                number,
-                rows: rows as u64,
-                bytes: bytes.unwrap_or(0) as u64,
-            });
+        if let Some(problem) = settings.problems().into_iter().next() {
+            return Err(problem);
         }
-        if partitions.is_empty() {
-            conn.execute_batch(&create_partition(1)).map_err(sql)?;
-            partitions.push_back(Partition {
-                number: 1,
-                rows: 0,
-                bytes: 0,
-            });
-        }
-        let mut store = Self {
-            conn,
-            path,
-            settings,
-            partitions,
-            full: false,
-            keys: 0,
-            bytes: 0,
-            commits: 0,
-        };
-        store.sweep()?;
-        store.reclaim()?;
-        Ok(store)
-    }
-
-    /// Rows per outbox partition.
-    fn partition_rows(&self) -> u64 {
-        (self.settings.applied_window / PARTITIONS_PER_WINDOW).max(1)
-    }
-
-    /// The file's size on disk, with its WAL.
-    pub fn file_bytes(&self) -> u64 {
-        match &self.path {
-            Some(path) => {
-                let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-                let mut wal = path.as_os_str().to_owned();
-                wal.push("-wal");
-                size(path) + size(Path::new(&wal))
-            }
-            None => self
-                .conn
-                .query_row(
-                    "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                .map(|n| n as u64)
-                .unwrap_or(0),
-        }
-    }
-
-    /// At 90 % of `max_file_bytes`: drops the oldest outbox partitions (all
-    /// but the current one) until it's below, and gives the space back.
-    /// Marks the store full if that isn't enough.
-    fn reclaim(&mut self) -> Result<(), String> {
-        let limit = self.settings.max_file_bytes;
-        let threshold = limit / 100 * RECLAIM_AT_PERCENT;
-        if self.file_bytes() < threshold {
-            self.full = false;
-            return Ok(());
-        }
-        while self.partitions.len() > 1 && self.file_bytes() >= threshold {
-            let Partition { number, rows, .. } =
-                self.partitions.pop_front().expect("more than one");
-            self.conn
-                .execute_batch(&format!("DROP TABLE outbox_{number}"))
-                .map_err(sql)?;
-            self.shrink()?;
-            log::info!(
-                "state file at {} of {limit} bytes: dropped {rows} old outbox records (the redelivery window shrinks)",
-                self.file_bytes()
-            );
-        }
-        if self.file_bytes() >= threshold {
-            self.shrink()?;
-        }
-        self.full = self.file_bytes() >= limit;
-        if self.full {
-            log::warn!(
-                "the state file is at its limit ({limit} bytes, state.max_file_bytes) with the node's own keys: commits that add data fail until keys are deleted"
-            );
-        }
-        Ok(())
-    }
-
-    /// Gives free pages back to the OS and folds the WAL in.
-    fn shrink(&self) -> Result<(), String> {
-        self.conn
-            .execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")
-            .map_err(sql)
-    }
-
-    /// Removes expired keys and recounts.
-    fn sweep(&mut self) -> Result<(), String> {
-        self.conn
-            .execute(
-                "DELETE FROM kv WHERE expire_time IS NOT NULL AND expire_time <= ?1",
-                params![now_ms()],
-            )
-            .map_err(sql)?;
-        let (keys, bytes): (i64, Option<i64>) = self
-            .conn
-            .query_row("SELECT COUNT(*), SUM(length(value)) FROM kv", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .map_err(sql)?;
-        self.keys = keys as u64;
-        self.bytes = bytes.unwrap_or(0) as u64;
-        Ok(())
+        backend.init()?;
+        Ok(Self { backend, settings })
     }
 
     /// A key's value: this input's change if it made one, else the stored one
@@ -312,15 +239,7 @@ impl Store {
         let bytes = match writes.get(key) {
             Some(Some(stored)) => Some(stored.bytes.clone()),
             Some(None) => None,
-            None => self
-                .conn
-                .query_row(
-                    "SELECT value FROM kv WHERE key = ?1 AND (expire_time IS NULL OR expire_time > ?2)",
-                    params![key, now_ms()],
-                    |r| r.get::<_, Vec<u8>>(0),
-                )
-                .optional()
-                .map_err(sql)?,
+            None => self.backend.get(key, now_ms())?,
         };
         bytes.map(|b| decode_value(&b)).transpose()
     }
@@ -328,21 +247,9 @@ impl Store {
     /// Committed keys in `[from, to)` (not expired), in key order, at most
     /// `limit`: e.g. timers indexed by a zero-padded time.
     pub fn scan(&self, from: &str, to: &str, limit: usize) -> Result<Vec<(String, Value)>, String> {
-        let mut stmt = self
-            .conn
-            .prepare_cached(
-                "SELECT key, value FROM kv WHERE key >= ?1 AND key < ?2
-                 AND (expire_time IS NULL OR expire_time > ?3) ORDER BY key LIMIT ?4",
-            )
-            .map_err(sql)?;
-        let rows = stmt
-            .query_map(params![from, to, now_ms(), limit as i64], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-            })
-            .map_err(sql)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql)?;
-        rows.into_iter()
+        self.backend
+            .scan(from, to, limit, now_ms())?
+            .into_iter()
             .map(|(k, v)| Ok((k, decode_value(&v)?)))
             .collect()
     }
@@ -382,151 +289,37 @@ impl Store {
     /// The outputs an earlier delivery of `event_id` produced, if it was
     /// committed.
     pub fn applied(&self, event_id: &str) -> Result<Option<Vec<PluginPayload>>, String> {
-        for p in self.partitions.iter().rev() {
-            let blob: Option<Vec<u8>> = self
-                .conn
-                .query_row(
-                    &format!(
-                        "SELECT outputs FROM outbox_{} WHERE event_id = ?1",
-                        p.number
-                    ),
-                    params![event_id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(sql)?;
-            if let Some(blob) = blob {
-                return decode_outputs(&blob).map(Some);
-            }
-        }
-        Ok(None)
+        self.backend
+            .applied(event_id)?
+            .map(|blob| decode_outputs(&blob))
+            .transpose()
     }
 
     /// Commits one input: its changes, and (with an event id) its outputs.
-    /// Nothing is written if a limit would be broken.
+    /// Nothing is written if a limit would be broken, or if the event was
+    /// already applied ([`CommitError::AlreadyApplied`]).
     pub fn commit(
         &mut self,
         writes: &Writes,
         event_id: Option<&str>,
         outputs: &[PluginPayload],
-    ) -> Result<(), String> {
+    ) -> Result<(), CommitError> {
         if writes.is_empty() && event_id.is_none() {
             return Ok(());
         }
-        let (mut keys, mut bytes) = (self.keys, self.bytes);
-        let now = now_ms();
-        let partition_rows = self.partition_rows();
-        let partition_bytes = (self.settings.max_file_bytes / PARTITIONS_PER_FILE).max(1);
-        let tx = self.conn.transaction().map_err(sql)?;
-        for (key, change) in &writes.changes {
-            let old: Option<i64> = tx
-                .query_row(
-                    "SELECT length(value) FROM kv WHERE key = ?1",
-                    params![key],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(sql)?;
-            if let Some(old) = old {
-                keys -= 1;
-                bytes -= old as u64;
-            }
-            match change {
-                Some(stored) => {
-                    tx.execute(
-                        "INSERT INTO kv (key, value, update_time, expire_time) VALUES (?1, ?2, ?3, ?4)
-                         ON CONFLICT (key) DO UPDATE SET value = excluded.value,
-                             update_time = excluded.update_time, expire_time = excluded.expire_time",
-                        params![key, stored.bytes, now, stored.expire_time],
-                    )
-                    .map_err(sql)?;
-                    keys += 1;
-                    bytes += stored.bytes.len() as u64;
-                }
-                None => {
-                    tx.execute("DELETE FROM kv WHERE key = ?1", params![key])
-                        .map_err(sql)?;
-                }
-            }
-        }
-        if keys > self.settings.max_keys {
-            return Err(format!(
-                "the state would hold {keys} keys; the limit is {} (state.max_keys)",
-                self.settings.max_keys
-            ));
-        }
-        if bytes > self.settings.max_bytes {
-            return Err(format!(
-                "the state would hold {bytes} bytes; the limit is {} (state.max_bytes)",
-                self.settings.max_bytes
-            ));
-        }
-        if self.full && bytes > self.bytes {
-            return Err(format!(
-                "the state file is at its limit of {} bytes (state.max_file_bytes); delete keys to make room",
-                self.settings.max_file_bytes
-            ));
-        }
-        let mut partitions = self.partitions.clone();
-        if let Some(event_id) = event_id {
-            let current = *partitions.back().expect("there's always one");
-            if current.rows >= partition_rows || current.bytes >= partition_bytes {
-                tx.execute_batch(&create_partition(current.number + 1))
-                    .map_err(sql)?;
-                partitions.push_back(Partition {
-                    number: current.number + 1,
-                    rows: 0,
-                    bytes: 0,
-                });
-            }
-            let current = partitions.back_mut().expect("there's always one");
-            let blob = encode_outputs(outputs);
-            let inserted = tx
-                .execute(
-                    &format!(
-                        "INSERT OR IGNORE INTO outbox_{} (event_id, outputs, create_time) VALUES (?1, ?2, ?3)",
-                        current.number
-                    ),
-                    params![event_id, blob, now],
-                )
-                .map_err(sql)?;
-            if inserted > 0 {
-                current.rows += 1;
-                current.bytes += blob.len() as u64;
-            }
-            // Partitions wholly outside the window go.
-            while partitions.len() > 1 {
-                let total: u64 = partitions.iter().map(|p| p.rows).sum();
-                let oldest = partitions.front().expect("more than one");
-                if total - oldest.rows < self.settings.applied_window {
-                    break;
-                }
-                let number = oldest.number;
-                partitions.pop_front();
-                tx.execute_batch(&format!("DROP TABLE outbox_{number}"))
-                    .map_err(sql)?;
-            }
-        }
-        tx.commit().map_err(sql)?;
-        (self.keys, self.bytes) = (keys, bytes);
-        self.partitions = partitions;
-        self.commits += 1;
-        if self.commits.is_multiple_of(SWEEP_EVERY) {
-            self.sweep()?;
-        }
-        self.reclaim()?;
-        Ok(())
+        let blob = event_id.map(|_| encode_outputs(outputs));
+        let outbox = event_id.zip(blob.as_deref());
+        self.backend.commit(&writes.changes, outbox, now_ms())
     }
-}
 
-fn create_partition(n: u64) -> String {
-    format!(
-        "CREATE TABLE IF NOT EXISTS outbox_{n} (
-             event_id TEXT PRIMARY KEY,
-             outputs BLOB NOT NULL,
-             create_time INTEGER NOT NULL
-         );"
-    )
+    /// Tests: the SQLite backend.
+    #[cfg(test)]
+    fn sqlite(&self) -> &sqlite::SqliteState {
+        self.backend
+            .as_any()
+            .downcast_ref()
+            .expect("a SQLite store")
+    }
 }
 
 fn check_key(key: &str) -> Result<(), String> {
@@ -687,7 +480,7 @@ mod tests {
         for k in ["a", "b", "c"] {
             s.put(&mut w, k, Value::I64(1), None).unwrap();
         }
-        let e = s.commit(&w, Some("e1"), &[]).unwrap_err();
+        let e = s.commit(&w, Some("e1"), &[]).unwrap_err().to_string();
         assert!(e.contains("max_keys"), "{e}");
         // nothing of it was written
         assert_eq!(s.get(&Writes::default(), "a").unwrap(), None);
@@ -711,7 +504,7 @@ mod tests {
         s.commit(&w, Some("e1"), &[]).unwrap();
         drop(s);
         let s = Store::open(&path, StateSettings::default()).unwrap();
-        assert_eq!(s.keys, 1);
+        assert_eq!(s.sqlite().keys, 1);
         assert_eq!(s.get(&Writes::default(), "a").unwrap(), Some(Value::I64(1)));
         assert_eq!(s.applied("e1").unwrap(), Some(vec![]));
     }
@@ -757,9 +550,9 @@ mod tests {
             s.commit(&w, Some(&format!("e{i}")), &[big_output(i)])
                 .unwrap();
             assert!(
-                s.file_bytes() <= limit,
+                s.sqlite().file_bytes() <= limit,
                 "{} > {limit} after {i}",
-                s.file_bytes()
+                s.sqlite().file_bytes()
             );
         }
         // the newest records are there, the oldest went; the keys stayed
@@ -769,7 +562,7 @@ mod tests {
             s.get(&Writes::default(), "count").unwrap(),
             Some(Value::U64(1999))
         );
-        assert!(!s.full);
+        assert!(!s.sqlite().full);
     }
 
     #[test]
@@ -794,7 +587,7 @@ mod tests {
             )
             .unwrap();
             if let Err(e) = s.commit(&w, None, &[]) {
-                refused = Some((i, e));
+                refused = Some((i, e.to_string()));
                 break;
             }
         }

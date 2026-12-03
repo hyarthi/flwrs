@@ -7,7 +7,8 @@ use super::super::config::{CameraConfig, CameraFormat};
 use super::super::{Captured, FrameSource, IngestError, convert};
 use super::{Delivery, DeliverySlot, FRAME_TIMEOUT, Listed, MAX_BAD_FRAMES, closest_mode, pick};
 use crate::frame::Frame;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use parking_lot::{Condvar, Mutex};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{
@@ -183,11 +184,7 @@ impl IMFSourceReaderCallback_Impl for ReadCallback_Impl {
     }
 
     fn OnFlush(&self, _stream: u32) -> windows::core::Result<()> {
-        *self
-            .shared
-            .flushed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = true;
+        *self.shared.flushed.lock() = true;
         self.shared.flush_done.notify_all();
         Ok(())
     }
@@ -403,23 +400,13 @@ impl Drop for MfCamera {
         // SAFETY: the reader is live; `Flush` completes through `OnFlush`.
         if unsafe { self.reader.Flush(FIRST_VIDEO) }.is_ok() {
             let until = Instant::now() + FLUSH_TIMEOUT;
-            let mut flushed = self
-                .shared
-                .flushed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut flushed = self.shared.flushed.lock();
             while !*flushed {
-                let now = Instant::now();
-                if now >= until {
+                if Instant::now() >= until {
                     log::warn!("Camera: {} didn't stop in time", self.name);
                     break;
                 }
-                flushed = self
-                    .shared
-                    .flush_done
-                    .wait_timeout(flushed, until - now)
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
+                self.shared.flush_done.wait_until(&mut flushed, until);
             }
         }
         // SAFETY: the source is live until its fields drop.

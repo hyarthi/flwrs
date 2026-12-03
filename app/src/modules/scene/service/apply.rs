@@ -205,7 +205,7 @@ impl Service {
     /// the graph rules, and one revision.
     pub(super) async fn apply_graph(
         &self,
-        tx: &mut sqlx::SqliteConnection,
+        tx: &mut (impl Ops + ?Sized),
         scene: &Scene,
         target: &TargetGraph,
     ) -> Result<Applied, ServiceError> {
@@ -215,8 +215,7 @@ impl Service {
             || scene.defaults != target.defaults
             || scene.groups != target.groups
         {
-            query_sqlite::update_scene(
-                tx,
+            tx.update_scene(
                 id,
                 &target.name,
                 target.max_hops,
@@ -227,11 +226,11 @@ impl Service {
         }
 
         let mut live_uploads: HashMap<String, Vec<NodeUpload>> = HashMap::new();
-        for u in query_sqlite::list_scene_uploads(tx, Store::Live, id).await? {
+        for u in tx.list_scene_uploads(Store::Live, id).await? {
             live_uploads.entry(u.node_id.clone()).or_default().push(u);
         }
-        let live_nodes = query_sqlite::list_nodes(tx, Store::Live, id).await?;
-        let live_edges = query_sqlite::list_edges(tx, Store::Live, id).await?;
+        let live_nodes = tx.list_nodes(Store::Live, id).await?;
+        let live_edges = tx.list_edges(Store::Live, id).await?;
 
         let target_edges: HashMap<&str, &TargetEdge> =
             target.edges.iter().map(|e| (e.id.as_str(), e)).collect();
@@ -243,7 +242,7 @@ impl Service {
             if same {
                 kept_edges.insert(edge.id.clone());
             } else {
-                query_sqlite::delete_edge(tx, Store::Live, id, &edge.id).await?;
+                tx.delete_edge(Store::Live, id, &edge.id).await?;
             }
         }
 
@@ -255,27 +254,27 @@ impl Service {
             if target_nodes.contains_key(node.id.as_str()) {
                 live_by_id.insert(node.id.clone(), node);
             } else {
-                query_sqlite::delete_node(tx, Store::Live, id, &node.id).await?;
+                tx.delete_node(Store::Live, id, &node.id).await?;
                 applied.removed_nodes.push(node.id);
             }
         }
         for t in &target.nodes {
             match live_by_id.get(&t.id) {
                 None => {
-                    query_sqlite::insert_node(tx, Store::Live, id, &t.id, &t.values()).await?;
-                    draft::query::replace_uploads(tx, Store::Live, &t.id, &t.uploads).await?;
+                    tx.insert_node(Store::Live, id, &t.id, &t.values()).await?;
+                    tx.replace_uploads(Store::Live, &t.id, &t.uploads).await?;
                     if t.ui.is_some() {
-                        query_sqlite::set_ui(tx, Store::Live, id, &t.id, t.ui.as_deref()).await?;
+                        tx.set_ui(Store::Live, id, &t.id, t.ui.as_deref()).await?;
                     }
                 }
                 Some(live) => {
                     let files = live_uploads.get(&t.id).map(Vec::as_slice).unwrap_or(&[]);
                     if node_hash(live, files) != t.hash() {
-                        query_sqlite::update_node(tx, Store::Live, id, &t.id, &t.values()).await?;
-                        draft::query::replace_uploads(tx, Store::Live, &t.id, &t.uploads).await?;
+                        tx.update_node(Store::Live, id, &t.id, &t.values()).await?;
+                        tx.replace_uploads(Store::Live, &t.id, &t.uploads).await?;
                     }
                     if t.ui.is_some() && live.ui != t.ui {
-                        query_sqlite::set_ui(tx, Store::Live, id, &t.id, t.ui.as_deref()).await?;
+                        tx.set_ui(Store::Live, id, &t.id, t.ui.as_deref()).await?;
                     }
                 }
             }
@@ -296,34 +295,34 @@ impl Service {
             if kept_edges.contains(&t.id) {
                 let live = live_edges.iter().find(|e| e.id == t.id);
                 if t.ui.is_some() && live.is_some_and(|e| e.ui != t.ui) {
-                    query_sqlite::set_edge_ui(tx, Store::Live, id, &t.id, t.ui.as_deref()).await?;
+                    tx.set_edge_ui(Store::Live, id, &t.id, t.ui.as_deref())
+                        .await?;
                 }
             } else {
-                query_sqlite::insert_edge(tx, Store::Live, id, &t.id, &t.values())
+                tx.insert_edge(Store::Live, id, &t.id, &t.values())
                     .await
-                    .map_err(|e| match e.as_database_error().map(|d| d.kind()) {
-                        Some(ErrorKind::UniqueViolation) => ServiceError::Conflict(
+                    .map_err(|e| match e {
+                        StoreError::Unique(_) => ServiceError::Conflict(
                             "edge already exists".into(),
                             vec![format!(
                                 "there is already an edge from {} to {}",
                                 t.source_node_id, t.target_node_id
                             )],
                         ),
-                        Some(ErrorKind::ForeignKeyViolation) => {
-                            ServiceError::Invalid(vec![format!(
-                                "edge {}: its nodes aren't both in the scene",
-                                t.id
-                            )])
-                        }
+                        StoreError::ForeignKey(_) => ServiceError::Invalid(vec![format!(
+                            "edge {}: its nodes aren't both in the scene",
+                            t.id
+                        )]),
                         _ => e.into(),
                     })?;
                 if t.ui.is_some() {
-                    query_sqlite::set_edge_ui(tx, Store::Live, id, &t.id, t.ui.as_deref()).await?;
+                    tx.set_edge_ui(Store::Live, id, &t.id, t.ui.as_deref())
+                        .await?;
                 }
             }
         }
         check_graph(tx, Store::Live, id).await?;
-        query_sqlite::bump_revision(tx, id).await?;
+        tx.bump_revision(id).await?;
         applied.revision = scene.revision + 1;
         Ok(applied)
     }
@@ -333,7 +332,7 @@ impl Service {
     /// nodes lose their folders now (a running one's go with the reload).
     pub(super) async fn after_apply(
         &self,
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut (impl Ops + ?Sized),
         scene: &Scene,
         applied: &Applied,
         disabled_now: bool,
@@ -382,9 +381,7 @@ impl Service {
     ) -> Result<BatchResult, ServiceError> {
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
-        let scene = query_sqlite::get_scene(&mut conn, scene_id)
-            .await
-            .map_err(not_found("scene"))?;
+        let scene = conn.get_scene(scene_id).await.map_err(not_found("scene"))?;
         if let Some(b) = base_revision
             && b != scene.revision
         {
@@ -395,7 +392,7 @@ impl Service {
         }
 
         let mut uploads: HashMap<String, Vec<NodeUpload>> = HashMap::new();
-        for u in query_sqlite::list_scene_uploads(&mut conn, Store::Live, scene_id).await? {
+        for u in conn.list_scene_uploads(Store::Live, scene_id).await? {
             uploads.entry(u.node_id.clone()).or_default().push(u);
         }
         let mut target = TargetGraph {
@@ -403,7 +400,8 @@ impl Service {
             max_hops: scene.max_hops,
             defaults: scene.defaults.clone(),
             groups: scene.groups.clone(),
-            nodes: query_sqlite::list_nodes(&mut conn, Store::Live, scene_id)
+            nodes: conn
+                .list_nodes(Store::Live, scene_id)
                 .await?
                 .into_iter()
                 .map(|n| {
@@ -411,7 +409,8 @@ impl Service {
                     TargetNode::from_row(n, files)
                 })
                 .collect(),
-            edges: query_sqlite::list_edges(&mut conn, Store::Live, scene_id)
+            edges: conn
+                .list_edges(Store::Live, scene_id)
                 .await?
                 .into_iter()
                 .map(TargetEdge::from_row)
@@ -442,16 +441,17 @@ impl Service {
             .await?;
 
         let mut conn = self.conn().await?;
-        let mut tx = conn.begin_with(WRITE_TX).await?;
-        let applied = self.apply_graph(&mut tx, &scene, &target).await?;
+        let mut tx = conn.begin().await?;
+        let applied = self.apply_graph(&mut *tx, &scene, &target).await?;
         tx.commit().await?;
-        self.after_apply(&mut conn, &scene, &applied, false).await?;
+        self.after_apply(&mut *conn, &scene, &applied, false)
+            .await?;
         log::info!(
             "Scene service: applied a batch of {} change(s) to scene [{scene_id}] (revision {})",
             ids.len(),
             applied.revision
         );
-        let scene = query_sqlite::get_scene(&mut conn, scene_id).await?;
+        let scene = conn.get_scene(scene_id).await?;
         Ok(BatchResult { scene, ids, keys })
     }
 

@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 flwrs-plugin.workspace = true # payload and schema types
+parking_lot.workspace = true
 pbjson-types.workspace = true # Timestamp
 serde.workspace = true
 serde_json.workspace = true

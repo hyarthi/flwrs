@@ -1,15 +1,15 @@
-//! The in-memory index of a spool file's rows that are on disk only (not in
-//! memory): the oldest of them listed by seq and size, the rest only counted.
-//! Refills and `drop_oldest` plan from the list, so neither reads more of the
-//! file than it uses; the queue's task lists more rows once the list runs
+//! The in-memory index of a queue's stored rows that aren't in memory: the
+//! oldest of them listed by seq and size, the rest only counted. Refills and
+//! `drop_oldest` plan from the list, so neither reads more of the store than
+//! it uses; the queue's task lists more rows once the list runs
 //! low (`index_max_events`, `refill_watermark`), or when `drop_oldest` needs
-//! more candidates than are listed.
+//! more candidates than are listed. Listing itself is the queue store's
+//! (`QueueStore::list`).
 
-use sqlx::{Row, SqlitePool};
 use std::collections::VecDeque;
 
-/// Rows read per query while listing.
-const LIST_CHUNK: usize = 4096;
+/// Rows a backend reads per query while listing.
+pub(super) const LIST_CHUNK: usize = 4096;
 
 #[derive(Default, Debug)]
 pub(super) struct DiskIndex {
@@ -28,7 +28,7 @@ pub(super) struct DiskIndex {
 
 /// Rows the task should list: those after `after`, up to `max_rows`, or
 /// (for `drop_oldest`) until they add up to `want_bytes`.
-pub(super) struct Listing {
+pub(crate) struct Listing {
     pub after: i64,
     pub max_rows: usize,
     pub want_bytes: Option<u64>,
@@ -169,7 +169,10 @@ impl DiskIndex {
         if rows.is_empty() {
             let missing = (self.unlisted, self.unlisted_bytes);
             if missing.0 > 0 {
-                log::error!("Spool: {} events are missing from the file", missing.0);
+                log::error!(
+                    "Spool: {} events are missing from the queue's store",
+                    missing.0
+                );
             }
             self.unlisted = 0;
             self.unlisted_bytes = 0;
@@ -188,42 +191,6 @@ impl DiskIndex {
     pub fn clear(&mut self) {
         *self = Self::default();
     }
-}
-
-/// Reads the rows `listing` asks for: seq and size only.
-pub(super) async fn list_rows(
-    pool: &SqlitePool,
-    listing: &Listing,
-) -> Result<Vec<(i64, usize)>, sqlx::Error> {
-    let mut out = Vec::new();
-    let (mut after, mut bytes) = (listing.after, 0u64);
-    loop {
-        let left = listing.max_rows.saturating_sub(out.len());
-        let chunk = left.min(LIST_CHUNK);
-        if chunk == 0 {
-            break;
-        }
-        let rows = sqlx::query("SELECT seq, size FROM events WHERE seq > $1 ORDER BY seq LIMIT $2")
-            .bind(after)
-            .bind(i64::try_from(chunk).unwrap_or(i64::MAX))
-            .fetch_all(pool)
-            .await?;
-        let done = rows.len() < chunk;
-        for row in rows {
-            let seq: i64 = row.get("seq");
-            let size = usize::try_from(row.get::<i64, _>("size")).unwrap_or(usize::MAX);
-            out.push((seq, size));
-            after = seq;
-            bytes += size as u64;
-            if listing.want_bytes.is_some_and(|want| bytes >= want) {
-                return Ok(out);
-            }
-        }
-        if done {
-            break;
-        }
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

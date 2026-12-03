@@ -13,8 +13,9 @@ use crate::keypoints::KeypointLayout;
 use crate::results::{Class, Keypoint, Object, Results};
 use flwrs_types::lua::mlua::{self, Lua, Table, Value};
 use flwrs_types::lua::{self, Arg, Chunk, Limits, Runtime};
+use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The parameters of a rule's code.
@@ -133,7 +134,7 @@ fn install(lua: &Lua, globals: &Table, timers: Arc<Mutex<Timers>>) -> mlua::Resu
         "held",
         lua.create_function(move |_, (key, on, seconds): (Value, bool, f64)| {
             let key = key_text(&key)?;
-            let mut timers = t.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut timers = t.lock();
             let now = timers.now;
             if !on {
                 timers.held.remove(&key);
@@ -153,7 +154,7 @@ fn install(lua: &Lua, globals: &Table, timers: Arc<Mutex<Timers>>) -> mlua::Resu
         "once",
         lua.create_function(move |_, (key, on, cooldown): (Value, bool, Option<f64>)| {
             let key = key_text(&key)?;
-            let mut timers = t.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut timers = t.lock();
             let now = timers.now;
             if !timers.once.contains_key(&key) && timers.full() {
                 return Err(mlua::Error::runtime("too many held / once keys"));
@@ -366,7 +367,7 @@ impl LuaRule {
     /// Runs the rule on a frame.
     pub fn update(&mut self, i: &ScriptInput) -> Result<Vec<RuleEvent>, String> {
         {
-            let mut timers = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut timers = self.timers.lock();
             timers.now = i.time;
             timers.sweep();
         }

@@ -2,6 +2,7 @@ mod db;
 mod http;
 mod modules;
 mod registry;
+mod storage;
 
 use crate::registry::build_registry;
 use std::env;
@@ -45,7 +46,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     modules::auth::init()?;
     let hub = modules::hub::init().await?;
     log::info!("Hub bound to {}", hub.local_addr());
-    let director = modules::director::init();
+    let director = modules::director::init()?;
     modules::plugin::init(director.clone()).await;
     modules::scene::init(director.clone()).await;
 

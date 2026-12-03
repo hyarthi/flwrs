@@ -2,8 +2,9 @@ use crate::plugin::msg_client::{HubClient, Stage};
 use crate::schema::payload::{Field, FieldValue, field_value::Value};
 use crate::schema::protocol::{LogEvent, log_level::Enum as LogLevel};
 use log::{Level, Metadata, Record, SetLoggerError};
+use parking_lot::{Mutex, RwLock};
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -89,7 +90,7 @@ impl PluginLogger {
         log_level: Level,
         client: Arc<HubClient>,
     ) -> Result<(), SetLoggerError> {
-        let mut installed = LOGGER.write().unwrap_or_else(PoisonError::into_inner);
+        let mut installed = LOGGER.write();
         match installed.take() {
             Some(old) => old.shared.closed.cancel(),
             None => log::set_logger(&LOG_WRAPPER)?,
@@ -132,21 +133,13 @@ impl PluginLogger {
             message,
             details: details.0,
         };
-        lock(&self.shared.queue).push(event, LOG_QUEUE_CAPACITY);
+        self.shared.queue.lock().push(event, LOG_QUEUE_CAPACITY);
         self.shared.queued.notify_one();
     }
 }
 
-fn lock(queue: &Mutex<LogQueue>) -> std::sync::MutexGuard<'_, LogQueue> {
-    queue.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 fn current_shared() -> Option<Arc<Shared>> {
-    LOGGER
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .map(|logger| logger.shared.clone())
+    LOGGER.read().as_ref().map(|logger| logger.shared.clone())
 }
 
 /// Waits (up to `timeout`) until every queued record has been sent.
@@ -159,7 +152,7 @@ pub(crate) async fn flush(timeout: Duration) {
             let idle = shared.idle.notified();
             tokio::pin!(idle);
             idle.as_mut().enable();
-            if lock(&shared.queue).is_idle() {
+            if shared.queue.lock().is_idle() {
                 return;
             }
             idle.await;
@@ -174,7 +167,7 @@ pub(crate) fn close() {
         return;
     };
     shared.closed.cancel();
-    let mut queue = lock(&shared.queue);
+    let mut queue = shared.queue.lock();
     for event in queue.events.drain(..) {
         eprintln!("{}", event.message);
     }
@@ -188,7 +181,7 @@ async fn forward_logs(shared: Arc<Shared>, client: Arc<HubClient>) {
             _ = client.wait_for(Stage::Initializing) => {}
         }
         let batch = {
-            let mut queue = lock(&shared.queue);
+            let mut queue = shared.queue.lock();
             let batch = queue.pop();
             queue.sending = !batch.is_empty();
             batch
@@ -209,7 +202,7 @@ async fn forward_logs(shared: Arc<Shared>, client: Arc<HubClient>) {
                 );
             }
         }
-        lock(&shared.queue).sending = false;
+        shared.queue.lock().sending = false;
     }
 }
 
@@ -263,17 +256,12 @@ impl log::Log for LogWrapper {
     fn enabled(&self, metadata: &Metadata) -> bool {
         LOGGER
             .read()
-            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .is_some_and(|logger| logger.enabled(metadata))
     }
 
     fn log(&self, record: &Record) {
-        if let Some(logger) = LOGGER
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-        {
+        if let Some(logger) = LOGGER.read().as_ref() {
             logger.log(record);
         }
     }

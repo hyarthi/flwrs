@@ -7,8 +7,9 @@ use flwrs_cv_source::emit::{self, Emitter, Outbox};
 use flwrs_cv_source::live::Live;
 use flwrs_plugin::plugin::live::LiveFeedPublisher;
 use flwrs_plugin::source::runner::{SourceRunner, SourceRunnerConfig};
+use parking_lot::Mutex;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 fn main() -> ExitCode {
     // The debug mode has no hub, so none of the bootstrap arguments.

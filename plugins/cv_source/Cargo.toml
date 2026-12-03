@@ -42,6 +42,7 @@ debug-window = ["dep:winit", "dep:softbuffer"]
 [dependencies]
 flwrs-plugin = { workspace = true, features = ["cli", "tls"] } # TLS for remote use
 flwrs-types.workspace = true
+parking_lot.workspace = true
 pbjson-types.workspace = true
 tokio.workspace = true
 clap.workspace = true

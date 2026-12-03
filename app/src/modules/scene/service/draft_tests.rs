@@ -25,10 +25,10 @@ fn node_change(draft: &draft::Draft, id: &str) -> (Change, Option<Conflict>) {
 /// Enables the scene in the DB (the fixture's source and transform plugins
 /// have no files, so `set_enabled` would refuse).
 async fn enable(f: &super::tests::Fixture, scene_id: &str) {
-    let Database::SQLite(db) = f.plugins.service.db();
+    let db = f.plugins.service.db().sqlite_pool();
     sqlx::query("UPDATE scenes SET enabled = TRUE WHERE id = $1")
         .bind(scene_id)
-        .execute(&mut *db.get_connection().await.unwrap())
+        .execute(&mut *db.acquire().await.unwrap())
         .await
         .unwrap();
 }

@@ -3,11 +3,12 @@
 
 use super::compose::{Scene, View, compose};
 use super::run::Control;
+use parking_lot::Mutex;
 use softbuffer::{Context, Surface};
 use std::num::NonZeroU32;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
@@ -21,11 +22,11 @@ pub(super) struct Mailbox(Mutex<Option<Scene>>);
 
 impl Mailbox {
     pub(super) fn put(&self, scene: Scene) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(scene);
+        *self.0.lock() = Some(scene);
     }
 
     fn take(&self) -> Option<Scene> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+        self.0.lock().take()
     }
 }
 

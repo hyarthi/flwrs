@@ -9,8 +9,9 @@ use flwrs_plugin::schema::protocol::EventMetadata;
 use flwrs_types::lua::mlua::{self, Table};
 use flwrs_types::lua::{self, Chunk, Limits, Runtime};
 use flwrs_types::value::{self, Value};
+use parking_lot::Mutex;
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Marks the table `emit_all` returns.
 const MANY: &str = "__flwrs_emit_all";
@@ -64,21 +65,8 @@ impl Engine {
         let event_id = meta
             .map(|m| m.event_id.as_str())
             .filter(|id| !id.is_empty());
-        if let Some(id) = event_id
-            && let Some(outputs) = host::lock(&self.state).store.applied(id)?
-        {
-            log::debug!("event {id} was already applied: sending its outputs again");
-            return Ok(outputs);
-        }
-        host::lock(&self.state).writes.clear();
-        let result = self.run(payload, meta);
-        let mut guard = host::lock(&self.state);
-        let committed = result.and_then(|outputs| {
-            let State { store, writes } = &mut *guard;
-            store.commit(writes, event_id, &outputs).map(|()| outputs)
-        });
-        guard.writes.clear();
-        committed
+        let state = self.state.clone();
+        crate::host::process_once(&state, event_id, || self.run(payload, meta))
     }
 
     fn run(
@@ -239,7 +227,7 @@ mod tests {
         );
         let err = e.process(&input("bad"), Some(&meta("e1"))).unwrap_err();
         assert!(err.contains("boom"), "{err}");
-        let state = host::lock(&e.state);
+        let state = e.state.lock();
         assert_eq!(state.store.applied("e1").unwrap(), None);
         assert_eq!(state.store.get(&state.writes, "k").unwrap(), None);
     }

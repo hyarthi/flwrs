@@ -13,22 +13,26 @@
 //! task does all disk I/O (writes and refills), so they can't race. See
 //! [`spill`].
 
+mod codec;
 mod durable;
 mod index;
 mod spill;
+pub(crate) mod store;
+mod store_sqlite;
 
+pub(crate) use durable::DurableSettings;
 use durable::{DurableCore, Push};
-pub(crate) use durable::{DurableSettings, delete_files, purge_files};
 use index::DiskIndex;
+pub(crate) use store::{QueueBackend, QueueId, QueueStores};
 
 use crate::modules::hub::wire::DataEvent;
 use crate::modules::node_config::WhenFull;
 use crate::modules::supervisor::SpillSpec;
+use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
@@ -111,34 +115,36 @@ impl Gauge {
     }
 }
 
-/// What all spilling queues share: where files go, and the hub-wide limits.
+/// What all spilling queues share: their stores, and the hub-wide limits.
 #[derive(Clone)]
 pub(crate) struct SpillShared {
-    pub spool_dir: PathBuf,
+    /// The queue backend of every configured store.
+    pub stores: QueueStores,
     /// For nodes that don't set `spill.enabled`.
     pub default_enabled: bool,
     /// `[director] memory_soft_inflight_bytes`.
     memory: Arc<Gauge>,
-    /// `[director] spill_max_bytes`.
+    /// `[director] spill_max_bytes`: bytes stored, in every store.
     disk: Arc<Gauge>,
-    /// `[director] spill_min_free_bytes`.
-    min_free_bytes: u64,
+    /// Tests: the built-in store's spool folder.
+    #[cfg(test)]
+    spool_dir: std::path::PathBuf,
 }
 
 impl SpillShared {
     pub(crate) fn new(
-        spool_dir: PathBuf,
+        stores: QueueStores,
         default_enabled: bool,
         memory_soft_bytes: u64,
         disk_max_bytes: u64,
-        min_free_bytes: u64,
     ) -> Self {
         Self {
-            spool_dir,
+            stores,
             default_enabled,
             memory: Arc::new(Gauge::new(memory_soft_bytes)),
             disk: Arc::new(Gauge::new(disk_max_bytes)),
-            min_free_bytes,
+            #[cfg(test)]
+            spool_dir: std::path::PathBuf::new(),
         }
     }
 
@@ -147,14 +153,43 @@ impl SpillShared {
         (self.memory.used(), self.memory.limit)
     }
 
-    /// `(used, limit)` of the hub-wide disk limit.
+    /// `(used, limit)` of the hub-wide limit on stored bytes.
     pub(crate) fn disk_usage(&self) -> (u64, u64) {
         (self.disk.used(), self.disk.limit)
     }
 
-    /// `<spool_dir>/<scene_id>`.
-    pub(crate) fn scene_dir(&self, scene_id: &str) -> PathBuf {
+    /// With the built-in SQLite store keeping queue files in `spool_dir`.
+    #[cfg(test)]
+    pub(crate) fn for_tests(
+        spool_dir: std::path::PathBuf,
+        default_enabled: bool,
+        memory_soft_bytes: u64,
+        disk_max_bytes: u64,
+        min_free_bytes: u64,
+    ) -> Self {
+        Self {
+            spool_dir: spool_dir.clone(),
+            ..Self::new(
+                QueueStores::sqlite_at(&spool_dir, min_free_bytes),
+                default_enabled,
+                memory_soft_bytes,
+                disk_max_bytes,
+            )
+        }
+    }
+
+    /// Tests: `<spool_dir>/<scene_id>` of the built-in store.
+    #[cfg(test)]
+    pub(crate) fn scene_dir(&self, scene_id: &str) -> std::path::PathBuf {
         self.spool_dir.join(scene_id)
+    }
+
+    /// The built-in store's backend.
+    #[cfg(test)]
+    pub(crate) fn test_store(&self) -> Arc<dyn QueueBackend> {
+        self.stores
+            .get(flwrs_core::store::BUILT_IN)
+            .expect("the built-in store")
     }
 }
 
@@ -162,8 +197,9 @@ impl SpillShared {
 #[derive(Clone)]
 pub(crate) struct SpillSettings {
     pub spec: SpillSpec,
-    /// `<spool_dir>/<scene-id>/<node-id>.<ulid>.db`; created on the first spill.
-    pub file: PathBuf,
+    /// Where it spills (opened on the first spill).
+    pub store: Arc<dyn QueueBackend>,
+    pub queue: QueueId,
     pub shared: SpillShared,
 }
 
@@ -486,6 +522,15 @@ impl NodeQueue {
         }
     }
 
+    /// The store a spill or durable queue keeps its events in.
+    pub(crate) fn store_name(&self) -> Option<&str> {
+        match (&self.durable, &self.spill) {
+            (Some(core), _) => Some(core.store_name()),
+            (None, Some(spill)) => Some(spill.store.name()),
+            (None, None) => None,
+        }
+    }
+
     /// A queue; with `spill`, also starts its spill task (which creates the
     /// spool file on the first spill, and deletes it in [`NodeQueue::finish`]).
     pub(crate) fn new(
@@ -508,25 +553,18 @@ impl NodeQueue {
         });
         if spilling {
             let task = tokio::spawn(spill::run(queue.clone()));
-            *queue.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
+            *queue.task.lock() = Some(task);
         }
         queue
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     fn settings(&self) -> QueueSettings {
-        self.settings
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.settings.lock().clone()
     }
 
     /// New limits and policy, from now on (events already queued stay).
     pub(crate) fn reconfigure(&self, settings: QueueSettings) {
-        *self.settings.lock().unwrap_or_else(PoisonError::into_inner) = settings;
+        *self.settings.lock() = settings;
         // Waiting producers re-check against the new limits.
         self.popped.notify_waiters();
     }
@@ -658,7 +696,7 @@ impl NodeQueue {
                 popped.as_mut().enable();
                 // Decide under the lock (`None`: wait for room); act after releasing it.
                 let decided = 'locked: {
-                    let mut state = self.state();
+                    let mut state = self.state.lock();
                     if state.closed {
                         break 'locked Some((Pushed::Dropped(DropReason::Closed), Wake::Nobody));
                     }
@@ -704,7 +742,7 @@ impl NodeQueue {
             // which go back to the budget and may wake other producers.
             let mut evicted: Vec<Queued>;
             let _spare: OwnedSemaphorePermit;
-            let mut state = self.state();
+            let mut state = self.state.lock();
             if state.closed {
                 return Pushed::Dropped(DropReason::Closed);
             }
@@ -780,7 +818,7 @@ impl NodeQueue {
                 let decided = 'locked: {
                     // Declared before the lock, so it's dropped after it.
                     let mut _evicted = Vec::new();
-                    let mut state = self.state();
+                    let mut state = self.state.lock();
                     if state.closed {
                         break 'locked Some((Pushed::Dropped(DropReason::Closed), Wake::Nobody));
                     }
@@ -939,7 +977,7 @@ impl NodeQueue {
             pushed.as_mut().enable();
             // Decide under the lock; act after releasing it.
             let (next, refill) = {
-                let mut state = self.state();
+                let mut state = self.state.lock();
                 if state.closed {
                     (Next::Closed, false)
                 } else if let Some(item) = state.items.pop_front() {
@@ -984,7 +1022,7 @@ impl NodeQueue {
             return core.requeue(item);
         }
         {
-            let mut state = self.state();
+            let mut state = self.state.lock();
             if state.closed || item.epoch != state.epoch {
                 // Closed, or purged while it was in flight: it's not coming back.
                 return;
@@ -1033,7 +1071,7 @@ impl NodeQueue {
             return core.purge().await;
         }
         let (purged, disk) = {
-            let mut state = self.state();
+            let mut state = self.state.lock();
             let purged = (state.items.len() + state.pending.len()) as u64;
             state.epoch += 1;
             state.items.clear();
@@ -1068,7 +1106,7 @@ impl NodeQueue {
             // may wake producers.
             let _items: VecDeque<Queued>;
             let _pending: VecDeque<Pending>;
-            let mut state = self.state();
+            let mut state = self.state.lock();
             state.closed = true;
             _items = std::mem::take(&mut state.items);
             state.bytes = 0;
@@ -1091,18 +1129,14 @@ impl NodeQueue {
             return core.finish(remove).await;
         }
         self.close();
-        let task = self
-            .task
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let task = self.task.lock().take();
         if let Some(task) = task {
             let _ = task.await;
         }
     }
 
     pub(crate) fn stats(&self) -> QueueStats {
-        let state = self.state();
+        let state = self.state.lock();
         let c = &self.counters;
         let mut stats = QueueStats {
             len: state.items.len(),

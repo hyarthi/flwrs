@@ -41,6 +41,7 @@ pbjson-types.workspace = true
 utoipa-swagger-ui = { workspace = true, features = ["vendored"], optional = true }
 
 [dev-dependencies]
+parking_lot.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true

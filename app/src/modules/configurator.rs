@@ -7,12 +7,12 @@
 
 use crate::modules::plugin::service::Plugin;
 use crate::modules::scene::service::{Store, stored_name};
+use crate::storage::{Ops, StoreError};
 use flwrs_plugin::package::configure::{
     self, Configured, Invocation, PreflightProblem, PreflightReport,
 };
 use flwrs_plugin::package::{LaunchSpec, Manifest};
 use serde_json::Value;
-use sqlx::{AssertSqlSafe, SqliteConnection};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -54,18 +54,12 @@ impl PackageRef {
 
 /// A node's uploads: name → stored file.
 pub(crate) async fn uploads(
-    conn: &mut SqliteConnection,
+    conn: &mut (impl Ops + ?Sized),
     store: Store,
     files_dir: &Path,
     node_id: &str,
-) -> Result<HashMap<String, PathBuf>, sqlx::Error> {
-    let rows: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
-        "SELECT \"name\", sha256 FROM {} WHERE node_id = $1",
-        store.uploads()
-    )))
-    .bind(node_id)
-    .fetch_all(conn)
-    .await?;
+) -> Result<HashMap<String, PathBuf>, StoreError> {
+    let rows = conn.upload_hashes(store, node_id).await?;
     Ok(rows
         .into_iter()
         .map(|(name, sha)| {
@@ -475,7 +469,7 @@ fn remote_client(
 /// caller's transaction; the stored files themselves are written first and
 /// are collected as garbage if the transaction doesn't commit).
 pub(crate) async fn store_files(
-    conn: &mut SqliteConnection,
+    conn: &mut (impl Ops + ?Sized),
     store: Store,
     files_dir: &Path,
     node_id: &str,
@@ -502,19 +496,13 @@ pub(crate) async fn store_files(
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("storing {}: {e}", file.name))?;
-        sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {} (node_id, \"name\", sha256, \"size\", create_time) \
-             VALUES ($1, $2, $3, $4, $5) \
-             ON CONFLICT (node_id, \"name\") DO UPDATE SET sha256 = excluded.sha256, \
-                 \"size\" = excluded.\"size\", create_time = excluded.create_time",
-            store.uploads()
-        )))
-        .bind(node_id)
-        .bind(&file.name)
-        .bind(&sha)
-        .bind(i64::try_from(size).unwrap_or(i64::MAX))
-        .bind(chrono::Local::now())
-        .execute(&mut *conn)
+        conn.put_upload(
+            store,
+            node_id,
+            &file.name,
+            &sha,
+            i64::try_from(size).unwrap_or(i64::MAX),
+        )
         .await
         .map_err(|e| e.to_string())?;
     }
@@ -536,108 +524,44 @@ pub(crate) fn warnings_key(launch_args: &Value) -> String {
 /// Records a run's warnings (none: nothing kept for these settings), for
 /// `check`. Live and the draft share the rows: each finds its settings' run.
 async fn store_warnings(
-    conn: &mut SqliteConnection,
+    conn: &mut (impl Ops + ?Sized),
     node_id: &str,
     configured: &Configured,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), StoreError> {
     let key = warnings_key(&configured.launch_args);
     if configured.warnings.is_empty() {
-        sqlx::query(
-            "DELETE FROM scene_node_configure_warnings WHERE node_id = $1 AND args_key = $2",
-        )
-        .bind(node_id)
-        .bind(&key)
-        .execute(&mut *conn)
-        .await?;
-        return Ok(());
+        return conn.clear_run_notes(node_id, &key).await;
     }
-    sqlx::query(
-        "INSERT INTO scene_node_configure_warnings (node_id, args_key, warnings, run_time) \
-         VALUES ($1, $2, $3, $4) \
-         ON CONFLICT (node_id, args_key) DO UPDATE SET warnings = excluded.warnings, \
-             errors = '[]', run_time = excluded.run_time",
-    )
-    .bind(node_id)
-    .bind(&key)
-    .bind(serde_json::to_string(&configured.warnings).expect("strings serialize"))
-    .bind(chrono::Local::now())
-    .execute(&mut *conn)
-    .await?;
-    keep_recent_runs(conn, node_id).await
-}
-
-async fn keep_recent_runs(conn: &mut SqliteConnection, node_id: &str) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "DELETE FROM scene_node_configure_warnings WHERE node_id = $1 AND args_key NOT IN \
-         (SELECT args_key FROM scene_node_configure_warnings WHERE node_id = $1 \
-          ORDER BY run_time DESC LIMIT $2)",
-    )
-    .bind(node_id)
-    .bind(WARNING_RUNS_KEPT)
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
+    conn.put_run_warnings(node_id, &key, &configured.warnings)
+        .await?;
+    conn.keep_recent_runs(node_id, WARNING_RUNS_KEPT).await
 }
 
 /// Records what a configurator refused about settings a draft keeps anyway
 /// (`launch_args`: those settings, without configured fields).
 pub(crate) async fn store_refusal(
-    conn: &mut SqliteConnection,
+    conn: &mut (impl Ops + ?Sized),
     node_id: &str,
     launch_args: &Value,
     errors: &[String],
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO scene_node_configure_warnings (node_id, args_key, warnings, errors, run_time) \
-         VALUES ($1, $2, '[]', $3, $4) \
-         ON CONFLICT (node_id, args_key) DO UPDATE SET warnings = '[]', \
-             errors = excluded.errors, run_time = excluded.run_time",
-    )
-    .bind(node_id)
-    .bind(warnings_key(launch_args))
-    .bind(serde_json::to_string(errors).expect("strings serialize"))
-    .bind(chrono::Local::now())
-    .execute(&mut *conn)
-    .await?;
-    keep_recent_runs(conn, node_id).await
+) -> Result<(), StoreError> {
+    conn.put_run_refusal(node_id, &warnings_key(launch_args), errors)
+        .await?;
+    conn.keep_recent_runs(node_id, WARNING_RUNS_KEPT).await
 }
 
-/// What the configurator run behind some settings had to say.
-pub(crate) struct RunNotes {
-    pub warnings: Vec<String>,
-    /// It refused these settings (only a draft keeps them).
-    pub errors: Vec<String>,
-    pub time: chrono::DateTime<chrono::Local>,
-}
+pub(crate) use crate::storage::RunNotes;
 
 /// The warnings of the run that produced these launch args, with its time.
 pub(crate) async fn warnings(
-    conn: &mut SqliteConnection,
+    conn: &mut (impl Ops + ?Sized),
     node_id: &str,
     launch_args: &Value,
-) -> Result<Option<RunNotes>, sqlx::Error> {
-    let row: Option<(String, String, chrono::DateTime<chrono::Local>)> = sqlx::query_as(
-        "SELECT warnings, errors, run_time FROM scene_node_configure_warnings \
-         WHERE node_id = $1 AND args_key = $2",
-    )
-    .bind(node_id)
-    .bind(warnings_key(launch_args))
-    .fetch_optional(conn)
-    .await?;
-    Ok(row.map(|(warnings, errors, time)| RunNotes {
-        warnings: serde_json::from_str(&warnings).unwrap_or_default(),
-        errors: serde_json::from_str(&errors).unwrap_or_default(),
-        time,
-    }))
+) -> Result<Option<RunNotes>, StoreError> {
+    conn.run_notes(node_id, &warnings_key(launch_args)).await
 }
 
 /// Drops the warnings of nodes that are in neither the live graph nor a draft.
-pub(crate) async fn forget_warnings(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "DELETE FROM scene_node_configure_warnings WHERE node_id NOT IN \
-         (SELECT id FROM scene_nodes UNION SELECT id FROM scene_draft_nodes)",
-    )
-    .execute(conn)
-    .await?;
-    Ok(())
+pub(crate) async fn forget_warnings(conn: &mut (impl Ops + ?Sized)) -> Result<(), StoreError> {
+    conn.forget_run_notes().await
 }

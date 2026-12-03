@@ -3,9 +3,10 @@
 //! backpressure, Swagger UI, and the configurator (`*.configure.toml`).
 
 use flwrs_trellis::{Audit, Outcome, StimulusCtx, Target, Tester, free_port};
+use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 fn target() -> Target {
     Target::from_package(Path::new(env!("CARGO_MANIFEST_DIR")))
@@ -90,7 +91,7 @@ async fn http(port: u16, r: &Req) -> Result<(u16, String), String> {
 fn sender(port: u16, requests: Vec<Req>, sent: Sent) -> impl flwrs_trellis::Stimulus {
     let queue = Arc::new(Mutex::new(VecDeque::from(requests)));
     move |_: StimulusCtx| {
-        let next = queue.lock().unwrap().pop_front();
+        let next = queue.lock().pop_front();
         let sent = sent.clone();
         Box::pin(async move {
             let r = next.ok_or("no more requests")?;
@@ -106,7 +107,7 @@ fn sender(port: u16, requests: Vec<Req>, sent: Sent) -> impl flwrs_trellis::Stim
                 }
                 Ok(())
             });
-            sent.lock().unwrap().push(task);
+            sent.lock().push(task);
             // Give the request a moment to reach the plugin before the step's checks.
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             Ok(None)
@@ -120,7 +121,7 @@ async fn run(file: &str, port: u16, requests: Vec<Req>) {
         .var("http", port.to_string())
         .stimulus(sender(port, requests, sent.clone()));
     let result = tester.run_file(&dir().join(file)).await;
-    let tasks: Vec<_> = std::mem::take(&mut *sent.lock().unwrap());
+    let tasks: Vec<_> = std::mem::take(&mut *sent.lock());
     let mut answers = vec![];
     for task in tasks {
         answers.push(task.await.unwrap());

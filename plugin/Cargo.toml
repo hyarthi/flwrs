@@ -6,7 +6,7 @@ homepage = "https://github.com/hyarthi/flwrs"
 documentation = "https://docs.rs/flwrs-plugin"
 keywords = ["flwrs", "workflow", "plugin", "dataflow", "protobuf"]
 categories = ["network-programming", "development-tools"]
-version = "0.0.11" # published on its own; the other crates follow the workspace version
+version = "0.0.12" # published on its own; the other crates follow the workspace version
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -23,6 +23,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 log.workspace = true
+parking_lot.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 futures-util.workspace = true # FuturesUnordered: a sink's concurrent events

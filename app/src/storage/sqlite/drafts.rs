@@ -1,45 +1,21 @@
 //! SQLite queries for drafts' own rows (the graph's rows go through
-//! `query_sqlite` with `Store::Draft`). They take `&mut SqliteConnection`,
-//! so they work inside transactions.
+//! `scenes` with `Store::Draft`).
 
 use crate::modules::node_config::SceneDefaults;
-use crate::modules::scene::service::query_sqlite::Store;
+use crate::storage::{DraftRow, RowKind, RowMeta, Store};
+
+use super::TableNames;
 use crate::modules::scene::service::{EdgeRow, NodeRow, NodeUpload, Scene};
 use chrono::Local;
 use flwrs_types::groups::Group;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{AssertSqlSafe, FromRow, Sqlite, SqliteConnection};
 
-/// A draft's own row: its scene settings and where it started from.
-#[derive(sqlx::FromRow, Debug, Clone)]
-pub(crate) struct DraftRow {
-    pub scene_id: String,
-    pub base_revision: i64,
-    pub name: String,
-    pub max_hops: Option<u32>,
-    #[sqlx(json)]
-    pub defaults: SceneDefaults,
-    #[sqlx(json)]
-    pub groups: Vec<Group>,
-    pub base_hash: String,
-    pub conflict: Option<String>,
-    pub create_time: chrono::DateTime<Local>,
-    pub update_time: chrono::DateTime<Local>,
-    /// A submit held back by its pre-flight check: `WAITING` or `FAILED`.
-    pub submit_state: Option<String>,
-    /// Its problems (`PreflightIssue`s, JSON).
-    pub submit_problems: Option<String>,
-    pub submit_message: Option<String>,
-    pub submit_time: Option<chrono::DateTime<Local>>,
-    /// The wait in progress.
-    pub submit_id: Option<String>,
-}
-
 /// Resets a submit's mark (in an `UPDATE scene_drafts SET …`).
 const CLEAR_SUBMIT: &str = "submit_state = NULL, submit_problems = NULL, submit_message = NULL, submit_time = NULL, submit_id = NULL";
 
 /// Clears the mark. Returns whether there was one.
-pub(crate) async fn clear_submit(
+pub(super) async fn clear_submit(
     conn: &mut SqliteConnection,
     scene_id: &str,
 ) -> Result<u64, sqlx::Error> {
@@ -52,7 +28,7 @@ pub(crate) async fn clear_submit(
     .rows_affected())
 }
 
-pub(crate) async fn mark_waiting(
+pub(super) async fn mark_waiting(
     conn: &mut SqliteConnection,
     scene_id: &str,
     id: &str,
@@ -70,7 +46,7 @@ pub(crate) async fn mark_waiting(
 }
 
 /// The problems of the wait `id`, if it's still the draft's.
-pub(crate) async fn set_wait_problems(
+pub(super) async fn set_wait_problems(
     conn: &mut SqliteConnection,
     scene_id: &str,
     id: &str,
@@ -88,7 +64,7 @@ pub(crate) async fn set_wait_problems(
 }
 
 /// Ends the wait `id` as `FAILED`, if it's still the draft's.
-pub(crate) async fn mark_failed(
+pub(super) async fn mark_failed(
     conn: &mut SqliteConnection,
     scene_id: &str,
     id: &str,
@@ -110,7 +86,7 @@ pub(crate) async fn mark_failed(
 }
 
 /// Every `WAITING` mark becomes `FAILED` (at start-up).
-pub(crate) async fn fail_all_waiting(
+pub(super) async fn fail_all_waiting(
     conn: &mut SqliteConnection,
     message: &str,
 ) -> Result<u64, sqlx::Error> {
@@ -125,18 +101,7 @@ pub(crate) async fn fail_all_waiting(
     .rows_affected())
 }
 
-/// A draft node's or edge's own columns.
-#[derive(sqlx::FromRow, Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RowMeta {
-    pub id: String,
-    /// The live row's content hash at the base; `None` = added in the draft.
-    pub base_hash: Option<String>,
-    /// Removed in the draft (a tombstone).
-    pub removed: bool,
-    pub conflict: Option<String>,
-}
-
-pub(crate) async fn get(
+pub(super) async fn get(
     conn: &mut SqliteConnection,
     scene_id: &str,
 ) -> Result<Option<DraftRow>, sqlx::Error> {
@@ -147,7 +112,7 @@ pub(crate) async fn get(
 }
 
 /// A draft of `scene`'s settings as they are now.
-pub(crate) async fn insert(
+pub(super) async fn insert(
     conn: &mut SqliteConnection,
     scene: &Scene,
     base_hash: &str,
@@ -167,20 +132,22 @@ pub(crate) async fn insert(
     .await
 }
 
-/// Marks the draft as changed now (a submit's mark no longer applies), and
-/// records its state for undo.
-pub(crate) async fn touch(conn: &mut SqliteConnection, scene_id: &str) -> Result<(), sqlx::Error> {
+/// Marks the draft as changed now (a submit's mark no longer applies).
+pub(super) async fn touched(
+    conn: &mut SqliteConnection,
+    scene_id: &str,
+) -> Result<(), sqlx::Error> {
     sqlx::query(AssertSqlSafe(format!(
         "UPDATE scene_drafts SET update_time = $1, {CLEAR_SUBMIT} WHERE scene_id = $2"
     )))
     .bind(Local::now())
     .bind(scene_id)
-    .execute(&mut *conn)
+    .execute(conn)
     .await?;
-    super::history::record(conn, scene_id).await
+    Ok(())
 }
 
-pub(crate) async fn set_settings(
+pub(super) async fn set_settings(
     conn: &mut SqliteConnection,
     scene_id: &str,
     name: &str,
@@ -204,7 +171,7 @@ pub(crate) async fn set_settings(
 }
 
 /// The settings' base and conflict (a rebase or a resolution).
-pub(crate) async fn set_settings_meta(
+pub(super) async fn set_settings_meta(
     conn: &mut SqliteConnection,
     scene_id: &str,
     base_hash: &str,
@@ -219,7 +186,7 @@ pub(crate) async fn set_settings_meta(
     Ok(())
 }
 
-pub(crate) async fn set_base_revision(
+pub(super) async fn set_base_revision(
     conn: &mut SqliteConnection,
     scene_id: &str,
     revision: i64,
@@ -233,7 +200,7 @@ pub(crate) async fn set_base_revision(
 }
 
 /// Deletes the draft (its rows and uploads go by cascade).
-pub(crate) async fn delete(
+pub(super) async fn delete(
     conn: &mut SqliteConnection,
     scene_id: &str,
 ) -> Result<u64, sqlx::Error> {
@@ -246,7 +213,7 @@ pub(crate) async fn delete(
 
 // --- nodes and edges, tombstones included ---
 
-pub(crate) async fn all_nodes(
+pub(super) async fn all_nodes(
     conn: &mut SqliteConnection,
     scene_id: &str,
 ) -> Result<Vec<(NodeRow, RowMeta)>, sqlx::Error> {
@@ -260,7 +227,7 @@ pub(crate) async fn all_nodes(
         .collect()
 }
 
-pub(crate) async fn all_edges(
+pub(super) async fn all_edges(
     conn: &mut SqliteConnection,
     scene_id: &str,
 ) -> Result<Vec<(EdgeRow, RowMeta)>, sqlx::Error> {
@@ -275,12 +242,13 @@ pub(crate) async fn all_edges(
 }
 
 /// A node's or edge's own columns, tombstone or not.
-pub(crate) async fn meta(
+pub(super) async fn meta(
     conn: &mut SqliteConnection,
-    table: &str,
+    kind: RowKind,
     scene_id: &str,
     id: &str,
 ) -> Result<Option<RowMeta>, sqlx::Error> {
+    let table = kind.draft_table();
     sqlx::query_as::<Sqlite, RowMeta>(AssertSqlSafe(format!(
         "SELECT id, base_hash, removed, conflict FROM {table} WHERE scene_id = $1 AND id = $2"
     )))
@@ -290,12 +258,13 @@ pub(crate) async fn meta(
     .await
 }
 
-pub(crate) async fn set_meta(
+pub(super) async fn set_meta(
     conn: &mut SqliteConnection,
-    table: &str,
+    kind: RowKind,
     id: &str,
     meta: &RowMeta,
 ) -> Result<(), sqlx::Error> {
+    let table = kind.draft_table();
     sqlx::query(AssertSqlSafe(format!(
         "UPDATE {table} SET base_hash = $1, removed = $2, conflict = $3, update_time = $4 WHERE id = $5"
     )))
@@ -310,11 +279,12 @@ pub(crate) async fn set_meta(
 }
 
 /// Deletes a node's or edge's row (a node's edges and uploads go with it).
-pub(crate) async fn delete_row(
+pub(super) async fn delete_row(
     conn: &mut SqliteConnection,
-    table: &str,
+    kind: RowKind,
     id: &str,
 ) -> Result<(), sqlx::Error> {
+    let table = kind.draft_table();
     sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id = $1")))
         .bind(id)
         .execute(conn)
@@ -324,7 +294,7 @@ pub(crate) async fn delete_row(
 
 /// Writes a live node's content into the draft (a new row, or over the
 /// draft's row with the same id), with its own columns.
-pub(crate) async fn put_node(
+pub(super) async fn put_node(
     conn: &mut SqliteConnection,
     row: &NodeRow,
     meta: &RowMeta,
@@ -358,7 +328,7 @@ pub(crate) async fn put_node(
 }
 
 /// As [`put_node`], for an edge.
-pub(crate) async fn put_edge(
+pub(super) async fn put_edge(
     conn: &mut SqliteConnection,
     row: &EdgeRow,
     meta: &RowMeta,
@@ -391,7 +361,7 @@ pub(crate) async fn put_edge(
 }
 
 /// Makes `node_id`'s uploads in `store` exactly `uploads`.
-pub(crate) async fn replace_uploads(
+pub(super) async fn replace_uploads(
     conn: &mut SqliteConnection,
     store: Store,
     node_id: &str,
@@ -421,7 +391,7 @@ pub(crate) async fn replace_uploads(
 }
 
 /// Every upload of the scene's draft nodes, tombstones included.
-pub(crate) async fn all_uploads(
+pub(super) async fn all_uploads(
     conn: &mut SqliteConnection,
     scene_id: &str,
 ) -> Result<Vec<NodeUpload>, sqlx::Error> {

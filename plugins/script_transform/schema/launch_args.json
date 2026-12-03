@@ -94,6 +94,13 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "backend": {
+          "description": "Where the node's state lives. sqlite: a file in the node's folder.",
+          "enum": [
+            "sqlite"
+          ],
+          "default": "sqlite"
+        },
         "max_keys": {
           "type": "integer",
           "minimum": 1,
@@ -110,7 +117,7 @@
           "default": 268435456
         },
         "sync": {
-          "description": "normal: fast, a power loss may lose the last commits; full: every commit on disk before the event is acknowledged.",
+          "description": "SQLite only. normal: fast, a power loss may lose the last commits; full: every commit on disk before the event is acknowledged.",
           "enum": [
             "normal",
             "full"
@@ -124,7 +131,7 @@
           "default": 10000
         },
         "max_file_bytes": {
-          "description": "Largest size on disk of the state file (with its write-ahead log). From 90 % on, the oldest redelivery records are dropped; the node's own keys never are, so when they alone fill it, events that add data fail.",
+          "description": "SQLite only. Largest size on disk of the state file (with its write-ahead log). From 90 % on, the oldest redelivery records are dropped; the node's own keys never are, so when they alone fill it, events that add data fail.",
           "type": "integer",
           "minimum": 1048576,
           "default": 1073741824

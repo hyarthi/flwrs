@@ -17,7 +17,17 @@ pub(crate) fn check_runtime_defaults(manifest: &Manifest) -> Vec<String> {
         return vec![]; // reported by Manifest::validate
     }
     match crate::modules::node_config::RuntimeConfig::parse(defaults) {
-        Ok(runtime) => runtime.validate("runtime_defaults"),
+        Ok(runtime) => {
+            let mut problems = runtime.validate("runtime_defaults");
+            if runtime.queue.as_ref().is_some_and(|q| q.store.is_some()) {
+                problems.push(
+                    "runtime_defaults.queue.store: where queued events are kept is the \
+                     server's choice, not a plugin's"
+                        .into(),
+                );
+            }
+            problems
+        }
         Err(e) => vec![format!("runtime_defaults: {e}")],
     }
 }

@@ -37,8 +37,8 @@ async fn register(s: &Setup) {
     let manifest = format!(
         r#"{{"manifest_version":2,"id":"{PLUGIN}","name":"T","version":"1.0.0","type":"SINK","executable":"run.sh","payload_schemas":{{"in":"i.json"}},"threads":{{"via":"env","name":"FLWRS_TEST_CORES"}}}}"#
     );
-    let Database::SQLite(db) = s.f.plugins.service.db();
-    let mut conn = db.get_connection().await.unwrap();
+    let db = s.f.plugins.service.db().sqlite_pool();
+    let mut conn = db.acquire().await.unwrap();
     sqlx::query(
         "INSERT INTO plugins (id, name, version, \"type\", manifest, install_path, archive_sha256, in_schema) \
          VALUES ($1, $1, '1.0.0', 'SINK', $2, $3, 'x', $4)",

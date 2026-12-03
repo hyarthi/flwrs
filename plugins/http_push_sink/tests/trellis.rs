@@ -4,10 +4,11 @@
 //! plain TCP; subscribers run as tasks the stimulus starts.
 
 use flwrs_trellis::{Audit, Outcome, StimulusCtx, Target, Tester, free_port};
+use parking_lot::Mutex;
 use serde_json::Value;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -99,9 +100,7 @@ fn subscribe(
             if n == 0 {
                 break;
             }
-            seen.lock()
-                .unwrap()
-                .push_str(&String::from_utf8_lossy(&buf[..n]));
+            seen.lock().push_str(&String::from_utf8_lossy(&buf[..n]));
         }
     });
 }
@@ -147,7 +146,7 @@ async fn delivered_events_wait_for_a_subscriber() {
         }) as Fired
     };
     run("delivered.test.toml", port, stimulus).await;
-    let news = news.lock().unwrap().clone();
+    let news = news.lock().clone();
     assert!(news.contains("content-type: text/event-stream"), "{news}");
     assert!(news.contains("retry: 3000"), "{news}");
     assert!(news.contains("event: note\ndata: hello\n\n"), "{news}");
@@ -155,7 +154,7 @@ async fn delivered_events_wait_for_a_subscriber() {
         news.contains(": keep-alive"),
         "heartbeats every second: {news}"
     );
-    let later = later.lock().unwrap().clone();
+    let later = later.lock().clone();
     assert!(later.contains("data: held"), "{later}");
     // The refused event is out of the ring: nobody gets it later.
     assert!(!news.contains("lost") && !later.contains("lost"));
@@ -225,7 +224,7 @@ async fn buffered_checks(port: u16) -> Result<(), String> {
         seen.clone(),
     );
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let text = seen.lock().unwrap().clone();
+    let text = seen.lock().clone();
     if !text.contains("data: three") || !text.contains("data: four") || text.contains("data: two") {
         return Err(format!("SSE resume: {text}"));
     }

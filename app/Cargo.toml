@@ -16,6 +16,7 @@ flwrs-types.workspace = true # value tree, dot paths, Lua sandbox (feature lua v
 flwrs-plugin = { workspace = true, features = ["package"] } # payload schema rules, wire framing and messages (shared with the hub); manifest + package checks
 chrono.workspace = true
 log.workspace = true
+parking_lot.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 rust-embed.workspace = true

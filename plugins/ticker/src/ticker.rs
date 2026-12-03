@@ -353,7 +353,7 @@ fn since(a: Timestamp, b: Timestamp) -> Duration {
 mod tests {
     use super::*;
     use crate::schedule::{parse_cron, parse_duration};
-    use std::sync::Mutex;
+    use parking_lot::Mutex;
     use std::sync::atomic::{AtomicI64, Ordering};
     use tokio::sync::watch;
 
@@ -408,7 +408,6 @@ mod tests {
         fn ticks(&self) -> Vec<(Timestamp, u64, u32)> {
             self.ticks
                 .lock()
-                .unwrap()
                 .iter()
                 .map(|t| (t.tick_time, t.seq, t.missed))
                 .collect()
@@ -422,7 +421,7 @@ mod tests {
             Ok(())
         }
         async fn emit(&self, tick: &Tick) -> Result<(), String> {
-            self.ticks.lock().unwrap().push(tick.clone());
+            self.ticks.lock().push(tick.clone());
             Ok(())
         }
     }
@@ -601,7 +600,7 @@ mod tests {
         settings.jitter = Duration::from_millis(300);
         let (out, _) = start(settings, true);
         advance(3.5).await;
-        let ticks = out.ticks.lock().unwrap().clone();
+        let ticks = out.ticks.lock().clone();
         assert_eq!(ticks.len(), 3);
         for t in ticks {
             let delay = since(t.emit_time, t.tick_time);

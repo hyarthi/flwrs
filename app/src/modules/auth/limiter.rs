@@ -3,9 +3,9 @@
 //! this isn't what stops guessing; it keeps the log and the CPU quiet.
 //! Behind a reverse proxy every client shares the proxy's address.
 
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const MAX_FAILURES: u32 = 10;
@@ -38,7 +38,7 @@ impl LoginLimiter {
     pub(crate) fn check(&self, ip: IpAddr) -> Result<(), Duration> {
         let ip = ip.to_canonical();
         let now = Instant::now();
-        let failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
+        let failures = self.failures.lock();
         match failures.get(&ip) {
             Some(&(start, count)) if count >= self.max_failures => {
                 let left = self.window.saturating_sub(now.duration_since(start));
@@ -51,7 +51,7 @@ impl LoginLimiter {
     pub(crate) fn failed(&self, ip: IpAddr) {
         let ip = ip.to_canonical();
         let now = Instant::now();
-        let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut failures = self.failures.lock();
         if !failures.contains_key(&ip) && failures.len() >= MAX_TRACKED {
             let window = self.window;
             failures.retain(|_, (start, _)| now.duration_since(*start) < window);
@@ -67,9 +67,6 @@ impl LoginLimiter {
     }
 
     pub(crate) fn succeeded(&self, ip: IpAddr) {
-        self.failures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&ip.to_canonical());
+        self.failures.lock().remove(&ip.to_canonical());
     }
 }

@@ -16,6 +16,7 @@
   let name = $state(current.name);
   let maxHops = $state<number | null | undefined>(current.max_hops);
   let durable = $state(current.defaults.durable ?? false);
+  let queueStore = $state(current.defaults.queue_store ?? '');
   let remoteAuth = $state<'' | 'token' | 'mtls'>(current.defaults.remote_auth ?? '');
   /** '' = the server's default (TLS required when the hub has a TLS listener). */
   let requireTls = $state<'' | 'true' | 'false'>(current.defaults.require_tls === undefined ? '' : String(current.defaults.require_tls) as 'true' | 'false');
@@ -51,6 +52,7 @@
         max_hops: typeof maxHops === 'number' ? maxHops : null,
         defaults: {
           ...(durable ? { durable } : {}),
+          ...(queueStore ? { queue_store: queueStore } : {}),
           ...(remoteAuth ? { remote_auth: remoteAuth } : {}),
           ...(requireTls ? { require_tls: requireTls === 'true' } : {}),
         },
@@ -85,6 +87,18 @@
     <fieldset>
       <legend>Defaults for the scene’s nodes</legend>
       <label class="check"><input type="checkbox" bind:checked={durable} />Durable queues (events survive a restart) <span class="muted">(default: off)</span></label>
+      <label class="field">
+        Spill and durable queues keep their events in
+        <select class="input" bind:value={queueStore}>
+          <option value="">The server’s default{info ? ` (${info.queue_store})` : ''}</option>
+          {#each info?.stores ?? [] as store (store.name)}
+            <option value={store.name}>{store.name} ({store.backend})</option>
+          {/each}
+          {#if queueStore && info && !info.stores.some((s) => s.name === queueStore)}
+            <option value={queueStore}>{queueStore} (not on this server)</option>
+          {/if}
+        </select>
+      </label>
       <label class="field">
         Remote nodes authenticate with
         <select class="input" bind:value={remoteAuth}>

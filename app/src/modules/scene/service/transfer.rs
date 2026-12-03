@@ -4,13 +4,13 @@
 //! the plugins it names or an uploaded file: those show up as problems in
 //! [`Service::check`] until they're there.
 
-use super::query_sqlite::{self, EdgeValues, NodeValues};
 use super::*;
 use crate::modules::node_config::LaunchMode;
 use crate::modules::node_config::SceneDefaults;
 use crate::modules::plugin::manifest::is_valid_id;
 use crate::modules::scene::archive::{self, Kind};
 use crate::modules::scene::scene_file::{self, pb};
+use crate::storage::{EdgeValues, NodeValues, StoreError};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -50,12 +50,10 @@ impl Service {
     ) -> Result<Export, ServiceError> {
         let _guard = self.lock.lock_read().await;
         let mut conn = self.conn().await?;
-        let scene = query_sqlite::get_scene(&mut conn, id)
-            .await
-            .map_err(not_found("scene"))?;
+        let scene = conn.get_scene(id).await.map_err(not_found("scene"))?;
         let mut nodes = vec![];
         let mut files: Vec<(String, PathBuf)> = vec![];
-        for row in query_sqlite::list_nodes(&mut conn, Store::Live, id).await? {
+        for row in conn.list_nodes(Store::Live, id).await? {
             let node = Node::try_from(row)?;
             let mut config = node.config.clone();
             if config.launch == LaunchMode::Remote {
@@ -99,7 +97,7 @@ impl Service {
                     config.launch_args = rules.without_secrets(&config.launch_args);
                 }
             }
-            let uploads = query_sqlite::list_uploads(&mut conn, Store::Live, &node.id).await?;
+            let uploads = conn.list_uploads(Store::Live, &node.id).await?;
             for upload in &uploads {
                 if include_secrets || !secret_uploads.contains(&upload.name) {
                     let stored = upload.stored_name();
@@ -131,7 +129,8 @@ impl Service {
                 config_json: serde_json::to_string(&config).expect("config serializes"),
             });
         }
-        let edges = query_sqlite::list_edges(&mut conn, Store::Live, id)
+        let edges = conn
+            .list_edges(Store::Live, id)
             .await?
             .into_iter()
             .map(|e| pb::Edge {
@@ -265,17 +264,17 @@ impl Service {
 
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
-        let mut tx = conn.begin_with(WRITE_TX).await?;
+        let mut tx = conn.begin().await?;
         let scene_id = Ulid::generate().to_string();
-        let scene = query_sqlite::create_scene(
-            &mut tx,
-            &scene_id,
-            &plan.name,
-            plan.max_hops,
-            &plan.defaults,
-            &plan.groups,
-        )
-        .await?;
+        let scene = tx
+            .create_scene(
+                &scene_id,
+                &plan.name,
+                plan.max_hops,
+                &plan.defaults,
+                &plan.groups,
+            )
+            .await?;
         // Ascending ids keep the file's node order in listings (all imported
         // nodes share one create_time).
         let mut generator = ulid::Generator::new();
@@ -299,9 +298,9 @@ impl Service {
                 plugin_version: node.plugin_version.as_deref(),
                 config: &node.config_json,
             };
-            query_sqlite::insert_node(&mut tx, Store::Live, &scene_id, &id, &values).await?;
+            tx.insert_node(Store::Live, &scene_id, &id, &values).await?;
             if node.ui.is_some() {
-                query_sqlite::set_ui(&mut tx, Store::Live, &scene_id, &id, node.ui.as_deref())
+                tx.set_ui(Store::Live, &scene_id, &id, node.ui.as_deref())
                     .await?;
             }
             for upload in &node.files {
@@ -328,15 +327,8 @@ impl Service {
                     files.insert(upload.sha256.clone(), stored.clone());
                 }
                 let size = i64::try_from(upload.size).unwrap_or(i64::MAX);
-                query_sqlite::put_upload(
-                    &mut tx,
-                    Store::Live,
-                    &id,
-                    &upload.name,
-                    &upload.sha256,
-                    size,
-                )
-                .await?;
+                tx.put_upload(Store::Live, &id, &upload.name, &upload.sha256, size)
+                    .await?;
             }
             ids.insert(node.key.as_str(), id);
         }
@@ -348,33 +340,27 @@ impl Service {
                 mapping: edge.mapping_json.as_deref(),
             };
             let edge_id = next_id();
-            query_sqlite::insert_edge(&mut tx, Store::Live, &scene_id, &edge_id, &values)
+            tx.insert_edge(Store::Live, &scene_id, &edge_id, &values)
                 .await
-                .map_err(|e| match e.as_database_error().map(|d| d.kind()) {
-                    Some(ErrorKind::UniqueViolation) => ServiceError::Invalid(vec![format!(
+                .map_err(|e| match e {
+                    StoreError::Unique(_) => ServiceError::Invalid(vec![format!(
                         "edges: more than one edge {} → {}",
                         edge.source_key, edge.target_key
                     )]),
                     _ => e.into(),
                 })?;
             if edge.ui.is_some() {
-                query_sqlite::set_edge_ui(
-                    &mut tx,
-                    Store::Live,
-                    &scene_id,
-                    &edge_id,
-                    edge.ui.as_deref(),
-                )
-                .await?;
+                tx.set_edge_ui(Store::Live, &scene_id, &edge_id, edge.ui.as_deref())
+                    .await?;
             }
         }
         // Edge direction by node type, no `block` on a cycle.
-        check_graph(&mut tx, Store::Live, &scene_id).await?;
+        check_graph(&mut *tx, Store::Live, &scene_id).await?;
         tx.commit().await?;
         // Files stored for an import that failed above go here too.
-        self.collect_garbage(&mut conn).await?;
+        self.collect_garbage(&mut *conn).await?;
 
-        let mut check = self.check_nodes(&mut conn, &scene_id).await?;
+        let mut check = self.check_nodes(&mut *conn, &scene_id).await?;
         check.warnings.extend(missing);
         for node in &plan.nodes {
             if !node.omitted_secrets.is_empty() {

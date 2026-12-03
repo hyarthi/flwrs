@@ -10,8 +10,9 @@
 //! The state is per connection: a new connection starts from zero, and the
 //! senders still waiting are woken to look again.
 
+use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::sync::oneshot;
 
 #[derive(Default)]
@@ -44,7 +45,7 @@ impl Grant {
 impl Drop for Grant {
     fn drop(&mut self) {
         if let Some(credits) = self.credits.take() {
-            let mut state = credits.lock();
+            let mut state = credits.0.lock();
             if state.conn == self.conn && state.enabled {
                 state.available += 1;
                 credits.hand_out(&mut state);
@@ -61,10 +62,6 @@ pub(crate) enum Acquire {
 }
 
 impl Credits {
-    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     /// Passes available credit to waiters, longest-waiting first.
     fn hand_out(&self, state: &mut State) {
         while state.available > 0 {
@@ -87,7 +84,7 @@ impl Credits {
     /// A connection's start (`enabled` once the hub has answered), or none
     /// (`conn` 0). Waiting senders are woken to look again.
     pub(crate) fn reset(&self, conn: u64, enabled: bool) {
-        let mut state = self.lock();
+        let mut state = self.0.lock();
         *state = State {
             conn,
             enabled,
@@ -97,7 +94,7 @@ impl Credits {
 
     /// Credit from the hub for connection `conn`.
     pub(crate) fn add(&self, conn: u64, events: u32) {
-        let mut state = self.lock();
+        let mut state = self.0.lock();
         if state.conn == conn && state.enabled {
             state.available = state.available.saturating_add(u64::from(events));
             self.hand_out(&mut state);
@@ -106,7 +103,7 @@ impl Credits {
 
     /// Credit for connection `conn` now, or a place in the queue.
     pub(crate) fn try_acquire(&self, conn: u64) -> Acquire {
-        let mut state = self.lock();
+        let mut state = self.0.lock();
         if state.conn != conn || !state.enabled {
             // No flow control (or a stale connection: the caller checks it).
             return Acquire::Granted(Grant {
@@ -128,7 +125,7 @@ impl Credits {
 
     /// Whether a send would go out now without waiting.
     pub(crate) fn would_send(&self, conn: u64) -> bool {
-        let state = self.lock();
+        let state = self.0.lock();
         state.conn != conn || !state.enabled || (state.available > 0 && state.waiting.is_empty())
     }
 }

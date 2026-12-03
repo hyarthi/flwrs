@@ -16,6 +16,7 @@ flwrs-plugin = { workspace = true, features = ["cli"] } # read_json for settings
 axum.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+parking_lot.workspace = true
 tower.workspace = true
 tokio.workspace = true
 rustls.workspace = true

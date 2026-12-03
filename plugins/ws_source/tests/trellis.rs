@@ -5,9 +5,10 @@
 
 use flwrs_trellis::{Audit, Outcome, StimulusCtx, Target, Tester, free_port};
 use futures_util::{SinkExt, StreamExt};
+use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -96,11 +97,11 @@ async fn send(port: u16, m: Msg) -> Result<(), String> {
 fn sender(port: u16, messages: Vec<Msg>, sent: Sent) -> impl flwrs_trellis::Stimulus {
     let queue = Arc::new(Mutex::new(VecDeque::from(messages)));
     move |_: StimulusCtx| {
-        let next = queue.lock().unwrap().pop_front();
+        let next = queue.lock().pop_front();
         let sent = sent.clone();
         Box::pin(async move {
             let m = next.ok_or("no more messages")?;
-            sent.lock().unwrap().push(tokio::spawn(send(port, m)));
+            sent.lock().push(tokio::spawn(send(port, m)));
             // Give the message a moment to reach the plugin before the step's checks.
             tokio::time::sleep(Duration::from_millis(150)).await;
             Ok(None)
@@ -114,7 +115,7 @@ async fn run(file: &str, port: u16, messages: Vec<Msg>) {
         .var("ws", port.to_string())
         .stimulus(sender(port, messages, sent.clone()));
     let result = tester.run_file(&dir().join(file)).await;
-    let tasks: Vec<_> = std::mem::take(&mut *sent.lock().unwrap());
+    let tasks: Vec<_> = std::mem::take(&mut *sent.lock());
     let mut wrong = vec![];
     for task in tasks {
         if let Err(e) = task.await.unwrap() {

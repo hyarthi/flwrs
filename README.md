@@ -188,7 +188,8 @@ key = "hub.key"
 
 [director]
 # max_hops = 32      # an event is dropped after this many handovers (stops loops); scenes can override it
-# spool_dir = "./scenes"     # spill-to-disk queue files
+# queue_store = "sqlite"     # the store spill and durable queues use (see Stores)
+# spool_dir = "./scenes"     # SQLite stores: queue files (relative to the store's dir)
 # spill_default = false      # spill for nodes that don't say
 # nodes_dir = "./nodes"      # local nodes' folders (their working directories)
 # files_dir = "./files"      # files uploaded to nodes
@@ -336,11 +337,22 @@ Each change through the endpoints above is committed (and a running scene reload
 
 **Event queues.** Every node that receives events has an inbound queue. By default it holds up to 1 024 events or 64 MiB in memory; when it's full, `when_full` decides: `block` (the default: the producer waits, up to `block_timeout_ms`), `drop_newest` (the incoming event is dropped) or `drop_oldest` (as many of the oldest queued events as needed are evicted to fit it). `max_evictions` caps how many one incoming event may evict: if fitting it would take more, nothing is evicted and the incoming event is dropped instead, so one unexpectedly large event can't empty the queue (no limit by default). All queues share a hub-wide budget (`[hub] max_inflight_bytes`, 512 MiB); when it's used up, a `drop_oldest` queue evicts its own oldest events to make room (within `max_evictions`), never another queue's.
 
-With **spill to disk** (`"queue": {"spill": {"enabled": true}}`, or `[director] spill_default = true`), a queue keeps up to `memory_max_events` / `memory_max_bytes` (256 / 8 MiB) in memory, and puts the rest in a per-node SQLite file under `[director] spool_dir`, up to `disk_max_events` / `disk_max_bytes` (1 000 000 / 1 GiB). The order is kept exactly. A spilling queue's file is deleted when its node or scene stops. A free-space guard (`spill_min_free_bytes`, 1 GiB) keeps a burst from filling the disk. Of the events on disk, memory holds only an index of the oldest `index_max_events` (65 536, 16 bytes each), topped up from the file as it runs low, so a long backlog doesn't grow the server's memory. Spill is for bursts: on SD cards and cheap flash, a permanently slow consumer wears the storage out.
+With **spill to disk** (`"queue": {"spill": {"enabled": true}}`, or `[director] spill_default = true`), a queue keeps up to `memory_max_events` / `memory_max_bytes` (256 / 8 MiB) in memory, and puts the rest in its queue store (by default a SQLite file per queue under `[director] spool_dir`; see *Stores*), up to `disk_max_events` / `disk_max_bytes` (1 000 000 / 1 GiB). The order is kept exactly. A spilling queue's file is deleted when its node or scene stops. A free-space guard (`spill_min_free_bytes`, 1 GiB) keeps a burst from filling the disk. Of the events on disk, memory holds only an index of the oldest `index_max_events` (65 536, 16 bytes each), topped up from the file as it runs low, so a long backlog doesn't grow the server's memory. Spill is for bursts: on SD cards and cheap flash, a permanently slow consumer wears the storage out.
 
 **Delivery.** For a plugin that offers `ACKS` (the Rust SDK does), the hub keeps every event it delivered until the plugin acks it, at most the plugin's window at a time. It delivers an event again, with the same `event_id` and a higher attempt number, after a disconnect, a crash, or a NACK with retry (after `retry_delay_ms`). After `max_attempts` deliveries it's dead-lettered (dropped, logged and counted). So delivery is at-least-once while the server runs: consumers may see an event twice. A changed node keeps its queue across a reload, unless its queue kind changes (spill or durable switched on or off).
 
-**Durable queues** (`"queue": {"durable": true}`, or the scene's `defaults.durable`): every event is committed to the node's spool file before its producer is told it's taken, and stays there until the consumer acks it, so it survives a server restart or a power loss. Limits are the spill ones (`spill.*`): memory is a cache of the oldest events, and the disk limits make the queue full. When a durable node's scene is disabled, its file stays and is delivered when the scene runs again (or dropped with `DELETE …/spool`). Files of deleted scenes and removed nodes are deleted, also at start-up.
+**Durable queues** (`"queue": {"durable": true}`, or the scene's `defaults.durable`): every event is committed to the node's queue store before its producer is told it's taken, and stays there until the consumer acks it, so it survives a server restart or a power loss. Limits are the spill ones (`spill.*`): memory is a cache of the oldest events, and the disk limits make the queue full. When a durable node's scene is disabled, its file stays and is delivered when the scene runs again (or dropped with `DELETE …/spool`). Files of deleted scenes and removed nodes are deleted, also at start-up.
+
+**Stores.** Where the server keeps its data is configured per feature, through named stores. `[stores.<name>]` defines one (its `backend`, and that backend's settings); a store named `sqlite` (files on this machine) always exists, so a config without `[stores]` works as is. The main database names its store in `[db.main] store`, node queues in `[director] queue_store`, overridden per scene (`defaults.queue_store`) and per node (`runtime.queue.store`). SQLite is the only backend so far; the groundwork is there for others (e.g. Postgres) to be added. A SQLite store's `dir` is the base folder of its features' relative file settings (`[db.main] filename`, `[director] spool_dir`), so two SQLite stores can keep queues on different disks. A node moved to another queue store gets a fresh queue: what its durable queue held in the old store is dropped, as when its queue kind changes. A node or scene naming a store the server doesn't have is a problem in the scene's check (it won't start).
+
+```toml
+[stores.fast]
+backend = "sqlite"
+dir = "/mnt/ssd/flwrs"     # queue files under /mnt/ssd/flwrs/<spool_dir>
+
+[director]
+queue_store = "fast"       # spill and durable queues go there unless a node or scene says otherwise
+```
 
 **Event size:** an event larger than a node's own limits is still accepted on its own (into an empty queue, or onto an empty disk), since it only uses the shared budget for a while. Only an event larger than the hub-wide limit (`max_inflight_bytes`) is dropped, with a WARN.
 

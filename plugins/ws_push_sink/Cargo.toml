@@ -23,6 +23,7 @@ futures-util.workspace = true
 bytes.workspace = true
 
 [dev-dependencies]
+parking_lot.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true

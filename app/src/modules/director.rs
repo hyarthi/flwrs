@@ -19,15 +19,34 @@ static DIRECTOR: OnceLock<(DirectorHandle, service::Service)> = OnceLock::new();
 
 /// Creates the director and its command channel. Called once at start-up,
 /// before the services that send it commands.
-pub(crate) fn init() -> &'static DirectorHandle {
+/// The director's handle. Fails if node queues' stores can't be set up
+/// from the config (`[director] queue_store`, `[stores]`).
+pub(crate) fn init() -> Result<&'static DirectorHandle, String> {
+    let config = config::DirectorConfig::read();
+    let stores = queue::QueueStores::new(
+        flwrs_core::store::stores(),
+        &queue::store::QueueStoreSettings {
+            default_store: config.queue_store.clone(),
+            spool_dir: config.spool_dir.clone(),
+            min_free_bytes: config.spill_min_free_bytes,
+        },
+    )?;
     let (handle, _) = DIRECTOR.get_or_init(|| {
         let (handle, commands) = DirectorHandle::channel();
-        (handle, service::Service::new(commands))
+        (handle, service::Service::new(commands, stores))
     });
-    handle
+    Ok(handle)
 }
 
 /// The director as a registry service. Panics if [`init`] hasn't run.
+/// The handle, once [`init`] has run.
+pub(crate) fn handle() -> &'static DirectorHandle {
+    &DIRECTOR
+        .get()
+        .expect("director is initialised at start-up")
+        .0
+}
+
 pub(crate) fn service() -> &'static dyn flwrs_core::registry::Service {
     &DIRECTOR
         .get()

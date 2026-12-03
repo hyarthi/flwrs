@@ -23,10 +23,11 @@ use flwrs_plugin::source::local_sink::LocalSink;
 use flwrs_plugin_kit::schema::validator;
 use flwrs_plugin_kit::server::{ConnInfo, HeaderPolicy, Principal};
 use flwrs_types::value::{Value as FValue, coerce_payload, from_json_base64};
+use parking_lot::Mutex;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Semaphore, watch};
 
@@ -60,7 +61,7 @@ pub struct Dropped {
 impl Dropped {
     fn note(&self, why: &str) {
         let n = self.count.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut last = self.last_warn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = self.last_warn.lock();
         if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
             *last = Some(Instant::now());
             log::warn!("dropped a message the document doesn't describe ({why}); {n} so far");

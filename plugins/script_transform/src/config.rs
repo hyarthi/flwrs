@@ -31,8 +31,9 @@ pub struct Args {
     #[arg(long)]
     pub limits: Option<PathBuf>,
 
-    /// JSON file: state limits and durability (max_keys, max_value_bytes,
-    /// max_bytes, sync, applied_window)
+    /// JSON file: where the state lives and its limits (backend, max_keys,
+    /// max_value_bytes, max_bytes, applied_window; SQLite: sync,
+    /// max_file_bytes)
     #[arg(long)]
     pub state: Option<PathBuf>,
 
@@ -159,12 +160,14 @@ pub fn read_limits(path: Option<&std::path::Path>, problems: &mut Vec<String>) -
 
 /// State settings from a `state` settings file (or the defaults).
 pub fn read_state(path: Option<&std::path::Path>, problems: &mut Vec<String>) -> StateSettings {
-    match path {
+    let settings: StateSettings = match path {
         None => StateSettings::default(),
         Some(path) => read_json(path)
             .map_err(|e| problems.push(format!("--state {e}")))
             .unwrap_or_default(),
-    }
+    };
+    problems.extend(settings.problems());
+    settings
 }
 
 impl Args {

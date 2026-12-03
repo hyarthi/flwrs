@@ -338,7 +338,7 @@ async fn a_remote_plugin_is_started_by_commands_and_configured_at_its_endpoint()
     // The endpoint: answers every request with the in schema.
     let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/configure", endpoint.local_addr().unwrap());
-    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let requests = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
     let seen = requests.clone();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = endpoint.accept().await {
@@ -363,7 +363,7 @@ async fn a_remote_plugin_is_started_by_commands_and_configured_at_its_endpoint()
                         })
                         .unwrap_or(0);
                     if len >= end + 4 + length {
-                        seen.lock().unwrap().push(text[end + 4..].to_string());
+                        seen.lock().push(text[end + 4..].to_string());
                         break;
                     }
                 }
@@ -419,7 +419,7 @@ async fn a_remote_plugin_is_started_by_commands_and_configured_at_its_endpoint()
         .with_launch_args(serde_json::json!({"source": "s"}))
         .unwrap();
     assert!(target.in_schema.is_some(), "the endpoint's schema");
-    let request: serde_json::Value = serde_json::from_str(&requests.lock().unwrap()[0]).unwrap();
+    let request: serde_json::Value = serde_json::from_str(&requests.lock()[0]).unwrap();
     assert_eq!(request["node_id"], "edge-1");
     assert_eq!(request["fields"], serde_json::json!(["in_schema"]));
     let results = Audit::new(target).run().await;

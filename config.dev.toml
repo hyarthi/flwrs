@@ -21,6 +21,13 @@ level = "DEBUG"
 [[logging.sinks]]
 sink_type = "CONSOLE"
 
+# Named stores (where data lives): a built-in `sqlite` store always exists, so
+# none is needed. E.g. queues on another disk:
+# [stores.fast]
+# backend = "sqlite"
+# dir = ".data/fast"
+# and `queue_store = "fast"` under [director].
+
 [db.main]
 filename = ".data/main.db"
 

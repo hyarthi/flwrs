@@ -16,8 +16,9 @@ use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
 use flwrs_plugin::source::local_sink::LocalSink;
 use flwrs_plugin::source::plugin::Source;
 use flwrs_types::value::coerce_payload;
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How often the frame counters are logged.
@@ -69,14 +70,13 @@ impl Source for VisionSource {
         for w in &self.warnings {
             log::warn!("{w}");
         }
-        let devices: Vec<String> = match self.plan.lock() {
-            Ok(plan) => plan
-                .devices()
-                .into_iter()
-                .map(|(id, d)| format!("{id} on {d}"))
-                .collect(),
-            Err(_) => vec![],
-        };
+        let devices: Vec<String> = self
+            .plan
+            .lock()
+            .devices()
+            .into_iter()
+            .map(|(id, d)| format!("{id} on {d}"))
+            .collect();
         log::info!(
             "Graph of {} nodes loaded ({}); models: {}",
             self.settings.graph.nodes.len(),
@@ -95,9 +95,7 @@ impl Source for VisionSource {
         };
         let workdir = std::env::current_dir().unwrap_or_else(|_| ".".into());
         let open = ingest::opener(input, &self.settings.files, &workdir);
-        if let Ok(mut plan) = self.plan.lock() {
-            plan.set_deterministic(input.is_deterministic());
-        }
+        self.plan.lock().set_deterministic(input.is_deterministic());
         let stop = StopOnDrop(Arc::new(AtomicBool::new(false)));
         let job = FrameJob {
             plan: self.plan.clone(),
@@ -178,12 +176,9 @@ impl Drop for StopOnDrop {
 fn read_frames(open: Opener, job: &FrameJob) -> Result<(), String> {
     // The plan first: after a reconnect, the previous loop holds it until
     // it has stopped, so two loops never read the camera at once.
-    let mut plan = job.plan.lock().unwrap_or_else(|e| e.into_inner());
-    let mut emitter = job.emitter.lock().unwrap_or_else(|e| e.into_inner());
-    let mut live = job
-        .live
-        .as_ref()
-        .map(|live| live.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut plan = job.plan.lock();
+    let mut emitter = job.emitter.lock();
+    let mut live = job.live.as_ref().map(|live| live.lock());
     let ingest = Ingest::start(open).map_err(|e| format!("can't start reading: {e}"))?;
     let mut last_stats = Instant::now();
     while !job.stop.load(Ordering::Acquire) {

@@ -4,8 +4,9 @@
 
 use flwrs_trellis::{Audit, Outcome, Target, Tester};
 use futures_util::{SinkExt, StreamExt};
+use parking_lot::Mutex;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
@@ -71,7 +72,7 @@ async fn server() -> (u16, Log) {
                     return;
                 };
                 let index = {
-                    let mut log = log.lock().unwrap();
+                    let mut log = log.lock();
                     log.push(seen.clone());
                     log.len() - 1
                 };
@@ -79,7 +80,7 @@ async fn server() -> (u16, Log) {
                     if !(message.is_text() || message.is_binary()) {
                         continue;
                     }
-                    log.lock().unwrap()[index].messages.push(message.clone());
+                    log.lock()[index].messages.push(message.clone());
                     if seen.path == "/drop" {
                         let _ = ws.close(None).await;
                         return;
@@ -139,7 +140,7 @@ async fn follows_the_plugin_protocol() {
 async fn acknowledges_once_written() {
     let (port, log) = server().await;
     run("write.test.toml", port).await;
-    let log = log.lock().unwrap().clone();
+    let log = log.lock().clone();
     let main = log.iter().find(|r| r.path == "/record").unwrap();
     assert_eq!(main.messages, [Message::text(r#"{"n": 1}"#)]);
     assert_eq!(main.authorization.as_deref(), Some("Bearer secret"));
@@ -154,7 +155,7 @@ async fn acknowledges_once_written() {
 async fn acknowledges_once_the_server_replied() {
     let (port, log) = server().await;
     run("reply.test.toml", port).await;
-    let log = log.lock().unwrap().clone();
+    let log = log.lock().clone();
     let echo = log.iter().find(|r| r.path == "/echo").unwrap();
     let sent: Vec<serde_json::Value> = echo
         .messages
@@ -177,11 +178,6 @@ async fn nacks_while_the_handshake_is_refused() {
 async fn redials_after_the_server_closes() {
     let (port, log) = server().await;
     run("drop.test.toml", port).await;
-    let connections = log
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|r| r.path == "/drop")
-        .count();
+    let connections = log.lock().iter().filter(|r| r.path == "/drop").count();
     assert_eq!(connections, 2);
 }

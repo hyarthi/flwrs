@@ -205,9 +205,8 @@ async fn check_shows_the_warnings_of_the_run_behind_the_settings() {
     assert!(warned(f.service.check(&scene.id).await.unwrap()).is_empty());
     // Gone with the node.
     f.service.delete_node(&scene.id, &node.id).await.unwrap();
-    let mut conn = f.service.conn().await.unwrap();
     let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scene_node_configure_warnings")
-        .fetch_one(&mut *conn)
+        .fetch_one(f.service.db.sqlite_pool())
         .await
         .unwrap();
     assert_eq!(left, 0);
@@ -450,8 +449,8 @@ async fn check_reports_a_stale_configuration_and_configure_fixes_it() {
         .node(&scene.id, PLUGIN, json!({"launch_args": {"spec": "a"}}))
         .await;
     // As if imported from a server with another version of the plugin.
-    let Database::SQLite(db) = f.plugins.service.db();
-    let mut conn = db.get_connection().await.unwrap();
+    let db = f.plugins.service.db().sqlite_pool();
+    let mut conn = db.acquire().await.unwrap();
     sqlx::query("UPDATE scene_nodes SET plugin_version = '0.9.0' WHERE id = $1")
         .bind(&node.id)
         .execute(&mut *conn)
@@ -644,7 +643,7 @@ mod remote {
     #[derive(Default)]
     struct Seen {
         calls: AtomicUsize,
-        last: std::sync::Mutex<Option<(Option<String>, Value)>>,
+        last: parking_lot::Mutex<Option<(Option<String>, Value)>>,
     }
 
     /// `/configure` answers by `spec` ("files": a file by URL, "fail": a
@@ -670,7 +669,7 @@ mod remote {
                             return (StatusCode::UNAUTHORIZED, Json(json!({}))).into_response();
                         }
                         seen.calls.fetch_add(1, Ordering::SeqCst);
-                        *seen.last.lock().unwrap() = Some((auth, request.clone()));
+                        *seen.last.lock() = Some((auth, request.clone()));
                         let spec = request["launch_args"]["spec"].as_str().unwrap_or_default().to_string();
                         if spec == "fail" {
                             return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"errors": ["no"]}))).into_response();
@@ -711,7 +710,7 @@ mod remote {
             node.config.launch_args["out_schema"]["fields"][0]["key"],
             "a"
         );
-        let (_, request) = seen.last.lock().unwrap().clone().unwrap();
+        let (_, request) = seen.last.lock().clone().unwrap();
         assert_eq!(request["contract"], 1);
         assert_eq!(request["fields"], json!(["out_schema", "descriptor"]));
         // The token never comes back.
@@ -841,7 +840,7 @@ mod remote {
             .await
             .unwrap();
         assert_eq!(seen.calls.load(Ordering::SeqCst), 2);
-        let (_, request) = seen.last.lock().unwrap().clone().unwrap();
+        let (_, request) = seen.last.lock().clone().unwrap();
         assert_eq!(request["plugin"]["version"], "2.0.0");
         let upgraded = f.service.get_node(&scene.id, &node.id).await.unwrap();
         assert_eq!(upgraded.plugin_version.as_deref(), Some("2.0.0"));

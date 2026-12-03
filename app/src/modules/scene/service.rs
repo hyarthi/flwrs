@@ -8,7 +8,6 @@ mod draft_tests;
 mod groups_tests;
 pub(crate) mod mapping_test;
 pub(crate) mod preflight;
-mod query_sqlite;
 mod transfer;
 mod uploads;
 
@@ -26,16 +25,13 @@ use crate::modules::plugin::service::{
 };
 use crate::modules::scene::graph;
 use crate::modules::scene::groups::{self as scene_groups, Member, NodeDevice, NodeThreads, Split};
+pub(crate) use crate::storage::Store;
+use crate::storage::{EdgeValues, MainStore, NodeValues, Ops, StoreError};
 use chrono::Local;
-use flwrs_core::db::{Database, DbError};
 use flwrs_plugin::package::configure::{self, Configured};
 use flwrs_plugin::schema::payload::SchemaDefinition;
 use flwrs_types::groups::Group;
-pub(crate) use query_sqlite::Store;
-use query_sqlite::{EdgeValues, NodeValues};
 use serde_json::Value;
-use sqlx::Connection;
-use sqlx::error::ErrorKind;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use thiserror::Error;
 use ulid::Ulid;
@@ -383,10 +379,8 @@ pub(crate) enum ServiceError {
     Invalid(Vec<String>),
     #[error("{0}")]
     Conflict(String, Vec<String>),
-    #[error("failed to execute query: {0}")]
-    Query(sqlx::Error),
-    #[error("failed to get connection: {0}")]
-    Connection(#[from] DbError),
+    #[error("storage error: {0}")]
+    Store(StoreError),
     #[error("unknown error occurred: {0}")]
     Unknown(String),
     /// A service this one needs (e.g. the director) isn't answering.
@@ -397,34 +391,30 @@ pub(crate) enum ServiceError {
     Forbidden(String),
 }
 
-impl From<sqlx::Error> for ServiceError {
-    fn from(error: sqlx::Error) -> Self {
-        match &error {
-            sqlx::Error::RowNotFound => ServiceError::NotFound("record"),
-            _ => match error.as_database_error().map(|e| e.kind()) {
-                Some(ErrorKind::UniqueViolation) => {
-                    ServiceError::Conflict("already exists".into(), vec![])
-                }
-                Some(ErrorKind::ForeignKeyViolation) => {
-                    ServiceError::Invalid(vec!["refers to something that doesn't exist".into()])
-                }
-                _ => ServiceError::Query(error),
-            },
+impl From<StoreError> for ServiceError {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::NotFound => ServiceError::NotFound("record"),
+            StoreError::Unique(_) => ServiceError::Conflict("already exists".into(), vec![]),
+            StoreError::ForeignKey(_) => {
+                ServiceError::Invalid(vec!["refers to something that doesn't exist".into()])
+            }
+            other => ServiceError::Store(other),
         }
     }
 }
 
-/// Maps "row not found" to a not-found error for `what`.
-fn not_found(what: &'static str) -> impl Fn(sqlx::Error) -> ServiceError {
+/// Maps "not found" to a not-found error for `what`.
+fn not_found(what: &'static str) -> impl Fn(StoreError) -> ServiceError {
     move |e| match e {
-        sqlx::Error::RowNotFound => ServiceError::NotFound(what),
+        StoreError::NotFound => ServiceError::NotFound(what),
         other => other.into(),
     }
 }
 
 pub(crate) struct ListFilters {
-    offset: i64,
-    limit: i64,
+    pub(crate) offset: i64,
+    pub(crate) limit: i64,
 }
 
 impl ListFilters {
@@ -436,7 +426,7 @@ impl ListFilters {
 /// Config-time management of scenes and their graphs (nodes and edges).
 /// Committed changes to enabled scenes are passed to the director.
 pub(crate) struct Service {
-    db: &'static Database,
+    db: &'static dyn MainStore,
     plugins: &'static PluginService,
     director: DirectorHandle,
     /// Where nodes' folders and uploaded files are.
@@ -448,21 +438,16 @@ pub(crate) struct Service {
     /// `[director] preflight_retry`: how a held-back draft submit retries.
     preflight_retry: crate::modules::node_config::PreflightRetryConfig,
     /// The draft submits waiting on their pre-flight checks, by scene.
-    submit_waits: std::sync::Mutex<HashMap<String, draft::submit::SubmitWait>>,
+    submit_waits: parking_lot::Mutex<HashMap<String, draft::submit::SubmitWait>>,
     /// What the director runs (for pre-flight checks' `releasing`).
-    running: std::sync::Mutex<preflight::RunningScenes>,
+    running: parking_lot::Mutex<preflight::RunningScenes>,
 }
 
-type Conn = sqlx::pool::PoolConnection<sqlx::Sqlite>;
-
-/// Write transactions take SQLite's write lock up front. A deferred one
-/// would read first and then fail with "database is locked" (instead of
-/// waiting) if it can't upgrade to a write.
-const WRITE_TX: &str = "BEGIN IMMEDIATE";
+type Conn = Box<dyn Ops>;
 
 impl Service {
     pub(crate) fn new(
-        db: &'static Database,
+        db: &'static dyn MainStore,
         plugins: &'static PluginService,
         director: DirectorHandle,
         files: NodeFiles,
@@ -507,18 +492,14 @@ impl Service {
     }
 
     async fn conn(&self) -> Result<Conn, ServiceError> {
-        match self.db {
-            Database::SQLite(db) => Ok(db.get_connection().await?),
-        }
+        Ok(self.db.conn().await?)
     }
 
     // ----- scenes -----
 
     pub(crate) async fn get_scene(&self, id: &str) -> Result<Scene, ServiceError> {
         let mut conn = self.conn().await?;
-        query_sqlite::get_scene(&mut conn, id)
-            .await
-            .map_err(not_found("scene"))
+        conn.get_scene(id).await.map_err(not_found("scene"))
     }
 
     pub(crate) async fn create_scene(&self, input: &SceneInput) -> Result<Scene, ServiceError> {
@@ -526,9 +507,9 @@ impl Service {
         let mut conn = self.conn().await?;
         let id = Ulid::generate().to_string();
         let groups = input.groups.clone().unwrap_or_default();
-        let scene =
-            query_sqlite::create_scene(&mut conn, &id, &name, max_hops, &input.defaults, &groups)
-                .await?;
+        let scene = conn
+            .create_scene(&id, &name, max_hops, &input.defaults, &groups)
+            .await?;
         log::debug!("Scene service: created scene [{}]", scene.id);
         self.lock.bump();
         Ok(scene)
@@ -544,20 +525,20 @@ impl Service {
         let (name, max_hops) = check_scene(input)?;
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
-        let before = query_sqlite::get_scene(&mut conn, id)
-            .await
-            .map_err(not_found("scene"))?;
+        let before = conn.get_scene(id).await.map_err(not_found("scene"))?;
         let groups = input.groups.as_ref().unwrap_or(&before.groups);
         if *groups != before.groups {
-            let entries = group_entries(&mut conn, Store::Live, id).await?;
+            let entries = group_entries(&mut *conn, Store::Live, id).await?;
             self.refuse_group_problems(before.enabled, groups, &entries)
                 .await?;
         }
-        let scene =
-            query_sqlite::update_scene(&mut conn, id, &name, max_hops, &input.defaults, groups)
-                .await
-                .map_err(not_found("scene"))?;
-        query_sqlite::bump_revision(&mut conn, id).await?;
+        let mut tx = conn.begin().await?;
+        let scene = tx
+            .update_scene(id, &name, max_hops, &input.defaults, groups)
+            .await
+            .map_err(not_found("scene"))?;
+        tx.bump_revision(id).await?;
+        tx.commit().await?;
         let scene = Scene {
             revision: scene.revision + 1,
             ..scene
@@ -577,12 +558,10 @@ impl Service {
     pub(crate) async fn delete_scene(&self, id: &str) -> Result<(), ServiceError> {
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
-        query_sqlite::get_scene(&mut conn, id)
-            .await
-            .map_err(not_found("scene"))?;
-        query_sqlite::delete_scene(&mut conn, id).await?;
+        conn.get_scene(id).await.map_err(not_found("scene"))?;
+        conn.delete_scene(id).await?;
         // Its nodes' uploads went with them (cascade); so do unused files.
-        self.collect_garbage(&mut conn).await?;
+        self.collect_garbage(&mut *conn).await?;
         // A reload of a scene that's gone stops it (if it runs) and removes
         // its node folders and spool files, enabled or not.
         self.director.request_reload(id);
@@ -599,7 +578,7 @@ impl Service {
             offset: filters.offset,
             limit: filters.limit + 1,
         };
-        let mut scenes = query_sqlite::list_scenes(&mut conn, &probe).await?;
+        let mut scenes = conn.list_scenes(&probe).await?;
         let has_more = scenes.len() > filters.limit as usize;
         scenes.truncate(filters.limit as usize);
         Ok((scenes, has_more))
@@ -614,14 +593,12 @@ impl Service {
         }
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
-        let scene = query_sqlite::get_scene(&mut conn, id)
-            .await
-            .map_err(not_found("scene"))?;
+        let scene = conn.get_scene(id).await.map_err(not_found("scene"))?;
         if scene.enabled == enabled {
             return Ok(scene);
         }
         if enabled {
-            let check = self.check_nodes(&mut conn, id).await?;
+            let check = self.check_nodes(&mut *conn, id).await?;
             if !check.problems.is_empty() {
                 return Err(ServiceError::Conflict(
                     "scene can't be enabled".into(),
@@ -629,12 +606,16 @@ impl Service {
                 ));
             }
         }
-        let scene = query_sqlite::set_scene_enabled(&mut conn, id, enabled).await?;
+        let mut tx = conn.begin().await?;
+        let scene = tx.set_scene_enabled(id, enabled).await?;
+        if !enabled {
+            // A disabled scene takes its draft as it is: no check to wait for.
+            tx.clear_submit(id).await?;
+        }
+        tx.commit().await?;
         if enabled {
             self.director.request_reload(id);
         } else {
-            // A disabled scene takes its draft as it is: no check to wait for.
-            draft::query::clear_submit(&mut conn, id).await?;
             self.director.request_stop(id);
         }
         log::info!(
@@ -649,8 +630,9 @@ impl Service {
     /// (with the failure as a problem).
     pub(crate) async fn overview_rows(&self) -> Result<Vec<SceneRow>, ServiceError> {
         let mut conn = self.conn().await?;
-        let scenes = query_sqlite::all_scenes(&mut conn).await?;
-        let sizes: HashMap<String, (i64, i64)> = query_sqlite::graph_sizes(&mut conn)
+        let scenes = conn.all_scenes().await?;
+        let sizes: HashMap<String, (i64, i64)> = conn
+            .graph_sizes()
             .await?
             .into_iter()
             .map(|(id, nodes, edges)| (id, (nodes, edges)))
@@ -658,7 +640,7 @@ impl Service {
         let mut rows = Vec::with_capacity(scenes.len());
         for scene in scenes {
             let (nodes, edges) = sizes.get(&scene.id).copied().unwrap_or_default();
-            let check = match self.check_nodes(&mut conn, &scene.id).await {
+            let check = match self.check_nodes(&mut *conn, &scene.id).await {
                 Ok(check) => check,
                 Err(e) => SceneCheck {
                     problems: vec![format!("couldn't check the scene: {e}")],
@@ -681,22 +663,20 @@ impl Service {
     /// may.
     pub(crate) async fn check(&self, id: &str) -> Result<SceneCheck, ServiceError> {
         let mut conn = self.conn().await?;
-        query_sqlite::get_scene(&mut conn, id)
-            .await
-            .map_err(not_found("scene"))?;
-        self.check_nodes(&mut conn, id).await
+        conn.get_scene(id).await.map_err(not_found("scene"))?;
+        self.check_nodes(&mut *conn, id).await
     }
 
     /// Where a scene's local nodes listen: (label, setting, address), from
     /// their plugins' `x-flwrs-listen` settings (or those settings' defaults).
     async fn listeners(
         &self,
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut (impl Ops + ?Sized),
         store: Store,
         scene_id: &str,
     ) -> Result<Vec<(String, String, String)>, ServiceError> {
         let mut out = vec![];
-        for row in query_sqlite::list_nodes(conn, store, scene_id).await? {
+        for row in conn.list_nodes(store, scene_id).await? {
             let node = Node::try_from(row)?;
             if node.config.launch != crate::modules::node_config::LaunchMode::Local {
                 continue;
@@ -720,12 +700,10 @@ impl Service {
 
     async fn check_nodes(
         &self,
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut (impl Ops + ?Sized),
         scene_id: &str,
     ) -> Result<SceneCheck, ServiceError> {
-        let scene = query_sqlite::get_scene(conn, scene_id)
-            .await
-            .map_err(not_found("scene"))?;
+        let scene = conn.get_scene(scene_id).await.map_err(not_found("scene"))?;
         self.check_store(conn, Store::Live, scene_id, &scene.defaults, &scene.groups)
             .await
     }
@@ -734,12 +712,12 @@ impl Service {
     /// their plugins' `x-flwrs-device` settings.
     async fn device_claims(
         &self,
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut (impl Ops + ?Sized),
         store: Store,
         scene_id: &str,
     ) -> Result<Vec<(String, String, NodeDevice)>, ServiceError> {
         let mut out = vec![];
-        for row in query_sqlite::list_nodes(conn, store, scene_id).await? {
+        for row in conn.list_nodes(store, scene_id).await? {
             let node = Node::try_from(row)?;
             if node.config.launch != crate::modules::node_config::LaunchMode::Local {
                 continue;
@@ -826,13 +804,14 @@ impl Service {
     /// effective threads) and the devices its nodes claim, with any clash.
     async fn check_groups_and_devices(
         &self,
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut (impl Ops + ?Sized),
         store: Store,
         scene_id: &str,
         groups: &[Group],
         check: &mut SceneCheck,
     ) -> Result<(), ServiceError> {
-        let nodes: Vec<Node> = query_sqlite::list_nodes(conn, store, scene_id)
+        let nodes: Vec<Node> = conn
+            .list_nodes(store, scene_id)
             .await?
             .into_iter()
             .map(Node::try_from)
@@ -881,7 +860,7 @@ impl Service {
                 }
             }
         }
-        for other in query_sqlite::enabled_scene_ids(conn).await? {
+        for other in conn.enabled_scene_ids().await? {
             if other == scene_id {
                 continue;
             }
@@ -905,14 +884,14 @@ impl Service {
     /// scene defaults).
     async fn check_store(
         &self,
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut (impl Ops + ?Sized),
         store: Store,
         scene_id: &str,
         defaults: &SceneDefaults,
         groups: &[Group],
     ) -> Result<SceneCheck, ServiceError> {
         let mut check = SceneCheck::default();
-        for row in query_sqlite::list_nodes(conn, store, scene_id).await? {
+        for row in conn.list_nodes(store, scene_id).await? {
             let node = Node::try_from(row)?;
             let label = match &node.name {
                 Some(name) => format!("node {} ({name})", node.id),
@@ -965,6 +944,9 @@ impl Service {
                     .into_iter()
                     .map(|p| format!("{label}: {p}")),
             );
+            if let Some(problem) = self.queue_store_problem(&node, &plugin, defaults) {
+                check.problems.push(format!("{label}: {problem}"));
+            }
             let rules = NodeRules::of(&plugin).map_err(ServiceError::Unknown)?;
             // A local node's configured fields come from its plugin's configurator.
             if let Some(c) = &node.config.configurator {
@@ -1059,7 +1041,7 @@ impl Service {
                 for warning in rules.off_platform(&node.config.launch_args) {
                     check.warnings.push(format!("{label}: {warning}"));
                 }
-                let uploads = query_sqlite::list_uploads(conn, store, &node.id).await?;
+                let uploads = conn.list_uploads(store, &node.id).await?;
                 for (field, name, _) in rules.uploads_referenced(&node.config.launch_args) {
                     if !uploads.iter().any(|u| u.name == name) {
                         check.problems.push(format!(
@@ -1081,7 +1063,7 @@ impl Service {
                 }
             }
         }
-        for other in query_sqlite::enabled_scene_ids(conn).await? {
+        for other in conn.enabled_scene_ids().await? {
             if other == scene_id {
                 continue;
             }
@@ -1097,7 +1079,7 @@ impl Service {
         self.check_groups_and_devices(conn, store, scene_id, groups, &mut check)
             .await?;
         // Mappings, against this server's plugin schemas.
-        for edge in query_sqlite::list_edges(conn, store, scene_id).await? {
+        for edge in conn.list_edges(store, scene_id).await? {
             let Some(mapping) = edge.mapping.as_deref() else {
                 continue;
             };
@@ -1143,7 +1125,7 @@ impl Service {
     /// where those are installed with the node's type.
     async fn edge_schemas(
         &self,
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut (impl Ops + ?Sized),
         store: Store,
         scene_id: &str,
         source_node_id: &str,
@@ -1151,7 +1133,7 @@ impl Service {
     ) -> Result<(Option<SchemaDefinition>, Option<SchemaDefinition>), ServiceError> {
         let mut nodes = [None, None];
         for (slot, node_id) in nodes.iter_mut().zip([source_node_id, target_node_id]) {
-            if let Ok(row) = query_sqlite::get_node(conn, store, scene_id, node_id).await {
+            if let Ok(row) = conn.get_node(store, scene_id, node_id).await {
                 *slot = Some(Node::try_from(row)?);
             }
         }
@@ -1235,9 +1217,23 @@ impl Service {
     // ----- for the director -----
 
     /// Ids of the scenes that should run.
+    /// Every scene, with its live nodes (what the director's stores keep).
+    pub(crate) async fn live_nodes(
+        &self,
+    ) -> Result<std::collections::HashMap<String, std::collections::HashSet<String>>, ServiceError>
+    {
+        let mut conn = self.conn().await?;
+        let mut out = std::collections::HashMap::new();
+        for scene in conn.all_scenes().await? {
+            let nodes = conn.list_nodes(Store::Live, &scene.id).await?;
+            out.insert(scene.id, nodes.into_iter().map(|n| n.id).collect());
+        }
+        Ok(out)
+    }
+
     pub(crate) async fn enabled_scene_ids(&self) -> Result<Vec<String>, ServiceError> {
         let mut conn = self.conn().await?;
-        Ok(query_sqlite::enabled_scene_ids(&mut conn).await?)
+        Ok(conn.enabled_scene_ids().await?)
     }
 
     /// A scene with its whole graph and the registry entries of its plugins,
@@ -1254,28 +1250,29 @@ impl Service {
     ) -> Result<SceneSnapshot, ServiceError> {
         let _guard = self.lock.lock_read().await;
         let mut conn = self.conn().await?;
-        let mut scene = query_sqlite::get_scene(&mut conn, id)
-            .await
-            .map_err(not_found("scene"))?;
+        let mut scene = conn.get_scene(id).await.map_err(not_found("scene"))?;
         if store == Store::Draft {
             // What the scene would run with once the draft is in.
-            let row = draft::query::get(&mut conn, id)
+            let row = conn
+                .get_draft(id)
                 .await?
                 .ok_or(ServiceError::NotFound("draft"))?;
             scene.max_hops = row.max_hops;
             scene.defaults = row.defaults;
             scene.groups = row.groups;
         }
-        let mut nodes = query_sqlite::list_nodes(&mut conn, store, id)
+        let mut nodes = conn
+            .list_nodes(store, id)
             .await?
             .into_iter()
             .map(Node::try_from)
             .collect::<Result<Vec<_>, _>>()?;
-        let mut uploads = query_sqlite::list_scene_uploads(&mut conn, store, id).await?;
+        let mut uploads = conn.list_scene_uploads(store, id).await?;
         for node in &mut nodes {
             node.uploads = uploads.extract_if(.., |u| u.node_id == node.id).collect();
         }
-        let edges: Vec<Edge> = query_sqlite::list_edges(&mut conn, store, id)
+        let edges: Vec<Edge> = conn
+            .list_edges(store, id)
             .await?
             .into_iter()
             .map(Edge::from)
@@ -1305,11 +1302,9 @@ impl Service {
 
     pub(crate) async fn list_nodes(&self, scene_id: &str) -> Result<Vec<Node>, ServiceError> {
         let mut conn = self.conn().await?;
-        query_sqlite::get_scene(&mut conn, scene_id)
-            .await
-            .map_err(not_found("scene"))?;
+        conn.get_scene(scene_id).await.map_err(not_found("scene"))?;
         let mut nodes = vec![];
-        for row in query_sqlite::list_nodes(&mut conn, Store::Live, scene_id).await? {
+        for row in conn.list_nodes(Store::Live, scene_id).await? {
             nodes.push(self.with_secrets(row.try_into()?).await?);
         }
         Ok(nodes)
@@ -1326,7 +1321,8 @@ impl Service {
         id: &str,
     ) -> Result<Node, ServiceError> {
         let mut conn = self.conn().await?;
-        let node = query_sqlite::get_node(&mut conn, store, scene_id, id)
+        let node = conn
+            .get_node(store, scene_id, id)
             .await
             .map_err(not_found("node"))?
             .try_into()?;
@@ -1376,16 +1372,14 @@ impl Service {
     ) -> Result<Node, ServiceError> {
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
-        let scene = query_sqlite::get_scene(&mut conn, scene_id)
-            .await
-            .map_err(not_found("scene"))?;
+        let scene = conn.get_scene(scene_id).await.map_err(not_found("scene"))?;
         let defaults = match store {
             Store::Live => scene.defaults.clone(),
-            Store::Draft => self.ensure_draft(&mut conn, &scene).await?.defaults,
+            Store::Draft => self.ensure_draft(&mut *conn, &scene).await?.defaults,
         };
         let existing: Option<Node> = match id {
             Some(id) => Some(
-                query_sqlite::get_node(&mut conn, store, scene_id, id)
+                conn.get_node(store, scene_id, id)
                     .await
                     .map_err(not_found("node"))?
                     .try_into()?,
@@ -1404,24 +1398,25 @@ impl Service {
         if store == Store::Live {
             let config: NodeConfig = serde_json::from_str(&prepared.config_json)
                 .map_err(|e| ServiceError::Unknown(format!("config: {e}")))?;
-            let mut entries = group_entries(&mut conn, Store::Live, scene_id).await?;
+            let mut entries = group_entries(&mut *conn, Store::Live, scene_id).await?;
             entries.retain(|(node, _, _)| *node != id);
             entries.push((id.clone(), config, prepared.plugin_id.clone()));
             self.refuse_group_problems(scene.enabled, &scene.groups, &entries)
                 .await?;
         }
-        let mut tx = conn.begin_with(WRITE_TX).await?;
+        let mut tx = conn.begin().await?;
         let mut row = match existing {
             None => {
-                query_sqlite::insert_node(&mut tx, store, scene_id, &id, &prepared.values()).await?
+                tx.insert_node(store, scene_id, &id, &prepared.values())
+                    .await?
             }
             Some(_) => {
-                let row =
-                    query_sqlite::update_node(&mut tx, store, scene_id, &id, &prepared.values())
-                        .await?;
+                let row = tx
+                    .update_node(store, scene_id, &id, &prepared.values())
+                    .await?;
                 // A new plugin type or queue policy can break edges that
                 // were valid before.
-                check_graph(&mut tx, store, scene_id).await?;
+                check_graph(&mut *tx, store, scene_id).await?;
                 row
             }
         };
@@ -1429,12 +1424,12 @@ impl Service {
             let mut layout = NodeLayout::from_json(row.ui.as_deref());
             layout.set_position(Some(p));
             let ui = layout.to_json();
-            query_sqlite::set_ui(&mut tx, store, scene_id, &id, ui.as_deref()).await?;
+            tx.set_ui(store, scene_id, &id, ui.as_deref()).await?;
             row.ui = ui;
         }
-        self.store_configured(&mut tx, store, &id, &prepared)
+        self.store_configured(&mut *tx, store, &id, &prepared)
             .await?;
-        self.committed(&mut tx, store, scene_id).await?;
+        self.committed(&mut *tx, store, scene_id).await?;
         tx.commit().await?;
         if store == Store::Live {
             self.changed(&scene);
@@ -1493,16 +1488,14 @@ impl Service {
         }
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
-        query_sqlite::get_scene(&mut conn, scene_id)
-            .await
-            .map_err(not_found("scene"))?;
-        let mut tx = conn.begin_with(WRITE_TX).await?;
+        conn.get_scene(scene_id).await.map_err(not_found("scene"))?;
+        let mut tx = conn.begin().await?;
         let mut unknown = vec![];
         let placed: BTreeSet<&String> = nodes.keys().chain(inner.keys()).collect();
         for id in placed {
             let mut found = false;
             for store in [Store::Live, Store::Draft] {
-                let Some(ui) = query_sqlite::get_ui(&mut tx, store, scene_id, id).await? else {
+                let Some(ui) = tx.get_ui(store, scene_id, id).await? else {
                     continue;
                 };
                 found = true;
@@ -1520,7 +1513,7 @@ impl Service {
                     }
                 }
                 let ui = layout.to_json();
-                query_sqlite::set_ui(&mut tx, store, scene_id, id, ui.as_deref()).await?;
+                tx.set_ui(store, scene_id, id, ui.as_deref()).await?;
             }
             if !found {
                 unknown.push(format!("{id}: no such node in this scene"));
@@ -1528,11 +1521,12 @@ impl Service {
         }
         for (id, via) in edges {
             let ui = via.map(Position::to_json);
-            let live = query_sqlite::set_edge_ui(&mut tx, Store::Live, scene_id, id, ui.as_deref())
+            let live = tx
+                .set_edge_ui(Store::Live, scene_id, id, ui.as_deref())
                 .await?;
-            let draft =
-                query_sqlite::set_edge_ui(&mut tx, Store::Draft, scene_id, id, ui.as_deref())
-                    .await?;
+            let draft = tx
+                .set_edge_ui(Store::Draft, scene_id, id, ui.as_deref())
+                .await?;
             if !live && !draft {
                 unknown.push(format!("{id}: no such edge in this scene"));
             }
@@ -1541,8 +1535,8 @@ impl Service {
             return Err(ServiceError::Invalid(unknown));
         }
         // Moves are undoable too (when there's a draft).
-        if draft::query::get(&mut tx, scene_id).await?.is_some() {
-            draft::history::record(&mut tx, scene_id).await?;
+        if tx.get_draft(scene_id).await?.is_some() {
+            draft::history::record(&mut *tx, scene_id).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -1598,34 +1592,62 @@ impl Service {
         out
     }
 
+    /// A spill or durable queue naming a store this server doesn't have
+    /// (`[stores]`). Unchecked until the director has started (it knows the
+    /// stores).
+    fn queue_store_problem(
+        &self,
+        node: &Node,
+        plugin: &Plugin,
+        defaults: &SceneDefaults,
+    ) -> Option<String> {
+        use crate::modules::director::queue::QueueKind;
+        use crate::modules::director::running::{effective_queue, effective_store};
+        if node.node_type == "SOURCE" {
+            return None; // no inbound queue
+        }
+        let spill = self.director_context()?.spill;
+        let manifest_defaults = plugin
+            .parsed_manifest()
+            .and_then(|m| crate::modules::supervisor::runtime_defaults(&m).ok())
+            .unwrap_or_default();
+        let spec = crate::modules::supervisor::QueueSpec::resolve(
+            &node.config.runtime,
+            &manifest_defaults,
+        );
+        let (kind, _) = effective_queue(&spec, defaults.durable, spill.default_enabled, false);
+        if kind == QueueKind::Memory {
+            return None;
+        }
+        let store = effective_store(
+            &spec,
+            defaults.queue_store.as_deref(),
+            spill.stores.default_store(),
+        );
+        spill
+            .stores
+            .get(&store)
+            .err()
+            .map(|e| format!("queue store: {e}"))
+    }
+
     /// Which nodes use which plugins: live ones, and nodes only in a draft.
     pub(crate) async fn plugin_usage(&self) -> Result<Vec<PluginUse>, ServiceError> {
         let mut conn = self.conn().await?;
-        Ok(sqlx::query_as::<sqlx::Sqlite, PluginUse>(
-            "SELECT n.plugin_id, n.scene_id, s.\"name\" AS scene_name, n.id AS node_id, n.\"name\" AS node_name, \
-                 FALSE AS draft_only \
-             FROM scene_nodes n JOIN scenes s ON s.id = n.scene_id \
-             UNION ALL \
-             SELECT d.plugin_id, d.scene_id, s.\"name\", d.id, d.\"name\", TRUE \
-             FROM scene_draft_nodes d JOIN scenes s ON s.id = d.scene_id \
-             WHERE d.removed = FALSE AND NOT EXISTS (SELECT 1 FROM scene_nodes n WHERE n.id = d.id) \
-             ORDER BY 3, 2, 5, 4",
-        )
-        .fetch_all(&mut *conn)
-        .await?)
+        Ok(conn.plugin_usage().await?)
     }
 
     /// Records a committed change in the transaction: the live graph's
     /// revision, or the draft's update time.
     pub(super) async fn committed(
         &self,
-        tx: &mut sqlx::SqliteConnection,
+        tx: &mut (impl Ops + ?Sized),
         store: Store,
         scene_id: &str,
     ) -> Result<(), ServiceError> {
         match store {
-            Store::Live => query_sqlite::bump_revision(tx, scene_id).await?,
-            Store::Draft => draft::query::touch(tx, scene_id).await?,
+            Store::Live => tx.bump_revision(scene_id).await?,
+            Store::Draft => draft::touch(&mut *tx, scene_id).await?,
         }
         Ok(())
     }
@@ -1634,14 +1656,14 @@ impl Service {
     pub(crate) async fn delete_node(&self, scene_id: &str, id: &str) -> Result<(), ServiceError> {
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
-        let scene = query_sqlite::get_scene(&mut conn, scene_id)
-            .await
-            .map_err(not_found("scene"))?;
-        if query_sqlite::delete_node(&mut conn, Store::Live, scene_id, id).await? == 0 {
+        let scene = conn.get_scene(scene_id).await.map_err(not_found("scene"))?;
+        let mut tx = conn.begin().await?;
+        if tx.delete_node(Store::Live, scene_id, id).await? == 0 {
             return Err(ServiceError::NotFound("node"));
         }
-        query_sqlite::bump_revision(&mut conn, scene_id).await?;
-        self.collect_garbage(&mut conn).await?;
+        tx.bump_revision(scene_id).await?;
+        tx.commit().await?;
+        self.collect_garbage(&mut *conn).await?;
         crate::modules::node_logs::forget(id);
         if !scene.enabled {
             // Nothing runs it: its folder goes now. (A running scene's
@@ -1878,7 +1900,7 @@ impl Service {
         }
         let mut conn = self.conn().await?;
         let uploads =
-            configurator::uploads(&mut conn, store, &self.files.files_dir, node_id).await?;
+            configurator::uploads(&mut *conn, store, &self.files.files_dir, node_id).await?;
         drop(conn);
         // A file the settings name may not be uploaded yet (a new node can't
         // have uploads): the configurator runs once it is (`put_upload`);
@@ -1971,7 +1993,7 @@ impl Service {
     /// Stores a configurator's files as the node's uploads (in `tx`).
     pub(super) async fn store_configured(
         &self,
-        tx: &mut sqlx::SqliteConnection,
+        tx: &mut (impl Ops + ?Sized),
         store: Store,
         node_id: &str,
         prepared: &PreparedNode,
@@ -2007,14 +2029,13 @@ impl Service {
     ) -> Result<Node, ServiceError> {
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
-        let scene = query_sqlite::get_scene(&mut conn, scene_id)
-            .await
-            .map_err(not_found("scene"))?;
+        let scene = conn.get_scene(scene_id).await.map_err(not_found("scene"))?;
         let defaults = match store {
             Store::Live => scene.defaults.clone(),
-            Store::Draft => self.ensure_draft(&mut conn, &scene).await?.defaults,
+            Store::Draft => self.ensure_draft(&mut *conn, &scene).await?.defaults,
         };
-        let node: Node = query_sqlite::get_node(&mut conn, store, scene_id, id)
+        let node: Node = conn
+            .get_node(store, scene_id, id)
             .await
             .map_err(not_found("node"))?
             .try_into()?;
@@ -2044,7 +2065,7 @@ impl Service {
                 }
             },
         };
-        let uploads = configurator::uploads(&mut conn, store, &self.files.files_dir, id).await?;
+        let uploads = configurator::uploads(&mut *conn, store, &self.files.files_dir, id).await?;
         let configured = self
             .run_configurator(
                 &package,
@@ -2071,13 +2092,15 @@ impl Service {
             configured: Some(configured),
             refusal: None,
         };
-        let mut tx = conn.begin_with(WRITE_TX).await?;
-        let row =
-            query_sqlite::update_node(&mut tx, store, scene_id, id, &prepared.values()).await?;
-        self.store_configured(&mut tx, store, id, &prepared).await?;
-        self.committed(&mut tx, store, scene_id).await?;
+        let mut tx = conn.begin().await?;
+        let row = tx
+            .update_node(store, scene_id, id, &prepared.values())
+            .await?;
+        self.store_configured(&mut *tx, store, id, &prepared)
+            .await?;
+        self.committed(&mut *tx, store, scene_id).await?;
         tx.commit().await?;
-        self.collect_garbage(&mut conn).await?;
+        self.collect_garbage(&mut *conn).await?;
         if store == Store::Live {
             self.changed(&scene);
         }
@@ -2088,10 +2111,9 @@ impl Service {
 
     pub(crate) async fn list_edges(&self, scene_id: &str) -> Result<Vec<Edge>, ServiceError> {
         let mut conn = self.conn().await?;
-        query_sqlite::get_scene(&mut conn, scene_id)
-            .await
-            .map_err(not_found("scene"))?;
-        Ok(query_sqlite::list_edges(&mut conn, Store::Live, scene_id)
+        conn.get_scene(scene_id).await.map_err(not_found("scene"))?;
+        Ok(conn
+            .list_edges(Store::Live, scene_id)
             .await?
             .into_iter()
             .map(Edge::from)
@@ -2109,7 +2131,8 @@ impl Service {
         id: &str,
     ) -> Result<Edge, ServiceError> {
         let mut conn = self.conn().await?;
-        Ok(query_sqlite::get_edge(&mut conn, store, scene_id, id)
+        Ok(conn
+            .get_edge(store, scene_id, id)
             .await
             .map_err(not_found("edge"))?
             .into())
@@ -2136,13 +2159,13 @@ impl Service {
     pub(crate) async fn delete_edge(&self, scene_id: &str, id: &str) -> Result<(), ServiceError> {
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
-        let scene = query_sqlite::get_scene(&mut conn, scene_id)
-            .await
-            .map_err(not_found("scene"))?;
-        if query_sqlite::delete_edge(&mut conn, Store::Live, scene_id, id).await? == 0 {
+        let scene = conn.get_scene(scene_id).await.map_err(not_found("scene"))?;
+        let mut tx = conn.begin().await?;
+        if tx.delete_edge(Store::Live, scene_id, id).await? == 0 {
             return Err(ServiceError::NotFound("edge"));
         }
-        query_sqlite::bump_revision(&mut conn, scene_id).await?;
+        tx.bump_revision(scene_id).await?;
+        tx.commit().await?;
         self.changed(&scene);
         Ok(())
     }
@@ -2168,19 +2191,15 @@ impl Service {
             }
         };
         let mut conn = self.conn().await?;
-        let scene = query_sqlite::get_scene(&mut conn, scene_id)
-            .await
-            .map_err(not_found("scene"))?;
+        let scene = conn.get_scene(scene_id).await.map_err(not_found("scene"))?;
         if store == Store::Draft {
-            self.ensure_draft(&mut conn, &scene).await?;
+            self.ensure_draft(&mut *conn, &scene).await?;
         }
         for (field, node_id) in [
             ("source_node_id", &input.source_node_id),
             ("target_node_id", &input.target_node_id),
         ] {
-            if let Err(sqlx::Error::RowNotFound) =
-                query_sqlite::get_node(&mut conn, store, scene_id, node_id).await
-            {
+            if let Err(StoreError::NotFound) = conn.get_node(store, scene_id, node_id).await {
                 errors.push(format!("{field} {node_id:?} isn't a node of this scene"));
             }
         }
@@ -2189,7 +2208,7 @@ impl Service {
         {
             let (source, target) = self
                 .edge_schemas(
-                    &mut conn,
+                    &mut *conn,
                     store,
                     scene_id,
                     &input.source_node_id,
@@ -2215,29 +2234,27 @@ impl Service {
             target_node_id: &input.target_node_id,
             mapping: mapping.as_deref(),
         };
-        let mut tx = conn.begin_with(WRITE_TX).await?;
+        let mut tx = conn.begin().await?;
         let written = match id {
             None => {
                 let id = Ulid::generate().to_string();
-                query_sqlite::insert_edge(&mut tx, store, scene_id, &id, &values).await
+                tx.insert_edge(store, scene_id, &id, &values).await
             }
-            Some(id) => query_sqlite::update_edge(&mut tx, store, scene_id, id, &values).await,
+            Some(id) => tx.update_edge(store, scene_id, id, &values).await,
         };
         let row = written.map_err(|e| match e {
-            sqlx::Error::RowNotFound => ServiceError::NotFound("edge"),
-            e if e.as_database_error().map(|d| d.kind()) == Some(ErrorKind::UniqueViolation) => {
-                ServiceError::Conflict(
-                    "edge already exists".into(),
-                    vec![format!(
-                        "there is already an edge from {} to {}",
-                        input.source_node_id, input.target_node_id
-                    )],
-                )
-            }
+            StoreError::NotFound => ServiceError::NotFound("edge"),
+            StoreError::Unique(_) => ServiceError::Conflict(
+                "edge already exists".into(),
+                vec![format!(
+                    "there is already an edge from {} to {}",
+                    input.source_node_id, input.target_node_id
+                )],
+            ),
             e => e.into(),
         })?;
-        check_graph(&mut tx, store, scene_id).await?;
-        self.committed(&mut tx, store, scene_id).await?;
+        check_graph(&mut *tx, store, scene_id).await?;
+        self.committed(&mut *tx, store, scene_id).await?;
         tx.commit().await?;
         if store == Store::Live {
             self.changed(&scene);
@@ -2303,11 +2320,11 @@ fn validate_against_plugin(
 
 /// A scene's nodes as the group rules read them: (id, config, plugin id).
 pub(super) async fn group_entries(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut (impl Ops + ?Sized),
     store: Store,
     scene_id: &str,
 ) -> Result<Vec<(String, NodeConfig, String)>, ServiceError> {
-    query_sqlite::list_nodes(conn, store, scene_id)
+    conn.list_nodes(store, scene_id)
         .await?
         .into_iter()
         .map(|row| {
@@ -2321,16 +2338,17 @@ pub(super) async fn group_entries(
 /// - a SINK can't be an edge source, and a SOURCE can't be an edge target;
 /// - a node on a cycle can't use the `block` queue policy (it can deadlock).
 pub(super) async fn check_graph(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut (impl Ops + ?Sized),
     store: Store,
     scene_id: &str,
 ) -> Result<(), ServiceError> {
-    let nodes: Vec<Node> = query_sqlite::list_nodes(conn, store, scene_id)
+    let nodes: Vec<Node> = conn
+        .list_nodes(store, scene_id)
         .await?
         .into_iter()
         .map(Node::try_from)
         .collect::<Result<_, _>>()?;
-    let edges = query_sqlite::list_edges(conn, store, scene_id).await?;
+    let edges = conn.list_edges(store, scene_id).await?;
     let pairs: Vec<(&str, &str)> = edges
         .iter()
         .map(|e| (e.source_node_id.as_str(), e.target_node_id.as_str()))
@@ -2557,8 +2575,8 @@ pub(crate) mod tests {
     /// launch args, a Lua code field, secrets) straight in the DB; their
     /// files aren't needed for config-time tests.
     async fn install_other_types(plugins: &PluginFixture) {
-        let Database::SQLite(db) = plugins.service.db();
-        let mut conn = db.get_connection().await.unwrap();
+        let db = plugins.service.db().sqlite_pool();
+        let mut conn = db.acquire().await.unwrap();
         sqlx::query("INSERT INTO plugins (id, name, version, \"type\", manifest, launch_args_schema, out_schema, install_path, archive_sha256) VALUES ('test-script', 'Script', '1.0.0', 'TRANSFORM', $1, $2, $3, '/nonexistent/test-script', 'x')")
             .bind(r#"{"manifest_version":2,"id":"test-script","name":"Script","version":"1.0.0","type":"TRANSFORM","executable":"run","launch_args_schema":"l.json","payload_schemas":{"in":{"from_launch_args":"/schemas/in"},"out":{"from_launch_args":"/schemas/out","default":"o.json"}}}"#)
             .bind(r#"{"type":"object","additionalProperties":false,"properties":{
@@ -2762,8 +2780,8 @@ pub(crate) mod tests {
             .await;
         assert_eq!(remote.node_type, "SINK");
         // One made local behind the service's back (an import, an old row): the check lists it.
-        let Database::SQLite(db) = f.plugins.service.db();
-        let mut conn = db.get_connection().await.unwrap();
+        let db = f.plugins.service.db().sqlite_pool();
+        let mut conn = db.acquire().await.unwrap();
         sqlx::query("UPDATE scene_nodes SET config = '{}' WHERE id = $1")
             .bind(&remote.id)
             .execute(&mut *conn)
@@ -3154,8 +3172,8 @@ pub(crate) mod tests {
     async fn nodes_listening_on_the_same_address_are_warned_about() {
         let f = fixture().await;
         {
-            let Database::SQLite(db) = f.service.plugins.db();
-            let mut conn = db.get_connection().await.unwrap();
+            let db = f.service.plugins.db().sqlite_pool();
+            let mut conn = db.acquire().await.unwrap();
             sqlx::query("INSERT INTO plugins (id, name, version, \"type\", manifest, launch_args_schema, in_schema, install_path, archive_sha256) VALUES ('test-listener', 'L', '1.0.0', 'SINK', $1, $2, $3, '/nonexistent/test-listener', 'x')")
                 .bind(r#"{"manifest_version":2,"id":"test-listener","name":"L","version":"1.0.0","type":"SINK","executable":"run","launch_args_schema":"l.json","payload_schemas":{"in":"i.json"}}"#)
                 .bind(r#"{"type":"object","additionalProperties":false,"properties":{
@@ -3201,8 +3219,8 @@ pub(crate) mod tests {
             .await;
         assert_eq!(warnings(f.service.check(&scene.id).await.unwrap()).len(), 1);
         {
-            let Database::SQLite(db) = f.service.plugins.db();
-            let mut conn = db.get_connection().await.unwrap();
+            let db = f.service.plugins.db().sqlite_pool();
+            let mut conn = db.acquire().await.unwrap();
             sqlx::query("UPDATE scenes SET enabled = TRUE WHERE id = $1")
                 .bind(&other.id)
                 .execute(&mut *conn)

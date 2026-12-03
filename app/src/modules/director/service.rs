@@ -1,7 +1,7 @@
 use super::config::DirectorConfig;
 use super::engine::Engine;
 use super::handle::DirectorCommand;
-use super::queue::{Budget, SpillShared};
+use super::queue::{Budget, QueueStores, SpillShared};
 use super::running::Context;
 use crate::modules::supervisor::server_log_level;
 use async_trait::async_trait;
@@ -14,12 +14,15 @@ use tokio_util::sync::CancellationToken;
 /// the scene service from start-up.
 pub(crate) struct Service {
     commands: Mutex<Option<mpsc::Receiver<DirectorCommand>>>,
+    /// The node queues' stores.
+    stores: QueueStores,
 }
 
 impl Service {
-    pub(crate) fn new(commands: mpsc::Receiver<DirectorCommand>) -> Self {
+    pub(crate) fn new(commands: mpsc::Receiver<DirectorCommand>, stores: QueueStores) -> Self {
         Self {
             commands: Mutex::new(Some(commands)),
+            stores,
         }
     }
 }
@@ -47,11 +50,10 @@ impl registry::Service for Service {
         let ctx = Context {
             budget: Budget::new(hub.config().max_inflight_bytes),
             spill: SpillShared::new(
-                config.spool_dir.clone(),
+                self.stores.clone(),
                 config.spill_default,
                 config.memory_soft_inflight_bytes,
                 config.spill_max_bytes,
-                config.spill_min_free_bytes,
             ),
             hub,
             max_hops: config.max_hops,

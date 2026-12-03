@@ -194,7 +194,7 @@ mod package_tests {
                         "out": {"fields": [{"key": "y", "type": "I64"}]}},
             "script": "return { y = payload.x * 2 }",
             "limits": {"timeout_ms": 200},
-            "state": {"max_keys": 10, "sync": "full"},
+            "state": {"backend": "sqlite", "max_keys": 10, "sync": "full"},
             "on_error": "drop"
         });
         assert!(validator.is_valid(&args));
@@ -218,11 +218,16 @@ mod package_tests {
         let settings = Args::try_parse_from(argv).unwrap().settings().unwrap();
         assert_eq!(settings.limits.timeout.as_millis(), 200);
         assert_eq!(settings.state.max_keys, 10);
+        assert_eq!(
+            settings.state.backend,
+            flwrs_script_transform::store::Backend::Sqlite
+        );
         for bad in [
             serde_json::json!({"script": "x"}),
             serde_json::json!({"schemas": {"in": {}, "out": {}}, "script": "x", "on_error": "ignore"}),
             serde_json::json!({"schemas": {"in": {}, "out": {}}, "script": "x", "limits": {"timeout_ms": 0}}),
             serde_json::json!({"schemas": {"in": {}, "out": {}}, "script": "x", "state": {"sync": "sometimes"}}),
+            serde_json::json!({"schemas": {"in": {}, "out": {}}, "script": "x", "state": {"backend": "nope"}}),
         ] {
             assert!(!validator.is_valid(&bad), "{bad}");
         }

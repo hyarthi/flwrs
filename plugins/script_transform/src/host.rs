@@ -2,10 +2,12 @@
 //! functions (`load`, `store`, `delete`), `time.now()`, and `log.info` /
 //! `log.warn` (rate-limited). Shared with the accumulator.
 
-use crate::store::{Store, Writes, parse_duration_ms};
+use crate::store::{CommitError, Store, Writes, parse_duration_ms};
+use flwrs_plugin::schema::payload::PluginPayload;
 use flwrs_types::lua::mlua::{self, Lua, Table};
 use flwrs_types::lua::{self, LogLevel};
-use std::sync::{Arc, Mutex, PoisonError};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The store and the current input's changes, shared with the host functions.
@@ -16,8 +18,40 @@ pub struct State {
 
 pub type SharedState = Arc<Mutex<State>>;
 
-pub fn lock(state: &SharedState) -> std::sync::MutexGuard<'_, State> {
-    state.lock().unwrap_or_else(PoisonError::into_inner)
+/// One input, exactly once: a redelivery (an `event_id` already committed)
+/// gets the stored outputs and `run` isn't called; otherwise `run` computes
+/// the outputs with its changes in `writes`, and both are committed at once.
+/// If another delivery committed the event meanwhile, its outputs stand and
+/// this one's changes are dropped. An error leaves the state as it was.
+pub fn process_once(
+    state: &SharedState,
+    event_id: Option<&str>,
+    run: impl FnOnce() -> Result<Vec<PluginPayload>, String>,
+) -> Result<Vec<PluginPayload>, String> {
+    if let Some(id) = event_id
+        && let Some(outputs) = state.lock().store.applied(id)?
+    {
+        log::debug!("event {id} was already applied: sending its outputs again");
+        return Ok(outputs);
+    }
+    state.lock().writes.clear();
+    let result = run();
+    let mut guard = state.lock();
+    let State { store, writes } = &mut *guard;
+    let committed = match result {
+        Ok(outputs) => match store.commit(writes, event_id, &outputs) {
+            Ok(()) => Ok(outputs),
+            Err(CommitError::AlreadyApplied) => {
+                let id = event_id.unwrap_or_default();
+                log::debug!("event {id} was applied by another delivery: sending its outputs");
+                Ok(store.applied(id)?.unwrap_or_default())
+            }
+            Err(e) => Err(e.into()),
+        },
+        Err(e) => Err(e),
+    };
+    writes.clear();
+    committed
 }
 
 fn runtime_error(e: String) -> mlua::Error {
@@ -31,7 +65,7 @@ pub fn install_state(lua: &Lua, globals: &Table, state: SharedState) -> mlua::Re
     globals.raw_set(
         "load",
         lua.create_function(move |lua, key: String| {
-            let guard = lock(&s);
+            let guard = s.lock();
             let value = guard
                 .store
                 .get(&guard.writes, &key)
@@ -65,7 +99,7 @@ pub fn install_state(lua: &Lua, globals: &Table, state: SharedState) -> mlua::Re
                 }
                 let value = lua::from_lua_lossless(value)
                     .map_err(|e| runtime_error(format!("store {key:?}: {e}")))?;
-                let mut guard = lock(&s);
+                let mut guard = s.lock();
                 let State { store, writes } = &mut *guard;
                 store
                     .put(writes, &key, value, ttl)
@@ -76,7 +110,7 @@ pub fn install_state(lua: &Lua, globals: &Table, state: SharedState) -> mlua::Re
     globals.raw_set(
         "delete",
         lua.create_function(move |_, key: String| {
-            let mut guard = lock(&state);
+            let mut guard = state.lock();
             let State { store, writes } = &mut *guard;
             store
                 .remove(writes, &key)
@@ -93,7 +127,7 @@ pub fn install_helpers(lua: &Lua, globals: &Table) -> mlua::Result<()> {
     globals.raw_set("time", lua::time_library(lua)?)?;
     let limiter = Arc::new(Mutex::new(LogLimiter::default()));
     let sink = Arc::new(move |level: LogLevel, text: String| {
-        let mut l = limiter.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut l = limiter.lock();
         if let Some(dropped) = l.allow() {
             if dropped > 0 {
                 log::warn!(
@@ -156,5 +190,73 @@ mod tests {
         assert_eq!(l.allow(), None);
         l.start = Some(Instant::now() - LOG_WINDOW);
         assert_eq!(l.allow(), Some(2));
+    }
+
+    fn shared() -> SharedState {
+        Arc::new(Mutex::new(State {
+            store: Store::memory(Default::default()).unwrap(),
+            writes: Writes::default(),
+        }))
+    }
+
+    fn payload(n: i64) -> PluginPayload {
+        flwrs_types::value::Value::Object(
+            [("n".to_string(), flwrs_types::value::Value::I64(n))].into(),
+        )
+        .into_payload()
+        .unwrap()
+    }
+
+    /// One delivery: counts in the state, outputs its count.
+    fn deliver(state: &SharedState, id: &str) -> Result<Vec<PluginPayload>, String> {
+        process_once(state, Some(id), || {
+            let mut guard = state.lock();
+            let State { store, writes } = &mut *guard;
+            let n = match store.get(writes, "n")? {
+                Some(flwrs_types::value::Value::I64(n)) => n,
+                _ => 0,
+            } + 1;
+            store.put(writes, "n", flwrs_types::value::Value::I64(n), None)?;
+            Ok(vec![payload(n)])
+        })
+    }
+
+    fn count(state: &SharedState) -> Option<flwrs_types::value::Value> {
+        let guard = state.lock();
+        guard.store.get(&Writes::default(), "n").unwrap()
+    }
+
+    #[test]
+    fn a_redelivery_gets_the_stored_outputs_and_changes_nothing() {
+        let state = shared();
+        assert_eq!(deliver(&state, "e1").unwrap(), [payload(1)]);
+        assert_eq!(
+            deliver(&state, "e1").unwrap(),
+            [payload(1)],
+            "stored outputs"
+        );
+        assert_eq!(count(&state), Some(flwrs_types::value::Value::I64(1)));
+        assert_eq!(deliver(&state, "e2").unwrap(), [payload(2)]);
+    }
+
+    #[test]
+    fn another_delivery_committing_first_wins() {
+        let state = shared();
+        let outputs = process_once(&state, Some("e1"), || {
+            // Meanwhile, another delivery of e1 commits (as an instance sharing
+            // the state would).
+            deliver(&state, "e1")?;
+            let mut guard = state.lock();
+            let State { store, writes } = &mut *guard;
+            store.put(writes, "n", flwrs_types::value::Value::I64(100), None)?;
+            Ok(vec![payload(100)])
+        })
+        .unwrap();
+        assert_eq!(outputs, [payload(1)], "the first commit's outputs");
+        assert_eq!(
+            count(&state),
+            Some(flwrs_types::value::Value::I64(1)),
+            "this one's changes dropped"
+        );
     }
 }

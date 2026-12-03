@@ -203,6 +203,22 @@ fn director_extra(value: Option<&toml::Value>) -> Vec<String> {
     }
 }
 
+/// `[stores]`: named stores (`[stores.<name>]`), each tagged by its
+/// backend. A store named `sqlite` (the built-in one) always exists.
+#[derive(serde::Deserialize, Serialize, Clone, Debug, Default, ToSchema)]
+#[serde(transparent)]
+pub(crate) struct StoresSection(std::collections::BTreeMap<String, flwrs_core::store::StoreConfig>);
+
+/// Store names the server accepts.
+fn stores_extra(value: Option<&toml::Value>) -> Vec<String> {
+    match value.and_then(toml::Value::as_table) {
+        Some(table) => flwrs_core::store::Stores::parse(table)
+            .err()
+            .unwrap_or_default(),
+        None => vec![],
+    }
+}
+
 /// `[server]`: how the server restarts itself (from the server page), and
 /// how long a restart with a changed config waits for the page to confirm it.
 #[derive(serde::Deserialize, Serialize, Clone, Debug, ToSchema)]
@@ -298,9 +314,19 @@ pub(crate) fn sections() -> &'static [Section] {
                 locked: &[],
             },
             Section {
+                key: "stores",
+                title: "Stores",
+                summary: "Where the server keeps its data: named stores (their backend and its settings) that the main database and node queues point at.",
+                schema: schema::<StoresSection>,
+                parse: parse::<StoresSection>,
+                extra: stores_extra,
+                secrets: &[],
+                locked: &[],
+            },
+            Section {
                 key: "db.main",
                 title: "Database",
-                summary: "The main SQLite database file.",
+                summary: "The main database: the store holding it and, for SQLite, its file.",
                 schema: schema::<flwrs_core::db::DbConfig>,
                 parse: parse::<flwrs_core::db::DbConfig>,
                 extra: none,

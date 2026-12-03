@@ -22,6 +22,10 @@ export interface ServerInfo {
   hub_tls_address: string | null;
   /** `[director] max_hops`: the hop limit of scenes without their own. */
   max_hops: number;
+  /** The stores the config defines (`[stores]`, plus the built-in `sqlite`). */
+  stores: { name: string; backend: string }[];
+  /** `[director] queue_store`: where spill and durable queues keep events by default. */
+  queue_store: string;
 }
 
 export interface Problem {

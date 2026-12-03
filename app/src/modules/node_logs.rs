@@ -9,9 +9,10 @@
 //! [`KEEP`] records per node, [`MAX_NODES`] nodes (the longest quiet is
 //! forgotten first), messages cut at [`MAX_MESSAGE`] bytes.
 
+use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use tokio::sync::broadcast;
 use utoipa::ToSchema;
 
@@ -93,7 +94,7 @@ pub(crate) fn push(
     message: impl Into<String>,
     details: BTreeMap<String, String>,
 ) {
-    let mut book = BOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut book = BOOK.lock();
     if !book.contains_key(node_id) && book.len() >= MAX_NODES {
         // Forget the node that's been quiet longest.
         if let Some(oldest) = book
@@ -131,7 +132,7 @@ pub(crate) fn push(
 /// The records kept for `node_id`, oldest first, and a receiver for the
 /// ones that follow (taken together, so none falls between them).
 pub(crate) fn subscribe(node_id: &str) -> (Vec<Record>, broadcast::Receiver<Record>) {
-    let mut book = BOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut book = BOOK.lock();
     let node = book.entry(node_id.to_string()).or_insert_with(|| NodeLog {
         records: VecDeque::new(),
         next_seq: 1,
@@ -143,7 +144,7 @@ pub(crate) fn subscribe(node_id: &str) -> (Vec<Record>, broadcast::Receiver<Reco
 
 /// The records kept for `node_id`, oldest first.
 pub(crate) fn snapshot(node_id: &str) -> Vec<Record> {
-    let book = BOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let book = BOOK.lock();
     book.get(node_id)
         .map(|n| n.records.iter().cloned().collect())
         .unwrap_or_default()
@@ -151,9 +152,7 @@ pub(crate) fn snapshot(node_id: &str) -> Vec<Record> {
 
 /// Forgets a node's records (it was deleted).
 pub(crate) fn forget(node_id: &str) {
-    BOOK.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(node_id);
+    BOOK.lock().remove(node_id);
 }
 
 #[cfg(test)]

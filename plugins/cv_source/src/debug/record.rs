@@ -5,11 +5,12 @@
 use crate::frame::Frame;
 use image::ExtendedColorType;
 use image::codecs::jpeg::JpegEncoder;
+use parking_lot::Mutex;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -55,7 +56,7 @@ pub struct Tap {
 impl Tap {
     pub fn push(&self, frame: &Frame) {
         let now = Instant::now();
-        let mut t = self.times.lock().unwrap_or_else(|e| e.into_inner());
+        let mut t = self.times.lock();
         match self.queue.try_send(frame.clone()) {
             Ok(()) => {
                 t.first.get_or_insert(now);
@@ -144,7 +145,7 @@ impl Recorder {
         let (frames, error) = worker
             .join()
             .unwrap_or_else(|_| (0, Some("the encoder panicked".into())));
-        let t = times.lock().unwrap_or_else(|e| e.into_inner());
+        let t = times.lock();
         let seconds = match (t.first, t.last) {
             (Some(a), Some(b)) => b.duration_since(a).as_secs_f32(),
             _ => 0.0,
@@ -206,7 +207,7 @@ mod tests {
         tap.push(&f);
         tap.push(&f);
         tap.push(&f);
-        assert_eq!(tap.times.lock().unwrap().dropped, 2);
+        assert_eq!(tap.times.lock().dropped, 2);
         drop(frames);
         tap.push(&f);
     }

@@ -31,10 +31,11 @@ use flwrs_plugin::schema::protocol::{
     capability::Enum as Capability, log_level::Enum as LogLevel, msg_code::Enum as MsgCode,
 };
 use flwrs_plugin::schema::rules;
+use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -363,7 +364,12 @@ impl Hub {
     /// Connections now, and refusals so far.
     pub(crate) fn connections(&self) -> HubConnections {
         let inner = &self.inner;
-        let connected = inner.nodes().values().filter(|e| e.conn.is_some()).count();
+        let connected = inner
+            .nodes
+            .lock()
+            .values()
+            .filter(|e| e.conn.is_some())
+            .count();
         HubConnections {
             connected: connected as u64,
             pending: inner.pending.pending() as u64,
@@ -395,7 +401,7 @@ impl Hub {
         let link_id = self.inner.next_id();
         let node_id = node.node_id.clone();
         let stats = Arc::new(LinkStats::default());
-        let old = self.inner.nodes().insert(
+        let old = self.inner.nodes.lock().insert(
             node_id.clone(),
             NodeEntry {
                 link_id,
@@ -427,17 +433,11 @@ impl Hub {
             .inner
             .listener
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .take()
             .ok_or_else(|| std::io::Error::other("the hub is already running"))?;
         log::info!("Hub: listening for plugins on {}", self.inner.local_addr);
         #[cfg(feature = "remote")]
-        let tls = self
-            .inner
-            .tls
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let tls = self.inner.tls.lock().take();
         #[cfg(feature = "remote")]
         if tls.is_some() {
             log::info!(
@@ -516,7 +516,8 @@ pub(crate) struct LinkSender {
 impl LinkSender {
     fn with_entry<R>(&self, f: impl FnOnce(&mut NodeEntry) -> R) -> Option<R> {
         self.inner
-            .nodes()
+            .nodes
+            .lock()
             .get_mut(&*self.node_id)
             .filter(|entry| entry.link_id == self.link_id)
             .map(f)
@@ -567,7 +568,9 @@ impl LinkSender {
         };
         let frame = encode_frame(&header, &event.body);
         if let (Some(memory), Some(metadata)) = (&conn.shared.memory, &event.metadata) {
-            lock(memory).insert(seq, metadata.clone(), conn.negotiated.acks);
+            memory
+                .lock()
+                .insert(seq, metadata.clone(), conn.negotiated.acks);
         }
         conn.out
             .send(frame)
@@ -646,7 +649,7 @@ impl NodeLink {
 
 impl Drop for NodeLink {
     fn drop(&mut self) {
-        let mut nodes = self.sender.inner.nodes();
+        let mut nodes = self.sender.inner.nodes.lock();
         let sender = &self.sender;
         if nodes
             .get(&*sender.node_id)
@@ -660,17 +663,9 @@ impl Drop for NodeLink {
 }
 
 impl Inner {
-    fn nodes(&self) -> std::sync::MutexGuard<'_, HashMap<String, NodeEntry>> {
-        self.nodes.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     fn next_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// How the handshake went.
@@ -740,7 +735,7 @@ fn authenticate(
     transport: &Transport,
     out: mpsc::Sender<Vec<u8>>,
 ) -> Verdict {
-    let mut nodes = inner.nodes();
+    let mut nodes = inner.nodes.lock();
     // Every expected node with this instance id; the credentials pick among
     // them. If several match them too, prefer one that isn't connected yet.
     let mut candidates = 0;
@@ -1237,7 +1232,7 @@ impl Running {
                 let seq = self.data_frame(&frame.header)?;
                 let metadata = match (&self.conn.shared.memory, frame.header.input_seq) {
                     (Some(memory), input) if input > 0 => {
-                        let found = lock(memory).get(input);
+                        let found = memory.lock().get(input);
                         if found.is_none() {
                             log::debug!(
                                 "Hub: {} output for unknown input {input}: a new trace",
@@ -1264,7 +1259,7 @@ impl Running {
                 self.require_acks(code)?;
                 let ack: Ack = decode(&frame)?;
                 if let Some(memory) = &self.conn.shared.memory {
-                    lock(memory).acked(ack.up_to, &ack.seqs);
+                    memory.lock().acked(ack.up_to, &ack.seqs);
                 }
                 HubEvent::Acked {
                     conn_id: self.conn.id,
@@ -1276,7 +1271,7 @@ impl Running {
                 self.require_acks(code)?;
                 let nack: Nack = decode(&frame)?;
                 if let Some(memory) = &self.conn.shared.memory {
-                    lock(memory).acked(0, &[nack.seq]);
+                    memory.lock().acked(0, &[nack.seq]);
                 }
                 HubEvent::Nacked {
                     conn_id: self.conn.id,
@@ -1458,7 +1453,7 @@ fn decode<M: WireMessage>(frame: &Frame) -> Result<M, String> {
 
 /// Clears the node's connection if it's still `conn_id`. Returns whether it was.
 fn unregister(inner: &Inner, node_id: &str, conn_id: u64) -> bool {
-    let mut nodes = inner.nodes();
+    let mut nodes = inner.nodes.lock();
     match nodes.get_mut(node_id) {
         Some(entry) if entry.conn.as_ref().is_some_and(|c| c.id == conn_id) => {
             entry.conn = None;

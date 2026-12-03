@@ -13,10 +13,11 @@
 //!   by a newer one (e.g. two plugins started with the same id), and lost, by
 //!   cause. Closes the hub asks for (stop, token renewal) aren't counted.
 
+use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use utoipa::ToSchema;
 
@@ -203,7 +204,7 @@ impl Pings {
     /// A `PING` with `nonce` is going out now. Pings older than `horizon`
     /// (three heartbeat intervals) without an answer count as missed.
     pub(super) fn sent(&self, nonce: u64, now: Instant, horizon: Duration) {
-        let mut outstanding = self.lock();
+        let mut outstanding = self.outstanding.lock();
         let mut missed = 0;
         while let Some(&(_, sent)) = outstanding.front()
             && (now.saturating_duration_since(sent) >= horizon
@@ -224,7 +225,7 @@ impl Pings {
     /// A `PONG` with `nonce` arrived now.
     pub(super) fn answered(&self, nonce: u64, now: Instant) {
         let sent = {
-            let mut outstanding = self.lock();
+            let mut outstanding = self.outstanding.lock();
             outstanding
                 .iter()
                 .position(|&(n, _)| n == nonce)
@@ -256,12 +257,6 @@ impl Pings {
     /// The node's numbers this connection adds to.
     pub(super) fn stats(&self) -> &LinkStats {
         &self.node
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<(u64, Instant)>> {
-        self.outstanding
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -333,6 +328,6 @@ mod tests {
             pings.sent(nonce, start, Duration::MAX);
         }
         assert_eq!(node.heartbeats.stats().missed, 4);
-        assert_eq!(pings.lock().len(), MAX_OUTSTANDING);
+        assert_eq!(pings.outstanding.lock().len(), MAX_OUTSTANDING);
     }
 }

@@ -113,24 +113,21 @@ impl Service {
 
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
-        let scene = query_sqlite::get_scene(&mut conn, scene_id)
-            .await
-            .map_err(not_found("scene"))?;
+        let scene = conn.get_scene(scene_id).await.map_err(not_found("scene"))?;
         if store == Store::Draft {
-            self.ensure_draft(&mut conn, &scene).await?;
+            self.ensure_draft(&mut *conn, &scene).await?;
         }
-        let node: Node = query_sqlite::get_node(&mut conn, store, scene_id, node_id)
+        let node: Node = conn
+            .get_node(store, scene_id, node_id)
             .await
             .map_err(not_found("node"))?
             .try_into()?;
-        let existed = query_sqlite::get_upload(&mut conn, store, node_id, name)
-            .await
-            .is_ok();
+        let existed = conn.get_upload(store, node_id, name).await.is_ok();
         // A file the settings name feeds the node's configurator (if its
         // plugin has one): it runs on the new file first, and a failure
         // refuses the upload.
         let reconfigured = self
-            .configure_for_upload(&mut conn, store, &node, name, incoming)
+            .configure_for_upload(&mut *conn, store, &node, name, incoming)
             .await?;
         let stored = self.files.files_dir.join(stored_name(name, &sha256));
         if !stored.exists() {
@@ -139,25 +136,25 @@ impl Service {
                 .map_err(io_error)?;
             read_only(&stored);
         }
-        let mut tx = conn.begin_with(WRITE_TX).await?;
-        let upload = query_sqlite::put_upload(
-            &mut tx,
-            store,
-            node_id,
-            name,
-            &sha256,
-            i64::try_from(size).unwrap_or(i64::MAX),
-        )
-        .await?;
+        let mut tx = conn.begin().await?;
+        let upload = tx
+            .put_upload(
+                store,
+                node_id,
+                name,
+                &sha256,
+                i64::try_from(size).unwrap_or(i64::MAX),
+            )
+            .await?;
         if let Some(prepared) = &reconfigured {
-            query_sqlite::update_node(&mut tx, store, scene_id, node_id, &prepared.values())
+            tx.update_node(store, scene_id, node_id, &prepared.values())
                 .await?;
-            self.store_configured(&mut tx, store, node_id, prepared)
+            self.store_configured(&mut *tx, store, node_id, prepared)
                 .await?;
         }
-        self.committed(&mut tx, store, scene_id).await?;
+        self.committed(&mut *tx, store, scene_id).await?;
         tx.commit().await?;
-        self.collect_garbage(&mut conn).await?;
+        self.collect_garbage(&mut *conn).await?;
         // A running node gets the new file when it restarts (the director's
         // diff restarts nodes whose uploads changed).
         if store == Store::Live {
@@ -173,7 +170,7 @@ impl Service {
     /// `incoming`), if its plugin has one and its settings name the file.
     async fn configure_for_upload(
         &self,
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut (impl Ops + ?Sized),
         store: Store,
         node: &Node,
         name: &str,
@@ -277,10 +274,10 @@ impl Service {
         node_id: &str,
     ) -> Result<Vec<NodeUpload>, ServiceError> {
         let mut conn = self.conn().await?;
-        query_sqlite::get_node(&mut conn, store, scene_id, node_id)
+        conn.get_node(store, scene_id, node_id)
             .await
             .map_err(not_found("node"))?;
-        Ok(query_sqlite::list_uploads(&mut conn, store, node_id).await?)
+        Ok(conn.list_uploads(store, node_id).await?)
     }
 
     pub(crate) async fn get_upload(
@@ -301,10 +298,10 @@ impl Service {
         name: &str,
     ) -> Result<NodeUpload, ServiceError> {
         let mut conn = self.conn().await?;
-        query_sqlite::get_node(&mut conn, store, scene_id, node_id)
+        conn.get_node(store, scene_id, node_id)
             .await
             .map_err(not_found("node"))?;
-        query_sqlite::get_upload(&mut conn, store, node_id, name)
+        conn.get_upload(store, node_id, name)
             .await
             .map_err(not_found("upload"))
     }
@@ -376,13 +373,12 @@ impl Service {
     ) -> Result<(), ServiceError> {
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
-        let scene = query_sqlite::get_scene(&mut conn, scene_id)
-            .await
-            .map_err(not_found("scene"))?;
+        let scene = conn.get_scene(scene_id).await.map_err(not_found("scene"))?;
         if store == Store::Draft {
-            self.ensure_draft(&mut conn, &scene).await?;
+            self.ensure_draft(&mut *conn, &scene).await?;
         }
-        let node: Node = query_sqlite::get_node(&mut conn, store, scene_id, node_id)
+        let node: Node = conn
+            .get_node(store, scene_id, node_id)
             .await
             .map_err(not_found("node"))?
             .try_into()?;
@@ -411,11 +407,13 @@ impl Service {
                 ));
             }
         }
-        if query_sqlite::delete_upload(&mut conn, store, node_id, name).await? == 0 {
+        let mut tx = conn.begin().await?;
+        if tx.delete_upload(store, node_id, name).await? == 0 {
             return Err(ServiceError::NotFound("upload"));
         }
-        self.committed(&mut conn, store, scene_id).await?;
-        self.collect_garbage(&mut conn).await?;
+        self.committed(&mut *tx, store, scene_id).await?;
+        tx.commit().await?;
+        self.collect_garbage(&mut *conn).await?;
         if store == Store::Live {
             self.changed(&scene);
         }
@@ -431,10 +429,8 @@ impl Service {
     ) -> Result<(), ServiceError> {
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
-        let scene = query_sqlite::get_scene(&mut conn, scene_id)
-            .await
-            .map_err(not_found("scene"))?;
-        query_sqlite::get_node(&mut conn, Store::Live, scene_id, node_id)
+        let scene = conn.get_scene(scene_id).await.map_err(not_found("scene"))?;
+        conn.get_node(Store::Live, scene_id, node_id)
             .await
             .map_err(not_found("node"))?;
         if scene.enabled {
@@ -458,7 +454,7 @@ impl Service {
         let _guard = self.lock.lock().await;
         let _ = tokio::fs::remove_dir_all(self.files.files_dir.join(INCOMING)).await;
         let mut conn = self.conn().await?;
-        self.collect_garbage(&mut conn).await
+        self.collect_garbage(&mut *conn).await
     }
 
     /// Removes stored files no row names (and gone nodes' configurator
@@ -466,10 +462,11 @@ impl Service {
     /// (so no upload is between its rename and its row).
     pub(super) async fn collect_garbage(
         &self,
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut (impl Ops + ?Sized),
     ) -> Result<(), ServiceError> {
         configurator::forget_warnings(conn).await?;
-        let keep: HashSet<String> = query_sqlite::stored_files(conn)
+        let keep: HashSet<String> = conn
+            .stored_files()
             .await?
             .into_iter()
             .map(|(name, sha)| stored_name(&name, &sha))

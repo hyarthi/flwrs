@@ -308,7 +308,6 @@ pub(super) mod tests {
     use crate::modules::scene::service::tests::fixture;
     use axum::body::{Body, BodyDataStream};
     use axum::http::{Request, StatusCode, header};
-    use flwrs_core::db::Database;
     use futures_util::StreamExt;
     use serde_json::{Value, json};
     use tower::ServiceExt;
@@ -397,10 +396,10 @@ pub(super) mod tests {
         f.node(&s.id, "test-sink", Value::Null).await;
         // A node whose plugin isn't here (as after an import).
         let other = f.node(&s.id, "test-sink", Value::Null).await;
-        let Database::SQLite(db) = f.plugins.service.db();
+        let db = f.plugins.service.db().sqlite_pool();
         sqlx::query("UPDATE scene_nodes SET plugin_id = 'missing-plugin' WHERE id = $1")
             .bind(&other.id)
-            .execute(&mut *db.get_connection().await.unwrap())
+            .execute(&mut *db.acquire().await.unwrap())
             .await
             .unwrap();
 

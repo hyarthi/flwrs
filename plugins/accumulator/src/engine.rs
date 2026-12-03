@@ -20,8 +20,9 @@ use flwrs_types::lua::mlua;
 use flwrs_types::lua::{self, Arg, Chunk, Limits, Runtime};
 use flwrs_types::path::Path;
 use flwrs_types::value::Value;
+use parking_lot::Mutex;
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Timers closed per round.
 const CLOSE_BATCH: usize = 500;
@@ -141,7 +142,8 @@ impl Accumulator {
             .finish
             .map(|c| chunk("finish", c, &FINISH_PARAMS))
             .transpose()?;
-        let last_out = host::lock(&state)
+        let last_out = state
+            .lock()
             .store
             .scan("out:", "out;", usize::MAX)?
             .last()
@@ -175,21 +177,8 @@ impl Accumulator {
         let event_id = meta
             .map(|m| m.event_id.as_str())
             .filter(|id| !id.is_empty());
-        if let Some(id) = event_id
-            && let Some(outputs) = host::lock(&self.state).store.applied(id)?
-        {
-            log::debug!("event {id} was already applied: sending its outputs again");
-            return Ok(outputs);
-        }
-        host::lock(&self.state).writes.clear();
-        let result = self.apply(payload, meta, now);
-        let mut guard = host::lock(&self.state);
-        let committed = result.and_then(|outputs| {
-            let State { store, writes } = &mut *guard;
-            store.commit(writes, event_id, &outputs).map(|()| outputs)
-        });
-        guard.writes.clear();
-        committed
+        let state = self.state.clone();
+        host::process_once(&state, event_id, || self.apply(payload, meta, now))
     }
 
     fn apply(
@@ -284,15 +273,15 @@ impl Accumulator {
     /// runs (unless a late window is dropped), its outputs are queued, and
     /// the window's state goes, in one commit. Returns how many closed.
     pub fn close_due(&mut self, now: i64) -> Result<usize, String> {
-        let due = host::lock(&self.state).store.scan(
-            "win:",
-            &format!("win:{}", pad(now + 1)),
-            CLOSE_BATCH,
-        )?;
+        let due =
+            self.state
+                .lock()
+                .store
+                .scan("win:", &format!("win:{}", pad(now + 1)), CLOSE_BATCH)?;
         if due.is_empty() {
             return Ok(0);
         }
-        host::lock(&self.state).writes.clear();
+        self.state.lock().writes.clear();
         let result = (|| {
             for (timer, window) in &due {
                 let (Some(Value::String(key)), Some(start), Some(end)) = (
@@ -309,10 +298,10 @@ impl Accumulator {
             }
             Ok::<(), String>(())
         })();
-        let mut guard = host::lock(&self.state);
+        let mut guard = self.state.lock();
         let committed = result.and_then(|()| {
             let State { store, writes } = &mut *guard;
-            store.commit(writes, None, &[])
+            store.commit(writes, None, &[]).map_err(String::from)
         });
         guard.writes.clear();
         committed.map(|()| due.len())
@@ -355,7 +344,8 @@ impl Accumulator {
 
     /// Queued outputs of closed windows, oldest first.
     pub fn pending(&self, limit: usize) -> Result<Vec<(String, PluginPayload)>, String> {
-        host::lock(&self.state)
+        self.state
+            .lock()
             .store
             .scan("out:", "out;", limit)?
             .into_iter()
@@ -365,13 +355,13 @@ impl Accumulator {
 
     /// Removes queued outputs once they're sent.
     pub fn sent(&mut self, keys: &[String]) -> Result<(), String> {
-        let mut guard = host::lock(&self.state);
+        let mut guard = self.state.lock();
         let State { store, writes } = &mut *guard;
         writes.clear();
         for k in keys {
             store.remove(writes, k)?;
         }
-        let result = store.commit(writes, None, &[]);
+        let result = store.commit(writes, None, &[]).map_err(String::from);
         writes.clear();
         result
     }
@@ -409,18 +399,18 @@ impl Accumulator {
     }
 
     fn get(&self, key: &str) -> Result<Option<Value>, String> {
-        let guard = host::lock(&self.state);
+        let guard = self.state.lock();
         guard.store.get(&guard.writes, key)
     }
 
     fn put(&self, key: &str, value: Value, ttl: Option<i64>) -> Result<(), String> {
-        let mut guard = host::lock(&self.state);
+        let mut guard = self.state.lock();
         let State { store, writes } = &mut *guard;
         store.put(writes, key, value, ttl)
     }
 
     fn remove(&self, key: &str) -> Result<(), String> {
-        let mut guard = host::lock(&self.state);
+        let mut guard = self.state.lock();
         let State { store, writes } = &mut *guard;
         store.remove(writes, key)
     }

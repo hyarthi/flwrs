@@ -14,7 +14,11 @@ use std::str;
 #[derive(Deserialize, Serialize, Default, Clone, Debug, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DbConfig {
-    /// The SQLite file (default `<name>.db`); parent folders are created.
+    /// The store holding this database (`[stores.<name>]`; default `sqlite`,
+    /// the built-in one).
+    pub(crate) store: Option<String>,
+    /// For file stores: the SQLite file (default `<name>.db`; relative to the
+    /// store's `dir`); parent folders are created.
     filename: Option<String>,
 }
 
@@ -22,7 +26,22 @@ impl DbConfig {
     /// A config for a database file at `filename`, bypassing the main config.
     pub(crate) fn at(filename: &str) -> Self {
         Self {
+            store: None,
             filename: Some(filename.to_string()),
+        }
+    }
+
+    /// The file this database has in `store`.
+    pub(crate) fn placed(self, name: &str, store: &crate::store::SqliteStore) -> Self {
+        let file = self.filename.unwrap_or_else(|| format!("{name}.db"));
+        Self {
+            store: self.store,
+            filename: Some(
+                store
+                    .resolve(std::path::Path::new(&file))
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
         }
     }
 
@@ -32,6 +51,7 @@ impl DbConfig {
             config::read_struct(main_config(), &["db".to_string(), name.to_string()])
                 .unwrap_or_default();
         Self {
+            store: config.store,
             filename: Some(config.filename.unwrap_or_else(|| format!("{name}.db"))),
         }
     }
@@ -372,14 +392,9 @@ mod tests {
 
     async fn temp_db(dir: &tempfile::TempDir) -> Database {
         let path = dir.path().join("test.db");
-        build_db(
-            "test",
-            DbConfig {
-                filename: Some(path.to_string_lossy().into_owned()),
-            },
-        )
-        .await
-        .unwrap()
+        build_db("test", DbConfig::at(&path.to_string_lossy()))
+            .await
+            .unwrap()
     }
 
     async fn tables(db: &Database) -> Vec<String> {
@@ -409,18 +424,31 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn a_database_file_goes_in_its_stores_folder() {
+        let store = crate::store::SqliteStore {
+            dir: Some("/data".into()),
+        };
+        let placed = |filename: Option<&str>| {
+            DbConfig {
+                store: Some("local".into()),
+                filename: filename.map(str::to_string),
+            }
+            .placed("main", &store)
+            .filename
+        };
+        assert_eq!(placed(None).as_deref(), Some("/data/main.db"));
+        assert_eq!(placed(Some("db/x.db")).as_deref(), Some("/data/db/x.db"));
+        assert_eq!(placed(Some("/abs/x.db")).as_deref(), Some("/abs/x.db"));
+    }
+
     #[tokio::test]
     async fn creates_missing_parent_folders() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested/deeper/test.db");
-        build_db(
-            "test",
-            DbConfig {
-                filename: Some(path.to_string_lossy().into_owned()),
-            },
-        )
-        .await
-        .unwrap();
+        build_db("test", DbConfig::at(&path.to_string_lossy()))
+            .await
+            .unwrap();
         assert!(path.exists());
     }
 

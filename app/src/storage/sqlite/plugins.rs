@@ -1,34 +1,16 @@
-use crate::modules::plugin::service::{NewPlugin, Plugin, ServiceError};
+use crate::modules::plugin::service::{NewPlugin, Plugin};
 use chrono::Local;
 use sqlx::SqliteConnection;
-use sqlx::error::ErrorKind;
-use sqlx::pool::PoolConnection;
 use sqlx::{Executor, FromRow, Sqlite};
 
-impl From<sqlx::Error> for ServiceError {
-    fn from(error: sqlx::Error) -> Self {
-        match &error {
-            sqlx::Error::RowNotFound => ServiceError::NotFound,
-            _ => match error.as_database_error().map(|e| e.kind()) {
-                Some(ErrorKind::UniqueViolation) => ServiceError::AlreadyExists(String::new()),
-                Some(ErrorKind::ForeignKeyViolation) => ServiceError::InUse(vec![]),
-                _ => ServiceError::Query(error),
-            },
-        }
-    }
-}
-
-pub(super) async fn get(
-    conn: &mut PoolConnection<Sqlite>,
-    id: &str,
-) -> Result<Plugin, sqlx::Error> {
+pub(super) async fn get(conn: &mut SqliteConnection, id: &str) -> Result<Plugin, sqlx::Error> {
     let row = conn
         .fetch_one(sqlx::query_as::<Sqlite, Plugin>("SELECT * FROM plugins WHERE id = $1").bind(id))
         .await?;
     Plugin::from_row(&row)
 }
 
-pub(super) async fn list(conn: &mut PoolConnection<Sqlite>) -> Result<Vec<Plugin>, sqlx::Error> {
+pub(super) async fn list(conn: &mut SqliteConnection) -> Result<Vec<Plugin>, sqlx::Error> {
     let rows = conn
         .fetch_all(sqlx::query_as::<Sqlite, Plugin>(
             "SELECT * FROM plugins ORDER BY id",
@@ -38,7 +20,7 @@ pub(super) async fn list(conn: &mut PoolConnection<Sqlite>) -> Result<Vec<Plugin
 }
 
 pub(super) async fn insert(
-    conn: &mut PoolConnection<Sqlite>,
+    conn: &mut SqliteConnection,
     p: &NewPlugin,
 ) -> Result<Plugin, sqlx::Error> {
     let row = conn
@@ -67,7 +49,7 @@ pub(super) async fn insert(
 /// Replaces the package-derived columns of an existing plugin. `type` never
 /// changes on upgrade; `install_path` follows the version (`<dir>/<id>/<version>`).
 pub(super) async fn update_package(
-    conn: &mut PoolConnection<Sqlite>,
+    conn: &mut SqliteConnection,
     p: &NewPlugin,
 ) -> Result<Plugin, sqlx::Error> {
     let row = conn
@@ -146,7 +128,7 @@ pub(super) async fn set_node_config(
 
 /// Ids of enabled scenes with at least one node using the plugin.
 pub(super) async fn enabled_scenes_using(
-    conn: &mut PoolConnection<Sqlite>,
+    conn: &mut SqliteConnection,
     plugin_id: &str,
 ) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar::<Sqlite, String>(
@@ -154,6 +136,6 @@ pub(super) async fn enabled_scenes_using(
          WHERE n.plugin_id = $1 AND s.enabled ORDER BY s.id",
     )
     .bind(plugin_id)
-    .fetch_all(&mut **conn)
+    .fetch_all(&mut *conn)
     .await
 }

@@ -1721,6 +1721,7 @@ dependencies = [
  "flwrs-types",
  "jsonschema",
  "log",
+ "parking_lot",
  "serde",
  "serde_json",
  "tempfile",
@@ -1749,6 +1750,7 @@ dependencies = [
  "junction",
  "log",
  "nix",
+ "parking_lot",
  "pbjson",
  "pbjson-build",
  "pbjson-types",
@@ -1828,6 +1830,7 @@ dependencies = [
  "objc2-core-video",
  "objc2-foundation 0.3.2",
  "ort",
+ "parking_lot",
  "pbjson-types",
  "serde",
  "serde_json",
@@ -1872,6 +1875,7 @@ dependencies = [
  "hyper 1.12.0",
  "hyper-util",
  "log",
+ "parking_lot",
  "rcgen",
  "rustls",
  "serde",
@@ -1912,6 +1916,7 @@ dependencies = [
  "jsonschema",
  "log",
  "oas3",
+ "parking_lot",
  "pbjson-types",
  "rcgen",
  "reqwest",
@@ -1935,6 +1940,7 @@ dependencies = [
  "flwrs-types",
  "jsonschema",
  "log",
+ "parking_lot",
  "rumqttc",
  "rumqttd",
  "rustls",
@@ -1955,6 +1961,7 @@ dependencies = [
  "flwrs-types",
  "jsonschema",
  "log",
+ "parking_lot",
  "pbjson-types",
  "rumqttc",
  "rumqttd",
@@ -1968,7 +1975,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-plugin"
-version = "0.0.11"
+version = "0.0.12"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1976,6 +1983,7 @@ dependencies = [
  "futures-util",
  "jsonschema",
  "log",
+ "parking_lot",
  "pbjson",
  "pbjson-build",
  "pbjson-types",
@@ -2009,6 +2017,7 @@ dependencies = [
  "hyper-util",
  "jsonschema",
  "log",
+ "parking_lot",
  "rcgen",
  "reqwest",
  "rustls",
@@ -2033,6 +2042,7 @@ dependencies = [
  "flwrs-types",
  "jsonschema",
  "log",
+ "parking_lot",
  "prost",
  "rusqlite",
  "serde",
@@ -2053,6 +2063,7 @@ dependencies = [
  "jiff",
  "jsonschema",
  "log",
+ "parking_lot",
  "pbjson-types",
  "serde_json",
  "tokio",
@@ -2060,7 +2071,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-trellis"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "clap",
  "flwrs-plugin",
@@ -2068,6 +2079,7 @@ dependencies = [
  "glob",
  "hdrhistogram",
  "jsonschema",
+ "parking_lot",
  "pbjson-types",
  "prost",
  "reqwest",
@@ -2090,6 +2102,7 @@ dependencies = [
  "chrono",
  "flwrs-plugin",
  "mlua",
+ "parking_lot",
  "pbjson-types",
  "serde",
  "serde_json",
@@ -2107,6 +2120,7 @@ dependencies = [
  "flwrs-trellis",
  "futures-util",
  "log",
+ "parking_lot",
  "rcgen",
  "rustls",
  "serde",
@@ -2128,6 +2142,7 @@ dependencies = [
  "futures-util",
  "jsonschema",
  "log",
+ "parking_lot",
  "rustls",
  "serde",
  "serde_json",
@@ -2151,6 +2166,7 @@ dependencies = [
  "futures-util",
  "jsonschema",
  "log",
+ "parking_lot",
  "pbjson-types",
  "rcgen",
  "roas-asyncapi",

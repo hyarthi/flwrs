@@ -465,7 +465,8 @@ mod tests {
     #[tokio::test]
     async fn posts_protobuf_with_the_headers() {
         use axum::{Router, body::Bytes, http::HeaderMap, routing::post};
-        use std::sync::{Arc, Mutex};
+        use parking_lot::Mutex;
+        use std::sync::Arc;
         let seen: Arc<Mutex<Vec<(HeaderMap, Bytes)>>> = Arc::default();
         let store = seen.clone();
         let app = Router::new().route(
@@ -473,7 +474,7 @@ mod tests {
             post(move |headers: HeaderMap, body: Bytes| {
                 let store = store.clone();
                 async move {
-                    store.lock().unwrap().push((headers, body));
+                    store.lock().push((headers, body));
                     ""
                 }
             }),
@@ -488,7 +489,7 @@ mod tests {
         ))
         .unwrap();
         e.export(&samples(100, 5.0, 1.0)).await.unwrap();
-        let (headers, body) = seen.lock().unwrap().pop().unwrap();
+        let (headers, body) = seen.lock().pop().unwrap();
         assert_eq!(headers["content-type"], "application/x-protobuf");
         assert_eq!(headers["authorization"], "Bearer t");
         let request = pb::collector::ExportMetricsServiceRequest::decode(body).unwrap();

@@ -207,7 +207,7 @@ mod package_tests {
             "finish": "return { n = state }",
             "window": {"type": "hopping", "size": "1m", "hop": "10s"},
             "late_close": "drop",
-            "state": {"max_keys": 10}
+            "state": {"backend": "sqlite", "max_keys": 10}
         });
         assert!(validator.is_valid(&args));
         let (spec, _) = LaunchSpec::new(&manifest, Some(&schema));
@@ -233,6 +233,7 @@ mod package_tests {
             serde_json::json!({"step": "x"}),
             serde_json::json!({"schemas": {"in": {}, "out": {}}, "step": "x", "window": {"type": "sliding"}}),
             serde_json::json!({"schemas": {"in": {}, "out": {}}, "step": "x", "late_close": "maybe"}),
+            serde_json::json!({"schemas": {"in": {}, "out": {}}, "step": "x", "state": {"backend": "nope"}}),
         ] {
             assert!(!validator.is_valid(&bad), "{bad}");
         }

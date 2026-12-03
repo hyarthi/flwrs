@@ -11,7 +11,8 @@ use flwrs_plugin::transform::local_sink::LocalSink;
 use flwrs_plugin::transform::plugin::Transform;
 use flwrs_script_transform::config::OnError;
 use flwrs_script_transform::store::now_ms;
-use std::sync::{Arc, Mutex, PoisonError};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -21,10 +22,6 @@ pub const TICK: Duration = Duration::from_millis(100);
 const SEND_BATCH: usize = 100;
 
 pub type Shared = Arc<Mutex<Accumulator>>;
-
-fn lock(engine: &Shared) -> std::sync::MutexGuard<'_, Accumulator> {
-    engine.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 pub struct AccumulatorTransform {
     pub engine: Shared,
@@ -79,7 +76,9 @@ impl Transform for AccumulatorTransform {
 
     fn process_event(&mut self, event: InboundEvent) -> Result<Vec<PluginPayload>, TransformError> {
         let result =
-            lock(&self.engine).process_at(&event.payload, event.metadata.as_ref(), now_ms());
+            self.engine
+                .lock()
+                .process_at(&event.payload, event.metadata.as_ref(), now_ms());
         match result {
             Ok(outputs) => Ok(outputs),
             Err(e) => match self.on_error {
@@ -100,7 +99,7 @@ async fn run_timers(engine: Shared, sink: LocalSink) {
     loop {
         tokio::time::sleep(TICK).await;
         let batch = {
-            let mut engine = lock(&engine);
+            let mut engine = engine.lock();
             if let Err(e) = engine.close_due(now_ms()) {
                 log::warn!("closing windows failed (retried): {e}");
             }
@@ -124,7 +123,7 @@ async fn run_timers(engine: Shared, sink: LocalSink) {
             }
         }
         if !sent.is_empty()
-            && let Err(e) = lock(&engine).sent(&sent)
+            && let Err(e) = engine.lock().sent(&sent)
         {
             log::warn!("removing sent window outputs failed (they may be sent again): {e}");
         }

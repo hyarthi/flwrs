@@ -6,7 +6,7 @@ homepage = "https://github.com/hyarthi/flwrs"
 documentation = "https://docs.rs/flwrs-trellis"
 keywords = ["flwrs", "plugin", "conformance", "testing", "benchmark"]
 categories = ["development-tools::testing", "command-line-utilities"]
-version = "0.0.8" # published on its own, like flwrs-plugin
+version = "0.0.9" # published on its own, like flwrs-plugin
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -18,6 +18,7 @@ workspace = true
 [dependencies]
 # framing, messages and schema rules; the manifest model and package checks
 flwrs-plugin = { workspace = true, features = ["package"] }
+parking_lot.workspace = true
 tokio.workspace = true
 prost.workspace = true
 pbjson-types.workspace = true # datetimes in test payloads

@@ -6,7 +6,6 @@ use super::handle::{
     SceneState, SceneStatus, SceneSummary, StatsSnapshot, Usage,
 };
 use super::preflight::{WaitEnd, WaitProgress, gave_up_line, preflight_loop};
-use super::queue::{delete_files, purge_files};
 use super::running::{Context, NodeFailure, RunningScene, nodes_to_start};
 use crate::modules::configurator::{self, PreflightTarget};
 use crate::modules::scene::service::{SceneSnapshot, Service as SceneService, ServiceError};
@@ -72,7 +71,7 @@ impl Engine {
     ) {
         let engine = Arc::new(self);
         engine.scenes.set_director_context(engine.ctx.clone());
-        clean_spool_dir(&engine).await;
+        init_queue_stores(&engine).await;
         clean_nodes_dir(&engine).await;
         let mut workers: HashMap<String, mpsc::UnboundedSender<DirectorCommand>> = HashMap::new();
         let mut tasks = JoinSet::new();
@@ -108,47 +107,30 @@ impl Engine {
     }
 }
 
-/// Removes orphaned spool files: folders of scenes that no longer exist,
-/// and files of nodes their scene no longer has. Everything else stays:
-/// durable queues replay it (disabled scenes keep theirs until they run).
-async fn clean_spool_dir(engine: &Engine) {
-    let dir = &engine.ctx.spill.spool_dir;
-    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
-        return; // not created yet
+/// Sets up every queue store, then drops what no live queue owns there
+/// (scenes and nodes that are gone). Everything else stays: durable queues
+/// replay it (disabled scenes keep theirs until they run).
+async fn init_queue_stores(engine: &Engine) {
+    let live = match engine.scenes.live_nodes().await {
+        Ok(live) => Some(live),
+        Err(err) => {
+            log::warn!(
+                "Director: can't list the scenes, so queue stores keep their leftovers: {err}"
+            );
+            None
+        }
     };
-    let mut removed = 0;
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let path = entry.path();
-        let scene_id = entry.file_name().to_string_lossy().into_owned();
-        if !path.is_dir() {
+    for store in engine.ctx.spill.stores.all() {
+        if let Err(err) = store.init().await {
+            log::error!(
+                "Director: couldn't set up queue store {}: {err}",
+                store.name()
+            );
             continue;
         }
-        match engine.scenes.snapshot(&scene_id).await {
-            Err(ServiceError::NotFound(_)) => match tokio::fs::remove_dir_all(&path).await {
-                Ok(()) => removed += 1,
-                Err(err) => log::warn!("Director: couldn't remove {}: {err}", path.display()),
-            },
-            Ok(snapshot) => {
-                let Ok(mut files) = tokio::fs::read_dir(&path).await else {
-                    continue;
-                };
-                while let Ok(Some(file)) = files.next_entry().await {
-                    let name = file.file_name().to_string_lossy().into_owned();
-                    let node = name.split('.').next().unwrap_or_default();
-                    if name.ends_with(".db") && !snapshot.nodes.iter().any(|n| n.id == node) {
-                        delete_files(&file.path()).await;
-                        removed += 1;
-                    }
-                }
-            }
-            Err(err) => log::warn!("Director: can't check spool folder {scene_id}: {err}"),
+        if let Some(live) = &live {
+            store.collect_garbage(live).await;
         }
-    }
-    if removed > 0 {
-        log::info!(
-            "Director: removed {removed} orphaned spool entries from {}",
-            dir.display()
-        );
     }
 }
 
@@ -387,8 +369,11 @@ async fn scene_worker(
                 let purged = match running.as_ref() {
                     Some(scene) => scene.purge(node_id.as_deref()).await,
                     None => {
-                        let dir = engine.ctx.spill.scene_dir(&scene_id);
-                        purge_files(&dir, node_id.as_deref()).await
+                        let mut purged = 0;
+                        for store in engine.ctx.spill.stores.all() {
+                            purged += store.drop_stored(&scene_id, node_id.as_deref()).await;
+                        }
+                        purged
                     }
                 };
                 if purged > 0 {
@@ -692,11 +677,8 @@ async fn load(
                     log::warn!("Director: couldn't remove the node folders of [{scene_id}]: {err}")
                 }
             }
-            let spool = engine.ctx.spill.scene_dir(scene_id);
-            if let Err(err) = tokio::fs::remove_dir_all(&spool).await
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                log::warn!("Director: couldn't remove {}: {err}", spool.display());
+            for store in engine.ctx.spill.stores.all() {
+                store.remove_scene(scene_id).await;
             }
             Err(Ok(()))
         }

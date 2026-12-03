@@ -9,10 +9,11 @@ pub mod files;
 
 use crate::frame::Frame;
 use config::InputConfig;
+use parking_lot::{Condvar, Mutex};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 /// A frame as read.
@@ -159,10 +160,6 @@ struct Shared {
 }
 
 impl Shared {
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
@@ -171,21 +168,19 @@ impl Shared {
     fn sleep_until(&self, deadline: Instant) -> bool {
         let wait = deadline.saturating_duration_since(Instant::now());
         // Spurious wake-ups and the time left are the condvar's business.
-        let _state = self
-            .changed
-            .wait_timeout_while(self.lock(), wait, |_| !self.stopping())
-            .unwrap_or_else(|e| e.into_inner());
+        self.changed
+            .wait_while_for(&mut self.state.lock(), |_| !self.stopping(), wait);
         !self.stopping()
     }
 
     /// Hands over a frame; false when stopping.
     fn put(&self, captured: Captured, clock: Clock, lossless: bool) -> bool {
-        if let Some(tap) = self.tap.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if let Some(tap) = self.tap.lock().as_ref() {
             tap(&captured.frame);
         }
-        let mut state = self.lock();
+        let mut state = self.state.lock();
         while lossless && state.slot.is_some() && !self.stopping() {
-            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+            self.changed.wait(&mut state);
         }
         if self.stopping() {
             return false;
@@ -213,7 +208,7 @@ impl Shared {
     }
 
     fn finish(&self, end: Option<String>) {
-        self.lock().end = Some(end);
+        self.state.lock().end = Some(end);
         self.changed.notify_all();
     }
 }
@@ -246,7 +241,7 @@ fn pump(shared: &Shared, mut open: Opener) {
             Err(e) => return shared.finish(Some(e.message)),
         };
         if opened_before {
-            shared.lock().stats.reopened += 1;
+            shared.state.lock().stats.reopened += 1;
         }
         opened_before = true;
         log::info!("Input: reading {}", source.describe());
@@ -303,13 +298,12 @@ impl Ingest {
     pub fn next(&self, wait: Duration) -> Next {
         // Until a frame or the end; spurious wake-ups and the time left are
         // the condvar's business.
-        let (mut state, _) = self
-            .shared
-            .changed
-            .wait_timeout_while(self.shared.lock(), wait, |s| {
-                s.slot.is_none() && s.end.is_none()
-            })
-            .unwrap_or_else(|e| e.into_inner());
+        let mut state = self.shared.state.lock();
+        self.shared.changed.wait_while_for(
+            &mut state,
+            |s| s.slot.is_none() && s.end.is_none(),
+            wait,
+        );
         if let Some(item) = state.slot.take() {
             state.stats.taken += 1;
             drop(state);
@@ -324,11 +318,11 @@ impl Ingest {
 
     /// Sets (or clears) what sees every frame read.
     pub fn set_tap(&self, tap: Option<FrameTap>) {
-        *self.shared.tap.lock().unwrap_or_else(|e| e.into_inner()) = tap;
+        *self.shared.tap.lock() = tap;
     }
 
     pub fn stats(&self) -> IngestStats {
-        self.shared.lock().stats
+        self.shared.state.lock().stats
     }
 }
 
@@ -336,7 +330,7 @@ impl Drop for Ingest {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         // Under the lock, so a waiter between its check and its wait sees it.
-        let _guard = self.shared.lock();
+        let _guard = self.shared.state.lock();
         self.shared.changed.notify_all();
     }
 }
@@ -513,7 +507,7 @@ mod tests {
         let shared = ingest.shared.clone();
         drop(ingest);
         let deadline = Instant::now() + WAIT;
-        while shared.lock().end.is_none() {
+        while shared.state.lock().end.is_none() {
             assert!(Instant::now() < deadline, "the reader didn't stop");
             std::thread::yield_now();
         }

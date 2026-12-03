@@ -73,7 +73,7 @@ impl registry::Service for Service {
                     continue;
                 }
                 sinks.spawn(file::run(
-                    crate::modules::director::init(),
+                    crate::modules::director::handle(),
                     sink,
                     shutdown.clone(),
                 ));
@@ -90,7 +90,7 @@ impl registry::Service for Service {
             {
                 let resolved = otlp.resolve(|var| std::env::var(var).ok());
                 sinks.spawn(otlp::run(
-                    crate::modules::director::init(),
+                    crate::modules::director::handle(),
                     resolved,
                     shutdown.clone(),
                 ));

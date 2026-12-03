@@ -21,23 +21,20 @@
 //! opens a fresh one. It's also how a queue whose file wouldn't open (it
 //! refuses every event meanwhile) gets going again.
 
-use super::index::{DiskIndex, list_rows};
+use super::index::DiskIndex;
+use super::store::{Durability, QueueBackend, QueueId, QueueStore, Row};
 use super::{Counters, Evictions, Hold, Next, Queued, SoftShare, SpillShared, evict_oldest, sizes};
 use crate::modules::hub::wire::DataEvent;
 use crate::modules::node_config::WhenFull;
 use crate::modules::rate_limit::RateLimit;
 use crate::modules::supervisor::SpillSpec;
-use flwrs_plugin::schema::protocol::FrameHeader;
-use prost::Message;
-use sqlx::sqlite::{
-    SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
-};
-use sqlx::{Row, SqlitePool};
+use parking_lot::Mutex;
 use std::collections::{HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+
+type Store = Box<dyn QueueStore>;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
@@ -46,17 +43,16 @@ const BATCH_WINDOW: Duration = Duration::from_millis(5);
 /// How often to recheck free space while the guard holds writes back.
 const BLOCKED_RECHECK: Duration = Duration::from_secs(1);
 
-/// Where a durable queue keeps its file, and its limits.
+/// Where a durable queue keeps its events, and its limits.
 #[derive(Clone)]
 pub(crate) struct DurableSettings {
     pub spec: SpillSpec,
-    /// `<spool_dir>/<scene-id>`.
-    pub dir: PathBuf,
-    pub node_id: String,
+    pub store: Arc<dyn QueueBackend>,
+    pub queue: QueueId,
     pub shared: SpillShared,
-    /// Take over the node's existing files (a fresh start). A queue created
+    /// Take over what's stored for the node (a fresh start). A queue created
     /// on a reload starts empty: the node's previous queue (if any) still
-    /// owns its file.
+    /// owns its store.
     pub adopt: bool,
 }
 
@@ -101,8 +97,8 @@ struct State {
     delete_on_close: bool,
     purge: Option<tokio::sync::oneshot::Sender<u64>>,
     disk_blocked: bool,
-    /// Files this queue couldn't open (or create): a purge deletes them.
-    unopened: Vec<PathBuf>,
+    /// What's stored for the node couldn't be adopted: a purge drops it.
+    unopened: bool,
 }
 
 pub(super) struct DurableCore {
@@ -131,6 +127,10 @@ pub(super) enum Push {
 }
 
 impl DurableCore {
+    pub(super) fn store_name(&self) -> &str {
+        self.settings.store.name()
+    }
+
     pub(super) fn new(settings: DurableSettings, counters: Arc<Counters>) -> Arc<Self> {
         Arc::new(Self {
             settings,
@@ -150,11 +150,7 @@ impl DurableCore {
     /// Starts the task that owns the file.
     pub(super) fn start(self: &Arc<Self>) {
         let task = tokio::spawn(run(self.clone()));
-        *lock(&self.task) = Some(task);
-    }
-
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        lock(&self.state)
+        *self.task.lock() = Some(task);
     }
 
     fn spec(&self) -> &SpillSpec {
@@ -226,7 +222,7 @@ impl DurableCore {
                 let decided = 'locked: {
                     // Declared before the lock, so it's dropped after it.
                     let evicted: Vec<Queued>;
-                    let mut state = self.state();
+                    let mut state = self.state.lock();
                     if state.closed {
                         break 'locked Some(Push::Closed);
                     }
@@ -311,9 +307,9 @@ impl DurableCore {
         let mut rx = self.committed.subscribe();
         loop {
             if *rx.borrow_and_update() >= ticket {
-                return !self.state().failed.remove(&ticket);
+                return !self.state.lock().failed.remove(&ticket);
             }
-            if self.state().closed {
+            if self.state.lock().closed {
                 return false;
             }
             let closed = self.room.notified();
@@ -331,7 +327,7 @@ impl DurableCore {
             pushed.as_mut().enable();
             // Decide under the lock; act after releasing it.
             let (next, wake_task) = {
-                let mut state = self.state();
+                let mut state = self.state.lock();
                 if state.closed {
                     (Next::Closed, false)
                 } else if let Some(item) = state.items.pop_front() {
@@ -365,7 +361,7 @@ impl DurableCore {
 
     pub(super) fn requeue(&self, item: Queued) {
         {
-            let mut state = self.state();
+            let mut state = self.state.lock();
             if state.closed || item.epoch != state.epoch {
                 // Closed, or purged while it was in flight: it's not coming back.
                 return;
@@ -380,7 +376,7 @@ impl DurableCore {
     pub(super) fn remove(&self, item: Queued) {
         let Some(row) = item.row else { return };
         {
-            let mut state = self.state();
+            let mut state = self.state.lock();
             if item.epoch != state.epoch {
                 // Its file was purged: nothing to delete.
                 return;
@@ -391,7 +387,7 @@ impl DurableCore {
     }
 
     pub(super) fn stats(&self) -> DurableStats {
-        let state = self.state();
+        let state = self.state.lock();
         DurableStats {
             len: state.items.len(),
             bytes: state.bytes,
@@ -405,7 +401,7 @@ impl DurableCore {
     /// and replaces the file with a fresh one. Returns how many were dropped.
     pub(super) async fn purge(&self) -> u64 {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.state().purge = Some(tx);
+        self.state.lock().purge = Some(tx);
         self.work.notify_one();
         rx.await.unwrap_or(0)
     }
@@ -414,14 +410,14 @@ impl DurableCore {
     /// removed). Otherwise it's kept for the next start.
     pub(super) async fn finish(&self, delete: bool) {
         {
-            let mut state = self.state();
+            let mut state = self.state.lock();
             state.closed = true;
             state.delete_on_close = delete;
         }
         self.pushed.notify_waiters();
         self.room.notify_waiters();
         self.work.notify_one();
-        let task = lock(&self.task).take();
+        let task = self.task.lock().take();
         if let Some(task) = task {
             let _ = task.await;
         }
@@ -436,70 +432,51 @@ pub(super) struct DurableStats {
     pub disk_blocked: bool,
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 fn pending_cap(spec: &SpillSpec) -> usize {
     spec.write_batch.max(1) * 2
 }
 
 async fn run(core: Arc<DurableCore>) {
     let s = &core.settings;
-    // A fresh start takes over the node's files (the oldest one is kept, the
-    // others are merged into it); otherwise a new file.
-    let existing = if s.adopt {
-        node_files(&s.dir, &s.node_id)
-    } else {
-        vec![]
-    };
-    let file = existing.first().cloned().unwrap_or_else(|| new_file(&core));
-    let merge = existing.get(1..).unwrap_or_default();
-    let mut store = match Store::open(&s.dir, &file, merge).await {
-        Ok(store) => {
+    let mut store = match s.store.open(&s.queue, Durability::Durable, s.adopt).await {
+        Ok(opened) => {
             {
-                let mut state = core.state();
-                state.rows = store.rows;
-                state.rows_bytes = store.rows_bytes;
-                state.index.opened(store.rows, store.rows_bytes);
-                state.replay_until = store.max_seq;
+                let mut state = core.state.lock();
+                state.rows = opened.rows;
+                state.rows_bytes = opened.bytes;
+                state.index.opened(opened.rows, opened.bytes);
+                state.replay_until = opened.max_seq;
                 state.ready = true;
             }
-            s.shared.disk.add(store.rows_bytes);
-            if store.rows > 0 {
+            s.shared.disk.add(opened.bytes);
+            if opened.rows > 0 {
                 log::info!(
                     "Spool {}: replaying {} events kept for node {}",
-                    store.file.display(),
-                    store.rows,
-                    s.node_id
+                    opened.store.describe(),
+                    opened.rows,
+                    s.queue.node
                 );
             }
-            Some(store)
+            Some(opened.store)
         }
         Err(err) => {
             log::error!(
-                "Spool {}: couldn't open the durable queue of node {}: {err}; \
+                "Spool {}: couldn't open the durable queue ({}): {err}; \
                  every event is refused until the queue is purged",
-                file.display(),
-                s.node_id
+                s.queue,
+                s.store.name()
             );
-            // A purge deletes what it couldn't open, too.
-            let mut broken = existing;
-            if broken.is_empty() {
-                broken.push(file);
-            }
-            for f in &broken {
-                core.state().unopened.push(f.clone());
-            }
+            // A purge drops what couldn't be adopted, too.
+            core.state.lock().unopened = s.adopt;
             None
         }
     };
     let guard_log = RateLimit::new(Duration::from_secs(60));
     loop {
-        if core.state().closed {
+        if core.state.lock().closed {
             break;
         }
-        let purge_requested = core.state().purge.take();
+        let purge_requested = core.state.lock().purge.take();
         if let Some(done) = purge_requested {
             store = purge(&core, store.take(), done).await;
             continue;
@@ -515,7 +492,7 @@ async fn run(core: Arc<DurableCore>) {
         progressed |= list(&core, store).await;
         progressed |= refill(&core, store).await;
         let partial = {
-            let state = core.state();
+            let state = core.state.lock();
             !state.pending.is_empty()
                 && !state.disk_blocked
                 && state.pending.len() < s.spec.write_batch
@@ -527,7 +504,7 @@ async fn run(core: Arc<DurableCore>) {
         if progressed {
             continue;
         }
-        if core.state().disk_blocked {
+        if core.state.lock().disk_blocked {
             let _ = tokio::time::timeout(BLOCKED_RECHECK, core.work.notified()).await;
         } else {
             core.work.notified().await;
@@ -538,7 +515,7 @@ async fn run(core: Arc<DurableCore>) {
         delete(&core, store).await;
     }
     let (delete_file, rows_bytes, pending_bytes) = {
-        let mut state = core.state();
+        let mut state = core.state.lock();
         // Unwritten events are lost; their producers get no ack (at-least-once).
         // Mark them failed before `committed` jumps to the end below, or a
         // producer asking later would read "committed".
@@ -557,18 +534,11 @@ async fn run(core: Arc<DurableCore>) {
     }
 }
 
-/// A new spool file name for this node.
-fn new_file(core: &DurableCore) -> PathBuf {
-    let s = &core.settings;
-    s.dir
-        .join(format!("{}.{}.db", s.node_id, ulid::Ulid::generate()))
-}
-
 /// Without a file: every event waiting to be written is refused (its
 /// producer is told it wasn't stored).
 fn refuse_pending(core: &DurableCore) {
     {
-        let mut state = core.state();
+        let mut state = core.state.lock();
         let pending: Vec<Pending> = state.pending.drain(..).collect();
         state.pending_bytes = 0;
         for p in &pending {
@@ -590,7 +560,7 @@ async fn write(core: &DurableCore, store: &Store, guard_log: &RateLimit) -> bool
     let s = &core.settings;
     let counts = &core.counters;
     let batch: Vec<Pending> = {
-        let mut state = core.state();
+        let mut state = core.state.lock();
         if state.pending.is_empty() {
             return false;
         }
@@ -603,22 +573,16 @@ async fn write(core: &DurableCore, store: &Store, guard_log: &RateLimit) -> bool
         batch
     };
     let bytes: usize = batch.iter().map(|p| p.size).sum();
-    let enough = match available_space(&s.dir).await {
-        Ok(free) => free >= s.shared.min_free_bytes.saturating_add(bytes as u64),
-        Err(err) => {
-            log::error!("Spool {}: can't check free space: {err}", s.dir.display());
-            false
-        }
-    };
-    if !enough {
+    // The store's guard (e.g. free space): never let a burst fill the device.
+    if let Err(why) = s.store.has_room(&s.queue.scene, bytes as u64).await {
         if guard_log.allow() {
             log::warn!(
-                "Spool {}: less than {} bytes would be left free; durable events wait",
-                s.dir.display(),
-                s.shared.min_free_bytes
+                "Spool {} ({}): {why}; durable events wait",
+                s.queue,
+                s.store.name()
             );
         }
-        let mut state = core.state();
+        let mut state = core.state.lock();
         for p in batch.into_iter().rev() {
             state.pending_bytes += p.size;
             state.pending.push_front(p);
@@ -629,9 +593,10 @@ async fn write(core: &DurableCore, store: &Store, guard_log: &RateLimit) -> bool
         return false;
     }
     let last_ticket = batch.last().map_or(0, |p| p.ticket);
-    let written = store.append(&batch).await;
+    let rows: Vec<(&DataEvent, usize)> = batch.iter().map(|p| (&p.event, p.size)).collect();
+    let written = store.append(&rows).await;
     {
-        let mut state = core.state();
+        let mut state = core.state.lock();
         state.disk_blocked = false;
         state.writing = 0;
         state.writing_bytes = 0;
@@ -656,7 +621,7 @@ async fn write(core: &DurableCore, store: &Store, guard_log: &RateLimit) -> bool
             Err(err) => {
                 log::error!(
                     "Spool {}: couldn't write {} durable events (their producers are told): {err}",
-                    s.dir.display(),
+                    store.describe(),
                     batch.len()
                 );
                 s.shared.disk.sub(bytes as u64);
@@ -703,7 +668,7 @@ fn push_memory(core: &DurableCore, state: &mut State, event: DataEvent, size: us
 async fn refill(core: &DurableCore, store: &Store) -> bool {
     let counts = &core.counters;
     let (first, last, replay_until) = {
-        let state = core.state();
+        let state = core.state.lock();
         if state.closed || !core.needs_refill(&state) {
             return false;
         }
@@ -721,19 +686,21 @@ async fn refill(core: &DurableCore, store: &Store) -> bool {
             None => return false,
         }
     };
-    let rows = match store.load(first, last).await {
+    let rows = match store.read_range(first, last).await {
         Ok(rows) => rows,
         Err(err) => {
-            log::error!(
-                "Spool {}: couldn't read: {err}",
-                core.settings.dir.display()
-            );
+            log::error!("Spool {}: couldn't read: {err}", store.describe());
             return false;
         }
     };
     {
-        let mut state = core.state();
-        for (row, size, event) in rows {
+        let mut state = core.state.lock();
+        for Row {
+            seq: row,
+            size,
+            event,
+        } in rows
+        {
             // A row `drop_oldest` evicted while this read ran is skipped: it's
             // already among the deletes.
             if state.index.front().is_none_or(|next| row < next) {
@@ -781,7 +748,7 @@ fn forget_missing(state: &mut State, through: i64) {
 async fn list(core: &DurableCore, store: &Store) -> bool {
     let spec = core.spec();
     let listing = {
-        let mut state = core.state();
+        let mut state = core.state.lock();
         if state.closed {
             return false;
         }
@@ -792,18 +759,15 @@ async fn list(core: &DurableCore, store: &Store) -> bool {
     let Some(listing) = listing else {
         return false;
     };
-    let rows = match list_rows(&store.pool, &listing).await {
+    let rows = match store.list(&listing).await {
         Ok(rows) => rows,
         Err(err) => {
-            log::error!(
-                "Spool {}: couldn't read: {err}",
-                core.settings.dir.display()
-            );
+            log::error!("Spool {}: couldn't read: {err}", store.describe());
             return false;
         }
     };
     {
-        let mut state = core.state();
+        let mut state = core.state.lock();
         let (missing, missing_bytes) = state.index.listed(rows, &listing);
         state.rows = state.rows.saturating_sub(missing);
         state.rows_bytes = state.rows_bytes.saturating_sub(missing_bytes);
@@ -816,7 +780,7 @@ async fn list(core: &DurableCore, store: &Store) -> bool {
 
 /// Deletes the rows of events that are done with.
 async fn delete(core: &DurableCore, store: &Store) -> bool {
-    let deletes = std::mem::take(&mut core.state().deletes);
+    let deletes = std::mem::take(&mut core.state.lock().deletes);
     if deletes.is_empty() {
         return false;
     }
@@ -825,21 +789,21 @@ async fn delete(core: &DurableCore, store: &Store) -> bool {
     match store.delete(&rows).await {
         Ok(()) => {
             let emptied = {
-                let mut state = core.state();
+                let mut state = core.state.lock();
                 state.rows = state.rows.saturating_sub(rows.len() as u64);
                 state.rows_bytes = state.rows_bytes.saturating_sub(bytes as u64);
                 state.rows == 0
             };
             core.settings.shared.disk.sub(bytes as u64);
             if emptied {
-                store.vacuum().await;
+                store.compact().await;
             }
             core.room.notify_waiters();
         }
         Err(err) => {
             log::error!(
                 "Spool {}: couldn't delete delivered events (they may be delivered again): {err}",
-                core.settings.dir.display()
+                store.describe()
             );
         }
     }
@@ -862,7 +826,7 @@ async fn purge(
         // Declared before the lock, so it's dropped after it: freeing the
         // cached events gives back their share of the memory limit.
         let _cached: VecDeque<Queued>;
-        let mut state = core.state();
+        let mut state = core.state.lock();
         let pending: Vec<Pending> = state.pending.drain(..).collect();
         for p in &pending {
             // Their producers are told the write failed.
@@ -889,31 +853,30 @@ async fn purge(
         (purged, held_bytes, std::mem::take(&mut state.unopened))
     };
     s.shared.disk.sub(held_bytes);
-    // The old file goes whatever state it's in (WAL and shared-memory files too).
+    // The old store goes whatever state it's in.
     if let Some(old) = old {
         old.close(true).await;
     }
-    for file in &unopened {
-        delete_files(file).await;
+    if unopened {
+        s.store
+            .drop_stored(&s.queue.scene, Some(&s.queue.node))
+            .await;
     }
-    let file = new_file(core);
-    let fresh = match Store::open(&s.dir, &file, &[]).await {
-        Ok(store) => {
+    let fresh = match s.store.open(&s.queue, Durability::Durable, false).await {
+        Ok(opened) => {
             log::warn!(
-                "Spool {}: purged node {}'s queue ({purged} events dropped); started a fresh file",
-                file.display(),
-                s.node_id
+                "Spool {}: purged node {}'s queue ({purged} events dropped); started afresh",
+                opened.store.describe(),
+                s.queue.node
             );
-            Some(store)
+            Some(opened.store)
         }
         Err(err) => {
             log::error!(
-                "Spool {}: purged node {}'s queue, but couldn't start a fresh file: {err}; \
+                "Spool {}: purged the queue, but couldn't start afresh: {err}; \
                  every event is refused until the next purge",
-                file.display(),
-                s.node_id
+                s.queue
             );
-            core.state().unopened.push(file);
             None
         }
     };
@@ -923,248 +886,13 @@ async fn purge(
     fresh
 }
 
-async fn available_space(dir: &Path) -> std::io::Result<u64> {
-    tokio::fs::create_dir_all(dir).await?;
-    let dir = dir.to_path_buf();
-    tokio::task::spawn_blocking(move || fs4::available_space(dir))
-        .await
-        .map_err(std::io::Error::other)?
-}
-
-/// The node's files in `dir`: `<node-id>.<ulid>.db`, oldest first.
-fn node_files(dir: &Path, node_id: &str) -> Vec<PathBuf> {
-    let prefix = format!("{node_id}.");
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".db"))
-        })
-        .collect();
-    files.sort();
-    files
-}
-
-/// Deletes a spool file and its WAL companions.
-pub(crate) async fn delete_files(file: &Path) {
-    for suffix in ["", "-wal", "-shm"] {
-        let mut path = file.as_os_str().to_owned();
-        path.push(suffix);
-        let _ = tokio::fs::remove_file(PathBuf::from(path)).await;
-    }
-}
-
-struct Store {
-    pool: SqlitePool,
-    file: PathBuf,
-    rows: u64,
-    rows_bytes: u64,
-    max_seq: i64,
-}
-
-impl Store {
-    /// Opens (or creates) `file` and merges `merge` into it.
-    async fn open(dir: &Path, file: &Path, merge: &[PathBuf]) -> Result<Self, sqlx::Error> {
-        tokio::fs::create_dir_all(dir)
-            .await
-            .map_err(sqlx::Error::Io)?;
-        let file = file.to_path_buf();
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(&file)
-                    .create_if_missing(true)
-                    .journal_mode(SqliteJournalMode::Wal)
-                    .synchronous(SqliteSynchronous::Full)
-                    .auto_vacuum(SqliteAutoVacuum::Incremental),
-            )
-            .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS events (
-                seq          INTEGER PRIMARY KEY AUTOINCREMENT,
-                enqueue_time INTEGER NOT NULL,
-                size         INTEGER NOT NULL,
-                header       BLOB    NOT NULL,
-                event        BLOB    NOT NULL
-            )",
-        )
-        .execute(&pool)
-        .await?;
-        // Newer files of the same node (e.g. a queue replaced by a reload
-        // before a crash) are merged in after the oldest one's rows.
-        for other in merge {
-            let merged = async {
-                let mut conn = pool.acquire().await?;
-                sqlx::query("ATTACH DATABASE $1 AS other")
-                    .bind(other.to_string_lossy().into_owned())
-                    .execute(&mut *conn)
-                    .await?;
-                let copied = sqlx::query(
-                    "INSERT INTO events (enqueue_time, size, header, event)
-                     SELECT enqueue_time, size, header, event FROM other.events ORDER BY seq",
-                )
-                .execute(&mut *conn)
-                .await;
-                sqlx::query("DETACH DATABASE other")
-                    .execute(&mut *conn)
-                    .await?;
-                copied.map(|_| ())
-            };
-            match merged.await {
-                Ok(()) => delete_files(other).await,
-                Err(err) => log::error!(
-                    "Spool {}: couldn't merge it into {}: {err}",
-                    other.display(),
-                    file.display()
-                ),
-            }
-        }
-        // Only the totals: the queue lists the rows themselves as it goes.
-        let totals = sqlx::query(
-            "SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes, COALESCE(MAX(seq), 0) AS last FROM events",
-        )
-        .fetch_one(&pool)
-        .await?;
-        Ok(Self {
-            pool,
-            file,
-            rows: u64::try_from(totals.get::<i64, _>("n")).unwrap_or(0),
-            rows_bytes: u64::try_from(totals.get::<i64, _>("bytes")).unwrap_or(0),
-            max_seq: totals.get::<i64, _>("last"),
-        })
-    }
-
-    /// One transaction for the whole batch; returns the new rows' seqs.
-    async fn append(&self, batch: &[Pending]) -> Result<Vec<i64>, sqlx::Error> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-        let mut tx = self.pool.begin().await?;
-        let mut rows = Vec::with_capacity(batch.len());
-        for p in batch {
-            let header = FrameHeader {
-                metadata: p.event.metadata.clone(),
-                attempt: p.event.attempt,
-                ..Default::default()
-            }
-            .encode_to_vec();
-            let row = sqlx::query(
-                "INSERT INTO events (enqueue_time, size, header, event) VALUES ($1, $2, $3, $4) RETURNING seq",
-            )
-            .bind(now)
-            .bind(i64::try_from(p.size).unwrap_or(i64::MAX))
-            .bind(header)
-            .bind(p.event.body.to_vec())
-            .fetch_one(&mut *tx)
-            .await?;
-            rows.push(row.get::<i64, _>("seq"));
-        }
-        tx.commit().await?;
-        Ok(rows)
-    }
-
-    /// The rows from `first` to `last` (what a refill planned from the
-    /// index), oldest first. They stay in the file.
-    async fn load(
-        &self,
-        first: i64,
-        last: i64,
-    ) -> Result<Vec<(i64, usize, Option<DataEvent>)>, sqlx::Error> {
-        let rows = sqlx::query(
-            "SELECT seq, size, header, event FROM events WHERE seq >= $1 AND seq <= $2 ORDER BY seq",
-        )
-        .bind(first)
-        .bind(last)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut out = vec![];
-        for row in rows {
-            let size = usize::try_from(row.get::<i64, _>("size")).unwrap_or(usize::MAX);
-            let header: Vec<u8> = row.get("header");
-            let body: Vec<u8> = row.get("event");
-            let event = FrameHeader::decode(header.as_slice())
-                .ok()
-                .map(|h| DataEvent {
-                    body: body.into(),
-                    metadata: h.metadata,
-                    attempt: h.attempt,
-                });
-            out.push((row.get("seq"), size, event));
-        }
-        Ok(out)
-    }
-
-    async fn delete(&self, rows: &[i64]) -> Result<(), sqlx::Error> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let mut tx = self.pool.begin().await?;
-        for row in rows {
-            sqlx::query("DELETE FROM events WHERE seq = $1")
-                .bind(row)
-                .execute(&mut *tx)
-                .await?;
-        }
-        tx.commit().await
-    }
-
-    async fn vacuum(&self) {
-        let _ = sqlx::query("PRAGMA incremental_vacuum")
-            .execute(&self.pool)
-            .await;
-    }
-
-    async fn close(self, delete: bool) {
-        self.pool.close().await;
-        if delete {
-            delete_files(&self.file).await;
-        }
-    }
-}
-
-/// Events in the spool files of a node (or every file in `dir` with `None`),
-/// for a purge of a scene that isn't running. Deletes the files.
-pub(crate) async fn purge_files(dir: &Path, node_id: Option<&str>) -> u64 {
-    let files: Vec<PathBuf> = match node_id {
-        Some(node) => node_files(dir, node),
-        None => std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "db"))
-            .collect(),
-    };
-    let mut purged = 0;
-    for file in files {
-        let count = async {
-            let pool = SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect_with(SqliteConnectOptions::new().filename(&file))
-                .await?;
-            let n: i64 = sqlx::query("SELECT count(*) AS n FROM events")
-                .fetch_one(&pool)
-                .await?
-                .get("n");
-            pool.close().await;
-            Ok::<_, sqlx::Error>(u64::try_from(n).unwrap_or(0))
-        };
-        purged += count.await.unwrap_or(0);
-        delete_files(&file).await;
-    }
-    purged
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::store_sqlite::node_files;
     use super::super::{Budget, NodeQueue, Pushed, QueueSettings, SpillShared};
     use super::*;
     use crate::modules::supervisor::SpillSpec;
+    use std::path::{Path, PathBuf};
 
     const SIZE: usize = 10;
     const WAIT: Duration = Duration::from_secs(5);
@@ -1178,7 +906,7 @@ mod tests {
     }
 
     fn shared(dir: &Path) -> SpillShared {
-        SpillShared::new(dir.join("spool"), false, 1 << 30, 1 << 30, 0)
+        SpillShared::for_tests(dir.join("spool"), false, 1 << 30, 1 << 30, 0)
     }
 
     fn queue(shared: &SpillShared, memory_events: usize, adopt: bool) -> Arc<NodeQueue> {
@@ -1201,8 +929,11 @@ mod tests {
                     write_batch: 4,
                     index_max_events: 1 << 16,
                 },
-                dir: shared.scene_dir("scene"),
-                node_id: "node".into(),
+                store: shared.test_store(),
+                queue: QueueId {
+                    scene: "scene".into(),
+                    node: "node".into(),
+                },
                 shared: shared.clone(),
                 adopt,
             },
@@ -1438,8 +1169,11 @@ mod tests {
                     write_batch: 4,
                     index_max_events: 1 << 16,
                 },
-                dir: shared.scene_dir("scene"),
-                node_id: "node".into(),
+                store: shared.test_store(),
+                queue: QueueId {
+                    scene: "scene".into(),
+                    node: "node".into(),
+                },
                 shared: shared.clone(),
                 adopt: true,
             },
@@ -1461,7 +1195,8 @@ mod tests {
     async fn an_event_dropped_unwritten_at_finish_is_never_reported_committed() {
         let dir = tempfile::tempdir().unwrap();
         // The free-space guard always trips, so the event stays unwritten.
-        let shared = SpillShared::new(dir.path().join("spool"), false, 1 << 30, 1 << 30, u64::MAX);
+        let shared =
+            SpillShared::for_tests(dir.path().join("spool"), false, 1 << 30, 1 << 30, u64::MAX);
         let q = queue(&shared, 8, true);
         let (pushed, ticket) = q.push_tracked(event(0), SIZE).await;
         assert_eq!(pushed, Pushed::Queued);
@@ -1533,8 +1268,11 @@ mod tests {
                     write_batch: 4,
                     index_max_events,
                 },
-                dir: shared.scene_dir("scene"),
-                node_id: "node".into(),
+                store: shared.test_store(),
+                queue: QueueId {
+                    scene: "scene".into(),
+                    node: "node".into(),
+                },
                 shared: shared.clone(),
                 adopt,
             },
@@ -1697,7 +1435,7 @@ mod tests {
     async fn drop_oldest_never_evicts_and_then_refuses_at_the_hub_wide_limit() {
         let dir = tempfile::tempdir().unwrap();
         // 40 bytes of spool for the whole hub; this queue's own limits are wide.
-        let shared = SpillShared::new(dir.path().join("spool"), false, 1 << 30, 40, 0);
+        let shared = SpillShared::for_tests(dir.path().join("spool"), false, 1 << 30, 40, 0);
         let q = full_durable(&shared, 100, 1 << 20, None).await;
         // 50 bytes can't fit even with everything evicted: nothing goes.
         let (pushed, _) = q.push_tracked(event(9), 50).await;
@@ -1757,8 +1495,11 @@ mod tests {
                     write_batch: 1,
                     index_max_events: 1 << 16,
                 },
-                dir: shared.scene_dir("scene"),
-                node_id: "node".into(),
+                store: shared.test_store(),
+                queue: QueueId {
+                    scene: "scene".into(),
+                    node: "node".into(),
+                },
                 shared: shared.clone(),
                 adopt: false,
             },

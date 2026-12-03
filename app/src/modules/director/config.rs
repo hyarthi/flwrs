@@ -10,9 +10,14 @@ pub(crate) struct DirectorConfig {
     /// An event is dropped once it has been handed over this many times
     /// (stops runaway loops in cyclic scenes).
     pub max_hops: u32,
-    /// Where spill-to-disk queue files go: `<spool_dir>/<scene-id>/<node-id>.db`.
-    /// Wiped when the director starts (leftovers of an earlier run are
-    /// dropped: delivery is at-most-once).
+    /// The store (`[stores.<name>]`) spill and durable queues keep their
+    /// events in, for nodes and scenes that don't say (`runtime.queue.store`,
+    /// a scene's `defaults.queue_store`).
+    pub queue_store: String,
+    /// File stores: where queue files go,
+    /// `<spool_dir>/<scene-id>/<node-id>.<ulid>.db` (relative to the store's
+    /// `dir`). Orphans (of deleted scenes and nodes) go when the director
+    /// starts; durable queues' files stay until their node replays them.
     #[schema(value_type = String)]
     pub spool_dir: PathBuf,
     /// Spill to disk for nodes that don't say (`runtime.queue.spill.enabled`).
@@ -20,9 +25,10 @@ pub(crate) struct DirectorConfig {
     /// Memory soft limit across all spill-enabled queues: once reached, their
     /// new events go to disk.
     pub memory_soft_inflight_bytes: u64,
-    /// Disk limit across all spool files.
+    /// Limit on the bytes all spill and durable queues keep in their stores.
     pub spill_max_bytes: u64,
-    /// Never spill if the spool filesystem would have less free space than this.
+    /// File stores: never write if the spool filesystem would have less free
+    /// space than this.
     pub spill_min_free_bytes: u64,
     /// Local nodes' folders (their working directories): `<nodes_dir>/<scene-id>/<node-id>/`.
     /// Kept until the node or its scene is deleted.
@@ -45,6 +51,7 @@ impl Default for DirectorConfig {
     fn default() -> Self {
         Self {
             max_hops: 32,
+            queue_store: flwrs_core::store::BUILT_IN.to_string(),
             spool_dir: PathBuf::from("./scenes"),
             spill_default: false,
             memory_soft_inflight_bytes: 128 * 1024 * 1024,

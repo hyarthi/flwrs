@@ -25,9 +25,9 @@ use crate::pre;
 use crate::results::{Object, Results};
 use crate::tensor::Tensor;
 use flwrs_types::groups::{Execution as GroupExecution, Mode};
+use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -944,7 +944,7 @@ fn run_parallel(
                 };
                 while let Some((unit, slot)) = claim() {
                     let out = run_one(session, tensor, unit, frame, output);
-                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
+                    *slot.lock() = Some(out);
                 }
             });
         }
@@ -952,14 +952,12 @@ fn run_parallel(
     slots
         .into_iter()
         .map(|slot| {
-            slot.into_inner()
-                .unwrap_or_else(|e| e.into_inner())
-                .unwrap_or_else(|| UnitOut {
-                    results: Results::empty(output),
-                    error: Some("a worker stopped before this item".into()),
-                    ran: false,
-                    timing: Timing::default(),
-                })
+            slot.into_inner().unwrap_or_else(|| UnitOut {
+                results: Results::empty(output),
+                error: Some("a worker stopped before this item".into()),
+                ran: false,
+                timing: Timing::default(),
+            })
         })
         .collect()
 }

@@ -20,17 +20,26 @@
 //!   (`submit`): a draft that fails them stays a draft, marked.
 
 pub(crate) mod history;
-pub(crate) mod query;
 pub(crate) mod submit;
 
 use super::apply::{TargetEdge, TargetGraph, TargetNode};
 use super::*;
-use query::{DraftRow, RowMeta};
+use crate::storage::{DraftRow, RowKind, RowMeta};
 use std::collections::HashSet;
 use submit::DraftSubmit;
 
-const NODES: &str = "scene_draft_nodes";
-const EDGES: &str = "scene_draft_edges";
+const NODES: RowKind = RowKind::Node;
+const EDGES: RowKind = RowKind::Edge;
+
+/// Marks the draft as changed now (a submit's mark no longer applies), and
+/// records its state for undo. Every draft write ends with it.
+pub(crate) async fn touch(
+    conn: &mut (impl Ops + ?Sized),
+    scene_id: &str,
+) -> Result<(), StoreError> {
+    conn.draft_touched(scene_id).await?;
+    history::record(conn, scene_id).await
+}
 
 /// A row's state against the draft's base.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
@@ -365,19 +374,17 @@ impl Service {
     /// caller holds the service lock.
     pub(super) async fn ensure_draft(
         &self,
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut (impl Ops + ?Sized),
         scene: &Scene,
     ) -> Result<DraftRow, ServiceError> {
-        if let Some(row) = query::get(conn, &scene.id).await? {
+        if let Some(row) = conn.get_draft(&scene.id).await? {
             return Ok(row);
         }
-        let mut tx = conn.begin_with(WRITE_TX).await?;
+        let mut tx = conn.begin().await?;
         let base_hash = settings_hash(&scene.name, scene.max_hops, &scene.defaults, &scene.groups);
-        let row = query::insert(&mut tx, scene, &base_hash).await?;
-        let uploads = uploads_by_node(
-            query_sqlite::list_scene_uploads(&mut tx, Store::Live, &scene.id).await?,
-        );
-        for node in query_sqlite::list_nodes(&mut tx, Store::Live, &scene.id).await? {
+        let row = tx.insert_draft(scene, &base_hash).await?;
+        let uploads = uploads_by_node(tx.list_scene_uploads(Store::Live, &scene.id).await?);
+        for node in tx.list_nodes(Store::Live, &scene.id).await? {
             let files = uploads.get(&node.id).map(Vec::as_slice).unwrap_or(&[]);
             let meta = RowMeta {
                 id: node.id.clone(),
@@ -385,20 +392,20 @@ impl Service {
                 removed: false,
                 conflict: None,
             };
-            query::put_node(&mut tx, &node, &meta).await?;
-            query::replace_uploads(&mut tx, Store::Draft, &node.id, files).await?;
+            tx.put_draft_node(&node, &meta).await?;
+            tx.replace_uploads(Store::Draft, &node.id, files).await?;
         }
-        for edge in query_sqlite::list_edges(&mut tx, Store::Live, &scene.id).await? {
+        for edge in tx.list_edges(Store::Live, &scene.id).await? {
             let meta = RowMeta {
                 id: edge.id.clone(),
                 base_hash: Some(edge_hash(&edge)),
                 removed: false,
                 conflict: None,
             };
-            query::put_edge(&mut tx, &edge, &meta).await?;
+            tx.put_draft_edge(&edge, &meta).await?;
         }
         // The first state undo can go back to.
-        history::record_start(&mut tx, &scene.id).await?;
+        history::record_start(&mut *tx, &scene.id).await?;
         tx.commit().await?;
         log::debug!(
             "Scene service: started a draft of scene [{}] at revision {}",
@@ -418,12 +425,10 @@ impl Service {
         let label = {
             let _guard = self.lock.lock().await;
             let mut conn = self.conn().await?;
-            self.scene_row(&mut conn, scene_id).await?;
-            query::get(&mut conn, scene_id)
-                .await?
-                .ok_or_else(no_draft)?;
-            let mut tx = conn.begin_with(WRITE_TX).await?;
-            let label = history::step(&mut tx, scene_id, back)
+            self.scene_row(&mut *conn, scene_id).await?;
+            conn.get_draft(scene_id).await?.ok_or_else(no_draft)?;
+            let mut tx = conn.begin().await?;
+            let label = history::step(&mut *tx, scene_id, back)
                 .await?
                 .ok_or_else(|| {
                     ServiceError::Conflict(
@@ -443,9 +448,9 @@ impl Service {
         let created = {
             let _guard = self.lock.lock().await;
             let mut conn = self.conn().await?;
-            let scene = self.scene_row(&mut conn, scene_id).await?;
-            let existed = query::get(&mut conn, scene_id).await?.is_some();
-            self.ensure_draft(&mut conn, &scene).await?;
+            let scene = self.scene_row(&mut *conn, scene_id).await?;
+            let existed = conn.get_draft(scene_id).await?.is_some();
+            self.ensure_draft(&mut *conn, &scene).await?;
             !existed
         };
         Ok((self.get_draft(scene_id).await?, created))
@@ -453,48 +458,43 @@ impl Service {
 
     async fn scene_row(
         &self,
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut (impl Ops + ?Sized),
         scene_id: &str,
     ) -> Result<Scene, ServiceError> {
-        query_sqlite::get_scene(conn, scene_id)
-            .await
-            .map_err(not_found("scene"))
+        conn.get_scene(scene_id).await.map_err(not_found("scene"))
     }
 
     /// The scene's draft with every row's state.
     pub(crate) async fn get_draft(&self, scene_id: &str) -> Result<Draft, ServiceError> {
         let mut conn = self.conn().await?;
-        let scene = self.scene_row(&mut conn, scene_id).await?;
-        let row = query::get(&mut conn, scene_id)
-            .await?
-            .ok_or_else(no_draft)?;
-        self.draft_view(&mut conn, &scene, row).await
+        let scene = self.scene_row(&mut *conn, scene_id).await?;
+        let row = conn.get_draft(scene_id).await?.ok_or_else(no_draft)?;
+        self.draft_view(&mut *conn, &scene, row).await
     }
 
     async fn draft_view(
         &self,
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut (impl Ops + ?Sized),
         scene: &Scene,
         row: DraftRow,
     ) -> Result<Draft, ServiceError> {
-        let live_nodes: HashMap<String, NodeRow> =
-            query_sqlite::list_nodes(conn, Store::Live, &scene.id)
-                .await?
-                .into_iter()
-                .map(|n| (n.id.clone(), n))
-                .collect();
-        let live_uploads =
-            uploads_by_node(query_sqlite::list_scene_uploads(conn, Store::Live, &scene.id).await?);
-        let draft_uploads = uploads_by_node(query::all_uploads(conn, &scene.id).await?);
-        let live_edges: HashMap<String, EdgeRow> =
-            query_sqlite::list_edges(conn, Store::Live, &scene.id)
-                .await?
-                .into_iter()
-                .map(|e| (e.id.clone(), e))
-                .collect();
+        let live_nodes: HashMap<String, NodeRow> = conn
+            .list_nodes(Store::Live, &scene.id)
+            .await?
+            .into_iter()
+            .map(|n| (n.id.clone(), n))
+            .collect();
+        let live_uploads = uploads_by_node(conn.list_scene_uploads(Store::Live, &scene.id).await?);
+        let draft_uploads = uploads_by_node(conn.draft_uploads(&scene.id).await?);
+        let live_edges: HashMap<String, EdgeRow> = conn
+            .list_edges(Store::Live, &scene.id)
+            .await?
+            .into_iter()
+            .map(|e| (e.id.clone(), e))
+            .collect();
 
         let mut nodes = vec![];
-        for (node_row, meta) in query::all_nodes(conn, &scene.id).await? {
+        for (node_row, meta) in conn.draft_nodes(&scene.id).await? {
             let files = draft_uploads.get(&node_row.id).cloned().unwrap_or_default();
             let change = row_change(&meta, || node_hash(&node_row, &files));
             let parts = match (change, live_nodes.get(&node_row.id)) {
@@ -517,7 +517,7 @@ impl Service {
             });
         }
         let mut edges = vec![];
-        for (edge_row, meta) in query::all_edges(conn, &scene.id).await? {
+        for (edge_row, meta) in conn.draft_edges(&scene.id).await? {
             let change = row_change(&meta, || edge_hash(&edge_row));
             let parts = match (change, live_edges.get(&edge_row.id)) {
                 (Change::Changed, Some(live)) => edge_parts(&edge_row, live),
@@ -557,11 +557,11 @@ impl Service {
         self.clear_submit(scene_id).await?;
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
-        self.scene_row(&mut conn, scene_id).await?;
-        if query::delete(&mut conn, scene_id).await? == 0 {
+        self.scene_row(&mut *conn, scene_id).await?;
+        if conn.delete_draft(scene_id).await? == 0 {
             return Err(no_draft());
         }
-        self.collect_garbage(&mut conn).await?;
+        self.collect_garbage(&mut *conn).await?;
         Ok(())
     }
 
@@ -575,13 +575,13 @@ impl Service {
         {
             let _guard = self.lock.lock().await;
             let mut conn = self.conn().await?;
-            let scene = self.scene_row(&mut conn, scene_id).await?;
-            let draft_groups = self.ensure_draft(&mut conn, &scene).await?.groups;
-            let mut tx = conn.begin_with(WRITE_TX).await?;
+            let scene = self.scene_row(&mut *conn, scene_id).await?;
+            let draft_groups = self.ensure_draft(&mut *conn, &scene).await?.groups;
+            let mut tx = conn.begin().await?;
             let groups = input.groups.as_ref().unwrap_or(&draft_groups);
-            query::set_settings(&mut tx, scene_id, &name, max_hops, &input.defaults, groups)
+            tx.set_draft_settings(scene_id, &name, max_hops, &input.defaults, groups)
                 .await?;
-            history::record(&mut tx, scene_id).await?;
+            history::record(&mut *tx, scene_id).await?;
             tx.commit().await?;
         }
         self.get_draft(scene_id).await
@@ -594,7 +594,7 @@ impl Service {
         let mut conn = self.conn().await?;
         let mut check = self
             .check_store(
-                &mut conn,
+                &mut *conn,
                 Store::Draft,
                 scene_id,
                 &draft.row.defaults,
@@ -627,22 +627,23 @@ impl Service {
     ) -> Result<(), ServiceError> {
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
-        let scene = self.scene_row(&mut conn, scene_id).await?;
-        self.ensure_draft(&mut conn, &scene).await?;
-        let meta = query::meta(&mut conn, NODES, scene_id, id)
+        let scene = self.scene_row(&mut *conn, scene_id).await?;
+        self.ensure_draft(&mut *conn, &scene).await?;
+        let meta = conn
+            .row_meta(NODES, scene_id, id)
             .await?
             .filter(|m| !m.removed)
             .ok_or(ServiceError::NotFound("node"))?;
-        let mut tx = conn.begin_with(WRITE_TX).await?;
-        for (edge, edge_meta) in query::all_edges(&mut tx, scene_id).await? {
+        let mut tx = conn.begin().await?;
+        for (edge, edge_meta) in tx.draft_edges(scene_id).await? {
             if !edge_meta.removed && (edge.source_node_id == id || edge.target_node_id == id) {
-                remove_row(&mut tx, EDGES, edge_meta).await?;
+                remove_row(&mut *tx, EDGES, edge_meta).await?;
             }
         }
-        remove_row(&mut tx, NODES, meta).await?;
-        query::touch(&mut tx, scene_id).await?;
+        remove_row(&mut *tx, NODES, meta).await?;
+        touch(&mut *tx, scene_id).await?;
         tx.commit().await?;
-        self.collect_garbage(&mut conn).await?;
+        self.collect_garbage(&mut *conn).await?;
         Ok(())
     }
 
@@ -654,15 +655,16 @@ impl Service {
     ) -> Result<(), ServiceError> {
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
-        let scene = self.scene_row(&mut conn, scene_id).await?;
-        self.ensure_draft(&mut conn, &scene).await?;
-        let meta = query::meta(&mut conn, EDGES, scene_id, id)
+        let scene = self.scene_row(&mut *conn, scene_id).await?;
+        self.ensure_draft(&mut *conn, &scene).await?;
+        let meta = conn
+            .row_meta(EDGES, scene_id, id)
             .await?
             .filter(|m| !m.removed)
             .ok_or(ServiceError::NotFound("edge"))?;
-        let mut tx = conn.begin_with(WRITE_TX).await?;
-        remove_row(&mut tx, EDGES, meta).await?;
-        query::touch(&mut tx, scene_id).await?;
+        let mut tx = conn.begin().await?;
+        remove_row(&mut *tx, EDGES, meta).await?;
+        touch(&mut *tx, scene_id).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -686,23 +688,21 @@ impl Service {
     ) -> Result<Edge, ServiceError> {
         self.restore(EDGES, scene_id, id).await?;
         let mut conn = self.conn().await?;
-        Ok(
-            query_sqlite::get_edge(&mut conn, Store::Draft, scene_id, id)
-                .await
-                .map_err(not_found("edge"))?
-                .into(),
-        )
+        Ok(conn
+            .get_edge(Store::Draft, scene_id, id)
+            .await
+            .map_err(not_found("edge"))?
+            .into())
     }
 
-    async fn restore(&self, table: &str, scene_id: &str, id: &str) -> Result<(), ServiceError> {
+    async fn restore(&self, table: RowKind, scene_id: &str, id: &str) -> Result<(), ServiceError> {
         let what = if table == NODES { "node" } else { "edge" };
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
-        self.scene_row(&mut conn, scene_id).await?;
-        query::get(&mut conn, scene_id)
-            .await?
-            .ok_or_else(no_draft)?;
-        let mut meta = query::meta(&mut conn, table, scene_id, id)
+        self.scene_row(&mut *conn, scene_id).await?;
+        conn.get_draft(scene_id).await?.ok_or_else(no_draft)?;
+        let mut meta = conn
+            .row_meta(table, scene_id, id)
             .await?
             .ok_or(ServiceError::NotFound(what))?;
         if !meta.removed {
@@ -718,7 +718,8 @@ impl Service {
             ));
         }
         if table == EDGES {
-            let edge = query::all_edges(&mut conn, scene_id)
+            let edge = conn
+                .draft_edges(scene_id)
                 .await?
                 .into_iter()
                 .find(|(e, _)| e.id == id)
@@ -726,7 +727,8 @@ impl Service {
                 .ok_or(ServiceError::NotFound("edge"))?;
             let mut errors = vec![];
             for node_id in [&edge.source_node_id, &edge.target_node_id] {
-                if query_sqlite::get_node(&mut conn, Store::Draft, scene_id, node_id)
+                if conn
+                    .get_node(Store::Draft, scene_id, node_id)
                     .await
                     .is_err()
                 {
@@ -743,24 +745,22 @@ impl Service {
             }
         }
         meta.removed = false;
-        let mut tx = conn.begin_with(WRITE_TX).await?;
-        query::set_meta(&mut tx, table, id, &meta)
-            .await
-            .map_err(|e| {
-                if e.as_database_error().map(|d| d.kind()) == Some(ErrorKind::UniqueViolation) {
-                    ServiceError::Conflict(
-                        "another edge in the draft has the same direction".into(),
-                        vec![],
-                    )
-                } else {
-                    e.into()
-                }
-            })?;
+        let mut tx = conn.begin().await?;
+        tx.set_row_meta(table, id, &meta).await.map_err(|e| {
+            if matches!(e, StoreError::Unique(_)) {
+                ServiceError::Conflict(
+                    "another edge in the draft has the same direction".into(),
+                    vec![],
+                )
+            } else {
+                e.into()
+            }
+        })?;
         if table == EDGES {
             // Graph rules (a SINK sends nothing, …) hold for restored edges too.
-            check_graph(&mut tx, Store::Draft, scene_id).await?;
+            check_graph(&mut *tx, Store::Draft, scene_id).await?;
         }
-        query::touch(&mut tx, scene_id).await?;
+        touch(&mut *tx, scene_id).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -773,10 +773,8 @@ impl Service {
     pub(crate) async fn rebase_draft(&self, scene_id: &str) -> Result<RebaseReport, ServiceError> {
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
-        let scene = self.scene_row(&mut conn, scene_id).await?;
-        let draft = query::get(&mut conn, scene_id)
-            .await?
-            .ok_or_else(no_draft)?;
+        let scene = self.scene_row(&mut *conn, scene_id).await?;
+        let draft = conn.get_draft(scene_id).await?.ok_or_else(no_draft)?;
         let mut report = RebaseReport {
             from_revision: draft.base_revision,
             to_revision: scene.revision,
@@ -785,7 +783,7 @@ impl Service {
         if draft.base_revision == scene.revision {
             return Ok(report);
         }
-        let mut tx = conn.begin_with(WRITE_TX).await?;
+        let mut tx = conn.begin().await?;
 
         // Settings.
         let live_settings =
@@ -794,8 +792,7 @@ impl Service {
             settings_hash(&draft.name, draft.max_hops, &draft.defaults, &draft.groups);
         if live_settings != draft.base_hash {
             if draft_settings == draft.base_hash {
-                query::set_settings(
-                    &mut tx,
+                tx.set_draft_settings(
                     scene_id,
                     &scene.name,
                     scene.max_hops,
@@ -803,13 +800,14 @@ impl Service {
                     &scene.groups,
                 )
                 .await?;
-                query::set_settings_meta(&mut tx, scene_id, &live_settings, None).await?;
+                tx.set_draft_settings_meta(scene_id, &live_settings, None)
+                    .await?;
                 report.taken_live.push("settings".into());
             } else if draft_settings == live_settings {
-                query::set_settings_meta(&mut tx, scene_id, &live_settings, None).await?;
+                tx.set_draft_settings_meta(scene_id, &live_settings, None)
+                    .await?;
             } else {
-                query::set_settings_meta(
-                    &mut tx,
+                tx.set_draft_settings_meta(
                     scene_id,
                     &live_settings,
                     Some(Conflict::ChangedBoth.as_str()),
@@ -820,23 +818,22 @@ impl Service {
         }
 
         // Nodes.
-        let live_uploads = uploads_by_node(
-            query_sqlite::list_scene_uploads(&mut tx, Store::Live, scene_id).await?,
-        );
-        let draft_uploads = uploads_by_node(query::all_uploads(&mut tx, scene_id).await?);
-        let mut live_nodes: HashMap<String, NodeRow> =
-            query_sqlite::list_nodes(&mut tx, Store::Live, scene_id)
-                .await?
-                .into_iter()
-                .map(|n| (n.id.clone(), n))
-                .collect();
-        let edges_before: Vec<String> = query::all_edges(&mut tx, scene_id)
+        let live_uploads = uploads_by_node(tx.list_scene_uploads(Store::Live, scene_id).await?);
+        let draft_uploads = uploads_by_node(tx.draft_uploads(scene_id).await?);
+        let mut live_nodes: HashMap<String, NodeRow> = tx
+            .list_nodes(Store::Live, scene_id)
+            .await?
+            .into_iter()
+            .map(|n| (n.id.clone(), n))
+            .collect();
+        let edges_before: Vec<String> = tx
+            .draft_edges(scene_id)
             .await?
             .into_iter()
             .filter(|(_, m)| !m.removed)
             .map(|(e, _)| e.id)
             .collect();
-        for (node, meta) in query::all_nodes(&mut tx, scene_id).await? {
+        for (node, meta) in tx.draft_nodes(scene_id).await? {
             let live = live_nodes.remove(&node.id);
             let Some(base) = meta.base_hash.clone() else {
                 continue; // added in the draft
@@ -850,7 +847,7 @@ impl Service {
             match live {
                 None => {
                     if !draft_changed || meta.removed {
-                        query::delete_row(&mut tx, NODES, &node.id).await?;
+                        tx.delete_draft_row(NODES, &node.id).await?;
                         report.taken_live.push(label);
                     } else {
                         let meta = RowMeta {
@@ -858,7 +855,7 @@ impl Service {
                             conflict: Some(Conflict::RemovedLive.as_str().into()),
                             ..meta
                         };
-                        query::set_meta(&mut tx, NODES, &node.id, &meta).await?;
+                        tx.set_row_meta(NODES, &node.id, &meta).await?;
                         report.conflicts.push(label);
                     }
                 }
@@ -869,14 +866,14 @@ impl Service {
                         continue;
                     }
                     if !draft_changed {
-                        take_live_node(&mut tx, &live, live_files, &live_hash).await?;
+                        take_live_node(&mut *tx, &live, live_files, &live_hash).await?;
                         report.taken_live.push(label);
                     } else if !meta.removed && node_hash(&node, draft_files) == live_hash {
                         let meta = RowMeta {
                             base_hash: Some(live_hash),
                             ..meta
                         };
-                        query::set_meta(&mut tx, NODES, &node.id, &meta).await?;
+                        tx.set_row_meta(NODES, &node.id, &meta).await?;
                     } else {
                         let conflict = if meta.removed {
                             Conflict::ChangedLive
@@ -888,7 +885,7 @@ impl Service {
                             conflict: Some(conflict.as_str().into()),
                             ..meta
                         };
-                        query::set_meta(&mut tx, NODES, &node.id, &meta).await?;
+                        tx.set_row_meta(NODES, &node.id, &meta).await?;
                         report.conflicts.push(label);
                     }
                 }
@@ -897,18 +894,18 @@ impl Service {
         // Added live since the base.
         for live in live_nodes.values() {
             let files = live_uploads.get(&live.id).map(Vec::as_slice).unwrap_or(&[]);
-            take_live_node(&mut tx, live, files, &node_hash(live, files)).await?;
+            take_live_node(&mut *tx, live, files, &node_hash(live, files)).await?;
             report.taken_live.push(format!("node {}", live.id));
         }
 
         // Edges.
-        let mut live_edges: HashMap<String, EdgeRow> =
-            query_sqlite::list_edges(&mut tx, Store::Live, scene_id)
-                .await?
-                .into_iter()
-                .map(|e| (e.id.clone(), e))
-                .collect();
-        let draft_edges = query::all_edges(&mut tx, scene_id).await?;
+        let mut live_edges: HashMap<String, EdgeRow> = tx
+            .list_edges(Store::Live, scene_id)
+            .await?
+            .into_iter()
+            .map(|e| (e.id.clone(), e))
+            .collect();
+        let draft_edges = tx.draft_edges(scene_id).await?;
         let present: std::collections::HashSet<String> = edges_before.into_iter().collect();
         for id in present
             .iter()
@@ -926,7 +923,7 @@ impl Service {
             match live {
                 None => {
                     if !draft_changed || meta.removed {
-                        query::delete_row(&mut tx, EDGES, &edge.id).await?;
+                        tx.delete_draft_row(EDGES, &edge.id).await?;
                         report.taken_live.push(label);
                     } else {
                         let meta = RowMeta {
@@ -934,7 +931,7 @@ impl Service {
                             conflict: Some(Conflict::RemovedLive.as_str().into()),
                             ..meta
                         };
-                        query::set_meta(&mut tx, EDGES, &edge.id, &meta).await?;
+                        tx.set_row_meta(EDGES, &edge.id, &meta).await?;
                         report.conflicts.push(label);
                     }
                 }
@@ -944,7 +941,7 @@ impl Service {
                         continue;
                     }
                     if !draft_changed {
-                        if take_live_edge(&mut tx, &live, &live_hash).await? {
+                        if take_live_edge(&mut *tx, &live, &live_hash).await? {
                             report.taken_live.push(label);
                         } else {
                             let meta = RowMeta {
@@ -952,7 +949,7 @@ impl Service {
                                 conflict: Some(Conflict::ChangedBoth.as_str().into()),
                                 ..meta
                             };
-                            query::set_meta(&mut tx, EDGES, &edge.id, &meta).await?;
+                            tx.set_row_meta(EDGES, &edge.id, &meta).await?;
                             report.conflicts.push(label);
                         }
                     } else if !meta.removed && edge_hash(&edge) == live_hash {
@@ -960,7 +957,7 @@ impl Service {
                             base_hash: Some(live_hash),
                             ..meta
                         };
-                        query::set_meta(&mut tx, EDGES, &edge.id, &meta).await?;
+                        tx.set_row_meta(EDGES, &edge.id, &meta).await?;
                     } else {
                         let conflict = if meta.removed {
                             Conflict::ChangedLive
@@ -972,40 +969,40 @@ impl Service {
                             conflict: Some(conflict.as_str().into()),
                             ..meta
                         };
-                        query::set_meta(&mut tx, EDGES, &edge.id, &meta).await?;
+                        tx.set_row_meta(EDGES, &edge.id, &meta).await?;
                         report.conflicts.push(label);
                     }
                 }
             }
         }
         for live in live_edges.values() {
-            if take_live_edge(&mut tx, live, &edge_hash(live)).await? {
+            if take_live_edge(&mut *tx, live, &edge_hash(live)).await? {
                 report.taken_live.push(format!("edge {}", live.id));
             }
         }
         // An edge whose node is removed (on either side) goes with it.
-        let nodes_there: std::collections::HashSet<String> =
-            query_sqlite::list_nodes(&mut tx, Store::Draft, scene_id)
-                .await?
-                .into_iter()
-                .map(|n| n.id)
-                .collect();
-        for (edge, meta) in query::all_edges(&mut tx, scene_id).await? {
+        let nodes_there: std::collections::HashSet<String> = tx
+            .list_nodes(Store::Draft, scene_id)
+            .await?
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        for (edge, meta) in tx.draft_edges(scene_id).await? {
             if !meta.removed
                 && (!nodes_there.contains(&edge.source_node_id)
                     || !nodes_there.contains(&edge.target_node_id))
             {
-                remove_row(&mut tx, EDGES, meta).await?;
+                remove_row(&mut *tx, EDGES, meta).await?;
                 report.dropped_edges.push(format!("edge {}", edge.id));
             }
         }
         report.dropped_edges.sort();
         report.dropped_edges.dedup();
 
-        query::set_base_revision(&mut tx, scene_id, scene.revision).await?;
-        query::touch(&mut tx, scene_id).await?;
+        tx.set_draft_base_revision(scene_id, scene.revision).await?;
+        touch(&mut *tx, scene_id).await?;
         tx.commit().await?;
-        self.collect_garbage(&mut conn).await?;
+        self.collect_garbage(&mut *conn).await?;
         log::info!(
             "Scene service: rebased the draft of scene [{scene_id}] from revision {} to {} ({} conflict(s))",
             report.from_revision,
@@ -1026,17 +1023,15 @@ impl Service {
         {
             let _guard = self.lock.lock().await;
             let mut conn = self.conn().await?;
-            let scene = self.scene_row(&mut conn, scene_id).await?;
-            let draft = query::get(&mut conn, scene_id)
-                .await?
-                .ok_or_else(no_draft)?;
+            let scene = self.scene_row(&mut *conn, scene_id).await?;
+            let draft = conn.get_draft(scene_id).await?.ok_or_else(no_draft)?;
             if draft.base_revision != scene.revision {
                 return Err(ServiceError::Conflict(
                     "live has changed again since the rebase: rebase the draft first".into(),
                     vec![],
                 ));
             }
-            let mut tx = conn.begin_with(WRITE_TX).await?;
+            let mut tx = conn.begin().await?;
             match &target {
                 Target::Settings => {
                     if draft.conflict.is_none() {
@@ -1046,8 +1041,7 @@ impl Service {
                         ));
                     }
                     if keep == Keep::Live {
-                        query::set_settings(
-                            &mut tx,
+                        tx.set_draft_settings(
                             scene_id,
                             &scene.name,
                             scene.max_hops,
@@ -1056,14 +1050,16 @@ impl Service {
                         )
                         .await?;
                     }
-                    query::set_settings_meta(&mut tx, scene_id, &draft.base_hash, None).await?;
+                    tx.set_draft_settings_meta(scene_id, &draft.base_hash, None)
+                        .await?;
                 }
                 Target::Node(id) | Target::Edge(id) => {
                     let (table, what) = match &target {
                         Target::Node(_) => (NODES, "node"),
                         _ => (EDGES, "edge"),
                     };
-                    let meta = query::meta(&mut tx, table, scene_id, id)
+                    let meta = tx
+                        .row_meta(table, scene_id, id)
                         .await?
                         .ok_or(ServiceError::NotFound(what))?;
                     if meta.conflict.is_none() {
@@ -1078,46 +1074,38 @@ impl Service {
                                 conflict: None,
                                 ..meta
                             };
-                            query::set_meta(&mut tx, table, id, &meta).await?;
+                            tx.set_row_meta(table, id, &meta).await?;
                         }
                         Keep::Live if table == NODES => {
-                            match query_sqlite::get_node(&mut tx, Store::Live, scene_id, id).await {
+                            match tx.get_node(Store::Live, scene_id, id).await {
                                 Ok(live) => {
-                                    let files =
-                                        query_sqlite::list_uploads(&mut tx, Store::Live, id)
-                                            .await?;
+                                    let files = tx.list_uploads(Store::Live, id).await?;
                                     let hash = node_hash(&live, &files);
-                                    take_live_node(&mut tx, &live, &files, &hash).await?;
+                                    take_live_node(&mut *tx, &live, &files, &hash).await?;
                                 }
-                                Err(sqlx::Error::RowNotFound) => {
-                                    query::delete_row(&mut tx, NODES, id).await?
-                                }
+                                Err(StoreError::NotFound) => tx.delete_draft_row(NODES, id).await?,
                                 Err(e) => return Err(e.into()),
                             }
                         }
-                        Keep::Live => {
-                            match query_sqlite::get_edge(&mut tx, Store::Live, scene_id, id).await {
-                                Ok(live) => {
-                                    if !take_live_edge(&mut tx, &live, &edge_hash(&live)).await? {
-                                        return Err(ServiceError::Conflict(
+                        Keep::Live => match tx.get_edge(Store::Live, scene_id, id).await {
+                            Ok(live) => {
+                                if !take_live_edge(&mut *tx, &live, &edge_hash(&live)).await? {
+                                    return Err(ServiceError::Conflict(
                                         "live's edge clashes with the draft: its nodes are removed here, or another edge has its direction".into(),
                                         vec![],
                                     ));
-                                    }
                                 }
-                                Err(sqlx::Error::RowNotFound) => {
-                                    query::delete_row(&mut tx, EDGES, id).await?
-                                }
-                                Err(e) => return Err(e.into()),
                             }
-                        }
+                            Err(StoreError::NotFound) => tx.delete_draft_row(EDGES, id).await?,
+                            Err(e) => return Err(e.into()),
+                        },
                     }
-                    check_graph(&mut tx, Store::Draft, scene_id).await?;
+                    check_graph(&mut *tx, Store::Draft, scene_id).await?;
                 }
             }
-            query::touch(&mut tx, scene_id).await?;
+            touch(&mut *tx, scene_id).await?;
             tx.commit().await?;
-            self.collect_garbage(&mut conn).await?;
+            self.collect_garbage(&mut *conn).await?;
         }
         self.get_draft(scene_id).await
     }
@@ -1139,14 +1127,13 @@ fn row_change(meta: &RowMeta, hash: impl FnOnce() -> String) -> Change {
 /// Removes a draft row: a tombstone if it's from live, gone if it was added
 /// in the draft.
 async fn remove_row(
-    tx: &mut sqlx::SqliteConnection,
-    table: &str,
+    tx: &mut (impl Ops + ?Sized),
+    table: RowKind,
     meta: RowMeta,
 ) -> Result<(), ServiceError> {
     if meta.base_hash.is_some() {
         let id = meta.id.clone();
-        query::set_meta(
-            tx,
+        tx.set_row_meta(
             table,
             &id,
             &RowMeta {
@@ -1157,14 +1144,14 @@ async fn remove_row(
         )
         .await?;
     } else {
-        query::delete_row(tx, table, &meta.id).await?;
+        tx.delete_draft_row(table, &meta.id).await?;
     }
     Ok(())
 }
 
 /// Puts live's node (and its uploads) into the draft, as its new base.
 async fn take_live_node(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut (impl Ops + ?Sized),
     live: &NodeRow,
     files: &[NodeUpload],
     hash: &str,
@@ -1175,15 +1162,15 @@ async fn take_live_node(
         removed: false,
         conflict: None,
     };
-    query::put_node(tx, live, &meta).await?;
-    query::replace_uploads(tx, Store::Draft, &live.id, files).await?;
+    tx.put_draft_node(live, &meta).await?;
+    tx.replace_uploads(Store::Draft, &live.id, files).await?;
     Ok(())
 }
 
 /// Puts live's edge into the draft, as its new base. `false` if it doesn't
 /// fit the draft (a node removed here, or another edge in its direction).
 async fn take_live_edge(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut (impl Ops + ?Sized),
     live: &EdgeRow,
     hash: &str,
 ) -> Result<bool, ServiceError> {
@@ -1194,18 +1181,17 @@ async fn take_live_edge(
         conflict: None,
     };
     for node_id in [&live.source_node_id, &live.target_node_id] {
-        if query_sqlite::get_node(tx, Store::Draft, &live.scene_id, node_id)
+        if tx
+            .get_node(Store::Draft, &live.scene_id, node_id)
             .await
             .is_err()
         {
             return Ok(false);
         }
     }
-    match query::put_edge(tx, live, &meta).await {
+    match tx.put_draft_edge(live, &meta).await {
         Ok(()) => Ok(true),
-        Err(e) if e.as_database_error().map(|d| d.kind()) == Some(ErrorKind::UniqueViolation) => {
-            Ok(false)
-        }
+        Err(StoreError::Unique(_)) => Ok(false),
         Err(e) => Err(e.into()),
     }
 }

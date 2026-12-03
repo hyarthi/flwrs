@@ -31,9 +31,7 @@ impl From<ServiceError> for ApiError {
                 api_error(StatusCode::SERVICE_UNAVAILABLE, message, vec![])
             }
             ServiceError::Forbidden(message) => api_error(StatusCode::FORBIDDEN, message, vec![]),
-            e @ (ServiceError::Query(_)
-            | ServiceError::Connection(_)
-            | ServiceError::Unknown(_)) => internal("Scenes API", e),
+            e @ (ServiceError::Store(_) | ServiceError::Unknown(_)) => internal("Scenes API", e),
         }
     }
 }

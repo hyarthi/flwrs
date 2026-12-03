@@ -363,7 +363,7 @@
   // ---- run-time settings shown in the form (others are kept as they are) ----
 
   type Unit = 'bytes' | 'ms';
-  const RUNTIME: { path: string[]; label: string; hint?: string; type: 'number' | 'when_full' | 'tri'; unit?: Unit }[] = [
+  const RUNTIME: { path: string[]; label: string; hint?: string; type: 'number' | 'when_full' | 'tri' | 'store'; unit?: Unit }[] = [
     { path: ['is_critical_path'], label: 'Critical', hint: 'if it fails, the whole scene fails; otherwise only this node goes offline', type: 'tri' },
     { path: ['queue', 'capacity'], label: 'Queue capacity (events)', type: 'number' },
     { path: ['queue', 'max_bytes'], label: 'Queue size (bytes)', type: 'number', unit: 'bytes' },
@@ -371,6 +371,7 @@
     { path: ['queue', 'block_timeout_ms'], label: 'Block timeout (ms)', type: 'number', unit: 'ms' },
     { path: ['queue', 'durable'], label: 'Durable queue (survives a restart)', type: 'tri' },
     { path: ['queue', 'spill', 'enabled'], label: 'Spill to disk when memory is short', type: 'tri' },
+    { path: ['queue', 'store'], label: 'Queue store', hint: 'where a spill or durable queue keeps its events (a store in the server’s [stores])', type: 'store' },
     { path: ['delivery', 'max_attempts'], label: 'Delivery attempts', hint: 'then the event is dead-lettered', type: 'number' },
     { path: ['delivery', 'retry_delay_ms'], label: 'Retry delay (ms)', type: 'number', unit: 'ms' },
     { path: ['init_timeout_ms'], label: 'Start timeout (ms)', type: 'number', unit: 'ms' },
@@ -399,6 +400,7 @@
       return durable ? 'on' : 'off';
     }
     if (key === 'queue.when_full') return typeof value === 'string' ? (WHEN_FULL[value] ?? value) : 'block';
+    if (key === 'queue.store') return sceneDefaults.queue_store ?? (typeof value === 'string' ? value : '');
     if (!plugin) return '';
     if (key === 'max_restarts' && value === undefined) return 'automatic';
     if (key === 'max_restarts' && value === -1) return 'try forever';
@@ -418,9 +420,14 @@
 
   // Whether the hub has a TLS listener: token nodes then require TLS by default.
   let tlsAvailable = $state<boolean | null>(null);
+  /** The server's stores (for the queue store). */
+  let stores = $state<{ name: string; backend: string }[]>([]);
   $effect(() => {
     getInfo()
-      .then((info) => (tlsAvailable = info.hub_tls_address !== null))
+      .then((info) => {
+        tlsAvailable = info.hub_tls_address !== null;
+        stores = info.stores;
+      })
       .catch(() => {});
   });
   const sceneAuth = $derived(sceneDefaults.remote_auth ?? 'token');
@@ -729,6 +736,16 @@
             {f.label}
             {#if f.type === 'number'}
               <input class="input" type="number" min={f.path[0] === 'max_restarts' ? -1 : 0} placeholder={defaultLabel(f.path, f.unit)} value={typeof value === 'number' ? value : ''} oninput={(e) => setRuntime(f.path, e.currentTarget.value === '' ? undefined : Number(e.currentTarget.value))} />
+            {:else if f.type === 'store'}
+              <select class="input" value={(value as string) ?? ''} onchange={(e) => setRuntime(f.path, e.currentTarget.value || undefined)}>
+                <option value="">{defaultLabel(f.path)}</option>
+                {#each stores as store (store.name)}
+                  <option value={store.name}>{store.name} ({store.backend})</option>
+                {/each}
+                {#if typeof value === 'string' && !stores.some((s) => s.name === value)}
+                  <option value={value}>{value} (not on this server)</option>
+                {/if}
+              </select>
             {:else if f.type === 'when_full'}
               <select class="input" value={(value as string) ?? ''} onchange={(e) => setRuntime(f.path, e.currentTarget.value || undefined)}>
                 <option value="">{defaultLabel(f.path)}</option>

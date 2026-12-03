@@ -15,6 +15,7 @@
 use crate::config::{LastWill, ProtocolVersion, RetainHandling, Settings, Subscription};
 use flwrs_plugin::schema::payload::PluginPayload;
 use flwrs_types::value::Value;
+use parking_lot::Mutex;
 use rumqttc::v5::mqttbytes::v5::{
     Filter, LastWill as LastWill5, Packet as Packet5, Publish as Publish5, RetainForwardRule,
     SubscribeReasonCode as SubCode5,
@@ -22,7 +23,7 @@ use rumqttc::v5::mqttbytes::v5::{
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, VecDeque};
 use std::hash::BuildHasher;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 
@@ -67,12 +68,8 @@ pub struct Inbox {
 }
 
 impl Inbox {
-    fn lock(&self) -> MutexGuard<'_, InboxState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     fn push(&self, item: Item, max_qos0: usize) {
-        let mut s = self.lock();
+        let mut s = self.state.lock();
         if item.qos == 0 {
             if s.qos0 >= max_qos0 {
                 s.dropped_qos0 += 1;
@@ -98,7 +95,7 @@ impl Inbox {
     /// queue until [`Self::emitted`]: a `run` cancelled meanwhile loses nothing.
     pub async fn next(&self) -> PluginPayload {
         loop {
-            if let Some(item) = self.lock().queue.front() {
+            if let Some(item) = self.state.lock().queue.front() {
                 return item.payload.clone();
             }
             self.arrived.notified().await;
@@ -115,7 +112,7 @@ impl Inbox {
 
     /// The first message was emitted: it now awaits its confirmation.
     pub fn emitted(&self) {
-        let mut s = self.lock();
+        let mut s = self.state.lock();
         if let Some(item) = Self::pop_queue(&mut s) {
             s.unconfirmed.push_back(item);
         }
@@ -123,18 +120,18 @@ impl Inbox {
 
     /// The first message was emitted and needs no confirmation (`on_emit`).
     pub fn take(&self) -> Option<Item> {
-        Self::pop_queue(&mut self.lock())
+        Self::pop_queue(&mut self.state.lock())
     }
 
     /// The oldest emitted message was confirmed (or finally refused).
     pub fn confirmed(&self) -> Option<Item> {
-        self.lock().unconfirmed.pop_front()
+        self.state.lock().unconfirmed.pop_front()
     }
 
     /// Messages emitted but never confirmed (the hub connection dropped)
     /// go back to the front of the queue, in order, to be emitted again.
     pub fn requeue_unconfirmed(&self) {
-        let mut s = self.lock();
+        let mut s = self.state.lock();
         while let Some(item) = s.unconfirmed.pop_back() {
             if item.qos == 0 {
                 s.qos0 += 1;
@@ -145,7 +142,7 @@ impl Inbox {
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        let s = self.lock();
+        let s = self.state.lock();
         s.queue.len() + s.unconfirmed.len()
     }
 }
@@ -187,16 +184,12 @@ impl Connection {
         conn
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// Acknowledges a message to the broker (nothing for QoS 0). A message
     /// from an earlier connection can't be: with a persistent session the
     /// broker sends it again (a duplicate), otherwise it's done.
     pub async fn ack(&self, item: &Item) {
         let client = {
-            let state = self.lock();
+            let state = self.state.lock();
             let current = state.generation;
             match (&item.token, &state.client) {
                 (Some(AckToken::V4(g, _) | AckToken::V5(g, _)), Some(client)) if *g == current => {
@@ -217,7 +210,7 @@ impl Connection {
 
     /// A clean disconnect (the broker drops the Last Will).
     pub fn disconnect(&self) {
-        match &self.lock().client {
+        match &self.state.lock().client {
             Some(Client::V4(c)) => drop(c.try_disconnect()),
             Some(Client::V5(c)) => drop(c.try_disconnect()),
             None => {}
@@ -231,7 +224,7 @@ impl Connection {
         loop {
             let (client, mut event_loop) = build(&self.settings);
             let generation = {
-                let mut state = self.lock();
+                let mut state = self.state.lock();
                 state.generation += 1;
                 state.client = Some(client.clone());
                 state.generation
@@ -284,7 +277,7 @@ impl Connection {
                     Err(e) => break e,
                 }
             };
-            self.lock().client = None;
+            self.state.lock().client = None;
             if started.elapsed() >= STABLE {
                 delay = MIN_DELAY;
             }
@@ -618,7 +611,7 @@ mod tests {
         }
         inbox.push(item(9, 1), 2);
         assert_eq!(inbox.len(), 3);
-        assert_eq!(inbox.lock().dropped_qos0, 3);
+        assert_eq!(inbox.state.lock().dropped_qos0, 3);
         inbox.take();
         inbox.push(item(7, 0), 2);
         assert_eq!(inbox.len(), 3);

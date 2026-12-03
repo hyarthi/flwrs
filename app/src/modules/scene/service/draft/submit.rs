@@ -191,18 +191,16 @@ impl Service {
         {
             let _guard = self.lock.lock().await;
             let mut conn = self.conn().await?;
-            let scene = self.scene_row(&mut conn, scene_id).await?;
-            let row = query::get(&mut conn, scene_id)
-                .await?
-                .ok_or_else(no_draft)?;
+            let scene = self.scene_row(&mut *conn, scene_id).await?;
+            let row = conn.get_draft(scene_id).await?.ok_or_else(no_draft)?;
             if row.base_revision != scene.revision || row.update_time != update_time {
                 return Err(ServiceError::Conflict(
                     "the draft or live changed while submitting; try again".into(),
                     vec![],
                 ));
             }
-            query::mark_waiting(&mut conn, scene_id, &id).await?;
-            let replaced = self.submit_waits.lock().expect("not poisoned").insert(
+            conn.mark_waiting(scene_id, &id).await?;
+            let replaced = self.submit_waits.lock().insert(
                 scene_id.to_string(),
                 SubmitWait {
                     id: id.clone(),
@@ -301,7 +299,7 @@ impl Service {
             .finish_wait(&scene_id, &id, update_time, end, live_moved)
             .await;
         {
-            let mut waits = self.submit_waits.lock().expect("not poisoned");
+            let mut waits = self.submit_waits.lock();
             if waits.get(&scene_id).is_some_and(|w| w.id == id) {
                 waits.remove(&scene_id);
             }
@@ -370,8 +368,8 @@ impl Service {
             return Standing::Yes; // looked at again on the next change
         };
         let (Ok(scene), Ok(Some(row))) = (
-            query_sqlite::get_scene(&mut conn, scene_id).await,
-            query::get(&mut conn, scene_id).await,
+            conn.get_scene(scene_id).await,
+            conn.get_draft(scene_id).await,
         ) else {
             return Standing::Superseded;
         };
@@ -393,7 +391,7 @@ impl Service {
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
         let text = serde_json::to_string(issues).expect("issues serialize");
-        query::set_wait_problems(&mut conn, scene_id, id, &text).await?;
+        conn.set_wait_problems(scene_id, id, &text).await?;
         Ok(())
     }
 
@@ -409,7 +407,7 @@ impl Service {
             let _guard = self.lock.lock().await;
             let mut conn = self.conn().await?;
             let text = serde_json::to_string(issues).expect("issues serialize");
-            query::mark_failed(&mut conn, scene_id, id, &text, message).await?;
+            conn.mark_failed(scene_id, id, &text, message).await?;
             Ok(())
         }
         .await;
@@ -423,17 +421,12 @@ impl Service {
         &self,
         scene_id: &str,
     ) -> Result<(), ServiceError> {
-        if let Some(wait) = self
-            .submit_waits
-            .lock()
-            .expect("not poisoned")
-            .remove(scene_id)
-        {
+        if let Some(wait) = self.submit_waits.lock().remove(scene_id) {
             wait.cancel.cancel();
         }
         let _guard = self.lock.lock_read().await;
         let mut conn = self.conn().await?;
-        if query::clear_submit(&mut conn, scene_id).await? > 0 {
+        if conn.clear_submit(scene_id).await? > 0 {
             self.lock.bump();
         }
         Ok(())
@@ -442,7 +435,7 @@ impl Service {
     /// At start-up: no wait survives a restart. Live never changed.
     pub(crate) async fn fail_stale_submits(&self) -> Result<(), ServiceError> {
         let mut conn = self.conn().await?;
-        let failed = query::fail_all_waiting(&mut conn, RESTARTED).await?;
+        let failed = conn.fail_all_waiting(RESTARTED).await?;
         if failed > 0 {
             log::warn!("Scene service: {failed} draft submit(s) were waiting at the last stop");
         }
@@ -457,7 +450,7 @@ impl Service {
         };
         let retry = (state == DraftSubmitState::Waiting)
             .then(|| {
-                let waits = self.submit_waits.lock().expect("not poisoned");
+                let waits = self.submit_waits.lock();
                 waits
                     .get(&row.scene_id)
                     .filter(|w| row.submit_id.as_deref() == Some(w.id.as_str()))
@@ -491,11 +484,9 @@ impl Service {
     ) -> Result<Scene, ServiceError> {
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
-        let scene = self.scene_row(&mut conn, scene_id).await?;
+        let scene = self.scene_row(&mut *conn, scene_id).await?;
         // Re-checked under the lock: nothing moved since.
-        let row = query::get(&mut conn, scene_id)
-            .await?
-            .ok_or_else(no_draft)?;
+        let row = conn.get_draft(scene_id).await?.ok_or_else(no_draft)?;
         if row.base_revision != scene.revision
             || row.update_time != update_time
             || wait.is_some_and(|id| row.submit_id.as_deref() != Some(id))
@@ -514,13 +505,14 @@ impl Service {
         }
         // From the stored rows (configs as stored, so unchanged nodes stay
         // byte-identical).
-        let mut uploads = uploads_by_node(query::all_uploads(&mut conn, scene_id).await?);
+        let mut uploads = uploads_by_node(conn.draft_uploads(scene_id).await?);
         let target = TargetGraph {
             name: row.name.clone(),
             max_hops: row.max_hops,
             defaults: row.defaults.clone(),
             groups: row.groups.clone(),
-            nodes: query::all_nodes(&mut conn, scene_id)
+            nodes: conn
+                .draft_nodes(scene_id)
                 .await?
                 .into_iter()
                 .filter(|(_, m)| !m.removed)
@@ -529,37 +521,35 @@ impl Service {
                     TargetNode::from_row(n, files)
                 })
                 .collect(),
-            edges: query::all_edges(&mut conn, scene_id)
+            edges: conn
+                .draft_edges(scene_id)
                 .await?
                 .into_iter()
                 .filter(|(_, m)| !m.removed)
                 .map(|(e, _)| TargetEdge::from_row(e))
                 .collect(),
         };
-        let mut tx = conn.begin_with(WRITE_TX).await?;
-        let applied = self.apply_graph(&mut tx, &scene, &target).await?;
-        query::delete(&mut tx, scene_id).await?;
+        let mut tx = conn.begin().await?;
+        let applied = self.apply_graph(&mut *tx, &scene, &target).await?;
+        tx.delete_draft(scene_id).await?;
         if disable {
-            query_sqlite::set_scene_enabled(&mut tx, scene_id, false).await?;
+            tx.set_scene_enabled(scene_id, false).await?;
         }
         tx.commit().await?;
-        self.after_apply(&mut conn, &scene, &applied, disable)
+        self.after_apply(&mut *conn, &scene, &applied, disable)
             .await?;
         log::info!(
             "Scene service: submitted the draft of scene [{scene_id}] (revision {}){}",
             scene.revision + 1,
             if disable { "; scene disabled" } else { "" }
         );
-        self.scene_row(&mut conn, scene_id).await
+        self.scene_row(&mut *conn, scene_id).await
     }
 
     /// Whether a wait's task is still registered.
     #[cfg(test)]
     pub(crate) fn has_submit_wait(&self, scene_id: &str) -> bool {
-        self.submit_waits
-            .lock()
-            .expect("not poisoned")
-            .contains_key(scene_id)
+        self.submit_waits.lock().contains_key(scene_id)
     }
 
     /// [`Service::submit`], for tests that expect it to commit.

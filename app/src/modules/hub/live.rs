@@ -8,8 +8,9 @@
 use bytes::Bytes;
 use flwrs_plugin::plugin::live::{MAX_CHANNELS, channel_is_valid, media_type_is_valid};
 use flwrs_plugin::schema::protocol::LiveFeed;
+use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use tokio::sync::watch;
 
 /// One item of a channel.
@@ -93,10 +94,6 @@ pub(crate) fn violation(feed: &LiveFeed) -> Option<String> {
 }
 
 impl LiveFeeds {
-    fn nodes(&self) -> MutexGuard<'_, HashMap<String, NodeFeed>> {
-        self.nodes.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// A connection with the capability is up. What it announced before is
     /// forgotten. The receiver says what to tell the plugin: it reports a
     /// change at once if something is already being watched.
@@ -105,7 +102,7 @@ impl LiveFeeds {
         node_id: &str,
         conn_id: u64,
     ) -> watch::Receiver<BTreeSet<String>> {
-        let mut nodes = self.nodes();
+        let mut nodes = self.nodes.lock();
         let node = nodes
             .entry(node_id.to_string())
             .or_insert_with(NodeFeed::new);
@@ -124,7 +121,7 @@ impl LiveFeeds {
     /// The connection is gone (if it's still the node's). Viewers stay, with
     /// nothing to show until the plugin is back.
     pub(crate) fn disconnected(&self, node_id: &str, conn_id: u64) {
-        let mut nodes = self.nodes();
+        let mut nodes = self.nodes.lock();
         let Some(node) = nodes.get_mut(node_id) else {
             return;
         };
@@ -145,7 +142,7 @@ impl LiveFeeds {
     /// only announces the channel; data for an unwatched channel is dropped.
     /// `false`: a new channel beyond the limit, ignored.
     pub(crate) fn receive(&self, node_id: &str, conn_id: u64, feed: LiveFeed) -> bool {
-        let mut nodes = self.nodes();
+        let mut nodes = self.nodes.lock();
         let Some(node) = nodes.get_mut(node_id).filter(|n| n.conn == Some(conn_id)) else {
             return true; // a connection that's been replaced
         };
@@ -173,7 +170,7 @@ impl LiveFeeds {
 
     /// The channels of a node's current connection.
     pub(crate) fn channels(&self, node_id: &str) -> Vec<LiveChannel> {
-        let nodes = self.nodes();
+        let nodes = self.nodes.lock();
         let Some(node) = nodes.get(node_id) else {
             return vec![];
         };
@@ -190,7 +187,7 @@ impl LiveFeeds {
     /// Starts watching an announced channel (`None`: it isn't). Dropping the
     /// subscription stops it.
     pub(crate) fn subscribe(&self, node_id: &str, channel: &str) -> Option<LiveSubscription> {
-        let mut nodes = self.nodes();
+        let mut nodes = self.nodes.lock();
         let node = nodes.get_mut(node_id)?;
         let media_type = node.announced.get(channel)?.clone();
         let viewers = node
@@ -214,7 +211,7 @@ impl LiveFeeds {
     }
 
     fn release(&self, node_id: &str, channel: &str) {
-        let mut nodes = self.nodes();
+        let mut nodes = self.nodes.lock();
         let Some(node) = nodes.get_mut(node_id) else {
             return;
         };
@@ -331,7 +328,7 @@ mod tests {
         // A late frame from the old connection is ignored.
         feeds.receive("n", 1, frame("stats", "application/json", b"late", 2));
         feeds.disconnected("n", 1);
-        assert_eq!(feeds.nodes().get("n").unwrap().conn, Some(2));
+        assert_eq!(feeds.nodes.lock().get("n").unwrap().conn, Some(2));
         feeds.receive("n", 2, frame("stats", "application/json", b"2", 3));
         assert_eq!(viewer.next().await.unwrap().seq, 3);
     }
@@ -357,6 +354,6 @@ mod tests {
         assert!(!feeds.receive("n", 1, frame("more", "a/b", b"", 0)));
         assert!(feeds.receive("n", 1, frame("c0", "a/c", b"", 0)), "known");
         feeds.disconnected("n", 1);
-        assert!(feeds.nodes().is_empty());
+        assert!(feeds.nodes.lock().is_empty());
     }
 }

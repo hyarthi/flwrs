@@ -24,6 +24,7 @@ path = "src/main.rs"
 flwrs-plugin = { workspace = true, features = ["cli", "tls"] } # TLS for remote use
 flwrs-types = { workspace = true, features = ["lua"] }
 flwrs-script-transform.workspace = true # the state store, the Lua host, settings files
+parking_lot.workspace = true
 tokio.workspace = true
 clap.workspace = true
 log.workspace = true

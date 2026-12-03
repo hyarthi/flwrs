@@ -5,10 +5,11 @@
 
 use flwrs_trellis::{Audit, Outcome, StimulusCtx, Target, Tester, free_port};
 use futures_util::StreamExt;
+use parking_lot::Mutex;
 use serde_json::Value;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -62,7 +63,7 @@ fn listen(port: u16, path: &'static str, delay: Duration, seen: Arc<Mutex<Vec<Me
             return;
         };
         while let Some(Ok(m)) = ws.next().await {
-            seen.lock().unwrap().push(m);
+            seen.lock().push(m);
         }
     });
 }
@@ -118,9 +119,9 @@ async fn delivered_events_wait_for_a_client() {
         }) as Fired
     };
     run("delivered.test.toml", port, stimulus).await;
-    assert_eq!(*news.lock().unwrap(), [Message::text("hello")]);
+    assert_eq!(*news.lock(), [Message::text("hello")]);
     // The refused event is out of the ring: the late client gets only its own.
-    assert_eq!(*later.lock().unwrap(), [Message::text("held")]);
+    assert_eq!(*later.lock(), [Message::text("held")]);
 }
 
 async fn buffered_checks(port: u16) -> Result<(), String> {

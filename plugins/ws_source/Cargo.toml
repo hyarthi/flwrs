@@ -24,6 +24,7 @@ flwrs-plugin = { workspace = true, features = ["cli", "tls"] }
 flwrs-plugin-kit.workspace = true
 flwrs-types.workspace = true
 axum = { workspace = true, features = ["ws"] }
+parking_lot.workspace = true
 tokio.workspace = true
 clap.workspace = true
 log.workspace = true

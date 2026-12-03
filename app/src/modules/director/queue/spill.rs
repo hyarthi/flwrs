@@ -1,31 +1,20 @@
-//! The spill task: the only code that touches a queue's spool file. It
-//! refills memory from disk (oldest first) and writes pending events to disk
-//! in batches, one after the other, so the queue's order holds across
-//! memory → disk → memory.
-//!
-//! The spool file is `<spool_dir>/<scene-id>/<node-id>.<ulid>.db`, created on the
-//! first spill (the scene's folder is wiped when the scene launches, so it's
-//! always new) and deleted when the queue finishes. Table:
-//! `events(seq, enqueue_time, size, header, event)`: `header` is a protobuf
-//! `FrameHeader` with the event's metadata and attempt, `event` its encoded
-//! body, as it will go on the wire. WAL with
-//! `synchronous = NORMAL`: delivery is at-most-once, so an fsync per batch
-//! isn't worth it.
+//! The spill task: the only code that touches a queue's store (the node's
+//! queue store, `store::QueueStore`; "disk" below). It refills memory from
+//! the store (oldest first) and writes pending events to it in batches, one
+//! after the other, so the queue's order holds across memory → disk →
+//! memory. The store is opened on the first spill, always empty
+//! (`Durability::Spill`: delivery is at-most-once), and dropped when the
+//! queue finishes.
 
-use super::index::list_rows;
+use super::store::{Durability, QueueStore};
 use super::{Hold, NodeQueue, Pending, Queued, SoftShare, SpillSettings};
 use crate::modules::hub::wire::DataEvent;
 use crate::modules::rate_limit::RateLimit;
-use flwrs_plugin::schema::protocol::FrameHeader;
-use prost::Message;
-use sqlx::sqlite::{
-    SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
-};
-use sqlx::{Row, SqlitePool};
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+
+type Store = Box<dyn QueueStore>;
 
 /// How long to wait for more events before writing a partial batch.
 const BATCH_WINDOW: Duration = Duration::from_millis(5);
@@ -40,10 +29,10 @@ pub(super) async fn run(queue: Arc<NodeQueue>) {
     let mut store: Option<Store> = None;
     let guard_log = RateLimit::new(Duration::from_secs(60));
     loop {
-        if queue.state().closed {
+        if queue.state.lock().closed {
             break;
         }
-        let purge = queue.state().purge_disk.take();
+        let purge = queue.state.lock().purge_disk.take();
         if let Some(done) = purge {
             let n = purge_disk(&queue, &spill, store.take()).await;
             let _ = done.send(n);
@@ -53,7 +42,7 @@ pub(super) async fn run(queue: Arc<NodeQueue>) {
         let refilled = refill(&queue, &spill, &mut store).await;
         // Give a burst a moment to fill the batch.
         let partial = {
-            let state = queue.state();
+            let state = queue.state.lock();
             !state.pending.is_empty()
                 && !state.disk_blocked
                 && state.pending.len() < spill.spec.write_batch
@@ -68,7 +57,7 @@ pub(super) async fn run(queue: Arc<NodeQueue>) {
         // Nothing could move (e.g. memory is full, or the next event on disk
         // doesn't fit beside what's in memory yet): sleep until a push, a pop
         // or close wakes us. A wake-up sent meanwhile is kept by `Notify`.
-        if queue.state().disk_blocked {
+        if queue.state.lock().disk_blocked {
             let _ = tokio::time::timeout(BLOCKED_RECHECK, queue.work.notified()).await;
         } else {
             queue.work.notified().await;
@@ -87,7 +76,7 @@ pub(super) async fn run(queue: Arc<NodeQueue>) {
 /// event can't block the queue. Returns whether anything changed.
 async fn refill(queue: &NodeQueue, spill: &SpillSettings, store: &mut Option<Store>) -> bool {
     let (first, last) = {
-        let mut state = queue.state();
+        let mut state = queue.state.lock();
         if state.closed || !queue.needs_refill(&state) {
             return false;
         }
@@ -125,19 +114,24 @@ async fn refill(queue: &NodeQueue, spill: &SpillSettings, store: &mut Option<Sto
     let Some(open) = store.as_ref() else {
         return false; // disk_len > 0 means it's open
     };
-    let rows = match open.take(first, last).await {
+    // Read, then dropped from the store with every row before them.
+    let rows = match open.read_range(first, last).await {
         Ok(rows) => rows,
         Err(err) => {
-            log::error!("Spool {}: couldn't read: {err}", spill.file.display());
+            log::error!("Spool {}: couldn't read: {err}", open.describe());
             return false;
         }
     };
+    if let Err(err) = open.delete_through(last).await {
+        log::error!("Spool {}: couldn't delete: {err}", open.describe());
+        return false;
+    }
     let emptied = {
-        let mut state = queue.state();
+        let mut state = queue.state.lock();
         if state.closed {
             return false;
         }
-        for (seq, event, size) in rows {
+        for super::store::Row { seq, event, size } in rows {
             // A row `drop_oldest` evicted while this read ran is skipped:
             // its bytes go when `delete_evicted` has run.
             if state.disk_index.front().is_none_or(|next| seq < next) {
@@ -164,7 +158,7 @@ async fn refill(queue: &NodeQueue, spill: &SpillSettings, store: &mut Option<Sto
     queue.pushed.notify_waiters();
     queue.popped.notify_waiters();
     if emptied && let Some(open) = store.as_ref() {
-        open.vacuum().await;
+        open.compact().await;
     }
     true
 }
@@ -175,7 +169,7 @@ fn forget_missing(spill: &SpillSettings, state: &mut super::State, through: i64)
     while let Some(next) = state.disk_index.front()
         && next <= through
     {
-        log::error!("Spool: an event is missing from the file");
+        log::error!("Spool: an event is missing from the queue's store");
         let (_, missing) = state.disk_index.pop_front().expect("peeked");
         state.disk_len -= 1;
         state.disk_bytes -= missing as u64;
@@ -237,7 +231,7 @@ fn push_memory(spill: &SpillSettings, state: &mut super::State, event: DataEvent
 async fn list(queue: &NodeQueue, spill: &SpillSettings, store: &Option<Store>) -> bool {
     let spec = &spill.spec;
     let listing = {
-        let mut state = queue.state();
+        let mut state = queue.state.lock();
         if state.closed {
             return false;
         }
@@ -248,15 +242,15 @@ async fn list(queue: &NodeQueue, spill: &SpillSettings, store: &Option<Store>) -
     let (Some(listing), Some(open)) = (listing, store.as_ref()) else {
         return false;
     };
-    let rows = match list_rows(&open.pool, &listing).await {
+    let rows = match open.list(&listing).await {
         Ok(rows) => rows,
         Err(err) => {
-            log::error!("Spool {}: couldn't read: {err}", spill.file.display());
+            log::error!("Spool {}: couldn't read: {err}", open.describe());
             return false;
         }
     };
     {
-        let mut state = queue.state();
+        let mut state = queue.state.lock();
         let (missing, missing_bytes) = state.disk_index.listed(rows, &listing);
         state.disk_len -= missing;
         state.disk_bytes -= missing_bytes;
@@ -278,7 +272,7 @@ async fn flush(
     guard_log: &RateLimit,
 ) -> bool {
     let batch: Vec<Pending> = {
-        let mut state = queue.state();
+        let mut state = queue.state.lock();
         if state.closed || state.pending.is_empty() {
             return false;
         }
@@ -291,28 +285,16 @@ async fn flush(
         batch
     };
     let bytes: usize = batch.iter().map(|p| p.size).sum();
-    // Free-space guard: never let a burst fill the device.
-    let dir = spill.file.parent().unwrap_or(Path::new(".")).to_path_buf();
-    let space = match tokio::fs::create_dir_all(&dir).await {
-        Ok(()) => available_space(&dir).await,
-        Err(err) => Err(err),
-    };
-    let enough = match space {
-        Ok(free) => free >= spill.shared.min_free_bytes.saturating_add(bytes as u64),
-        Err(err) => {
-            log::error!("Spool {}: can't check free space: {err}", dir.display());
-            false
-        }
-    };
-    if !enough {
+    // The store's guard (e.g. free space): never let a burst fill the device.
+    if let Err(why) = spill.store.has_room(&spill.queue.scene, bytes as u64).await {
         if guard_log.allow() {
             log::warn!(
-                "Spool {}: less than {} bytes would be left free; holding spilled events in memory",
-                dir.display(),
-                spill.shared.min_free_bytes
+                "Spool {} ({}): {why}; holding spilled events in memory",
+                spill.queue,
+                spill.store.name()
             );
         }
-        let mut state = queue.state();
+        let mut state = queue.state.lock();
         for p in batch.into_iter().rev() {
             state.pending_bytes += p.size;
             state.pending.push_front(p);
@@ -323,20 +305,27 @@ async fn flush(
         return false;
     }
     if store.is_none() {
-        match Store::open(&spill.file).await {
-            Ok(opened) => *store = Some(opened),
+        match spill
+            .store
+            .open(&spill.queue, Durability::Spill, false)
+            .await
+        {
+            Ok(opened) => *store = Some(opened.store),
             Err(err) => {
-                log::error!("Spool {}: couldn't open: {err}", spill.file.display());
+                log::error!("Spool {}: couldn't open: {err}", spill.queue);
             }
         }
     }
+    let rows: Vec<(&DataEvent, usize)> = batch.iter().map(|p| (&p.event, p.size)).collect();
     let written = match store.as_ref() {
-        Some(open) => open.append(&batch).await,
-        None => Err(sqlx::Error::PoolClosed),
+        Some(open) => open.append(&rows).await,
+        None => Err(flwrs_core::store::StoreError::Unavailable(
+            "not opened".into(),
+        )),
     };
     let sizes: Vec<usize> = batch.iter().map(|p| p.size).collect();
     {
-        let mut state = queue.state();
+        let mut state = queue.state.lock();
         state.disk_blocked = false;
         state.writing = 0;
         state.writing_bytes = 0;
@@ -357,7 +346,7 @@ async fn flush(
             Err(err) => {
                 log::error!(
                     "Spool {}: couldn't write {} events, dropped: {err}",
-                    spill.file.display(),
+                    spill.queue,
                     batch.len()
                 );
                 spill.shared.disk.sub(bytes as u64);
@@ -377,7 +366,7 @@ async fn flush(
 /// Deletes the rows `drop_oldest` evicted from disk, and gives their bytes
 /// back to the hub-wide gauge. Returns whether there were any.
 async fn delete_evicted(queue: &NodeQueue, spill: &SpillSettings, store: &Option<Store>) -> bool {
-    let rows = std::mem::take(&mut queue.state().disk_evicted);
+    let rows = std::mem::take(&mut queue.state.lock().disk_evicted);
     let Some(&(last, _)) = rows.iter().max_by_key(|(seq, _)| *seq) else {
         return false;
     };
@@ -388,7 +377,7 @@ async fn delete_evicted(queue: &NodeQueue, spill: &SpillSettings, store: &Option
         // The next refill reads them, skips them and deletes them.
         log::error!(
             "Spool {}: couldn't delete evicted events: {err}",
-            spill.file.display()
+            open.describe()
         );
     }
     spill
@@ -399,12 +388,11 @@ async fn delete_evicted(queue: &NodeQueue, spill: &SpillSettings, store: &Option
     true
 }
 
-/// A purge: deletes the spool file whatever state it's in (WAL and
-/// shared-memory files too); the next spill starts a fresh one. Returns how
-/// many events were on disk.
+/// A purge: drops the queue's store whatever state it's in; the next spill
+/// starts a fresh one. Returns how many events were on disk.
 async fn purge_disk(queue: &NodeQueue, spill: &SpillSettings, store: Option<Store>) -> u64 {
     let (n, bytes) = {
-        let mut state = queue.state();
+        let mut state = queue.state.lock();
         let evicted: u64 = state.disk_evicted.drain(..).map(|(_, s)| s as u64).sum();
         let n = (state.disk_len, state.disk_bytes + evicted);
         state.disk_len = 0;
@@ -417,18 +405,16 @@ async fn purge_disk(queue: &NodeQueue, spill: &SpillSettings, store: Option<Stor
     };
     spill.shared.disk.sub(bytes);
     if let Some(store) = store {
-        store.pool.close().await;
+        store.close(true).await;
     }
-    // Even if it was never opened (or couldn't be): nothing else uses it.
-    delete_files(&spill.file).await;
     queue.popped.notify_waiters();
     n
 }
 
-/// Closes and deletes the spool file; events still on disk are dropped.
+/// Closes and drops the queue's store; events still on disk are dropped.
 async fn remove(queue: &NodeQueue, spill: &SpillSettings, store: Option<Store>) {
     let (left, left_bytes) = {
-        let mut state = queue.state();
+        let mut state = queue.state.lock();
         let evicted: u64 = state.disk_evicted.drain(..).map(|(_, s)| s as u64).sum();
         let left = (state.disk_len, state.disk_bytes + evicted);
         state.disk_len = 0;
@@ -438,154 +424,24 @@ async fn remove(queue: &NodeQueue, spill: &SpillSettings, store: Option<Store>) 
     };
     spill.shared.disk.sub(left_bytes);
     if let Some(open) = store {
-        open.pool.close().await;
-        delete_files(&spill.file).await;
+        let at = open.describe();
+        open.close(true).await;
         if left > 0 {
-            log::info!(
-                "Spool {}: dropped {left} spilled events (at-most-once delivery)",
-                spill.file.display()
-            );
+            log::info!("Spool {at}: dropped {left} spilled events (at-most-once delivery)");
         }
     }
-}
-
-use super::delete_files;
-
-async fn available_space(dir: &Path) -> std::io::Result<u64> {
-    let dir = dir.to_path_buf();
-    tokio::task::spawn_blocking(move || fs4::available_space(dir))
-        .await
-        .map_err(std::io::Error::other)?
-}
-
-struct Store {
-    pool: SqlitePool,
-}
-
-impl Store {
-    /// Creates the spool file. The scene's spool folder is wiped when the
-    /// scene launches, so there's no leftover to deal with here.
-    async fn open(file: &Path) -> Result<Self, sqlx::Error> {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(file)
-                    .create_if_missing(true)
-                    .journal_mode(SqliteJournalMode::Wal)
-                    .synchronous(SqliteSynchronous::Normal)
-                    .auto_vacuum(SqliteAutoVacuum::Incremental),
-            )
-            .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS events (
-                seq          INTEGER PRIMARY KEY AUTOINCREMENT,
-                enqueue_time INTEGER NOT NULL,
-                size         INTEGER NOT NULL,
-                header       BLOB    NOT NULL,
-                event        BLOB    NOT NULL
-            )",
-        )
-        .execute(&pool)
-        .await?;
-        Ok(Self { pool })
-    }
-
-    /// One transaction for the whole batch; returns the new rows' seqs.
-    async fn append(&self, batch: &[Pending]) -> Result<Vec<i64>, sqlx::Error> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-        let mut tx = self.pool.begin().await?;
-        let mut seqs = Vec::with_capacity(batch.len());
-        for p in batch {
-            let row = sqlx::query(
-                "INSERT INTO events (enqueue_time, size, header, event) VALUES ($1, $2, $3, $4) RETURNING seq",
-            )
-            .bind(now)
-            .bind(i64::try_from(p.size).unwrap_or(i64::MAX))
-            .bind(encode_header(&p.event))
-            .bind(p.event.body.to_vec())
-            .fetch_one(&mut *tx)
-            .await?;
-            seqs.push(row.get::<i64, _>("seq"));
-        }
-        tx.commit().await?;
-        Ok(seqs)
-    }
-
-    /// Deletes every row up to `last`.
-    async fn delete_through(&self, last: i64) -> Result<(), sqlx::Error> {
-        sqlx::query("DELETE FROM events WHERE seq <= $1")
-            .bind(last)
-            .execute(&self.pool)
-            .await
-            .map(|_| ())
-    }
-
-    /// The rows from `first` to `last` (what a refill planned from the
-    /// index), removed from the file, with every row before them.
-    async fn take(
-        &self,
-        first: i64,
-        last: i64,
-    ) -> Result<Vec<(i64, Option<DataEvent>, usize)>, sqlx::Error> {
-        let rows = sqlx::query(
-            "SELECT seq, size, header, event FROM events WHERE seq >= $1 AND seq <= $2 ORDER BY seq",
-        )
-        .bind(first)
-        .bind(last)
-        .fetch_all(&self.pool)
-        .await?;
-        let out = rows
-            .into_iter()
-            .map(|row| {
-                let size = usize::try_from(row.get::<i64, _>("size")).unwrap_or(usize::MAX);
-                let event = decode(&row.get::<Vec<u8>, _>("header"), row.get("event"));
-                if event.is_none() {
-                    // Can't happen for files we wrote; skip rather than stall.
-                    log::error!("Spool: skipped an unreadable event");
-                }
-                (row.get::<i64, _>("seq"), event, size)
-            })
-            .collect();
-        self.delete_through(last).await?;
-        Ok(out)
-    }
-
-    async fn vacuum(&self) {
-        let _ = sqlx::query("PRAGMA incremental_vacuum")
-            .execute(&self.pool)
-            .await;
-    }
-}
-
-/// The event's metadata and attempt, as a `FrameHeader` (the rest of the
-/// header is filled in when it's sent).
-fn encode_header(event: &DataEvent) -> Vec<u8> {
-    FrameHeader {
-        metadata: event.metadata.clone(),
-        attempt: event.attempt,
-        ..Default::default()
-    }
-    .encode_to_vec()
-}
-
-fn decode(header: &[u8], body: Vec<u8>) -> Option<DataEvent> {
-    let header = FrameHeader::decode(header).ok()?;
-    Some(DataEvent {
-        body: body.into(),
-        metadata: header.metadata,
-        attempt: header.attempt,
-    })
 }
 
 #[cfg(test)]
 pub(super) mod tests {
+    use super::super::store::QueueId;
     use super::super::{DropReason, NodeQueue, Pushed, QueueSettings, SpillShared};
     use super::*;
     use crate::modules::node_config::WhenFull;
     use crate::modules::supervisor::SpillSpec;
+    use sqlx::SqlitePool;
+    use sqlx::sqlite::SqliteConnectOptions;
+    use std::path::Path;
 
     const SIZE: usize = 10;
     const WAIT: Duration = Duration::from_secs(5);
@@ -598,7 +454,12 @@ pub(super) mod tests {
     }
 
     fn shared(dir: &Path, memory_soft: u64, min_free: u64) -> SpillShared {
-        SpillShared::new(dir.join("spool"), true, memory_soft, 1 << 30, min_free)
+        SpillShared::for_tests(dir.join("spool"), true, memory_soft, 1 << 30, min_free)
+    }
+
+    /// The node's spool file under `dir` (see `shared`), if there is one.
+    fn spool_file(dir: &Path, node: &str) -> Option<std::path::PathBuf> {
+        super::super::store_sqlite::queue_file(&dir.join("spool"), "scene", node)
     }
 
     struct Limits {
@@ -647,7 +508,11 @@ pub(super) mod tests {
                     write_batch: limits.write_batch,
                     index_max_events: limits.index_max_events,
                 },
-                file: shared.scene_dir("scene").join(format!("{node}.db")),
+                store: shared.test_store(),
+                queue: QueueId {
+                    scene: "scene".into(),
+                    node: node.into(),
+                },
                 shared: shared.clone(),
             }),
         )
@@ -730,19 +595,24 @@ pub(super) mod tests {
                 ..Limits::default()
             },
         );
-        let file = shared.scene_dir("scene").join("n.db");
         for n in 0..2 {
             q.push(event(n), SIZE).await;
         }
         assert!(!q.stats().spilling);
-        assert!(!file.exists(), "nothing spilled, no file");
+        assert!(
+            spool_file(dir.path(), "n").is_none(),
+            "nothing spilled, no file"
+        );
 
         for n in 2..6 {
             q.push(event(n), SIZE).await;
         }
         assert!(q.stats().spilling);
         wait_until(&q, "a disk write", |s| s.spilled > 0).await;
-        assert!(file.exists(), "created on the first spill");
+        assert!(
+            spool_file(dir.path(), "n").is_some(),
+            "created on the first spill"
+        );
         // Memory has room after a pop, but the next event still queues behind the disk.
         assert_eq!(pop(&q).await, "0");
         q.push(event(6), SIZE).await;
@@ -757,7 +627,10 @@ pub(super) mod tests {
             "back to memory"
         );
         q.finish(true).await;
-        assert!(!file.exists(), "deleted when the queue finishes");
+        assert!(
+            spool_file(dir.path(), "n").is_none(),
+            "deleted when the queue finishes"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -860,7 +733,7 @@ pub(super) mod tests {
 
         // The hub-wide disk has room for neither the event nor anything
         // else: nothing is evicted, even with the whole queue to go.
-        let shared = SpillShared::new(dir.path().join("hub"), true, 1 << 30, 40, 0);
+        let shared = SpillShared::for_tests(dir.path().join("hub"), true, 1 << 30, 40, 0);
         let q = full_spill_queue(&shared, "hub", None).await;
         assert_eq!(
             q.push(event(9), 45).await,
@@ -879,7 +752,7 @@ pub(super) mod tests {
         let dir = tempfile::tempdir().unwrap();
         // Evicting from memory frees no hub-wide disk room: 25 bytes on a
         // 40-byte hub disk holding 20 need all of memory and one disk row.
-        let shared = SpillShared::new(dir.path().join("hub"), true, 1 << 30, 40, 0);
+        let shared = SpillShared::for_tests(dir.path().join("hub"), true, 1 << 30, 40, 0);
         let q = full_spill_queue(&shared, "hub", None).await;
         assert_eq!(q.push(event(9), 25).await, Pushed::Queued);
         assert_eq!(q.stats().evicted, 5);
@@ -894,7 +767,7 @@ pub(super) mod tests {
         // three gone, one from memory and two from disk. With one row listed,
         // the push waits for the task to list the second.
         for index in [1 << 16, 1] {
-            let shared = SpillShared::new(
+            let shared = SpillShared::for_tests(
                 dir.path().join(format!("small{index}")),
                 true,
                 1 << 30,
@@ -939,21 +812,28 @@ pub(super) mod tests {
                 ..Limits::default()
             },
         );
-        let file = shared.scene_dir("scene").join("n.db");
         for n in 0..4 {
             q.push(event(n), SIZE).await;
         }
         wait_until(&q, "a disk write", |s| s.spilled > 0).await;
-        assert!(file.exists());
+        assert!(spool_file(dir.path(), "n").is_some());
         assert_eq!(q.purge().await, 4);
-        assert!(!file.exists(), "deleted, not emptied");
+        assert!(
+            spool_file(dir.path(), "n").is_none(),
+            "deleted, not emptied"
+        );
         assert_eq!(shared.disk.used(), 0);
-        // Spilling again starts a fresh file, in order.
+        // Spilling again starts a fresh file, in order. (How many the first
+        // burst wrote depends on the batch window: count from here.)
+        let spilled = q.stats().spilled;
         for n in 5..8 {
             q.push(event(n), SIZE).await;
         }
-        wait_until(&q, "a disk write", |s| s.disk_len > 0 && s.spilled > 3).await;
-        assert!(file.exists());
+        wait_until(&q, "a disk write", |s| {
+            s.disk_len > 0 && s.spilled >= spilled + 2
+        })
+        .await;
+        assert!(spool_file(dir.path(), "n").is_some());
         for n in 5..8 {
             assert_eq!(pop(&q).await, n.to_string());
         }
@@ -993,7 +873,7 @@ pub(super) mod tests {
         }
         wait_until(&q, "five rows written", |s| s.spilled == 5).await;
         // Events 1 and 2 (the first rows a refill reads), and 5 (the last).
-        delete_rows(&shared.scene_dir("scene").join("n.db"), &[1, 2, 5]).await;
+        delete_rows(&spool_file(dir.path(), "n").unwrap(), &[1, 2, 5]).await;
         for n in ["0", "3", "4"] {
             assert_eq!(pop(&q).await, n);
         }
@@ -1024,10 +904,7 @@ pub(super) mod tests {
             q.push(event(2), SIZE).await,
             Pushed::Dropped(DropReason::Full)
         );
-        assert!(
-            !shared.scene_dir("scene").join("n.db").exists(),
-            "nothing written"
-        );
+        assert!(spool_file(dir.path(), "n").is_none(), "nothing written");
         // What was held in memory is still delivered, in order.
         assert_eq!(pop(&q).await, "0");
         assert_eq!(pop(&q).await, "1");

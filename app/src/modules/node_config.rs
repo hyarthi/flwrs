@@ -330,6 +330,11 @@ pub(crate) struct QueueConfig {
     /// hub restarts. `None` = the scene's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable: Option<bool>,
+    /// The store (`[stores.<name>]`) a spill or durable queue keeps its
+    /// events in. `None` = the scene's default, else `[director] queue_store`.
+    /// A deployment choice: manifests' `runtime_defaults` can't set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
@@ -374,6 +379,10 @@ pub(crate) struct SceneDefaults {
     /// Default: false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable: Option<bool>,
+    /// The store spill and durable queues keep their events in
+    /// (`runtime.queue.store`). Default: `[director] queue_store`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_store: Option<String>,
     /// How remote nodes authenticate (a node's `auth`). Default: `token`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_auth: Option<RemoteAuth>,
@@ -394,7 +403,8 @@ impl SceneDefaults {
 
     /// Range checks of what the scene sets itself.
     pub(crate) fn validate(&self) -> Vec<String> {
-        self.preflight_retry
+        let mut problems: Vec<String> = self
+            .preflight_retry
             .as_ref()
             .map(|o| {
                 o.validate()
@@ -402,7 +412,14 @@ impl SceneDefaults {
                     .map(|e| format!("defaults.preflight_retry.{e}"))
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(store) = &self.queue_store
+            && !store_name_valid(store)
+        {
+            problems
+                .push("defaults.queue_store: a store name is letters, digits, '_' and '-'".into());
+        }
+        problems
     }
 }
 
@@ -647,9 +664,24 @@ impl RuntimeConfig {
                     "{prefix}.queue.spill.refill_watermark must be between 0 and 1"
                 ));
             }
+            if let Some(store) = &queue.store
+                && !store_name_valid(store)
+            {
+                errors.push(format!(
+                    "{prefix}.queue.store: a store name is letters, digits, '_' and '-'"
+                ));
+            }
         }
         errors
     }
+}
+
+/// A store name as `[stores.<name>]` allows it.
+pub(crate) fn store_name_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// What the node's plugin says about its configuration.

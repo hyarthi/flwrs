@@ -17,10 +17,11 @@ use crate::ingest::IngestStats;
 use flwrs_plugin::plugin::live::{LiveFeedError, LiveFeedPublisher};
 use image::ExtendedColorType;
 use image::codecs::jpeg::JpegEncoder;
+use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 /// The stats channel.
@@ -390,12 +391,6 @@ struct Shared {
     ready: Condvar,
 }
 
-impl Shared {
-    fn lock(&self) -> MutexGuard<'_, Slot> {
-        self.slot.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
 /// What the preview thread needs to draw.
 struct Painter {
     width: u32,
@@ -480,7 +475,7 @@ fn preview_thread<F: Feed>(
 ) {
     loop {
         let job = {
-            let mut slot = shared.lock();
+            let mut slot = shared.slot.lock();
             loop {
                 if slot.closed {
                     return;
@@ -488,10 +483,7 @@ fn preview_thread<F: Feed>(
                 if let Some(job) = slot.job.take() {
                     break job;
                 }
-                slot = shared
-                    .ready
-                    .wait(slot)
-                    .unwrap_or_else(PoisonError::into_inner);
+                shared.ready.wait(&mut slot);
             }
         };
         // The last viewer may have left while it waited.
@@ -516,7 +508,7 @@ struct Preview {
 impl Drop for Preview {
     fn drop(&mut self) {
         // Not joined: it may be in the middle of a frame, and nothing waits.
-        self.shared.lock().closed = true;
+        self.shared.slot.lock().closed = true;
         self.shared.ready.notify_all();
     }
 }
@@ -696,7 +688,7 @@ impl<F: Feed> Live<F> {
 
 impl Shared {
     fn lock_replace(&self, job: Job) -> Option<Job> {
-        self.lock().job.replace(job)
+        self.slot.lock().job.replace(job)
     }
 }
 

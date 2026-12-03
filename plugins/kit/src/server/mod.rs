@@ -37,9 +37,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
+use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -75,7 +76,7 @@ impl ConnInfo {
 static REFUSALS: Mutex<Option<(Instant, BTreeMap<&'static str, u64>)>> = Mutex::new(None);
 
 pub(crate) fn note_refusal(reason: &'static str) {
-    let mut guard = REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = REFUSALS.lock();
     let (since, counts) = guard.get_or_insert_with(|| (Instant::now(), BTreeMap::new()));
     *counts.entry(reason).or_default() += 1;
     if since.elapsed() >= Duration::from_secs(60) || counts.values().sum::<u64>() == 1 {

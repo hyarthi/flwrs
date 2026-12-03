@@ -8,9 +8,10 @@
 //! authenticate can't use up the server's file descriptors or memory, and
 //! (per address) can't take every slot from a real plugin reconnecting.
 
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 pub(super) struct PendingLimits {
     /// `0` = no limit.
@@ -49,7 +50,7 @@ impl PendingLimits {
         // An IPv4 client on a dual-stack socket shows up as ::ffff:a.b.c.d.
         let peer = peer.to_canonical();
         let per_ip = (self.max_per_ip > 0 && !peer.is_loopback()).then_some(peer);
-        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut counts = self.counts.lock();
         if self.max_total > 0 && counts.total >= self.max_total {
             return Err(format!(
                 "too many connections in their handshake ({}, max_pending_connections)",
@@ -75,20 +76,13 @@ impl PendingLimits {
 
     /// Connections in their handshake now.
     pub(super) fn pending(&self) -> usize {
-        self.counts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .total
+        self.counts.lock().total
     }
 }
 
 impl Drop for PendingSlot {
     fn drop(&mut self) {
-        let mut counts = self
-            .limits
-            .counts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut counts = self.limits.counts.lock();
         counts.total -= 1;
         if let Some(ip) = self.ip
             && let Some(from_ip) = counts.per_ip.get_mut(&ip)

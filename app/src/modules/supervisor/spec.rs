@@ -156,6 +156,9 @@ pub(crate) struct QueueSpec {
     pub spill: SpillSpec,
     /// `runtime.queue.durable`; `None` = the scene's default.
     pub durable: Option<bool>,
+    /// `runtime.queue.store` (the node's own only); `None` = the scene's
+    /// default, else `[director] queue_store`.
+    pub store: Option<String>,
 }
 
 pub(crate) const DEFAULT_MAX_ATTEMPTS: u32 = 5;
@@ -248,6 +251,7 @@ impl QueueSpec {
                 .map(to_usize),
             spill_enabled: spill_field(n, d, |s| s.enabled),
             durable: n.and_then(|q| q.durable).or(d.and_then(|q| q.durable)),
+            store: n.and_then(|q| q.store.clone()),
             spill: SpillSpec {
                 memory_max_events: spill_field(n, d, |s| s.memory_max_events)
                     .map_or(DEFAULT_SPILL_MEMORY_MAX_EVENTS, to_usize),
@@ -280,6 +284,7 @@ pub(crate) fn node_defaults(
     manifest_defaults: &RuntimeConfig,
     spill_default: bool,
     plugin_threads: Option<u32>,
+    queue_store: &str,
 ) -> serde_json::Value {
     let none = RuntimeConfig::default();
     let queue = QueueSpec::resolve(&none, manifest_defaults);
@@ -291,6 +296,7 @@ pub(crate) fn node_defaults(
         "max_bytes": queue.max_bytes,
         "block_timeout_ms": ms(queue.block_timeout),
         "spill": { "enabled": queue.spill_enabled.unwrap_or(spill_default) },
+        "store": queue_store,
     });
     if let Some(when_full) = queue.when_full {
         queue_json["when_full"] = serde_json::json!(when_full);
@@ -648,7 +654,7 @@ mod defaults_tests {
     #[test]
     fn node_defaults_follow_the_manifest_then_the_builtins() {
         // Nothing from the manifest: the built-in values and the server's.
-        let builtin = node_defaults(&RuntimeConfig::default(), true, Some(2));
+        let builtin = node_defaults(&RuntimeConfig::default(), true, Some(2), "sqlite");
         assert_eq!(builtin["queue"]["capacity"], json!(DEFAULT_QUEUE_CAPACITY));
         assert_eq!(
             builtin["queue"]["block_timeout_ms"],
@@ -677,7 +683,7 @@ mod defaults_tests {
             "threads": 1
         }))
         .unwrap();
-        let ours = node_defaults(&manifest, true, Some(2));
+        let ours = node_defaults(&manifest, true, Some(2), "sqlite");
         assert_eq!(ours["queue"]["capacity"], json!(7));
         assert_eq!(ours["queue"]["when_full"], json!("drop_oldest"));
         assert_eq!(ours["queue"]["durable"], json!(true));
@@ -688,7 +694,7 @@ mod defaults_tests {
         assert_eq!(ours["threads"], json!(1));
         // `threads: 0` and no server value: the plugin decides.
         assert!(
-            node_defaults(&RuntimeConfig::default(), false, Some(0))
+            node_defaults(&RuntimeConfig::default(), false, Some(0), "sqlite")
                 .get("threads")
                 .is_none()
         );

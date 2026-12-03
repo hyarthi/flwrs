@@ -71,11 +71,11 @@ struct Received {
 }
 
 /// Subscribes to `flwrs/#` over MQTT 5; returns what arrived, by topic.
-async fn subscribe(port: u16) -> std::sync::Arc<std::sync::Mutex<HashMap<String, Received>>> {
+async fn subscribe(port: u16) -> std::sync::Arc<parking_lot::Mutex<HashMap<String, Received>>> {
     use rumqttc::v5::mqttbytes::QoS;
     use rumqttc::v5::mqttbytes::v5::Packet;
     use rumqttc::v5::{AsyncClient, Event, MqttOptions};
-    let received = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let received = std::sync::Arc::new(parking_lot::Mutex::new(HashMap::new()));
     let (client, mut events) =
         AsyncClient::new(MqttOptions::new("subscriber", "127.0.0.1", port), 16);
     client.subscribe("flwrs/#", QoS::AtLeastOnce).await.unwrap();
@@ -92,7 +92,7 @@ async fn subscribe(port: u16) -> std::sync::Arc<std::sync::Mutex<HashMap<String,
                 }
                 Event::Incoming(Packet::Publish(p)) => {
                     let props = p.properties.unwrap_or_default();
-                    into.lock().unwrap().insert(
+                    into.lock().insert(
                         String::from_utf8_lossy(&p.topic).into_owned(),
                         Received {
                             payload: String::from_utf8_lossy(&p.payload).into_owned(),
@@ -134,16 +134,16 @@ async fn run_tester(mut tester: Tester, file: &str, vars: &[(&str, String)]) {
 }
 
 async fn wait_for(
-    received: &std::sync::Arc<std::sync::Mutex<HashMap<String, Received>>>,
+    received: &std::sync::Arc<parking_lot::Mutex<HashMap<String, Received>>>,
     n: usize,
 ) -> HashMap<String, Received> {
     for _ in 0..100 {
-        if received.lock().unwrap().len() >= n {
+        if received.lock().len() >= n {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    received.lock().unwrap().clone()
+    received.lock().clone()
 }
 
 #[tokio::test]
@@ -180,7 +180,7 @@ async fn publishes_over_mqtt_5_and_3_1_1() {
     assert_eq!(got["flwrs/dev/8"].payload, "at most once");
     assert!(!got.contains_key("elsewhere"));
 
-    received.lock().unwrap().clear();
+    received.lock().clear();
     run("publish_v311.test.toml", &[("broker", v4.to_string())]).await;
     let got = wait_for(&received, 4).await;
     assert_eq!(got["flwrs/dev/7"].payload, "named topic");

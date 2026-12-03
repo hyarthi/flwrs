@@ -10,8 +10,9 @@ use flwrs_plugin::schema::protocol::{
 };
 use flwrs_plugin::sink::plugin::Sink;
 use flwrs_plugin::sink::runner::{DEFAULT_MAX_UNACKED, SinkRunner, SinkRunnerConfig};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::task::JoinHandle;
 
@@ -68,11 +69,11 @@ impl Sink for TestSink {
             }
             "slow" => {
                 self.0.gate.notified().await;
-                self.0.seen.lock().unwrap().push(event);
+                self.0.seen.lock().push(event);
                 Ok(())
             }
             _ => {
-                self.0.seen.lock().unwrap().push(event);
+                self.0.seen.lock().push(event);
                 Ok(())
             }
         }
@@ -155,7 +156,7 @@ async fn sink_lifecycle_with_acks_and_nacks() {
     hub.expect_closed().await;
 
     common::finished(runner).await.unwrap();
-    let seen = counters.seen.lock().unwrap();
+    let seen = counters.seen.lock();
     assert_eq!(seen.len(), 1);
     assert_eq!((seen[0].seq, seen[0].attempt), (1, 1));
     assert_eq!(seen[0].metadata, Some(metadata));
@@ -214,7 +215,7 @@ async fn concurrent_events_are_acked_as_they_finish_and_drained_on_shutdown() {
     assert_eq!((ack.up_to, ack.seqs), (0, vec![1]));
     expect_exit_ok(&mut hub).await;
     common::finished(runner).await.unwrap();
-    assert_eq!(counters.seen.lock().unwrap().len(), 2);
+    assert_eq!(counters.seen.lock().len(), 2);
 }
 
 #[tokio::test]
@@ -255,7 +256,7 @@ async fn no_acks_unless_the_hub_enables_them() {
     // No ACK or NACK before the Exit.
     expect_exit_ok(&mut hub).await;
     common::finished(runner).await.unwrap();
-    assert_eq!(counters.seen.lock().unwrap().len(), 1);
+    assert_eq!(counters.seen.lock().len(), 1);
 }
 
 #[tokio::test]
@@ -315,7 +316,7 @@ async fn reconnects_and_reinitializes_after_hub_restart() {
     expect_exit_ok(&mut hub).await;
 
     common::finished(runner).await.unwrap();
-    assert_eq!(counters.seen.lock().unwrap().len(), 2);
+    assert_eq!(counters.seen.lock().len(), 2);
     // `Sink::initialize` runs once; the cached Initialize is re-sent.
     assert_eq!(counters.initialized.load(Ordering::SeqCst), 1);
     assert_eq!(counters.shut_down.load(Ordering::SeqCst), 1);
@@ -374,5 +375,5 @@ async fn protocol_violations_by_the_hub_close_and_reconnect() {
     hub.shutdown("").await;
     expect_exit_ok(&mut hub).await;
     common::finished(runner).await.unwrap();
-    assert!(counters.seen.lock().unwrap().is_empty());
+    assert!(counters.seen.lock().is_empty());
 }

@@ -51,12 +51,17 @@ pub(crate) struct RunningScenes {
 impl Service {
     /// The director's surroundings (at its start), to plan a graph with.
     pub(crate) fn set_director_context(&self, context: Context) {
-        self.running.lock().expect("not poisoned").context = Some(context);
+        self.running.lock().context = Some(context);
+    }
+
+    /// The director's surroundings, once it has started.
+    pub(crate) fn director_context(&self) -> Option<Context> {
+        self.running.lock().context.clone()
     }
 
     /// What the scene runs now (`None`: nothing).
     pub(crate) fn publish_running(&self, scene_id: &str, nodes: Option<Vec<RunningNodeView>>) {
-        let mut running = self.running.lock().expect("not poisoned");
+        let mut running = self.running.lock();
         match nodes {
             Some(nodes) => {
                 running.scenes.insert(scene_id.to_string(), nodes);
@@ -71,7 +76,7 @@ impl Service {
     /// this scene, that moving to `snapshot` would stop.
     pub(crate) fn fill_releasing(&self, snapshot: &SceneSnapshot, targets: &mut [PreflightTarget]) {
         let (nodes, context) = {
-            let running = self.running.lock().expect("not poisoned");
+            let running = self.running.lock();
             (
                 running.scenes.get(&snapshot.scene.id).cloned(),
                 running.context.clone(),
@@ -92,7 +97,7 @@ impl Service {
     /// The nodes that moving a running scene to `snapshot` wouldn't restart:
     /// nothing about them needs checking.
     pub(super) fn nodes_kept_running(&self, snapshot: &SceneSnapshot) -> HashSet<String> {
-        let running = self.running.lock().expect("not poisoned");
+        let running = self.running.lock();
         match (running.scenes.get(&snapshot.scene.id), &running.context) {
             (Some(nodes), Some(context)) => nodes_kept(nodes, snapshot, context),
             _ => HashSet::new(),
@@ -180,7 +185,7 @@ impl Service {
     /// For a check on request: a node's own running instance holds what the
     /// node needs, so it mustn't count as something else being in the way.
     fn add_own_instances(&self, scene_id: &str, targets: &mut [PreflightTarget]) {
-        let running = self.running.lock().expect("not poisoned");
+        let running = self.running.lock();
         let Some(nodes) = running.scenes.get(scene_id) else {
             return;
         };

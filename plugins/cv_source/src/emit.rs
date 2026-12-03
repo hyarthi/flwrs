@@ -11,9 +11,9 @@ use crate::graph::config::{EmitConfig, EmitMode, GraphConfig, NodeConfig};
 use crate::graph::exec::Tick;
 use crate::results::{Keypoint, Object, Results};
 use flwrs_types::value::Value;
+use parking_lot::Mutex;
 use pbjson_types::Timestamp;
 use std::collections::VecDeque;
-use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 
@@ -376,14 +376,10 @@ impl<T: Clone> Outbox<T> {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Inner<T>> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     /// Queues a rule event; when full, the oldest not being sent is dropped.
     pub fn push_event(&self, item: T) {
         {
-            let mut g = self.lock();
+            let mut g = self.inner.lock();
             if g.events.len() >= self.capacity {
                 // The first may be in flight: it goes when it's confirmed.
                 g.events.remove(1);
@@ -397,7 +393,7 @@ impl<T: Clone> Outbox<T> {
     /// Sets the newest frame result.
     pub fn push_frame(&self, item: T) {
         {
-            let mut g = self.lock();
+            let mut g = self.inner.lock();
             if g.frame.replace(item).is_some() {
                 g.stats.frames_replaced += 1;
             }
@@ -411,7 +407,7 @@ impl<T: Clone> Outbox<T> {
         loop {
             let notified = self.changed.notified();
             {
-                let mut g = self.lock();
+                let mut g = self.inner.lock();
                 if let Some(e) = g.events.front() {
                     return Outgoing::Event(e.clone());
                 }
@@ -426,14 +422,14 @@ impl<T: Clone> Outbox<T> {
 
     /// The event [`Self::next`] gave went through (or was refused for good).
     pub fn event_done(&self) {
-        let mut g = self.lock();
+        let mut g = self.inner.lock();
         if g.events.pop_front().is_some() {
             g.stats.events_sent += 1;
         }
     }
 
     pub fn stats(&self) -> OutboxStats {
-        self.lock().stats
+        self.inner.lock().stats
     }
 }
 

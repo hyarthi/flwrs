@@ -21,6 +21,7 @@ pbjson-types.workspace = true # DATETIME values
 getrandom.workspace = true # jitter
 
 [dev-dependencies]
+parking_lot.workspace = true
 serde_json.workspace = true
 jsonschema.workspace = true # the launch-args schema against the CLI
 flwrs-plugin = { workspace = true, features = ["package"] }

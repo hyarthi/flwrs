@@ -19,13 +19,12 @@ struct TestFeed {
 
 impl TestFeed {
     fn watch(&self, channels: &[&str]) {
-        *self.watched.lock().unwrap() = channels.iter().map(|c| c.to_string()).collect();
+        *self.watched.lock() = channels.iter().map(|c| c.to_string()).collect();
     }
 
     fn sent(&self, channel: &str) -> Vec<Vec<u8>> {
         self.sent
             .lock()
-            .unwrap()
             .iter()
             .filter(|(c, _)| c == channel)
             .map(|(_, d)| d.clone())
@@ -37,13 +36,12 @@ impl Feed for TestFeed {
     fn announce(&self, channel: &str, media_type: &str) -> Result<(), LiveFeedError> {
         self.announced
             .lock()
-            .unwrap()
             .push((channel.into(), media_type.into()));
         Ok(())
     }
 
     fn is_watched(&self, channel: &str) -> bool {
-        self.watched.lock().unwrap().contains(channel)
+        self.watched.lock().contains(channel)
     }
 
     fn publish(&self, channel: &str, data: Vec<u8>, _: Option<SystemTime>) -> bool {
@@ -51,7 +49,7 @@ impl Feed for TestFeed {
             self.held.store(true, Ordering::Release);
             std::thread::yield_now();
         }
-        self.sent.lock().unwrap().push((channel.into(), data));
+        self.sent.lock().push((channel.into(), data));
         true
     }
 }
@@ -145,7 +143,7 @@ fn only_the_channels_turned_on_are_announced() {
     let announced = |stats, preview| {
         let feed = TestFeed::default();
         let _live = Live::new(&config(stats, preview), &graph(), feed.clone()).unwrap();
-        let list = feed.announced.lock().unwrap().clone();
+        let list = feed.announced.lock().clone();
         list.into_iter().map(|(c, _)| c).collect::<Vec<_>>()
     };
     assert!(announced(false, false).is_empty());
@@ -173,9 +171,9 @@ fn nothing_is_done_while_nobody_watches() {
     }
     assert_eq!(live.counters(), LiveCounters::default());
     assert_eq!(asked.load(Ordering::Relaxed), 0);
-    assert!(feed.sent.lock().unwrap().is_empty());
+    assert!(feed.sent.lock().is_empty());
     let shared = &live.preview.as_ref().unwrap().shared;
-    assert!(shared.lock().job.is_none(), "no frame handed over");
+    assert!(shared.slot.lock().job.is_none(), "no frame handed over");
 }
 
 #[test]
@@ -194,7 +192,7 @@ fn a_channel_turned_off_in_the_settings_stays_quiet_even_if_watched() {
         );
     }
     assert_eq!(live.counters(), LiveCounters::default());
-    assert!(feed.sent.lock().unwrap().is_empty());
+    assert!(feed.sent.lock().is_empty());
 }
 
 #[test]
@@ -328,7 +326,7 @@ fn the_preview_is_a_jpeg_at_the_set_width_capped_at_its_rate() {
         );
         // Each one is taken before the next, so none is replaced.
         let shared = live.preview.as_ref().unwrap().shared.clone();
-        wait_for("the slot to empty", || shared.lock().job.is_none());
+        wait_for("the slot to empty", || shared.slot.lock().job.is_none());
     }
     assert_eq!(live.counters().frames_queued, 5);
     wait_for("five frames", || feed.sent(PREVIEW_CHANNEL).len() == 5);
@@ -404,6 +402,6 @@ fn the_preview_thread_ends_with_the_view() {
     let live = Live::new(&config(false, true), &graph(), feed).unwrap();
     let shared = live.preview.as_ref().unwrap().shared.clone();
     drop(live);
-    assert!(shared.lock().closed);
+    assert!(shared.slot.lock().closed);
     wait_for("the thread to let go", || Arc::strong_count(&shared) == 1);
 }

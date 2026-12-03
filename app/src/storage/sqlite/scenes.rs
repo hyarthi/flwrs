@@ -1,51 +1,11 @@
 use crate::modules::node_config::SceneDefaults;
-use crate::modules::scene::service::{EdgeRow, ListFilters, NodeRow, NodeUpload, Scene};
+use crate::modules::scene::service::{EdgeRow, ListFilters, NodeRow, NodeUpload, PluginUse, Scene};
+use crate::storage::{EdgeValues, NodeValues, Store};
+
+use super::TableNames;
 use chrono::Local;
 use flwrs_types::groups::Group;
 use sqlx::{AssertSqlSafe, Sqlite, SqliteConnection};
-
-/// Which graph a query reads or writes: the live one, or the scene's draft.
-/// (The queries splice in only these fixed table names and filters, so the
-/// formatted SQL is marked `AssertSqlSafe`.)
-/// The draft tables mirror the live ones (plus `base_hash`, `removed`,
-/// `conflict`), so the same queries serve both; a draft's removed rows are
-/// tombstones, which reads leave out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Store {
-    Live,
-    Draft,
-}
-
-impl Store {
-    pub(crate) fn nodes(self) -> &'static str {
-        match self {
-            Store::Live => "scene_nodes",
-            Store::Draft => "scene_draft_nodes",
-        }
-    }
-
-    pub(crate) fn edges(self) -> &'static str {
-        match self {
-            Store::Live => "scene_edges",
-            Store::Draft => "scene_draft_edges",
-        }
-    }
-
-    pub(crate) fn uploads(self) -> &'static str {
-        match self {
-            Store::Live => "scene_node_uploads",
-            Store::Draft => "scene_draft_node_uploads",
-        }
-    }
-
-    /// ` AND <alias>removed = FALSE` for drafts (tombstones don't count).
-    fn present(self, alias: &str) -> String {
-        match self {
-            Store::Live => String::new(),
-            Store::Draft => format!(" AND {alias}removed = FALSE"),
-        }
-    }
-}
 
 // --- uploaded node files ---
 
@@ -320,14 +280,6 @@ pub(super) async fn get_node(
     .await
 }
 
-pub(super) struct NodeValues<'a> {
-    pub name: Option<&'a str>,
-    pub node_type: &'a str,
-    pub plugin_id: &'a str,
-    pub plugin_version: Option<&'a str>,
-    pub config: &'a str,
-}
-
 pub(super) async fn insert_node(
     conn: &mut SqliteConnection,
     store: Store,
@@ -487,13 +439,6 @@ pub(super) async fn get_edge(
     .await
 }
 
-pub(super) struct EdgeValues<'a> {
-    pub name: Option<&'a str>,
-    pub source_node_id: &'a str,
-    pub target_node_id: &'a str,
-    pub mapping: Option<&'a str>,
-}
-
 pub(super) async fn insert_edge(
     conn: &mut SqliteConnection,
     store: Store,
@@ -555,4 +500,22 @@ pub(super) async fn delete_edge(
     .execute(conn)
     .await?;
     Ok(result.rows_affected())
+}
+
+/// Which nodes use which plugins: live ones, and nodes only in a draft.
+pub(super) async fn plugin_usage(
+    conn: &mut SqliteConnection,
+) -> Result<Vec<PluginUse>, sqlx::Error> {
+    sqlx::query_as::<Sqlite, PluginUse>(
+        "SELECT n.plugin_id, n.scene_id, s.\"name\" AS scene_name, n.id AS node_id, n.\"name\" AS node_name, \
+             FALSE AS draft_only \
+         FROM scene_nodes n JOIN scenes s ON s.id = n.scene_id \
+         UNION ALL \
+         SELECT d.plugin_id, d.scene_id, s.\"name\", d.id, d.\"name\", TRUE \
+         FROM scene_draft_nodes d JOIN scenes s ON s.id = d.scene_id \
+         WHERE d.removed = FALSE AND NOT EXISTS (SELECT 1 FROM scene_nodes n WHERE n.id = d.id) \
+         ORDER BY 3, 2, 5, 4",
+    )
+    .fetch_all(conn)
+    .await
 }

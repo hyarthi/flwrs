@@ -9,13 +9,14 @@
 //! PUBCOMP by packet id. A disconnect fails every waiter, retryably.
 
 use crate::config::{LastWill, ProtocolVersion, Settings};
+use parking_lot::Mutex;
 use rumqttc::v5::mqttbytes::v5::{
     LastWill as LastWill5, Packet as Packet5, PubAckReason, PubRecReason, PublishProperties,
 };
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
 use std::hash::BuildHasher;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
@@ -139,16 +140,12 @@ impl Connection {
         conn
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// Publishes and waits for the broker (QoS 1 / 2) or the write (QoS 0).
     pub async fn publish(&self, message: Message) -> Result<(), Failure> {
         let mut connected = self.connected.subscribe();
         let _ = tokio::time::timeout(CONNECT_GRACE, connected.wait_for(|c| *c)).await;
         let receiver = {
-            let mut state = self.lock();
+            let mut state = self.state.lock();
             let client = match (&state.client, state.connected) {
                 (Some(client), true) => client,
                 _ => {
@@ -190,7 +187,7 @@ impl Connection {
 
     /// A clean disconnect (the broker drops the Last Will).
     pub fn disconnect(&self) {
-        let state = self.lock();
+        let state = self.state.lock();
         match &state.client {
             Some(Client::V4(c)) => drop(c.try_disconnect()),
             Some(Client::V5(c)) => drop(c.try_disconnect()),
@@ -203,7 +200,7 @@ impl Connection {
         let mut warned_at: Option<Instant> = None;
         loop {
             let (client, mut event_loop) = build(&self.settings);
-            self.lock().client = Some(client);
+            self.state.lock().client = Some(client);
             let started = Instant::now();
             let reason = loop {
                 let seen = match &mut event_loop {
@@ -212,7 +209,7 @@ impl Connection {
                 };
                 match seen {
                     Ok(Seen::ConnAck) => {
-                        let mut state = self.lock();
+                        let mut state = self.state.lock();
                         state.connected = true;
                         self.connected.send_replace(true);
                         state.last_error = None;
@@ -224,7 +221,7 @@ impl Connection {
                         warned_at = None;
                     }
                     Ok(Seen::Published(pkid)) => {
-                        let mut state = self.lock();
+                        let mut state = self.state.lock();
                         match state.queued.pop_front() {
                             Some((0, reply)) => drop(reply.send(Ok(()))),
                             Some((_, reply)) => drop(state.inflight.insert(pkid, reply)),
@@ -232,7 +229,7 @@ impl Connection {
                         }
                     }
                     Ok(Seen::Done(pkid, result)) => {
-                        if let Some(reply) = self.lock().inflight.remove(&pkid) {
+                        if let Some(reply) = self.state.lock().inflight.remove(&pkid) {
                             let _ = reply.send(result);
                         }
                     }
@@ -242,7 +239,7 @@ impl Connection {
                 }
             };
             let was_connected = {
-                let mut state = self.lock();
+                let mut state = self.state.lock();
                 let was = state.connected;
                 state.connected = false;
                 self.connected.send_replace(false);

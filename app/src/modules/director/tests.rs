@@ -4,6 +4,7 @@
 
 mod groups;
 mod preflight;
+mod stores;
 
 use super::engine::Engine;
 use super::handle::{DirectorCommand, DirectorHandle, SceneState, SceneStatus};
@@ -11,7 +12,6 @@ use super::queue::{Budget, SpillShared};
 use super::running::Context;
 use crate::modules::hub::{Hub, HubConfig};
 use crate::modules::scene::service::tests::{Fixture, edge_input, fixture, node_input};
-use flwrs_core::db::Database;
 use flwrs_plugin::plugin::core::InboundEvent;
 use flwrs_plugin::plugin::core::{
     ConnectionConfig, FieldDefinition, InitializeRequest, SchemaDefinition,
@@ -343,6 +343,8 @@ struct Setup {
     stop: CancellationToken,
     engine: Option<JoinHandle<()>>,
     hub_stop: CancellationToken,
+    /// The node queues' stores (default: the built-in one in `<dir>/spool`).
+    queue_stores: Option<super::queue::QueueStores>,
 }
 
 impl Drop for Setup {
@@ -427,8 +429,8 @@ const PLUGINS: [(&str, &str, &str, &str); 10] = [
 /// [`plugin_scripts`]. Their output goes to `<dir>/out.txt`.
 async fn register_plugins(f: &Fixture, _dir: &Path) {
     let scripts = plugin_scripts();
-    let Database::SQLite(db) = f.plugins.service.db();
-    let mut conn = db.get_connection().await.unwrap();
+    let db = f.plugins.service.db().sqlite_pool();
+    let mut conn = db.acquire().await.unwrap();
     for (id, plugin_type, mode, schemas) in PLUGINS {
         let script = format!("{mode}.sh");
         let manifest = format!(
@@ -464,6 +466,7 @@ async fn setup() -> Setup {
         stop: CancellationToken::new(),
         engine: None,
         hub_stop: CancellationToken::new(),
+        queue_stores: None,
     }
 }
 
@@ -477,13 +480,18 @@ impl Setup {
         let ctx = Context {
             hub,
             budget: Budget::new(64 * 1024 * 1024),
-            spill: SpillShared::new(
-                self.dir.path().join("spool"),
-                false,
-                64 * 1024 * 1024,
-                1024 * 1024 * 1024,
-                0,
-            ),
+            spill: match &self.queue_stores {
+                Some(stores) => {
+                    SpillShared::new(stores.clone(), false, 64 * 1024 * 1024, 1024 * 1024 * 1024)
+                }
+                None => SpillShared::for_tests(
+                    self.dir.path().join("spool"),
+                    false,
+                    64 * 1024 * 1024,
+                    1024 * 1024 * 1024,
+                    0,
+                ),
+            },
             max_hops,
             log_level: "info".into(),
             nodes_dir: self.dir.path().join("nodes"),
@@ -1111,8 +1119,8 @@ async fn a_scene_that_fails_its_checks_doesnt_start() {
     let sink = s.node(&scene, "t-sink").await;
     s.edge(&scene, &source, &sink).await;
     // Break the graph behind the scene service's back: a sink → source edge.
-    let Database::SQLite(db) = s.f.plugins.service.db();
-    let mut conn = db.get_connection().await.unwrap();
+    let db = s.f.plugins.service.db().sqlite_pool();
+    let mut conn = db.acquire().await.unwrap();
     sqlx::query(
         "INSERT INTO scene_edges (id, scene_id, source_node_id, target_node_id) VALUES ('bad', $1, $2, $3)",
     )
@@ -1497,8 +1505,8 @@ async fn without_lua_a_scene_with_lua_doesnt_start() {
     let source = s.node(&scene, "t-source").await;
     let sink = s.node(&scene, "t-sink").await;
     // The scene service refuses Lua in this build; put it there like an import would.
-    let Database::SQLite(db) = s.f.plugins.service.db();
-    let mut conn = db.get_connection().await.unwrap();
+    let db = s.f.plugins.service.db().sqlite_pool();
+    let mut conn = db.acquire().await.unwrap();
     sqlx::query(
         "INSERT INTO scene_edges (id, scene_id, source_node_id, target_node_id, mapping) VALUES ('lua', $1, $2, $3, $4)",
     )

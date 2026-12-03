@@ -31,10 +31,11 @@ use flwrs_plugin::schema::protocol::EventMetadata;
 /// ([`Runtime::with_host`]).
 pub use mlua;
 use mlua::{Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, VmState};
+use parking_lot::Mutex;
 use pbjson_types::Timestamp;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_MAX_INSTRUCTIONS: u64 = 1_000_000;
@@ -187,12 +188,7 @@ impl Runtime {
                         "stopped after {max} instructions (lua.max_instructions)"
                     )));
                 }
-                if Instant::now()
-                    > *hook_budget
-                        .deadline
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                {
+                if Instant::now() > *hook_budget.deadline.lock() {
                     return Err(mlua::Error::runtime(format!(
                         "stopped after {} ms (lua.timeout_ms)",
                         timeout.as_millis()
@@ -268,11 +264,7 @@ impl Runtime {
             i64::try_from(self.limits.max_instructions).unwrap_or(i64::MAX),
             Ordering::Relaxed,
         );
-        *self
-            .budget
-            .deadline
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Instant::now() + self.limits.timeout;
+        *self.budget.deadline.lock() = Instant::now() + self.limits.timeout;
         chunk.0.call(values).map_err(|e| match e {
             mlua::Error::MemoryError(_) => format!(
                 "used more than {} bytes of memory (lua.max_memory_bytes)",
@@ -828,7 +820,7 @@ mod tests {
                 "log",
                 log_library(
                     lua,
-                    Arc::new(move |level, text| sink_log.lock().unwrap().push((level, text))),
+                    Arc::new(move |level, text| sink_log.lock().push((level, text))),
                 )?,
             )?;
             globals.raw_set("double", lua.create_function(|_, n: i64| Ok(n * 2))?)?;
@@ -855,7 +847,7 @@ mod tests {
         );
         assert_eq!(results.next(), Some(mlua::Value::Boolean(true)));
         assert_eq!(
-            *logged.lock().unwrap(),
+            *logged.lock(),
             [(LogLevel::Info, "n is 11 true".to_string())]
         );
         // host tables are read-only too

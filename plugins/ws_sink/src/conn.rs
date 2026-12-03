@@ -6,11 +6,12 @@
 use crate::config::{Reply, Settings};
 use crate::json_path;
 use futures_util::{SinkExt, StreamExt};
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -45,10 +46,6 @@ impl Failure {
             retryable: false,
         }
     }
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 type Replies = Arc<Mutex<HashMap<String, oneshot::Sender<serde_json::Value>>>>;
@@ -99,7 +96,7 @@ impl Conn {
     }
 
     fn idle_for(&self) -> Option<Duration> {
-        (self.busy.load(Ordering::SeqCst) == 0).then(|| lock(&self.last_used).elapsed())
+        (self.busy.load(Ordering::SeqCst) == 0).then(|| self.last_used.lock().elapsed())
     }
 
     /// Sends a message; with `reply`, also waits for the reply with `id`.
@@ -111,7 +108,7 @@ impl Conn {
         self.busy.fetch_add(1, Ordering::SeqCst);
         let result = self.send_inner(message, reply).await;
         self.busy.fetch_sub(1, Ordering::SeqCst);
-        *lock(&self.last_used) = Instant::now();
+        *self.last_used.lock() = Instant::now();
         result
     }
 
@@ -129,7 +126,7 @@ impl Conn {
         let waiting = match &reply {
             Some((_, id)) => {
                 let (tx, rx) = oneshot::channel();
-                let mut replies = lock(&self.replies);
+                let mut replies = self.replies.lock();
                 if replies.contains_key(id) {
                     return Err(Failure::retry(format!(
                         "a request with id {id:?} is already waiting"
@@ -143,7 +140,7 @@ impl Conn {
         let reply_id = reply.as_ref().map(|(_, id)| id.clone());
         let forget = || {
             if let Some(id) = &reply_id {
-                lock(&self.replies).remove(id);
+                self.replies.lock().remove(id);
             }
         };
         let (written, rx) = oneshot::channel();
@@ -283,7 +280,7 @@ async fn run(
                 };
                 connected.send_replace(false);
                 // Replies can't come on another connection.
-                lock(&replies).clear();
+                replies.lock().clear();
                 reason
             }
         };
@@ -346,7 +343,7 @@ fn received(data: &[u8], settings: &Settings, replies: &Replies, ignored: &mut u
     if let Some(reply) = &settings.reply
         && let Ok(json) = serde_json::from_slice::<serde_json::Value>(data)
         && let Some(id) = json_path::get(&json, &reply.reply_id_path).and_then(json_path::id_of)
-        && let Some(waiting) = lock(replies).remove(&id)
+        && let Some(waiting) = replies.lock().remove(&id)
     {
         let _ = waiting.send(json);
         return;
@@ -377,7 +374,7 @@ impl Pool {
             loop {
                 tick.tick().await;
                 let Some(pool) = weak.upgrade() else { return };
-                let mut conns = lock(&pool.conns);
+                let mut conns = pool.conns.lock();
                 conns.retain(|url, conn| {
                     let idle = *url != pool.settings.url
                         && conn
@@ -397,7 +394,7 @@ impl Pool {
     /// The connection for `url`, opened if needed. A full pool closes its
     /// longest-idle connection first (never the configured url's).
     pub fn get(&self, url: &str) -> Result<Arc<Conn>, Failure> {
-        let mut conns = lock(&self.conns);
+        let mut conns = self.conns.lock();
         if let Some(conn) = conns.get(url) {
             return Ok(conn.clone());
         }
@@ -427,7 +424,7 @@ impl Pool {
     }
 
     pub fn close_all(&self) {
-        for conn in lock(&self.conns).values() {
+        for conn in self.conns.lock().values() {
             conn.close();
         }
     }

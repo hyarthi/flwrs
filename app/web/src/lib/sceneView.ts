@@ -17,6 +17,8 @@ export interface Position {
 
 export interface SceneDefaults {
   durable?: boolean;
+  /** The store spill and durable queues keep their events in. */
+  queue_store?: string;
   remote_auth?: 'token' | 'mtls';
   require_tls?: boolean;
 }

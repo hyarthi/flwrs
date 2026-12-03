@@ -44,13 +44,14 @@ use flwrs_plugin::schema::protocol::{
     msg_code::Enum as MsgCode,
 };
 use hdrhistogram::Histogram;
+use parking_lot::Mutex;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
@@ -549,17 +550,17 @@ impl Shared {
             return;
         }
         let us = started.elapsed().as_micros().max(1) as u64;
-        let _ = self.hist.lock().unwrap().record(us.min(3_600_000_000));
+        let _ = self.hist.lock().record(us.min(3_600_000_000));
         self.done.fetch_add(1, Ordering::Relaxed);
-        *self.last_done.lock().unwrap() = Some(Instant::now());
+        *self.last_done.lock() = Some(Instant::now());
     }
 
     fn reset(&self) {
-        self.hist.lock().unwrap().reset();
-        self.pacing.lock().unwrap().reset();
+        self.hist.lock().reset();
+        self.pacing.lock().reset();
         self.done.store(0, Ordering::Relaxed);
         self.errors.store(0, Ordering::Relaxed);
-        *self.last_done.lock().unwrap() = None;
+        *self.last_done.lock() = None;
     }
 }
 
@@ -677,7 +678,7 @@ async fn run_once(
                 shared.measuring.store(false, Ordering::Relaxed);
                 settle(&shared, Duration::from_secs(2)).await;
                 let elapsed = start.elapsed().as_secs_f64();
-                let latency = percentiles(&shared.hist.lock().unwrap());
+                let latency = percentiles(&shared.hist.lock());
                 let errors = shared.errors.load(Ordering::Relaxed);
                 let achieved = shared.done.load(Ordering::Relaxed) as f64 / elapsed;
                 let ok = errors == 0
@@ -732,7 +733,7 @@ async fn run_once(
     let start = result?;
 
     let done = shared.done.load(Ordering::Relaxed);
-    let duration = match (start, *shared.last_done.lock().unwrap()) {
+    let duration = match (start, *shared.last_done.lock()) {
         (Some(start), Some(last)) if target.consumes() => last.duration_since(start),
         (Some(_), _) => Duration::from_millis(file.duration_ms.max(1)),
         (None, _) => Duration::from_millis(file.load.step_ms * stages.len() as u64),
@@ -743,7 +744,7 @@ async fn run_once(
     } else {
         0.0
     };
-    let hist = shared.hist.lock().unwrap();
+    let hist = shared.hist.lock();
     Ok((
         RunStats {
             startup_ms,
@@ -753,7 +754,7 @@ async fn run_once(
             throughput,
             latency_us: percentiles(&hist),
             resources,
-            pacing_us: percentiles(&shared.pacing.lock().unwrap()),
+            pacing_us: percentiles(&shared.pacing.lock()),
         },
         stages,
     ))
@@ -772,8 +773,8 @@ fn rate_for(file: &BenchFile, _measured: Option<()>) -> Option<f64> {
 async fn settle(shared: &Shared, limit: Duration) {
     let until = Instant::now() + limit;
     while Instant::now() < until {
-        let waiting = shared.pending.lock().unwrap().values().any(|(_, c)| *c)
-            || shared.correlated.lock().unwrap().values().any(|(_, c)| *c);
+        let waiting = shared.pending.lock().values().any(|(_, c)| *c)
+            || shared.correlated.lock().values().any(|(_, c)| *c);
         if !waiting {
             return;
         }
@@ -809,11 +810,7 @@ async fn drive(
                 if slept {
                     if counted {
                         let late = woke.saturating_duration_since(at).as_micros().max(1) as u64;
-                        let _ = shared
-                            .pacing
-                            .lock()
-                            .unwrap()
-                            .record(late.min(3_600_000_000));
+                        let _ = shared.pacing.lock().record(late.min(3_600_000_000));
                     }
                     woke
                 } else {
@@ -833,11 +830,7 @@ async fn drive(
             let payload = ctx.payloads[(*counter as usize) % ctx.payloads.len()].clone();
             let mut w = writer.lock().await;
             let (seq, frame) = w.event_frame(payload, &format!("bench-{counter}"), 1);
-            shared
-                .pending
-                .lock()
-                .unwrap()
-                .insert(seq, (intended, counted));
+            shared.pending.lock().insert(seq, (intended, counted));
             w.raw(&frame).await?;
         } else {
             let sctx = StimulusCtx {
@@ -854,11 +847,7 @@ async fn drive(
             };
             match fired {
                 Ok(Some(id)) => {
-                    shared
-                        .correlated
-                        .lock()
-                        .unwrap()
-                        .insert(id, (intended, counted));
+                    shared.correlated.lock().insert(id, (intended, counted));
                 }
                 Ok(None) => {}
                 Err(_) if counted => {
@@ -923,7 +912,7 @@ async fn read_loop(
                 let ack: Ack = decode(&frame)?;
                 let mut answered = vec![];
                 {
-                    let mut pending = shared.pending.lock().unwrap();
+                    let mut pending = shared.pending.lock();
                     let rest = pending.split_off(&(ack.up_to + 1));
                     answered.extend(std::mem::replace(&mut *pending, rest).into_values());
                     for seq in &ack.seqs {
@@ -939,7 +928,7 @@ async fn read_loop(
             }
             MsgCode::Nack if consumes => {
                 let nack: Nack = decode(&frame)?;
-                let entry = shared.pending.lock().unwrap().remove(&nack.seq);
+                let entry = shared.pending.lock().remove(&nack.seq);
                 if let Some((started, counted)) = entry {
                     shared.window.add_permits(1);
                     shared.complete(started, counted, true);
@@ -963,13 +952,13 @@ async fn read_loop(
                     let correlated = correlator.as_ref().and_then(|c| {
                         let event: Event = decode(&frame).ok()?;
                         let id = c(&event.payload.unwrap_or_default())?;
-                        shared.correlated.lock().unwrap().remove(&id)
+                        shared.correlated.lock().remove(&id)
                     });
                     match correlated {
                         Some((started, counted)) => shared.complete(started, counted, false),
                         None if counted && correlator.is_none() => {
                             shared.done.fetch_add(1, Ordering::Relaxed);
-                            *shared.last_done.lock().unwrap() = Some(Instant::now());
+                            *shared.last_done.lock() = Some(Instant::now());
                         }
                         None => {}
                     }

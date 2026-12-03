@@ -26,7 +26,8 @@ use objc2_core_video::{
 use objc2_foundation::{
     NSArray, NSDictionary, NSNumber, NSObjectProtocol, NSProcessInfo, NSString,
 };
-use std::sync::{Arc, Condvar, Mutex};
+use parking_lot::{Condvar, Mutex};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 const fn fourcc(code: &[u8; 4]) -> u32 {
@@ -165,23 +166,18 @@ fn check_permission() -> Result<(), IngestError> {
     let answer = Arc::new((Mutex::new(None::<bool>), Condvar::new()));
     let inner = answer.clone();
     let block = RcBlock::new(move |granted: Bool| {
-        *inner.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(granted.as_bool());
+        *inner.0.lock() = Some(granted.as_bool());
         inner.1.notify_all();
     });
     // SAFETY: the block is valid, and AVFoundation copies it.
     unsafe { AVCaptureDevice::requestAccessForMediaType_completionHandler(media, &block) };
     let until = Instant::now() + std::time::Duration::from_secs(60);
-    let mut got = answer.0.lock().unwrap_or_else(|e| e.into_inner());
+    let mut got = answer.0.lock();
     while got.is_none() {
-        let now = Instant::now();
-        if now >= until {
+        if Instant::now() >= until {
             return Err(denied());
         }
-        got = answer
-            .1
-            .wait_timeout(got, until - now)
-            .unwrap_or_else(|e| e.into_inner())
-            .0;
+        answer.1.wait_until(&mut got, until);
     }
     if *got == Some(true) {
         Ok(())

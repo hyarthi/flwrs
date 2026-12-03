@@ -8,8 +8,8 @@
 //! with no restart: every event is routed with one table, the old or the new.
 
 use super::queue::{
-    Budget, DropReason, DurableSettings, NodeQueue, Pushed, QueueKind, QueueSettings, QueueStats,
-    Queued, SpillSettings, SpillShared, delete_files,
+    Budget, DropReason, DurableSettings, NodeQueue, Pushed, QueueId, QueueKind, QueueSettings,
+    QueueStats, QueueStores, Queued, SpillSettings, SpillShared,
 };
 use crate::modules::hub::wire::{DataEvent, Negotiated};
 use crate::modules::hub::{Hub, HubError, LinkReport, LinkSender, Routed};
@@ -113,6 +113,20 @@ pub(crate) fn effective_queue(
     (kind, spec.when_full.unwrap_or(default_policy))
 }
 
+/// The store a node's spill or durable queue keeps its events in: the
+/// node's own, else the scene's default, else `[director] queue_store`.
+pub(crate) fn effective_store(
+    spec: &crate::modules::supervisor::QueueSpec,
+    scene_default: Option<&str>,
+    server_default: &str,
+) -> String {
+    spec.store
+        .as_deref()
+        .or(scene_default)
+        .unwrap_or(server_default)
+        .to_string()
+}
+
 /// Per-node totals since the scene started.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, ToSchema)]
 pub(crate) struct NodeCounters {
@@ -165,6 +179,8 @@ struct NodeKey {
     when_full: Option<WhenFull>,
     /// Memory, spill or durable (the scene's default can change it).
     kind: Option<QueueKind>,
+    /// The store a spill or durable queue keeps its events in.
+    store: Option<String>,
     /// The node's uploaded files (name, content hash): a new one means new
     /// files in its `config/`.
     uploads: Vec<(String, String)>,
@@ -177,6 +193,8 @@ struct PlannedNode {
     /// Inbound queue (sinks and transforms).
     queue: Option<QueueSettings>,
     kind: QueueKind,
+    /// Spill and durable queues: the store they keep events in.
+    store: Option<String>,
 }
 
 /// A scene's graph, checked and ready to run.
@@ -329,6 +347,14 @@ impl Plan {
                     ctx.spill.default_enabled,
                     cyclic.contains(spec.node_id.as_str()),
                 );
+                let store = (spec.plugin_type != PluginType::Source && kind != QueueKind::Memory)
+                    .then(|| {
+                        effective_store(
+                            &spec.queue,
+                            snapshot.scene.defaults.queue_store.as_deref(),
+                            ctx.spill.stores.default_store(),
+                        )
+                    });
                 let queue = (spec.plugin_type != PluginType::Source).then_some(QueueSettings {
                     capacity: spec.queue.capacity,
                     max_bytes: spec.queue.max_bytes,
@@ -349,6 +375,7 @@ impl Plan {
                     },
                     when_full: queue.as_ref().map(|q| q.when_full),
                     kind: queue.is_some().then_some(kind),
+                    store: store.clone(),
                     uploads: node
                         .uploads
                         .iter()
@@ -360,9 +387,26 @@ impl Plan {
                     key,
                     queue,
                     kind,
+                    store,
                 }
             })
+            .collect::<Vec<_>>();
+        // A queue's store must exist here (an imported scene may name one
+        // this server doesn't have).
+        let unknown: Vec<String> = nodes
+            .iter()
+            .filter_map(|n| {
+                let store = n.store.as_deref()?;
+                ctx.spill
+                    .stores
+                    .get(store)
+                    .err()
+                    .map(|e| format!("node {}: queue store: {e}", n.spec.node_id))
+            })
             .collect();
+        if !unknown.is_empty() {
+            return Err(unknown);
+        }
         Ok(Self {
             nodes,
             edges: snapshot.edges.clone(),
@@ -461,8 +505,8 @@ pub(crate) struct RunningScene {
     scene_id: String,
     /// The hop limit in effect: the scene's own, or the server default.
     max_hops: u32,
-    /// `<spool_dir>/<scene-id>`: removed when the scene stops.
-    spool_dir: PathBuf,
+    /// The node queues' stores (each is told when the scene stops).
+    stores: QueueStores,
     nodes: Vec<RunningNode>,
     /// Nodes just started, until they're watched; `true`: a reload replaced
     /// or added this local node.
@@ -514,15 +558,26 @@ fn new_queue(
     adopt: bool,
 ) -> Option<Arc<NodeQueue>> {
     let settings = planned.queue.clone()?;
-    let dir = ctx.spill.scene_dir(scene_id);
+    let id = QueueId {
+        scene: scene_id.to_string(),
+        node: planned.spec.node_id.clone(),
+    };
+    // Checked by `Plan::new`.
+    let store = || {
+        let name = planned
+            .store
+            .as_deref()
+            .expect("spill and durable queues name a store");
+        ctx.spill.stores.get(name).expect("checked by the plan")
+    };
     Some(match planned.kind {
         QueueKind::Durable => NodeQueue::new_durable(
             settings,
             ctx.budget.clone(),
             DurableSettings {
                 spec: planned.spec.queue.spill.clone(),
-                dir,
-                node_id: planned.spec.node_id.clone(),
+                store: store(),
+                queue: id,
                 shared: ctx.spill.clone(),
                 adopt,
             },
@@ -532,7 +587,8 @@ fn new_queue(
             ctx.budget.clone(),
             Some(SpillSettings {
                 spec: planned.spec.queue.spill.clone(),
-                file: dir.join(format!("{}.{}.db", planned.spec.node_id, Ulid::generate())),
+                store: store(),
+                queue: id,
                 shared: ctx.spill.clone(),
             }),
         ),
@@ -783,7 +839,7 @@ impl RunningScene {
         let plan = Plan::new(snapshot, ctx)?;
         let scene_id = snapshot.scene.id.clone();
         let mut scene = Self {
-            spool_dir: ctx.spill.scene_dir(&scene_id),
+            stores: ctx.spill.stores.clone(),
             max_hops: plan.max_hops,
             scene_id,
             nodes: vec![],
@@ -859,7 +915,9 @@ impl RunningScene {
             let id = &planned.spec.node_id;
             let reusable = old.get_mut(id).filter(|n| {
                 planned.queue.is_some()
-                    && n.queue.as_ref().is_some_and(|q| q.kind() == planned.kind)
+                    && n.queue.as_ref().is_some_and(|q| {
+                        q.kind() == planned.kind && q.store_name() == planned.store.as_deref()
+                    })
             });
             if let Some(old_node) = reusable {
                 let queue = old_node.queue.take().expect("checked above");
@@ -1067,8 +1125,9 @@ impl RunningScene {
     /// scene's spool folder goes if that leaves it empty.
     pub(crate) async fn stop(self) {
         stop_nodes(self.nodes, false).await;
-        // Fails (harmlessly) if durable files are left in it.
-        let _ = tokio::fs::remove_dir(&self.spool_dir).await;
+        for store in self.stores.all() {
+            store.scene_stopped(&self.scene_id).await;
+        }
         log::info!("[{}] scene stopped", self.scene_id);
     }
 
@@ -1087,25 +1146,25 @@ impl RunningScene {
         purged
     }
 
-    /// Before a fresh start: leftover files of nodes that aren't durable
-    /// (now) are from an earlier run and go; durable nodes adopt theirs.
+    /// Before a fresh start: every store sets the scene up; what's left of
+    /// nodes that don't keep a durable queue in it (now) is from an earlier
+    /// run and goes, durable nodes adopt theirs.
     async fn clean_spool(&self, plan: &Plan) {
-        let Ok(mut entries) = tokio::fs::read_dir(&self.spool_dir).await else {
-            return; // nothing there
-        };
-        let durable: Vec<&str> = plan
-            .nodes
-            .iter()
-            .filter(|n| n.kind == QueueKind::Durable)
-            .map(|n| n.spec.node_id.as_str())
-            .collect();
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let node = name.split('.').next().unwrap_or_default();
-            if !durable.contains(&node) && name.ends_with(".db") {
-                log::debug!("[{}] removing leftover spool file {name}", self.scene_id);
-                delete_files(&path).await;
+        for store in self.stores.all() {
+            let durable: std::collections::HashSet<String> = plan
+                .nodes
+                .iter()
+                .filter(|n| {
+                    n.kind == QueueKind::Durable && n.store.as_deref() == Some(store.name())
+                })
+                .map(|n| n.spec.node_id.clone())
+                .collect();
+            if let Err(err) = store.prepare_scene(&self.scene_id, &durable).await {
+                log::warn!(
+                    "[{}] couldn't prepare queue store {}: {err}",
+                    self.scene_id,
+                    store.name()
+                );
             }
         }
     }

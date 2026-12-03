@@ -1,5 +1,3 @@
-mod query_sqlite;
-
 use super::config::PluginsConfig;
 use super::manifest::{self, Manifest};
 use super::node_rules::NodeRules;
@@ -7,8 +5,8 @@ use super::package::{self, Limits, Package, PackageError};
 use crate::modules::changes::ChangeLock;
 use crate::modules::director::DirectorHandle;
 use crate::modules::scene::service::Store;
+use crate::storage::{MainStore, Ops, StoreError};
 use chrono::Local;
-use flwrs_core::db::{Database, DbError};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use ulid::Ulid;
@@ -84,12 +82,21 @@ pub(crate) enum ServiceError {
     IncompatibleNodes(Vec<String>),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("failed to execute query: {0}")]
-    Query(sqlx::Error),
-    #[error("failed to get connection: {0}")]
-    Connection(#[from] DbError),
+    #[error("storage error: {0}")]
+    Store(StoreError),
     #[error("internal error: {0}")]
     Internal(String),
+}
+
+impl From<StoreError> for ServiceError {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::NotFound => ServiceError::NotFound,
+            StoreError::Unique(_) => ServiceError::AlreadyExists(String::new()),
+            StoreError::ForeignKey(_) => ServiceError::InUse(vec![]),
+            other => ServiceError::Store(other),
+        }
+    }
 }
 
 impl From<PackageError> for ServiceError {
@@ -104,7 +111,7 @@ impl From<PackageError> for ServiceError {
 /// Plugin registry: installs, upgrades and removes plugin packages under
 /// `config.dir`, and keeps the `plugins` table in sync with the folders.
 pub(crate) struct Service {
-    db: &'static Database,
+    db: &'static dyn MainStore,
     config: PluginsConfig,
     platform: String,
     /// Told to reload enabled scenes after a plugin upgrade.
@@ -116,7 +123,7 @@ pub(crate) struct Service {
     configure_env: std::sync::OnceLock<crate::modules::configurator::Env>,
     /// `[director] spill_default` and `plugin_threads` (set at start-up), for
     /// the node defaults the API shows; unset (tests): off and none.
-    node_server_defaults: std::sync::OnceLock<(bool, Option<u32>)>,
+    node_server_defaults: std::sync::OnceLock<(bool, Option<u32>, String)>,
 }
 
 /// A node an upgrade re-configured: its new config, and the run (its files
@@ -150,7 +157,7 @@ impl Drop for Cleanup {
 
 impl Service {
     pub(crate) fn new(
-        db: &'static Database,
+        db: &'static dyn MainStore,
         config: PluginsConfig,
         director: DirectorHandle,
     ) -> Self {
@@ -158,7 +165,7 @@ impl Service {
     }
 
     pub(crate) fn with_platform(
-        db: &'static Database,
+        db: &'static dyn MainStore,
         config: PluginsConfig,
         platform: String,
         director: DirectorHandle,
@@ -180,15 +187,16 @@ impl Service {
     }
 
     /// The server's part of a node's run-time defaults: `[director]
-    /// spill_default` and `plugin_threads`.
+    /// spill_default`, `plugin_threads` and `queue_store`.
     pub(crate) fn set_node_server_defaults(
         &self,
         spill_default: bool,
         plugin_threads: Option<u32>,
+        queue_store: String,
     ) {
         let _ = self
             .node_server_defaults
-            .set((spill_default, plugin_threads));
+            .set((spill_default, plugin_threads, queue_store));
     }
 
     /// `[director] plugin_threads`.
@@ -198,23 +206,20 @@ impl Service {
 
     /// What a node of this plugin gets for each run-time setting it leaves
     /// out (`supervisor::spec::node_defaults`).
-    pub(crate) fn node_defaults(
-        &self,
-        manifest: Option<&crate::modules::plugin::manifest::Manifest>,
-    ) -> serde_json::Value {
-        let (spill, threads) = self
-            .node_server_defaults
-            .get()
-            .copied()
-            .unwrap_or((false, None));
+    pub(crate) fn node_defaults(&self, manifest: Option<&Manifest>) -> serde_json::Value {
+        let (spill, threads, store) = self.node_server_defaults.get().cloned().unwrap_or((
+            false,
+            None,
+            flwrs_core::store::BUILT_IN.to_string(),
+        ));
         let defaults = manifest
             .and_then(|m| crate::modules::supervisor::runtime_defaults(m).ok())
             .unwrap_or_default();
-        crate::modules::supervisor::node_defaults(&defaults, spill, threads)
+        crate::modules::supervisor::node_defaults(&defaults, spill, threads, &store)
     }
 
     #[cfg(test)]
-    pub(crate) fn db(&self) -> &'static Database {
+    pub(crate) fn db(&self) -> &'static dyn MainStore {
         self.db
     }
 
@@ -275,12 +280,12 @@ impl Service {
 
     pub(crate) async fn get(&self, id: &str) -> Result<Plugin, ServiceError> {
         let mut conn = self.conn().await?;
-        Ok(query_sqlite::get(&mut conn, id).await?)
+        Ok(conn.get_plugin(id).await?)
     }
 
     pub(crate) async fn list(&self) -> Result<Vec<Plugin>, ServiceError> {
         let mut conn = self.conn().await?;
-        Ok(query_sqlite::list(&mut conn).await?)
+        Ok(conn.list_plugins().await?)
     }
 
     /// Whether the plugin's folder and executable (a remote plugin
@@ -451,7 +456,7 @@ impl Service {
 
         let new = NewPlugin::from_package(package, &target, sha);
         let mut conn = self.conn().await?;
-        let plugin = match query_sqlite::insert(&mut conn, &new).await {
+        let plugin = match conn.insert_plugin(&new).await {
             Ok(p) => p,
             Err(e) => {
                 return Err(match ServiceError::from(e) {
@@ -521,7 +526,7 @@ impl Service {
         }
         let new = NewPlugin::from_package(package, &target, sha);
         let mut conn = self.conn().await?;
-        let plugin = match query_sqlite::update_package(&mut conn, &new).await {
+        let plugin = match conn.update_plugin_package(&new).await {
             Ok(p) => p,
             Err(e) => {
                 let _ = tokio::fs::remove_dir_all(&target).await;
@@ -532,13 +537,14 @@ impl Service {
             }
         };
         // The nodes now follow the new version (and its configurator's results).
-        let mut tx = sqlx::Connection::begin_with(&mut *conn, "BEGIN IMMEDIATE").await?;
-        query_sqlite::set_nodes_plugin_version(&mut tx, &plugin.id, &plugin.version).await?;
+        let mut tx = conn.begin().await?;
+        tx.set_nodes_plugin_version(&plugin.id, &plugin.version)
+            .await?;
         if let Some(env) = self.configure_env.get() {
             for node in &reconfigured {
-                query_sqlite::set_node_config(&mut tx, &node.node_id, &node.config).await?;
+                tx.set_node_config(&node.node_id, &node.config).await?;
                 crate::modules::configurator::store_files(
-                    &mut tx,
+                    &mut *tx,
                     Store::Live,
                     &env.files_dir,
                     &node.node_id,
@@ -555,7 +561,7 @@ impl Service {
                 parked.display()
             );
         }
-        let scenes = query_sqlite::enabled_scenes_using(&mut conn, id).await?;
+        let scenes = conn.enabled_scenes_using(id).await?;
         for scene_id in &scenes {
             self.director.request_reload(scene_id);
         }
@@ -578,14 +584,14 @@ impl Service {
         // Nodes don't reference plugins with a foreign key (imported scenes
         // may name plugins this server lacks), so the check and the delete
         // share one write transaction: no node can be added in between.
-        let mut tx = sqlx::Connection::begin_with(&mut *conn, "BEGIN IMMEDIATE").await?;
-        let nodes = query_sqlite::nodes_using(&mut tx, id).await?;
+        let mut tx = conn.begin().await?;
+        let nodes = tx.nodes_using(id).await?;
         if !nodes.is_empty() {
             return Err(ServiceError::InUse(
                 nodes.into_iter().map(|(node, _)| node).collect(),
             ));
         }
-        if query_sqlite::delete(&mut tx, id).await? == 0 {
+        if tx.delete_plugin(id).await? == 0 {
             return Err(ServiceError::NotFound);
         }
         tx.commit().await?;
@@ -675,7 +681,7 @@ impl Service {
         staged: &Path,
     ) -> Result<Vec<Reconfigured>, ServiceError> {
         let mut conn = self.conn().await?;
-        let nodes = query_sqlite::nodes_using(&mut conn, &package.manifest.id).await?;
+        let nodes = conn.nodes_using(&package.manifest.id).await?;
         if nodes.is_empty() {
             return Ok(vec![]);
         }
@@ -721,7 +727,7 @@ impl Service {
             if configurator.is_some()
                 && (!remote || endpoint.is_some())
                 && self
-                    .already_refused(&mut conn, &node_id, &args, &package.manifest)
+                    .already_refused(&mut *conn, &node_id, &args, &package.manifest)
                     .await?
             {
                 log::info!(
@@ -739,7 +745,7 @@ impl Service {
                     ));
                 };
                 let uploads = crate::modules::configurator::uploads(
-                    &mut conn,
+                    &mut *conn,
                     Store::Live,
                     &env.files_dir,
                     &node_id,
@@ -812,7 +818,7 @@ impl Service {
     /// (the new manifest's) is set.
     async fn already_refused(
         &self,
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut (impl Ops + ?Sized),
         node_id: &str,
         args: &serde_json::Value,
         manifest: &flwrs_plugin::package::Manifest,
@@ -830,10 +836,8 @@ impl Service {
             .is_some_and(|notes| !notes.errors.is_empty()))
     }
 
-    async fn conn(&self) -> Result<sqlx::pool::PoolConnection<sqlx::Sqlite>, ServiceError> {
-        match self.db {
-            Database::SQLite(db) => Ok(db.get_connection().await?),
-        }
+    async fn conn(&self) -> Result<Box<dyn Ops>, ServiceError> {
+        Ok(self.db.conn().await?)
     }
 }
 
@@ -881,8 +885,8 @@ pub(crate) mod tests {
         }
 
         async fn add_node(&self, node_id: &str, plugin_id: &str, config: &str) {
-            let Database::SQLite(db) = self.service.db;
-            let mut conn = db.get_connection().await.unwrap();
+            let db = self.service.db.sqlite_pool();
+            let mut conn = db.acquire().await.unwrap();
             sqlx::query("INSERT OR IGNORE INTO scenes (id, name) VALUES ('s1', 'scene')")
                 .execute(&mut *conn)
                 .await
@@ -1022,8 +1026,8 @@ pub(crate) mod tests {
             "disabled scene isn't reloaded"
         );
 
-        let Database::SQLite(db) = f.service.db;
-        let mut conn = db.get_connection().await.unwrap();
+        let db = f.service.db.sqlite_pool();
+        let mut conn = db.acquire().await.unwrap();
         sqlx::query("UPDATE scenes SET enabled = TRUE")
             .execute(&mut *conn)
             .await
@@ -1090,8 +1094,8 @@ pub(crate) mod tests {
         let err = f.service.delete("test-sink").await.unwrap_err();
         assert!(matches!(err, ServiceError::InUse(nodes) if nodes == ["n1"]));
 
-        let Database::SQLite(db) = f.service.db;
-        let mut conn = db.get_connection().await.unwrap();
+        let db = f.service.db.sqlite_pool();
+        let mut conn = db.acquire().await.unwrap();
         sqlx::query("DELETE FROM scene_nodes")
             .execute(&mut *conn)
             .await

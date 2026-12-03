@@ -64,6 +64,19 @@ pub(crate) struct ServerInfo {
     pub hub_tls_address: Option<String>,
     /// `[director] max_hops`: the hop limit of scenes that don't set their own.
     pub max_hops: u32,
+    /// The stores the config defines (`[stores]`, plus the built-in one).
+    pub stores: Vec<StoreInfo>,
+    /// `[director] queue_store`: the store node queues use unless a node or
+    /// scene says otherwise.
+    pub queue_store: String,
+}
+
+/// A store (`[stores.<name>]`).
+#[derive(Serialize, utoipa::ToSchema)]
+pub(crate) struct StoreInfo {
+    pub name: String,
+    /// Its backend (`sqlite`).
+    pub backend: String,
 }
 
 #[utoipa::path(get, path = "/info", operation_id = "server-info", summary = "The server, its build, and its config file's state",
@@ -72,6 +85,7 @@ async fn info() -> Json<ServerInfo> {
     let http = flwrs_core::http::ServerConfig::read();
     let hub = crate::modules::hub::get();
     let path = super::path();
+    let director = crate::modules::director::config::DirectorConfig::read();
     Json(ServerInfo {
         version: env!("CARGO_PKG_VERSION").into(),
         features: features(),
@@ -92,7 +106,15 @@ async fn info() -> Json<ServerInfo> {
         http_address: format!("{}:{}", http.host(), http.port()),
         hub_address: hub.local_addr().to_string(),
         hub_tls_address: hub.tls_addr().map(|a| a.to_string()),
-        max_hops: crate::modules::director::config::DirectorConfig::read().max_hops,
+        max_hops: director.max_hops,
+        stores: flwrs_core::store::stores()
+            .iter()
+            .map(|(name, store)| StoreInfo {
+                name: name.to_string(),
+                backend: store.backend().to_string(),
+            })
+            .collect(),
+        queue_store: director.queue_store,
     })
 }
 

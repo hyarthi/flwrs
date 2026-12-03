@@ -25,9 +25,10 @@ pub use args::{BroadcastArgs, BroadcastSettings, in_schema, message_of, schema_p
 pub use envelope::{envelope, text_of};
 pub use sink::publish;
 
+use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{oneshot, watch};
 
@@ -234,7 +235,7 @@ struct Chan {
 
 impl Chan {
     fn withdraw(&self, seq: u64) {
-        let mut ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ring = self.ring.lock();
         ring.pending.remove(&seq);
         let first = ring.first_seq();
         if let Some(entry) = seq
@@ -359,7 +360,7 @@ impl Broadcaster {
         if channels.len() >= self.config.max_channels {
             // Make room: channels nobody reads and that hold nothing.
             channels.retain(|_, c| {
-                let ring = c.ring.lock().unwrap_or_else(|e| e.into_inner());
+                let ring = c.ring.lock();
                 ring.subscribers > 0 || !ring.entries.is_empty() || !ring.pending.is_empty()
             });
             if channels.len() >= self.config.max_channels {
@@ -393,9 +394,9 @@ impl Broadcaster {
                 max: self.config.max_bytes,
             });
         }
-        let mut channels = self.channels.lock().unwrap_or_else(|e| e.into_inner());
+        let mut channels = self.channels.lock();
         let chan = self.channel(&mut channels, name)?;
-        let mut ring = chan.ring.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ring = chan.ring.lock();
         let seq = ring.next_seq;
         ring.next_seq += 1;
         // Room first: the oldest go. One still waiting for a subscriber
@@ -446,14 +447,14 @@ impl Broadcaster {
         last_id: Option<&str>,
     ) -> Result<Subscriber, Refused> {
         let name = self.channel_name(Some(channel))?.to_string();
-        let mut channels = self.channels.lock().unwrap_or_else(|e| e.into_inner());
+        let mut channels = self.channels.lock();
         if self.subscribers.load(Ordering::SeqCst) >= self.config.max_subscribers {
             return Err(Refused::TooManySubscribers);
         }
         let chan = self.channel(&mut channels, &name)?;
         let mut gap = None;
         let cursor = {
-            let mut ring = chan.ring.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ring = chan.ring.lock();
             if ring.subscribers >= self.config.max_subscribers_per_channel {
                 return Err(Refused::TooManySubscribers);
             }
@@ -503,13 +504,13 @@ impl Broadcaster {
     }
 
     pub fn stats(&self) -> Stats {
-        let channels = self.channels.lock().unwrap_or_else(|e| e.into_inner());
+        let channels = self.channels.lock();
         let mut s = Stats {
             channels: channels.len(),
             ..Stats::default()
         };
         for c in channels.values() {
-            let ring = c.ring.lock().unwrap_or_else(|e| e.into_inner());
+            let ring = c.ring.lock();
             s.subscribers += ring.subscribers;
             s.events += ring.entries.len();
             s.bytes += ring.bytes;
@@ -520,16 +521,16 @@ impl Broadcaster {
 
     /// Whether anyone reads `channel` now.
     pub fn has_subscribers(&self, channel: &str) -> bool {
-        let channels = self.channels.lock().unwrap_or_else(|e| e.into_inner());
+        let channels = self.channels.lock();
         channels
             .get(channel)
-            .is_some_and(|c| c.ring.lock().unwrap_or_else(|e| e.into_inner()).subscribers > 0)
+            .is_some_and(|c| c.ring.lock().subscribers > 0)
     }
 
     fn release(&self, chan: &Arc<Chan>) {
-        let mut channels = self.channels.lock().unwrap_or_else(|e| e.into_inner());
+        let mut channels = self.channels.lock();
         let idle = {
-            let mut ring = chan.ring.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ring = chan.ring.lock();
             ring.subscribers -= 1;
             self.subscribers.fetch_sub(1, Ordering::SeqCst);
             ring.subscribers == 0 && ring.entries.is_empty() && ring.pending.is_empty()
@@ -580,7 +581,7 @@ impl Subscriber {
         if let Some(gap) = self.gap.take() {
             return Some(gap);
         }
-        let ring = self.chan.ring.lock().unwrap_or_else(|e| e.into_inner());
+        let ring = self.chan.ring.lock();
         let first = ring.first_seq();
         if self.cursor < first {
             let missed = first - self.cursor;
@@ -640,13 +641,7 @@ impl Subscriber {
     /// The subscriber's connection took `stored` (written to it): a
     /// `Delivered` event is acked.
     pub fn delivered(&self, stored: &Stored) {
-        let tx = self
-            .chan
-            .ring
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending
-            .remove(&stored.seq);
+        let tx = self.chan.ring.lock().pending.remove(&stored.seq);
         if let Some(tx) = tx {
             let _ = tx.send(());
         }

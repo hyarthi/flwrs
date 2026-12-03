@@ -37,8 +37,8 @@ fn details(e: ServiceError) -> String {
 
 /// `test-threaded` (takes a core count) and `test-camera` (claims a camera).
 async fn register(f: &Fixture) {
-    let Database::SQLite(db) = f.plugins.service.db();
-    let mut conn = db.get_connection().await.unwrap();
+    let db = f.plugins.service.db().sqlite_pool();
+    let mut conn = db.acquire().await.unwrap();
     for (id, extra, schema) in [
         (
             "test-threaded",
@@ -78,8 +78,8 @@ async fn scene_with(f: &Fixture, groups: Vec<Group>) -> Scene {
 }
 
 async fn set_enabled_in_db(f: &Fixture, scene: &str) {
-    let Database::SQLite(db) = f.plugins.service.db();
-    let mut conn = db.get_connection().await.unwrap();
+    let db = f.plugins.service.db().sqlite_pool();
+    let mut conn = db.acquire().await.unwrap();
     sqlx::query("UPDATE scenes SET enabled = TRUE WHERE id = $1")
         .bind(scene)
         .execute(&mut *conn)
@@ -508,8 +508,8 @@ async fn the_groups_migration_goes_down_and_up_again() {
         .node(&s.id, "test-threaded", json!({"groups": ["b"]}))
         .await;
     f.service.start_draft(&s.id).await.unwrap();
-    let Database::SQLite(db) = f.plugins.service.db();
-    let mut conn = db.get_connection().await.unwrap();
+    let db = f.plugins.service.db().sqlite_pool();
+    let mut conn = db.acquire().await.unwrap();
     let run = |sql: &'static str| sqlx::raw_sql(sqlx::AssertSqlSafe(sql));
     run(include_str!(
         "../../../../resources/migrations/sqlite/main/1.0.0-14.down.sql"

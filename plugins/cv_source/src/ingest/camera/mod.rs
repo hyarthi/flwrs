@@ -15,8 +15,8 @@ mod windows;
 
 use super::config::{CameraBackend, CameraConfig};
 use super::{Captured, FrameSource, IngestError};
+use parking_lot::{Condvar, Mutex};
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 /// A read that gets no frame for this long has stalled.
@@ -334,26 +334,21 @@ pub(crate) struct DeliverySlot {
 impl DeliverySlot {
     /// Replaces what's unread.
     pub fn put(&self, delivery: Delivery) {
-        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(delivery);
+        *self.latest.lock() = Some(delivery);
         self.ready.notify_all();
     }
 
     /// The next delivery, or `None` once `until` passes.
     pub fn wait(&self, until: Instant) -> Option<Delivery> {
-        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        let mut latest = self.latest.lock();
         loop {
             if let Some(delivery) = latest.take() {
                 return Some(delivery);
             }
-            let now = Instant::now();
-            if now >= until {
+            if Instant::now() >= until {
                 return None;
             }
-            latest = self
-                .ready
-                .wait_timeout(latest, until - now)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
+            self.ready.wait_until(&mut latest, until);
         }
     }
 }

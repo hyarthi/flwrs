@@ -530,10 +530,7 @@ impl From<ServiceError> for ApiError {
             ServiceError::IncompatibleNodes(problems) => {
                 api_error(StatusCode::CONFLICT, message, problems)
             }
-            ServiceError::Io(_)
-            | ServiceError::Query(_)
-            | ServiceError::Connection(_)
-            | ServiceError::Internal(_) => {
+            ServiceError::Io(_) | ServiceError::Store(_) | ServiceError::Internal(_) => {
                 log::error!("Plugins API: {message}");
                 api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,

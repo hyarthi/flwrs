@@ -10,9 +10,10 @@
 use crate::plugin::frame::encode_message;
 use crate::plugin::msg_client::HubClient;
 use crate::schema::protocol::LiveFeed;
+use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, watch};
 
@@ -121,7 +122,7 @@ impl LiveFeedPublisher {
             return Err(LiveFeedError::InvalidMediaType(media_type.into()));
         }
         {
-            let mut channels = self.inner.lock();
+            let mut channels = self.inner.channels.lock();
             match channels.get_mut(channel) {
                 Some(slot) if slot.media_type == media_type => return Ok(()),
                 Some(slot) => {
@@ -173,7 +174,7 @@ impl LiveFeedPublisher {
             return false;
         }
         {
-            let mut channels = self.inner.lock();
+            let mut channels = self.inner.channels.lock();
             let Some(slot) = channels.get_mut(channel) else {
                 return false;
             };
@@ -200,17 +201,13 @@ impl LiveFeedPublisher {
 }
 
 impl Inner {
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Slot>> {
-        self.channels.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// What's to send now: announcements first, then the newest item of each
     /// watched channel. Items of channels nobody watches any more are dropped.
     fn take(&self) -> Vec<LiveFeed> {
         let watched = self.watched.borrow().clone();
         let reannounce = self.reannounce.swap(false, Ordering::AcqRel);
         let mut frames = vec![];
-        for (channel, slot) in self.lock().iter_mut() {
+        for (channel, slot) in self.channels.lock().iter_mut() {
             if reannounce {
                 slot.announced = false;
             }

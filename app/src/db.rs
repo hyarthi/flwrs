@@ -1,5 +1,7 @@
+use crate::storage::MainStore;
+use crate::storage::sqlite::SqliteMain;
 use flwrs_core::db::migrations::MigrationDef;
-use flwrs_core::db::{Database, DbError, build_db};
+use flwrs_core::db::{Database, DbError, Migrations, build_db};
 use rust_embed::Embed;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
@@ -8,9 +10,11 @@ use tokio::sync::OnceCell;
 #[folder = "resources/migrations/sqlite/main/"]
 struct MigrationDefs;
 
-static DB: OnceCell<Arc<Database>> = OnceCell::const_new();
+static DB: OnceCell<Arc<dyn MainStore>> = OnceCell::const_new();
 
-pub(crate) async fn main_db() -> &'static Database {
+/// The main database (`[db.main]`, in the store it names), set up (migrated)
+/// on first use. The process stops if it can't be.
+pub(crate) async fn main_db() -> &'static dyn MainStore {
     DB.get_or_init(|| async {
         let db = match build_main_db().await {
             Ok(d) => d,
@@ -19,18 +23,25 @@ pub(crate) async fn main_db() -> &'static Database {
                 std::process::exit(1);
             }
         };
-        Arc::new(db)
+        store_of(db)
     })
     .await
+    .as_ref()
+}
+
+/// The storage traits over a database the core layer opened.
+fn store_of(db: Database) -> Arc<dyn MainStore> {
+    match db {
+        Database::SQLite(db) => Arc::new(SqliteMain::new(db.delegate)),
+    }
 }
 
 async fn build_main_db() -> Result<Database, DbError> {
-    let (ups, downs) = migrations()?;
-    build_db("main", ups, downs, None).await
+    build_db("main", migrations()?, None).await
 }
 
-/// The embedded up and down migrations of the main DB.
-fn migrations() -> Result<(Vec<MigrationDef>, Vec<MigrationDef>), DbError> {
+/// The main DB's embedded migrations, per backend (SQLite only so far).
+fn migrations() -> Result<Migrations, DbError> {
     let load = |suffix: &str| -> Result<Vec<MigrationDef>, DbError> {
         MigrationDefs::iter()
             .filter(|file_name| file_name.ends_with(suffix))
@@ -40,16 +51,17 @@ fn migrations() -> Result<(Vec<MigrationDef>, Vec<MigrationDef>), DbError> {
             })
             .collect()
     };
-    Ok((load(".up.sql")?, load(".down.sql")?))
+    Ok(Migrations::default().with("sqlite", load(".up.sql")?, load(".down.sql")?))
 }
 
-/// A fully migrated main DB in a fresh file, for tests. Leaked so it can be
-/// handed to services that expect `&'static Database`.
+/// A fully migrated main DB in a fresh SQLite file, for tests. Leaked so it
+/// can be handed to services that expect `&'static dyn MainStore`.
 #[cfg(test)]
-pub(crate) async fn test_db(path: &std::path::Path) -> &'static Database {
-    let (ups, downs) = migrations().unwrap();
-    let db = flwrs_core::db::build_db_at("main", &path.to_string_lossy(), ups, downs, None)
-        .await
-        .unwrap();
-    Box::leak(Box::new(db))
+pub(crate) async fn test_db(path: &std::path::Path) -> &'static dyn MainStore {
+    let db =
+        flwrs_core::db::build_db_at("main", &path.to_string_lossy(), migrations().unwrap(), None)
+            .await
+            .unwrap();
+    let store: &'static Arc<dyn MainStore> = Box::leak(Box::new(store_of(db)));
+    store.as_ref()
 }

@@ -36,7 +36,7 @@ fn api(auth: &'static auth::Auth, stopping: CancellationToken) -> Router {
         .merge(scene::api_scene_stream::router(stream))
         .merge(scene::api_live::router(live))
         .merge(plugin::api::Api::build_router(plugin::service()))
-        .merge(status_api::Api::build_router(director::init()))
+        .merge(status_api::Api::build_router(director::handle()))
         .merge(lua_api::router())
         .merge(server_config::api::router())
         .merge(auth::api::Api::protected_router())
