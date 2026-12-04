@@ -89,6 +89,10 @@ pub struct NodeType {
     /// Shown on the links into a node of this type.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub link_badges: Vec<LinkBadge>,
+    /// Settings whose values an editor offers from what the configurator
+    /// found out about the graph.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<Choices>,
 }
 
 /// A port. Its type is fixed (`type`) or read from the node's settings
@@ -145,6 +149,25 @@ pub struct Proposal {
     /// The node's setting naming the file (one of `file_settings`).
     pub file_setting: String,
     /// JSON pointer to the proposed settings in the field's entry.
+    pub at: String,
+}
+
+/// The values some of a node's settings can take, from a configured field
+/// that holds an object keyed by graph node id: the entry of the node linked
+/// to the `input` port, and in it the list of strings at `at`. Settings
+/// without such an entry (nothing linked, or not configured since) are
+/// entered by hand.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Choices {
+    /// JSON pointers into the node: the settings offered the values. A `*`
+    /// segment stands for every item of a list (`/keypoints/*/keypoint`).
+    pub pointers: Vec<String>,
+    /// A top-level launch arg the configurator sets.
+    pub field: String,
+    /// The input port (by name) whose linked node's entry gives the values.
+    pub input: String,
+    /// JSON pointer to the list in that entry.
     pub at: String,
 }
 
@@ -298,6 +321,29 @@ impl Catalog {
             }
             pointer_problem(&format!("{at}.proposal.at"), &p.at, out);
         }
+        for (i, c) in node.choices.iter().enumerate() {
+            let at = format!("{at}.choices[{i}]");
+            if c.pointers.is_empty() {
+                out.push(format!("{at}.pointers is empty"));
+            }
+            for (j, p) in c.pointers.iter().enumerate() {
+                pointer_problem(&format!("{at}.pointers[{j}]"), p, out);
+            }
+            if schema
+                .pointer(&format!("/properties/{}", escape(&c.field)))
+                .is_none()
+            {
+                out.push(format!("{at}.field: the launch args have no {:?}", c.field));
+            }
+            let input = node
+                .inputs
+                .iter()
+                .any(|p| p.name.as_ref().or(p.port_type.as_ref()) == Some(&c.input));
+            if !input {
+                out.push(format!("{at}.input: there's no input {:?}", c.input));
+            }
+            pointer_problem(&format!("{at}.at"), &c.at, out);
+        }
         for (i, b) in node.link_badges.iter().enumerate() {
             let at = format!("{at}.link_badges[{i}]");
             if b.label.is_empty() {
@@ -414,7 +460,8 @@ mod tests {
                     "title": "B",
                     "settings": "#/$defs/b",
                     "inputs": [{"name": "in", "type": "x", "when": {"pointer": "/m", "not_equals": 1, "default": 1}}],
-                    "link_badges": [{"label": "every {value}", "when": {"pointer": "/n", "present": true}}]
+                    "link_badges": [{"label": "every {value}", "when": {"pointer": "/n", "present": true}}],
+                    "choices": [{"pointers": ["/k", "/list/*/k"], "field": "info", "input": "in", "at": "/names"}]
                 }
             },
             "groups": {"node_types": ["a"], "families": ["execution"], "settings": "#/$defs/group"}
@@ -476,6 +523,21 @@ mod tests {
             }),
             ("have no", |c| {
                 c["node_types"]["a"]["proposal"]["field"] = json!("nope")
+            }),
+            ("choices[0].pointers is empty", |c| {
+                c["node_types"]["b"]["choices"][0]["pointers"] = json!([])
+            }),
+            ("choices[0].pointers[0]", |c| {
+                c["node_types"]["b"]["choices"][0]["pointers"] = json!(["k"])
+            }),
+            ("choices[0].field", |c| {
+                c["node_types"]["b"]["choices"][0]["field"] = json!("nope")
+            }),
+            ("there's no input", |c| {
+                c["node_types"]["b"]["choices"][0]["input"] = json!("out")
+            }),
+            ("choices[0].at", |c| {
+                c["node_types"]["b"]["choices"][0]["at"] = json!("")
             }),
             ("files_field", |c| c["files_field"] = json!("nope")),
             ("live_setting", |c| c["live_setting"] = json!("nope")),

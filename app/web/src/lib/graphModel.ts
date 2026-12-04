@@ -33,6 +33,21 @@ export interface CatalogNodeType {
   file_settings?: string[];
   proposal?: { field: string; file_setting: string; at: string };
   link_badges?: { label: string; when: Condition }[];
+  /** Settings whose values come from what the configurator found out about the graph. */
+  choices?: CatalogChoices[];
+}
+
+/**
+ * Values offered for some settings (catalog `choices`): the configured
+ * `field` holds an object by graph node id; the node linked to `input`
+ * gives its entry, and the list at `at` in it the values.
+ */
+export interface CatalogChoices {
+  /** JSON pointers into the node; `*` stands for every item of a list. */
+  pointers: string[];
+  field: string;
+  input: string;
+  at: string;
 }
 
 export interface GraphCatalog {
@@ -399,6 +414,35 @@ export function applyProposal(node: JsonObject, proposal: Json): { node: JsonObj
     filled.push(key);
   }
   return { node: next, filled };
+}
+
+/** A path into a node's settings, as a form walks it. */
+export type SettingPath = (string | number)[];
+
+const pointerSegments = (pointer: string) =>
+  pointer === '' ? [] : pointer.slice(1).split('/').map((s) => s.replaceAll('~1', '/').replaceAll('~0', '~'));
+
+/** Whether a choices pointer (with `*` for any list item) names this path. */
+export function pointerMatches(pointer: string, path: SettingPath): boolean {
+  const segments = pointerSegments(pointer);
+  return segments.length === path.length && segments.every((s, i) => (s === '*' ? typeof path[i] === 'number' : s === String(path[i])));
+}
+
+/**
+ * The values offered for a node's setting at `path`, from the configured
+ * values (`values`: the plugin node's launch args); `null` when the catalog
+ * offers none there, or the configurator hasn't said (yet) for the linked
+ * node: then the setting is entered by hand.
+ */
+export function choicesAt(kind: CatalogNodeType | undefined, g: GraphValue, nodeId: string, values: JsonObject | null, path: SettingPath): string[] | null {
+  const entry = kind?.choices?.find((c) => c.pointers.some((p) => pointerMatches(p, path)));
+  if (!entry || !values) return null;
+  const link = linksOf(g).find((l) => l.to === `${nodeId}.${entry.input}`);
+  const from = link && parseEnd(link.from)?.node;
+  const info = values[entry.field];
+  if (!from || !info || typeof info !== 'object' || Array.isArray(info)) return null;
+  const list = getPointer((info as JsonObject)[from], entry.at);
+  return Array.isArray(list) && list.every((v) => typeof v === 'string') ? (list as string[]) : null;
 }
 
 /** The proposal for a file, from what the configurator says about the node's files. */

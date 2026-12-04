@@ -285,11 +285,16 @@ fn own_problems(node: &NodeConfig) -> Vec<String> {
             if c.aspect.is_some_and(|a| !(a > 0.0 && a.is_finite())) {
                 problems.push("aspect must be a positive number".into());
             }
+            if c.min_size.is_some_and(|m| !(m >= 0.0 && m.is_finite())) {
+                problems.push("min_size must be a number of pixels, 0 or more".into());
+            }
+            problems.extend(keypoint_problems(&c.keypoints));
         }
         NodeConfig::Filter(f) => {
             if f.min_confidence.is_some_and(|s| !(0.0..=1.0).contains(&s)) {
                 problems.push("min_confidence must be between 0 and 1".into());
             }
+            problems.extend(keypoint_problems(&f.keypoints));
         }
         NodeConfig::Emit(e) => {
             if e.max_objects == 0 {
@@ -317,6 +322,20 @@ fn own_problems(node: &NodeConfig) -> Vec<String> {
         }
     }
     problems
+}
+
+/// A crop's or filter's keypoint conditions: each one's problems, named by
+/// its place in the list.
+fn keypoint_problems(conditions: &[super::config::KeypointCondition]) -> Vec<String> {
+    conditions
+        .iter()
+        .enumerate()
+        .flat_map(|(i, c)| {
+            c.problems()
+                .into_iter()
+                .map(move |p| format!("keypoints[{i}]: {p}"))
+        })
+        .collect()
 }
 
 fn tracker_problems(t: &TrackerConfig) -> Vec<String> {
@@ -741,6 +760,8 @@ mod tests {
         let p = problems(
             json!({"nodes": {"camera": {"type": "source"}, "Bad": {"type": "filter", "min_confidence": 2},
             "both": both, "pre": bad_pre,
+            "kf": {"type": "filter", "keypoints": [{"keypoint": 9, "above": 9, "min_confidence": 1.5}]},
+            "kc": {"type": "crop", "min_size": -1, "keypoints": [{"keypoint": 9}]},
             "ctc": model(json!({"type": "ctc", "output": "o"})),
             "thr": model(json!({"type": "yolo", "output": "o", "channels_first": true, "classes": 0, "iou": 1.5}))}}),
         );
@@ -752,6 +773,9 @@ mod tests {
             "the ctc decoder needs a charset",
             "decode.iou must be between 0 and 1",
             "decode.classes must be at least 1",
+            "nodes.kf: keypoints[0]: min_confidence must be between 0 and 1",
+            "nodes.kf: keypoints[0]: keypoint 9 is compared with itself",
+            "nodes.kc: min_size must be a number of pixels, 0 or more",
         ] {
             assert!(
                 p.iter().any(|p| p.contains(needle)),

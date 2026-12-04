@@ -10,6 +10,7 @@ import {
   applyProposal,
   asGraph,
   autoLayout,
+  choicesAt,
   copyNodes,
   filesNamed,
   graphProblems,
@@ -17,6 +18,7 @@ import {
   linkProblem,
   locate,
   pasteNodes,
+  pointerMatches,
   portsOf,
   proposalFor,
   removeNodes,
@@ -147,6 +149,28 @@ test('a proposal fills only what is empty', () => {
   const kind = catalog.node_types.model;
   assert.deepEqual(proposalFor(kind, { model_info: { 'a.onnx': { proposal: { pre: 1 } } } }, 'a.onnx'), { pre: 1 });
   assert.equal(proposalFor(kind, { model_info: {} }, 'a.onnx'), undefined);
+});
+
+test('keypoint settings offer the names the configurator found for the linked node', () => {
+  assert.ok(pointerMatches('/keypoints/*/above', ['keypoints', 2, 'above']));
+  assert.ok(!pointerMatches('/keypoints/*/above', ['keypoints', 'x', 'above']));
+  assert.ok(!pointerMatches('/keypoints/*', ['keypoints', 2, 'above']));
+  assert.ok(pointerMatches('/center_keypoint', ['center_keypoint']));
+  const g: GraphValue = {
+    nodes: { people: { type: 'tracker' }, roi: { type: 'crop' }, loose: { type: 'crop' } },
+    links: [{ from: 'people.objects', to: 'roi.objects' }],
+  };
+  const values = { graph_info: { people: { keypoints: ['nose', 'left_eye'] } } };
+  const crop = catalog.node_types.crop;
+  assert.deepEqual(choicesAt(crop, g, 'roi', values, ['keypoints', 0, 'keypoint']), ['nose', 'left_eye']);
+  assert.deepEqual(choicesAt(crop, g, 'roi', values, ['size_keypoints', 1]), ['nose', 'left_eye']);
+  assert.deepEqual(choicesAt(crop, g, 'roi', values, ['rotate', 'from']), ['nose', 'left_eye']);
+  assert.deepEqual(choicesAt(catalog.node_types.filter, g, 'roi', values, ['keypoints', 0, 'below']), ['nose', 'left_eye']);
+  // Not a keypoint setting; nothing linked; nothing configured yet.
+  assert.equal(choicesAt(crop, g, 'roi', values, ['scale']), null);
+  assert.equal(choicesAt(crop, g, 'loose', values, ['center_keypoint']), null);
+  assert.equal(choicesAt(crop, g, 'roi', { graph_info: {} }, ['center_keypoint']), null);
+  assert.equal(choicesAt(crop, g, 'roi', null, ['center_keypoint']), null);
 });
 
 test('the files setting keeps its names and gains what the graph names', () => {

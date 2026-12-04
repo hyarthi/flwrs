@@ -155,6 +155,17 @@
       "x-flwrs-order": 6,
       "x-flwrs-advanced": true
     },
+    "graph_info": {
+      "title": "Graph facts",
+      "description": "What's known about the graph's nodes, by node id: the keypoint names their objects carry (the choices an editor offers for keypoint settings). Set by the plugin's configurator.",
+      "type": "object",
+      "x-flwrs-launch": {
+        "via": "file",
+        "file_name": "graph_info.json"
+      },
+      "x-flwrs-order": 7,
+      "x-flwrs-advanced": true
+    },
     "live": {
       "title": "Live view",
       "description": "What the node shows while someone watches it: per-node stats and an annotated video preview. Each is off by default, and does no work while nobody is watching. Preview frames stay in memory.",
@@ -201,11 +212,74 @@
         "via": "file",
         "file_name": "live.json"
       },
-      "x-flwrs-order": 7,
+      "x-flwrs-order": 8,
       "x-flwrs-advanced": true
     }
   },
   "$defs": {
+    "keypoint": {
+      "description": "A keypoint, by its name in the keypoint_layout of the model the objects come from (e.g. left_wrist), or by its number.",
+      "type": [
+        "string",
+        "integer"
+      ],
+      "minLength": 1,
+      "minimum": 0
+    },
+    "keypoint_conditions": {
+      "description": "Only objects whose keypoints meet all of these: e.g. a wrist above its elbow, so the models after this node run only for a raised hand.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "keypoint": {
+            "description": "The keypoint; it must be seen.",
+            "$ref": "#/$defs/keypoint"
+          },
+          "min_confidence": {
+            "description": "Least confidence for this keypoint, and any it's compared with, to count as seen.",
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "default": 0.3
+          },
+          "above": {
+            "description": "It lies above this keypoint (as the frame shows it).",
+            "$ref": "#/$defs/keypoint"
+          },
+          "below": {
+            "description": "It lies below this keypoint.",
+            "$ref": "#/$defs/keypoint"
+          },
+          "left_of": {
+            "description": "It lies left of this keypoint (as the frame shows it).",
+            "$ref": "#/$defs/keypoint"
+          },
+          "right_of": {
+            "description": "It lies right of this keypoint.",
+            "$ref": "#/$defs/keypoint"
+          },
+          "margin": {
+            "description": "By at least this share of the object's box: its height for above / below, its width for left / right.",
+            "type": "number",
+            "default": 0
+          }
+        },
+        "required": [
+          "keypoint"
+        ],
+        "x-order": [
+          "keypoint",
+          "min_confidence",
+          "above",
+          "below",
+          "left_of",
+          "right_of",
+          "margin"
+        ]
+      }
+    },
     "pre": {
       "type": "object",
       "additionalProperties": false,
@@ -1107,14 +1181,27 @@
           "minimum": 1,
           "default": 8
         },
-        "center_keypoint": {
-          "type": "integer",
+        "keypoints": {
+          "$ref": "#/$defs/keypoint_conditions"
+        },
+        "min_size": {
+          "description": "Regions whose shorter side is under this many pixels are left out (too little for a model to read).",
+          "type": "number",
           "minimum": 0
         },
+        "center_keypoint": {
+          "description": "The region's centre: this keypoint (default: the box's centre).",
+          "$ref": "#/$defs/keypoint"
+        },
         "size_keypoints": {
+          "description": "The region's size: twice the distance between these two keypoints (default: the box).",
           "type": "array",
           "items": {
-            "type": "integer",
+            "type": [
+              "string",
+              "integer"
+            ],
+            "minLength": 1,
             "minimum": 0
           },
           "minItems": 2,
@@ -1125,12 +1212,10 @@
           "additionalProperties": false,
           "properties": {
             "from": {
-              "type": "integer",
-              "minimum": 0
+              "$ref": "#/$defs/keypoint"
             },
             "to": {
-              "type": "integer",
-              "minimum": 0
+              "$ref": "#/$defs/keypoint"
             },
             "angle": {
               "type": "number"
@@ -1140,7 +1225,8 @@
             "from",
             "to",
             "angle"
-          ]
+          ],
+          "description": "Turns the region: the direction from keypoint from to keypoint to becomes angle degrees (MediaPipe regions of interest)."
         },
         "scale": {
           "type": "number",
@@ -1191,6 +1277,9 @@
         "max": {
           "type": "integer",
           "minimum": 0
+        },
+        "keypoints": {
+          "$ref": "#/$defs/keypoint_conditions"
         }
       },
       "required": [
@@ -1287,6 +1376,12 @@
               "x-flwrs-platforms": [
                 "macos"
               ]
+            },
+            "rotate": {
+              "$ref": "#/$defs/input_rotate"
+            },
+            "flip": {
+              "$ref": "#/$defs/input_flip"
             }
           },
           "required": [
@@ -1316,6 +1411,12 @@
               "type": "boolean",
               "default": false,
               "description": "Start over at the end"
+            },
+            "rotate": {
+              "$ref": "#/$defs/input_rotate"
+            },
+            "flip": {
+              "$ref": "#/$defs/input_flip"
             }
           },
           "required": [
@@ -1346,6 +1447,12 @@
               "type": "boolean",
               "default": false,
               "description": "Start over at the end"
+            },
+            "rotate": {
+              "$ref": "#/$defs/input_rotate"
+            },
+            "flip": {
+              "$ref": "#/$defs/input_flip"
             }
           },
           "required": [
@@ -1824,6 +1931,27 @@
       "required": [
         "type"
       ]
+    },
+    "input_rotate": {
+      "title": "Rotate",
+      "enum": [
+        0,
+        90,
+        180,
+        270
+      ],
+      "default": 0,
+      "description": "Turn every frame clockwise by this many degrees before anything sees it: for a camera mounted sideways or upside down. width and height are the camera's own, before the turn"
+    },
+    "input_flip": {
+      "title": "Flip",
+      "enum": [
+        "none",
+        "horizontal",
+        "vertical"
+      ],
+      "default": "none",
+      "description": "Mirror every frame after the turn: horizontal swaps left and right, vertical top and bottom"
     }
   }
 }

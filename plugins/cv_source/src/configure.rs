@@ -1,8 +1,9 @@
 //! The configurator (manifest `configurator`; see `docs/plugin-spec.md`).
 //!
 //! When a node is saved it writes the node's `out_schema` (from the graph's
-//! `emit` settings) and `model_info` (what each model file says about
-//! itself), and reports what wouldn't work on this machine as warnings: a
+//! `emit` settings), `model_info` (what each model file says about itself)
+//! and `graph_info` (what's known about the graph's nodes: the keypoint
+//! names their objects carry, for editors), and reports what wouldn't work on this machine as warnings: a
 //! scene may be configured here and run elsewhere. In `--mode preflight` the
 //! same probe's findings are problems, permanent or retryable.
 //!
@@ -323,8 +324,20 @@ pub fn configure(args: &Value, folder: &Path) -> Result<(Value, Vec<String>), Ve
     let values = json!({
         "out_schema": emit::out_schema(&node.graph),
         "model_info": probe.models,
+        "graph_info": graph_info(&node.graph),
     });
     Ok((values, warnings))
+}
+
+/// What editors are told about the graph's nodes, by node id: the keypoint
+/// names their objects carry (the choices for a crop's or filter's keypoint
+/// settings, catalog `choices`).
+fn graph_info(graph: &GraphConfig) -> Value {
+    graph::names::all(graph)
+        .into_iter()
+        .map(|(id, names)| (id, json!({ "keypoints": names })))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 /// The answer to a pre-flight check: can this node run here now?

@@ -40,8 +40,9 @@ pub(crate) struct Listed {
     pub name: String,
 }
 
-/// Picks a camera: none given = the first; else an index, an exact id, or
-/// a unique part of the name.
+/// Picks a camera: none given = the first; else an index, an exact id, a
+/// path leading to one through links (Linux's stable `/dev/v4l/by-id/…` and
+/// `/dev/v4l/by-path/…` names for `/dev/videoN`), or a unique part of the name.
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux", windows)),
     allow(dead_code, reason = "no native backend on this OS")
@@ -62,6 +63,14 @@ pub(crate) fn pick(wanted: Option<&str>, cameras: &[Listed]) -> Result<usize, In
         return Ok(0);
     };
     if let Some(i) = cameras.iter().position(|c| c.id == wanted) {
+        return Ok(i);
+    }
+    if Path::new(wanted).is_absolute()
+        && let Ok(target) = std::fs::canonicalize(wanted)
+        && let Some(i) = cameras
+            .iter()
+            .position(|c| std::fs::canonicalize(&c.id).is_ok_and(|id| id == target))
+    {
         return Ok(i);
     }
     if let Ok(i) = wanted.parse::<usize>() {
@@ -385,6 +394,36 @@ mod tests {
             "may be plugged in"
         );
         assert!(pick(None, &[]).unwrap_err().retryable);
+    }
+
+    /// A device named through a link, as `/dev/v4l/by-id/…` names
+    /// `/dev/video0`.
+    #[cfg(unix)]
+    #[test]
+    fn cameras_are_picked_by_a_link_to_their_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("video0");
+        std::fs::write(&node, b"").unwrap();
+        let link = dir.path().join("usb-Some_Camera-video-index0");
+        std::os::unix::fs::symlink(&node, &link).unwrap();
+        let c = vec![
+            Listed {
+                id: "/dev/does-not-exist".into(),
+                name: "Other".into(),
+            },
+            Listed {
+                id: node.display().to_string(),
+                name: "Some Camera".into(),
+            },
+        ];
+        assert_eq!(pick(Some(link.to_str().unwrap()), &c).unwrap(), 1);
+        // A link to nothing (the camera unplugged) may appear later.
+        std::fs::remove_file(&node).unwrap();
+        assert!(
+            pick(Some(link.to_str().unwrap()), &c)
+                .unwrap_err()
+                .retryable
+        );
     }
 
     #[test]

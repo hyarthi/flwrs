@@ -46,6 +46,12 @@ pub struct Args {
     #[allow(dead_code, reason = "a configured value for editors")]
     pub model_info: Option<PathBuf>,
 
+    /// JSON file: what's known about the graph's nodes (keypoint names), set
+    /// by the configurator for editors. The plugin doesn't use it.
+    #[arg(long)]
+    #[allow(dead_code, reason = "a configured value for editors")]
+    pub graph_info: Option<PathBuf>,
+
     /// JSON file: the live view (per-node stats, an annotated preview). Off
     /// by default; either only works while someone is watching
     #[arg(long)]

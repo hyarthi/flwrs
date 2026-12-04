@@ -14,7 +14,7 @@
   },
   "configurator": {
     "executable": "bin/flwrs-cv-source-config",
-    "fields": ["out_schema", "model_info"],
+    "fields": ["out_schema", "model_info", "graph_info"],
     "preflight": true,
     "describe": true
   },

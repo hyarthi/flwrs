@@ -16,7 +16,23 @@
   import ObjectList from './ObjectList.svelte';
   import type { Scope } from '../../lib/lua/types';
   import { getContext } from 'svelte';
-  import { PLATFORM_CONTEXT, appliesOn, constraintHint, kindOf, labelOf, resolve, sameJson, typeOf, variantsOf, type Json, type Schema } from '../../lib/schemaForm';
+  import {
+    CHOICES_CONTEXT,
+    PLATFORM_CONTEXT,
+    appliesOn,
+    constraintHint,
+    kindOf,
+    labelOf,
+    nameOrNumber,
+    namesOrNumbers,
+    resolve,
+    sameJson,
+    typeOf,
+    variantsOf,
+    type ChoicesLookup,
+    type Json,
+    type Schema,
+  } from '../../lib/schemaForm';
 
   let {
     root,
@@ -30,6 +46,7 @@
     label = labelOf(name, schema),
     codeScope,
     templateOf,
+    path,
   }: {
     root: Schema;
     schema: Schema;
@@ -44,7 +61,16 @@
     codeScope?: (schema: Schema) => Scope | null;
     /** A field's template text (`x-flwrs-template`), once loaded. */
     templateOf?: (schema: Schema) => string | undefined;
+    /** Where the field is in the form's value (default: `[name]`), for `CHOICES_CONTEXT`. */
+    path?: (string | number)[];
   } = $props();
+
+  const here = $derived(path ?? [name]);
+  const choicesOf = getContext<ChoicesLookup | undefined>(CHOICES_CONTEXT);
+  /** Values offered for this field (a dropdown), or `null`: typed by hand. */
+  const choices = $derived(choicesOf?.(here) ?? null);
+  /** A name or a number: typed digits are stored as a number. */
+  const mixed = $derived(namesOrNumbers(schema));
 
   const platformOf = getContext<(() => string | null) | undefined>(PLATFORM_CONTEXT);
   const kind = $derived(kindOf(schema));
@@ -73,7 +99,8 @@
   }
 
   function text(t: string) {
-    onchange(t === '' && !required ? undefined : t);
+    if (t === '' && !required) onchange(undefined);
+    else onchange(mixed ? nameOrNumber(t) : t);
   }
 
   // JSON text: kept as typed while it doesn't parse.
@@ -97,9 +124,10 @@
 
   const list = $derived(Array.isArray(value) ? (value as unknown[]) : []);
   const itemType = $derived(schema.items ? typeOf(resolve(root, schema.items)) : 'string');
+  const mixedItems = $derived(!!schema.items && namesOrNumbers(resolve(root, schema.items)));
   function setItem(i: number, t: string) {
     const next = [...list];
-    next[i] = itemType === 'string' ? t : t.trim() === '' ? t : Number(t);
+    next[i] = mixedItems ? nameOrNumber(t) : itemType === 'string' ? t : t.trim() === '' ? t : Number(t);
     onchange(next);
   }
 
@@ -236,6 +264,7 @@
         errors={errors.filter((e) => e.includes(`/${key}`))}
         {codeScope}
         {templateOf}
+        path={[...here, key]}
         onchange={(v) => setChild(key, v)}
       />
       {#if offPlatform(child)}<p class="hint">{offPlatform(child)}</p>{/if}
@@ -244,6 +273,18 @@
   {#each errors.filter((e) => !Object.keys(of.properties ?? {}).some((k) => e.includes(`/${k}`))) as e, i (i)}
     <p class="error">{e}</p>
   {/each}
+{/snippet}
+
+{#snippet choiceSelect(selectId: string | undefined, current: unknown, offered: string[], set: (v: string | undefined) => void)}
+  <select id={selectId} class="input" {disabled} title="The values the plugin found for the linked node, as of the last save" value={current === undefined ? '' : String(current)} onchange={(e) => set(e.currentTarget.value === '' ? undefined : e.currentTarget.value)}>
+    <option value="">—</option>
+    {#if current !== undefined && current !== '' && !offered.includes(String(current))}
+      <option value={String(current)}>{String(current)} (not offered)</option>
+    {/if}
+    {#each offered as option (option)}
+      <option value={option}>{option}</option>
+    {/each}
+  </select>
 {/snippet}
 
 {#if variants}
@@ -269,7 +310,7 @@
     {/if}
   </fieldset>
 {:else if objectItems}
-  <ObjectList {root} items={objectItems} {value} {label} description={schema.description} {required} {disabled} {onchange} tools={templateButton} />
+  <ObjectList {root} items={objectItems} {value} {label} description={schema.description} {required} {disabled} {onchange} tools={templateButton} path={here} />
 {:else if kind === 'object'}
   <fieldset class="group" {disabled}>
     <legend>{label}{required ? ' *' : ''} {@render templateButton()}</legend>
@@ -309,7 +350,9 @@
         </span>
       {/if}
     </div>
-    {#if kind === 'enum'}
+    {#if choices && (kind === 'string' || kind === 'integer')}
+      {@render choiceSelect(id, value, choices, (v) => onchange(v !== undefined && v === String(value) ? value : v))}
+    {:else if kind === 'enum'}
       <select {id} class="input" {disabled} value={value === undefined ? '' : String(value)} onchange={(e) => {
         const raw = e.currentTarget.value;
         const match = schema.enum!.find((v) => String(v) === raw);
@@ -339,7 +382,7 @@
       {#if multiline}
         <textarea {id} class="input mono-input" rows="6" {placeholder} {disabled} value={typeof value === 'string' ? value : ''} oninput={(e) => text(e.currentTarget.value)}></textarea>
       {:else}
-        <input {id} class="input" {placeholder} {disabled} value={typeof value === 'string' ? value : ''} oninput={(e) => text(e.currentTarget.value)} />
+        <input {id} class="input" {placeholder} {disabled} value={typeof value === 'string' || (mixed && typeof value === 'number') ? String(value) : ''} oninput={(e) => text(e.currentTarget.value)} />
       {/if}
     {:else if kind === 'document'}
       <CodeEditor value={documentText} language="yaml" {disabled} onchange={(v) => text(v)} />
@@ -362,8 +405,13 @@
     {:else if kind === 'list'}
       <div class="list">
         {#each list as item, i (i)}
+          {@const offered = choicesOf?.([...here, i]) ?? null}
           <div class="list-row">
-            <input class="input" type={itemType === 'string' ? 'text' : 'number'} {disabled} value={String(item ?? '')} oninput={(e) => setItem(i, e.currentTarget.value)} />
+            {#if offered}
+              {@render choiceSelect(undefined, item, offered, (v) => setItem(i, v ?? ''))}
+            {:else}
+              <input class="input" type={itemType === 'string' || mixedItems ? 'text' : 'number'} {disabled} value={String(item ?? '')} oninput={(e) => setItem(i, e.currentTarget.value)} />
+            {/if}
             <button class="btn ghost icon" type="button" {disabled} aria-label="Remove" onclick={() => {
               const next = list.filter((_, j) => j !== i);
               onchange(next.length || required ? next : undefined);
@@ -381,7 +429,7 @@
     {#if dropDepth > 0}<span class="hint">Drop the file to use its text</span>{/if}
     {#if fileError}<span class="error">{fileError}</span>{/if}
     {#if schema.description}<span class="hint">{schema.description}</span>{/if}
-    {#if hint}<span class="hint">{hint}</span>{/if}
+    {#if hint && !choices}<span class="hint">{hint}</span>{/if}
     {#if defaultHint}<span class="hint">{defaultHint}</span>{/if}
     {#each errors as e, i (i)}<span class="error">{e}</span>{/each}
   </div>

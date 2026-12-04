@@ -77,15 +77,28 @@
         { "name": "frame", "type": "frame" },
         { "name": "objects", "type": "objects" }
       ],
-      "outputs": [{ "name": "regions", "type": "regions" }]
+      "outputs": [{ "name": "regions", "type": "regions" }],
+      "choices": [
+        {
+          "pointers": ["/center_keypoint", "/size_keypoints/*", "/rotate/from", "/rotate/to",
+                       "/keypoints/*/keypoint", "/keypoints/*/above", "/keypoints/*/below", "/keypoints/*/left_of", "/keypoints/*/right_of"],
+          "field": "graph_info", "input": "objects", "at": "/keypoints"
+        }
+      ]
     },
     "filter": {
       "title": "Filter",
       "category": "Regions",
-      "description": "Keeps objects by class and confidence.",
+      "description": "Keeps objects by class, confidence and keypoints (e.g. a raised wrist).",
       "settings": "#/$defs/filter",
       "inputs": [{ "name": "objects", "type": "objects" }],
-      "outputs": [{ "name": "objects", "type": "objects" }]
+      "outputs": [{ "name": "objects", "type": "objects" }],
+      "choices": [
+        {
+          "pointers": ["/keypoints/*/keypoint", "/keypoints/*/above", "/keypoints/*/below", "/keypoints/*/left_of", "/keypoints/*/right_of"],
+          "field": "graph_info", "input": "objects", "at": "/keypoints"
+        }
+      ]
     },
     "tracker": {
       "title": "Tracker",

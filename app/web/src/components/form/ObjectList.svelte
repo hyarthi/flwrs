@@ -21,6 +21,7 @@
     disabled = false,
     onchange,
     tools,
+    path = [],
   }: {
     root: Schema;
     /** The (resolved) schema of one item. */
@@ -33,6 +34,8 @@
     onchange: (value: unknown) => void;
     /** Buttons beside the label (e.g. the field's template). */
     tools?: Snippet;
+    /** Where the list is in the form's value (each row's fields extend it). */
+    path?: (string | number)[];
   } = $props();
 
   type Row = Record<string, unknown>;
@@ -117,6 +120,7 @@
                 value={row[key]}
                 required={items.required?.includes(key)}
                 {disabled}
+                path={[...path, i, key]}
                 onchange={(v) => setField(i, key, v)}
               />
             {/each}

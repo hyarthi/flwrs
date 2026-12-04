@@ -6,6 +6,7 @@ pub mod camera;
 pub mod config;
 pub mod convert;
 pub mod files;
+pub mod orient;
 
 use crate::frame::Frame;
 use config::InputConfig;
@@ -80,7 +81,8 @@ pub trait FrameSource {
 pub type Opener = Box<dyn FnMut() -> Result<Box<dyn FrameSource>, IngestError> + Send>;
 
 /// An opener for the settings. `files`: the node's files by name; `workdir`:
-/// the node's folder (the camera fallback keeps its note there).
+/// the node's folder (the camera fallback keeps its note there). Frames come
+/// out turned and mirrored as the input's `rotate` and `flip` say.
 pub fn opener(input: &InputConfig, files: &BTreeMap<String, PathBuf>, workdir: &Path) -> Opener {
     let resolve = |path: &str| {
         files
@@ -88,7 +90,7 @@ pub fn opener(input: &InputConfig, files: &BTreeMap<String, PathBuf>, workdir: &
             .cloned()
             .unwrap_or_else(|| PathBuf::from(path))
     };
-    match input.clone() {
+    let mut open: Opener = match input.clone() {
         InputConfig::Images(f) => {
             let path = resolve(&f.path);
             Box::new(move || Ok(Box::new(files::ImageFolder::open(&f, &path)?) as _))
@@ -101,7 +103,12 @@ pub fn opener(input: &InputConfig, files: &BTreeMap<String, PathBuf>, workdir: &
             let workdir = workdir.to_path_buf();
             Box::new(move || camera::open(&c, &workdir))
         }
+    };
+    let orientation = input.orientation();
+    if orientation.is_identity() {
+        return open;
     }
+    Box::new(move || Ok(Box::new(orient::Oriented::new(open()?, orientation)) as _))
 }
 
 /// Counters since the start.
@@ -485,8 +492,7 @@ mod tests {
         let files = BTreeMap::from([("clip.mjpeg".to_string(), path)]);
         let input = InputConfig::Mjpeg(config::FileInput {
             path: "clip.mjpeg".into(),
-            fps: None,
-            looped: false,
+            ..Default::default()
         });
         let ingest = Ingest::start(opener(&input, &files, dir.path())).unwrap();
         for v in [30u8, 220] {
@@ -496,6 +502,33 @@ mod tests {
             assert!(item.captured.frame.rgb()[0].abs_diff(v) < 8);
         }
         assert!(matches!(ingest.next(WAIT), Next::Ended));
+    }
+
+    /// `rotate` and `flip` apply to every frame an opener reads.
+    #[test]
+    fn an_opener_turns_its_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mjpeg");
+        // Left half dark, right half bright.
+        let image =
+            image::RgbImage::from_fn(16, 8, |x, _| image::Rgb([if x < 8 { 20 } else { 230 }; 3]));
+        let mut out = std::io::Cursor::new(vec![]);
+        image.write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+        std::fs::write(&path, out.into_inner()).unwrap();
+        let input = InputConfig::Mjpeg(config::FileInput {
+            path: path.display().to_string(),
+            rotate: config::Rotate::Deg90,
+            ..Default::default()
+        });
+        let ingest = Ingest::start(opener(&input, &BTreeMap::new(), dir.path())).unwrap();
+        let Next::Frame(item) = ingest.next(WAIT) else {
+            panic!("no frame")
+        };
+        let f = item.captured.frame;
+        assert_eq!((f.width(), f.height()), (8, 16));
+        // A quarter turn clockwise puts the left half on top.
+        let (top, bottom) = (f.rgb()[0], f.rgb()[f.rgb().len() - 3]);
+        assert!(top < 60 && bottom > 190, "{top} {bottom}");
     }
 
     #[test]

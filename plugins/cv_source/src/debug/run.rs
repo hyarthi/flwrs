@@ -9,7 +9,7 @@ use crate::emit::{self, Emission, Emitter, FrameInfo};
 use crate::graph::config::{Execution, GraphConfig, NodeConfig};
 use crate::graph::exec::{self, Plan, Tick};
 use crate::graph::{self, Checked};
-use crate::ingest::config::{CameraConfig, FileInput, InputConfig};
+use crate::ingest::config::{CameraConfig, FileInput, Flip, InputConfig, Rotate};
 use crate::ingest::{self, Ingest, Next};
 use clap::Parser;
 use serde_json::Value;
@@ -61,6 +61,14 @@ pub struct DebugArgs {
     #[arg(long = "loop")]
     pub looped: bool,
 
+    /// Turn the frames clockwise: 0, 90, 180 or 270 (default: the input's `rotate`)
+    #[arg(long, value_parser = parse_rotate)]
+    pub rotate: Option<Rotate>,
+
+    /// Mirror the frames after turning them: none, horizontal or vertical (default: the input's `flip`)
+    #[arg(long, value_parser = parse_flip)]
+    pub flip: Option<Flip>,
+
     /// No window: the detections on the console
     #[arg(long)]
     pub no_window: bool,
@@ -105,6 +113,18 @@ pub(super) struct Loaded {
     files: BTreeMap<String, PathBuf>,
     execution: Execution,
     input: InputConfig,
+}
+
+fn parse_rotate(text: &str) -> Result<Rotate, String> {
+    let degrees: i64 = text
+        .parse()
+        .map_err(|_| format!("{text:?}: 0, 90, 180 or 270"))?;
+    Rotate::try_from(degrees)
+}
+
+fn parse_flip(text: &str) -> Result<Flip, String> {
+    serde_json::from_value(Value::String(text.into()))
+        .map_err(|_| format!("{text:?}: none, horizontal or vertical"))
 }
 
 fn read_value(path: &Path) -> Result<Value, String> {
@@ -161,6 +181,7 @@ impl DebugArgs {
             path: path.display().to_string(),
             fps: self.fps,
             looped: self.looped,
+            ..FileInput::default()
         };
         if let Some(device) = &self.camera {
             return Some(InputConfig::Camera(CameraConfig {
@@ -196,7 +217,12 @@ impl DebugArgs {
                 }
             },
         };
-        if let Some(i) = &input {
+        let mut input = input;
+        if let Some(i) = &mut input {
+            let mut o = i.orientation();
+            o.rotate = self.rotate.unwrap_or(o.rotate);
+            o.flip = self.flip.unwrap_or(o.flip);
+            i.set_orientation(o);
             problems.extend(i.problems());
         }
         let execution = match execution_json {
@@ -827,6 +853,55 @@ mod tests {
             "--on-change",
         ]);
         assert_eq!(console_output(&a), "frame 0 16x8: 0 objects\n");
+    }
+
+    /// The folder's 16x8 frames, turned a quarter by the flag.
+    #[test]
+    fn rotate_turns_the_frames() {
+        let dir = folder();
+        let graph: Value = serde_json::from_str(SOURCE_ONLY).unwrap();
+        let s = settings(dir.path(), serde_json::json!({"graph": graph}));
+        let images = dir.path().to_str().unwrap();
+        let a = args(&[
+            "--settings",
+            &s,
+            "--images",
+            images,
+            "--rotate",
+            "90",
+            "--flip",
+            "horizontal",
+            "--no-window",
+            "--no-timing",
+            "--on-change",
+        ]);
+        assert_eq!(console_output(&a), "frame 0 8x16: 0 objects\n");
+    }
+
+    #[test]
+    fn the_flags_replace_the_settings_orientation() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = settings(
+            dir.path(),
+            serde_json::json!({
+                "graph": serde_json::from_str::<Value>(SOURCE_ONLY).unwrap(),
+                "input": {"type": "images", "path": "frames", "rotate": 180, "flip": "vertical"}
+            }),
+        );
+        let o = args(&["--settings", &s])
+            .load()
+            .unwrap()
+            .input
+            .orientation();
+        assert_eq!((o.rotate, o.flip), (Rotate::Deg180, Flip::Vertical));
+        let o = args(&["--settings", &s, "--rotate", "0"])
+            .load()
+            .unwrap()
+            .input
+            .orientation();
+        assert_eq!((o.rotate, o.flip), (Rotate::Deg0, Flip::Vertical));
+        assert!(DebugArgs::try_parse_from(["debug", "--rotate", "45"]).is_err());
+        assert!(DebugArgs::try_parse_from(["debug", "--flip", "both"]).is_err());
     }
 
     #[test]

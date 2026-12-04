@@ -6,6 +6,7 @@ pub mod config;
 pub mod crop;
 pub mod exec;
 pub mod groups;
+pub mod names;
 
 pub use check::{Checked, check};
 pub use config::{GraphConfig, NodeConfig};
@@ -136,9 +137,14 @@ fn names(ports: &[(&str, PortType)]) -> String {
 
 /// Parses and checks a graph's JSON.
 pub fn parse(json: &serde_json::Value) -> Result<(GraphConfig, Checked), Vec<String>> {
-    let graph: GraphConfig =
+    let mut graph: GraphConfig =
         serde_json::from_value(json.clone()).map_err(|e| vec![format!("graph: {e}")])?;
     let checked = check(&graph)?;
+    // Keypoint names become numbers, so the rest of the plugin meets numbers only.
+    let problems = names::resolve(&mut graph);
+    if !problems.is_empty() {
+        return Err(problems);
+    }
     Ok((graph, checked))
 }
 

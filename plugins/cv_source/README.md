@@ -19,6 +19,8 @@ The `input` setting says where frames come from. Without it, the plugin loads it
 | `images` | `path`, `fps`, `loop` | A folder of JPEG / PNG files, in name order. |
 | `mjpeg` | `path`, `fps`, `loop` | A file of concatenated JPEG frames. |
 
+Every input also takes `rotate` (`0`, `90`, `180` or `270` degrees clockwise) and `flip` (`none`, `horizontal`, `vertical`; applied after the turn), for a camera mounted sideways, upside down or behind a mirror. Frames are turned as they're read, so the graph, the live view and recordings all see them upright (a recording plays back without `rotate`). A camera's `width` and `height` are its own mode, before the turn. Turning costs one copy of the frame: on an Apple M2, 0.4 ms at 640x480 and 1.3 ms at 1920x1080 for a quarter turn (a half turn is a little cheaper); expect several times that on a small board such as a Raspberry Pi 3, still little next to a model.
+
 File inputs without `fps` deliver every frame and wait for the graph, so runs are deterministic. A camera that disappears is reopened with a backoff (1 s, doubling to 30 s).
 
 | OS | Capture | Notes |
@@ -76,7 +78,7 @@ cargo cv-debug --settings node.json --files models/ --camera
 cargo cv-debug --node .data/nodes/<scene>/<node> --video clip.mjpeg --loop
 ```
 
-`--settings` is a JSON file with the node's launch args (`graph`, optional `input` and `execution`), and `--node` reads a node folder's `config/`. `--camera [device]`, `--video <mjpeg>` and `--images <folder>` replace the node's input.
+`--settings` is a JSON file with the node's launch args (`graph`, optional `input` and `execution`), and `--node` reads a node folder's `config/`. `--camera [device]`, `--video <mjpeg>` and `--images <folder>` replace the node's input; `--rotate` and `--flip` replace its orientation (also of an input they replace).
 
 The window draws each detection as an outline (a stable colour per track), labelled with its track, class, confidence and everything the models run on it found, with its keypoints and skeleton, plus the rules' lines and zones and the latest events. Results without a box, the frame rate and each model's time and device are in a panel. Press `h` (or `?`) for the keyboard guide in the bottom-right corner: `space` pause, `n` step one frame, `b` boxes, `l` labels, `k` keypoints, `m` segmentation or depth map (when the graph has a model that produces one), `p` panel, `f` mirror the display, `z` rule lines and zones, `r` start or stop recording, `q` quit. Mirroring (off by default) only flips what's shown: the models always get the true image, so a person's left and right stay correct. While it's hidden, the corner shows how to open it.
 
@@ -196,8 +198,8 @@ Models are chained inside the plugin, so a frame and its crops never travel thro
 |---|---|---|---|
 | `source` | none | `frame` | The camera frame. Exactly one per graph. |
 | `model` | `frame` (or `objects` with `tensor_input`) | named after its decoder's result: `objects`, `classes`, `map`, `text`, `vector` or `tensor` | Pre-processing, inference, decoding. |
-| `crop` | `frame`, `objects` | `regions` | A region of the frame per object: the box, or a region from keypoints (centre, size, rotation), scaled, shifted, squared or set to an aspect ratio. `classes` and `max` choose the objects. |
-| `filter` | `objects` | `objects` | Objects kept by `classes`, `min_confidence` and `max`. |
+| `crop` | `frame`, `objects` | `regions` | A region of the frame per object: the box, or a region from keypoints (centre, size, rotation), scaled, shifted, squared or set to an aspect ratio. `classes`, `keypoints` and `max` choose the objects; `min_size` leaves out regions too small to read. |
+| `filter` | `objects` | `objects` | Objects kept by `classes`, `min_confidence`, `keypoints` and `max`. |
 
 ### Port types
 
@@ -218,7 +220,9 @@ A link may join two ports of the same type. One exception, **for each:** `region
 
 ### How a frame runs
 
-The nodes that run once per frame go first, in an order where each node follows its inputs; then each crop node's per-region nodes, once per region. **Results go with the object they're about:** a model run on a region adds its result to the object the region was cut from, under the model's node id (an object's `children`); a model on keypoints (`tensor_input`) runs once per object of its input and adds each result to its object. So a palm detector's palms carry their hand landmarks, and those carry their gesture. A crop takes the objects of its `classes`, the highest confidence first, at most `max` (8). A model that fails on a frame gives nothing for it, and the node's log says why; the others run on.
+The nodes that run once per frame go first, in an order where each node follows its inputs; then each crop node's per-region nodes, once per region. **Results go with the object they're about:** a model run on a region adds its result to the object the region was cut from, under the model's node id (an object's `children`); a model on keypoints (`tensor_input`) runs once per object of its input and adds each result to its object. So a palm detector's palms carry their hand landmarks, and those carry their gesture. A crop takes the objects of its `classes`, the highest confidence first, at most `max` (8).
+
+**Running a model only when it's worth it.** A crop or filter node's `keypoints` lists conditions an object's keypoints must all meet: a keypoint seen (`min_confidence`, default 0.3), and optionally `above`, `below`, `left_of` or `right_of` another one (as the frame shows it; that one seen too), by at least `margin` (a share of the object's box height, or width for left / right). Objects that don't meet them get no region, so the models on the crop's regions don't run for them. Keypoints here, and in a crop's `center_keypoint`, `size_keypoints` and `rotate`, are numbers or names in the `keypoint_layout` of the model the objects come from (through trackers and filters); a name that layout lacks, or a number past it, is refused when the graph is checked. The configurator lists each node's names in `graph_info`, and the graph editor offers them as a list. For example, `{"keypoint": "left_wrist", "above": "left_elbow"}` on a COCO-17 pose crops the left hand only while its wrist is above its elbow, so a hand-gesture model runs only for a raised hand; `[{"keypoint": "nose"}, {"keypoint": "left_eye"}, {"keypoint": "right_eye"}]` runs a face model only for someone facing the camera. A crop's `min_size` (pixels, the region's shorter side) leaves out regions too small for a model to read anything in, such as hands far from the camera. On a small board these are the cheapest way to save time: a model that doesn't run costs nothing. A model that fails on a frame gives nothing for it, and the node's log says why; the others run on.
 
 ### Model nodes
 

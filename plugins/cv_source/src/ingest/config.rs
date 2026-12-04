@@ -27,6 +27,10 @@ pub struct CameraConfig {
     pub format: CameraFormat,
     #[serde(default)]
     pub backend: CameraBackend,
+    #[serde(default)]
+    pub rotate: Rotate,
+    #[serde(default)]
+    pub flip: Flip,
 }
 
 /// The pixel format asked of the camera.
@@ -55,7 +59,7 @@ pub enum CameraBackend {
 }
 
 /// A file input.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FileInput {
     /// A node file's name, or a path.
@@ -66,9 +70,117 @@ pub struct FileInput {
     /// Start over at the end.
     #[serde(default, rename = "loop")]
     pub looped: bool,
+    #[serde(default)]
+    pub rotate: Rotate,
+    #[serde(default)]
+    pub flip: Flip,
+}
+
+/// A turn of every frame, clockwise, before anything else sees it: for a
+/// camera mounted sideways or upside down.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "i64")]
+pub enum Rotate {
+    #[default]
+    Deg0,
+    Deg90,
+    Deg180,
+    Deg270,
+}
+
+impl Rotate {
+    pub fn degrees(self) -> u32 {
+        match self {
+            Self::Deg0 => 0,
+            Self::Deg90 => 90,
+            Self::Deg180 => 180,
+            Self::Deg270 => 270,
+        }
+    }
+}
+
+impl TryFrom<i64> for Rotate {
+    type Error = String;
+
+    fn try_from(degrees: i64) -> Result<Self, String> {
+        match degrees {
+            0 => Ok(Self::Deg0),
+            90 => Ok(Self::Deg90),
+            180 => Ok(Self::Deg180),
+            270 => Ok(Self::Deg270),
+            _ => Err(format!(
+                "rotate: {degrees}: must be 0, 90, 180 or 270 (degrees clockwise)"
+            )),
+        }
+    }
+}
+
+/// A mirror of every frame, after the turn.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Flip {
+    #[default]
+    None,
+    /// Left and right swapped.
+    Horizontal,
+    /// Top and bottom swapped.
+    Vertical,
+}
+
+/// How frames are turned and mirrored as they're read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Orientation {
+    pub rotate: Rotate,
+    pub flip: Flip,
+}
+
+impl Orientation {
+    /// Frames are passed on as read.
+    pub fn is_identity(&self) -> bool {
+        self.rotate == Rotate::Deg0 && self.flip == Flip::None
+    }
+}
+
+impl std::fmt::Display for Orientation {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let flip = match self.flip {
+            Flip::None => "",
+            Flip::Horizontal => "mirrored left-right",
+            Flip::Vertical => "mirrored top-bottom",
+        };
+        match (self.rotate, flip) {
+            (Rotate::Deg0, "") => write!(f, "as read"),
+            (Rotate::Deg0, flip) => write!(f, "{flip}"),
+            (r, "") => write!(f, "turned {}°", r.degrees()),
+            (r, flip) => write!(f, "turned {}°, then {flip}", r.degrees()),
+        }
+    }
 }
 
 impl InputConfig {
+    /// How its frames are turned and mirrored.
+    pub fn orientation(&self) -> Orientation {
+        match self {
+            Self::Camera(c) => Orientation {
+                rotate: c.rotate,
+                flip: c.flip,
+            },
+            Self::Images(f) | Self::Mjpeg(f) => Orientation {
+                rotate: f.rotate,
+                flip: f.flip,
+            },
+        }
+    }
+
+    /// Replaces how its frames are turned and mirrored.
+    pub fn set_orientation(&mut self, o: Orientation) {
+        let (rotate, flip) = match self {
+            Self::Camera(c) => (&mut c.rotate, &mut c.flip),
+            Self::Images(f) | Self::Mjpeg(f) => (&mut f.rotate, &mut f.flip),
+        };
+        (*rotate, *flip) = (o.rotate, o.flip);
+    }
+
     /// A file read frame by frame, so a run repeats exactly.
     pub fn is_deterministic(&self) -> bool {
         matches!(self, Self::Images(f) | Self::Mjpeg(f) if f.fps.is_none())
@@ -110,5 +222,63 @@ impl InputConfig {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parse(v: serde_json::Value) -> Result<InputConfig, String> {
+        serde_json::from_value(v).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn every_input_can_be_turned_and_mirrored() {
+        let camera = parse(json!({"type": "camera", "rotate": 90, "flip": "horizontal"})).unwrap();
+        assert_eq!(
+            camera.orientation(),
+            Orientation {
+                rotate: Rotate::Deg90,
+                flip: Flip::Horizontal
+            }
+        );
+        assert_eq!(
+            camera.orientation().to_string(),
+            "turned 90°, then mirrored left-right"
+        );
+        for kind in ["images", "mjpeg"] {
+            let file = parse(json!({"type": kind, "path": "x", "rotate": 270})).unwrap();
+            assert_eq!(file.orientation().rotate, Rotate::Deg270);
+            assert_eq!(file.orientation().flip, Flip::None);
+        }
+        let plain = parse(json!({"type": "camera"})).unwrap();
+        assert!(plain.orientation().is_identity());
+        assert_eq!(plain.orientation().to_string(), "as read");
+    }
+
+    #[test]
+    fn only_quarter_turns_are_taken() {
+        for bad in [json!(45), json!(-90), json!(360), json!("90")] {
+            assert!(
+                parse(json!({"type": "camera", "rotate": bad})).is_err(),
+                "{bad}"
+            );
+        }
+        let e = parse(json!({"type": "camera", "rotate": 45})).unwrap_err();
+        assert!(e.contains("0, 90, 180 or 270"), "{e}");
+        assert!(parse(json!({"type": "camera", "flip": "both"})).is_err());
+    }
+
+    #[test]
+    fn the_orientation_can_be_replaced() {
+        let mut input = parse(json!({"type": "mjpeg", "path": "x", "rotate": 180})).unwrap();
+        let o = Orientation {
+            rotate: Rotate::Deg0,
+            flip: Flip::Vertical,
+        };
+        input.set_orientation(o);
+        assert_eq!(input.orientation(), o);
     }
 }

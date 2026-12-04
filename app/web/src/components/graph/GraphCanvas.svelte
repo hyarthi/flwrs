@@ -39,6 +39,7 @@
     addProblem,
     applyProposal,
     asGraph,
+    choicesAt,
     autoLayout,
     copyNodes,
     filesNamed,
@@ -63,7 +64,7 @@
     type JsonObject,
     type Point,
   } from '../../lib/graphModel';
-  import { PLATFORM_CONTEXT, labelOf, resolve, type Schema } from '../../lib/schemaForm';
+  import { CHOICES_CONTEXT, PLATFORM_CONTEXT, labelOf, resolve, type ChoicesLookup, type Schema } from '../../lib/schemaForm';
   import type { Scope } from '../../lib/lua/types';
   import { describeNode, putUpload, setInnerLayout, updateDraftNode, type GraphNode, type SceneView, type Upload } from '../../lib/sceneView';
   import { getPluginSettings } from '../../lib/plugins';
@@ -247,6 +248,13 @@
 
   /** Selected node, for the settings. */
   let selected = $state<string | null>(null);
+  // Values offered for the selected node's settings (catalog `choices`), from
+  // what the configurator stored at the last save.
+  setContext<ChoicesLookup>(CHOICES_CONTEXT, (path) => {
+    const id = selected;
+    const type = id ? graph.nodes[id]?.type : undefined;
+    return id ? choicesAt(catalog.node_types[String(type)], graph, id, argsOf(node) as JsonObject, path) : null;
+  });
   /** Per node: settings filled from a file's proposal, still unreviewed. */
   let detected = $state(new Map<string, Set<string>>());
   let saveError = $state<string[] | null>(null);

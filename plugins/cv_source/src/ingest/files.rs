@@ -304,8 +304,8 @@ mod tests {
     fn input(path: &Path, looped: bool) -> FileInput {
         FileInput {
             path: path.to_str().unwrap().into(),
-            fps: None,
             looped,
+            ..FileInput::default()
         }
     }
 

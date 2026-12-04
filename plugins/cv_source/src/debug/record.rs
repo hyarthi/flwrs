@@ -184,8 +184,7 @@ mod tests {
         assert_eq!((done.frames, done.error.clone()), (3, None));
         let input = FileInput {
             path: done.path.display().to_string(),
-            fps: None,
-            looped: false,
+            ..FileInput::default()
         };
         let mut source = MjpegFile::open(&input, &done.path).unwrap();
         for v in values {

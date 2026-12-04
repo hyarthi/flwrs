@@ -114,6 +114,24 @@ export function kindOf(schema: Schema): Kind {
   }
 }
 
+/**
+ * The context key of the values a form offers for a field, by its path
+ * (top-level key, then keys and list indexes): `null` = none, entered by
+ * hand. The graph editor sets it from the catalog's `choices`.
+ */
+export const CHOICES_CONTEXT = 'flwrs.choices';
+export type ChoicesLookup = (path: (string | number)[]) => string[] | null;
+
+/** A field that takes a name or a number (`type: ["string", "integer"]`). */
+export function namesOrNumbers(schema: Schema): boolean {
+  return Array.isArray(schema.type) && schema.type.includes('string') && schema.type.includes('integer');
+}
+
+/** Typed text for such a field: digits are a number, other text a name. */
+export function nameOrNumber(text: string): string | number {
+  return /^\d+$/.test(text.trim()) ? Number(text.trim()) : text;
+}
+
 /** The context key of the platform a form's node runs on (a getter; `null`: unknown, nothing hidden). */
 export const PLATFORM_CONTEXT = 'flwrs.platform';
 

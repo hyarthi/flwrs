@@ -1,4 +1,5 @@
 {
+  "graph_info": {},
   "model_info": {
     "fixed_det.onnx": {
       "candidates": [

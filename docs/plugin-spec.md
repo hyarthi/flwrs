@@ -157,6 +157,12 @@ On any property, all optional: `x-flwrs-group` (a section name), `x-flwrs-order`
       "file_settings": ["model"],
       "proposal": { "field": "model_info", "file_setting": "model", "at": "/proposal" },
       "link_badges": [{ "label": "every {value} frames", "when": { "pointer": "/sampling/every_n", "present": true } }]
+    },
+    "crop": {
+      "title": "Crop",
+      "settings": "#/$defs/crop",
+      "inputs": [{ "name": "objects", "type": "boxes" }],
+      "choices": [{ "pointers": ["/center_keypoint", "/conditions/*/keypoint"], "field": "graph_info", "input": "objects", "at": "/keypoints" }]
     }
   },
   "groups": { "node_types": ["model"], "families": ["execution"], "settings": "#/$defs/group" }
@@ -168,6 +174,7 @@ On any property, all optional: `x-flwrs-group` (a section name), `x-flwrs-order`
 - A port always connects to its own type; `connects` adds links between different types, with an optional `badge` for such a link. An input takes one link, and graphs have no cycles.
 - `file_settings` are the node's settings naming one of the node's uploaded files. `files_field` is the top-level list upload setting they must be in; an editor adds a picked file to it.
 - `proposal` says where settings for a picked file come from: the configured `field` holds an object by file name, each entry its proposal at the pointer `at`. An editor asks with the configurator's describe mode (§3.6) and fills only settings that are empty.
+- `choices` offers the values some settings can take, from what the configurator found out about the graph: the configured `field` holds an object by graph node id; the node linked to the `input` port gives its entry, and the list of strings at the pointer `at` in it are the values. `pointers` are the settings offered them, JSON pointers into the node, where a `*` segment stands for every item of a list. An editor offers those values only (with a value already set kept, and marked when it isn't among them); while there's no entry (nothing linked, or not configured since the link was made) the setting is entered by hand. The plugin still checks every value itself.
 - `max` limits a type per graph; `defaults` start a new node; `link_badges` label the links into a node while their condition holds.
 - `live_setting` (optional) names the top-level setting that turns the plugin's live channels (`LIVE_FEED`, `docs/protocol.md`) on. While a running node announces none and no boolean in that setting is `true`, an editor says to turn it on there.
 - **Live stats on the canvas:** an editor shows a running node's first JSON live channel on its graph when the items have this shape: `{"interval_s": <seconds>, "nodes": {"<graph node id>": {"fps": …, "latency_ms": {"mean": …, "p95": …}, "errors": …, "runs": …, …}}, "<section>": {…}}`. Every number in a node's entry is listed for it (one level of `{mean, p95}`-style nesting flattened; `null` = no value); `fps`, `latency_ms` and `errors` make its short line, and `runs` or `fps` above 0 marks the links into it active (or out of it, into a node without an entry). A node without an entry is shown as not measured, never as zero. Every other top-level object is a summary section. Its first image channel is the preview.

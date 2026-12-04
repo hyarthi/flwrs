@@ -427,6 +427,9 @@ mod package_tests {
             serde_json::json!({"type": "camera", "device": "FaceTime", "width": 1280, "height": 720, "fps": 30, "format": "nv12", "backend": "native"}),
             serde_json::json!({"type": "images", "path": "frames", "fps": 5, "loop": true}),
             serde_json::json!({"type": "mjpeg", "path": "clip.mjpeg"}),
+            serde_json::json!({"type": "camera", "rotate": 90, "flip": "horizontal"}),
+            serde_json::json!({"type": "images", "path": "frames", "rotate": 270, "flip": "vertical"}),
+            serde_json::json!({"type": "mjpeg", "path": "clip.mjpeg", "rotate": 180, "flip": "none"}),
         ] {
             assert_eq!(check(good.clone()), (true, true), "{good}");
         }
@@ -434,6 +437,9 @@ mod package_tests {
             serde_json::json!({"type": "rtsp"}),
             serde_json::json!({"type": "camera", "width": 0, "height": 720}),
             serde_json::json!({"type": "camera", "fps": 0}),
+            serde_json::json!({"type": "camera", "rotate": 45}),
+            serde_json::json!({"type": "mjpeg", "path": "clip.mjpeg", "rotate": "90"}),
+            serde_json::json!({"type": "images", "path": "frames", "flip": "both"}),
             serde_json::json!({"type": "camera", "format": "h264"}),
             serde_json::json!({"type": "images"}),
             serde_json::json!({"type": "mjpeg", "path": "a", "fps": 0}),

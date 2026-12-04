@@ -278,13 +278,20 @@ pub struct CropConfig {
     /// At most this many regions per frame, the highest scores first.
     #[serde(default = "d_max")]
     pub max: usize,
+    /// Only objects whose keypoints meet all of these (default: all).
+    #[serde(default)]
+    pub keypoints: Vec<KeypointCondition>,
+    /// Regions whose shorter side is under this many pixels are left out
+    /// (too little for a model to read).
+    #[serde(default)]
+    pub min_size: Option<f32>,
     /// The centre: this keypoint (default: the box's centre).
     #[serde(default)]
-    pub center_keypoint: Option<usize>,
+    pub center_keypoint: Option<KeypointRef>,
     /// The size: twice the distance between these two keypoints (default:
     /// the box).
     #[serde(default)]
-    pub size_keypoints: Option<[usize; 2]>,
+    pub size_keypoints: Option<[KeypointRef; 2]>,
     /// The rotation: the direction from keypoint `from` to `to` turned to
     /// `angle` degrees (MediaPipe regions of interest).
     #[serde(default)]
@@ -302,11 +309,11 @@ pub struct CropConfig {
     pub aspect: Option<f32>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Rotate {
-    pub from: usize,
-    pub to: usize,
+    pub from: KeypointRef,
+    pub to: KeypointRef,
     pub angle: f32,
 }
 
@@ -320,6 +327,136 @@ pub struct FilterConfig {
     pub min_confidence: Option<f32>,
     #[serde(default)]
     pub max: Option<usize>,
+    /// Only objects whose keypoints meet all of these (default: all).
+    #[serde(default)]
+    pub keypoints: Vec<KeypointCondition>,
+}
+
+/// A keypoint: its number in the layout of the model the objects come from,
+/// or its name there (`left_wrist`). [`super::parse`] turns names into
+/// numbers, so the rest of the plugin only meets numbers.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum KeypointRef {
+    Index(usize),
+    Name(String),
+}
+
+impl KeypointRef {
+    /// The number; `None` for a name not yet resolved.
+    pub fn index(&self) -> Option<usize> {
+        match self {
+            KeypointRef::Index(i) => Some(*i),
+            KeypointRef::Name(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for KeypointRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KeypointRef::Index(i) => write!(f, "{i}"),
+            KeypointRef::Name(n) => write!(f, "{n:?}"),
+        }
+    }
+}
+
+/// A condition on an object's keypoints, for the objects a crop or filter
+/// node takes: `keypoint` is seen (at least `min_confidence`), and, for each
+/// keypoint named, lies above / below / left of / right of it (as the frame
+/// shows it; that one must be seen too). `margin` asks for more than that:
+/// a share of the object's box height (above, below) or width (left, right).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct KeypointCondition {
+    pub keypoint: KeypointRef,
+    #[serde(default = "d_keypoint_confidence")]
+    pub min_confidence: f32,
+    #[serde(default)]
+    pub above: Option<KeypointRef>,
+    #[serde(default)]
+    pub below: Option<KeypointRef>,
+    #[serde(default)]
+    pub left_of: Option<KeypointRef>,
+    #[serde(default)]
+    pub right_of: Option<KeypointRef>,
+    #[serde(default)]
+    pub margin: f32,
+}
+
+impl KeypointCondition {
+    fn refs_mut(&mut self) -> impl Iterator<Item = &mut KeypointRef> {
+        std::iter::once(&mut self.keypoint).chain(
+            [
+                &mut self.above,
+                &mut self.below,
+                &mut self.left_of,
+                &mut self.right_of,
+            ]
+            .into_iter()
+            .flatten(),
+        )
+    }
+}
+
+impl CropConfig {
+    /// Every keypoint the settings name, with where (for messages).
+    pub fn keypoint_refs_mut(&mut self) -> Vec<(String, &mut KeypointRef)> {
+        let mut out: Vec<(String, &mut KeypointRef)> = Vec::new();
+        if let Some(k) = &mut self.center_keypoint {
+            out.push(("center_keypoint".into(), k));
+        }
+        if let Some([a, b]) = &mut self.size_keypoints {
+            out.push(("size_keypoints[0]".into(), a));
+            out.push(("size_keypoints[1]".into(), b));
+        }
+        if let Some(r) = &mut self.rotate {
+            out.push(("rotate.from".into(), &mut r.from));
+            out.push(("rotate.to".into(), &mut r.to));
+        }
+        out.extend(condition_refs(&mut self.keypoints));
+        out
+    }
+}
+
+impl FilterConfig {
+    /// Every keypoint the settings name, with where (for messages).
+    pub fn keypoint_refs_mut(&mut self) -> Vec<(String, &mut KeypointRef)> {
+        condition_refs(&mut self.keypoints)
+    }
+}
+
+fn condition_refs(conditions: &mut [KeypointCondition]) -> Vec<(String, &mut KeypointRef)> {
+    conditions
+        .iter_mut()
+        .enumerate()
+        .flat_map(|(i, c)| c.refs_mut().map(move |r| (format!("keypoints[{i}]"), r)))
+        .collect()
+}
+
+impl KeypointCondition {
+    /// Every problem with its settings.
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !(0.0..=1.0).contains(&self.min_confidence) {
+            out.push("min_confidence must be between 0 and 1".into());
+        }
+        if !self.margin.is_finite() {
+            out.push("margin must be a number".into());
+        }
+        let others = [&self.above, &self.below, &self.left_of, &self.right_of];
+        if others.iter().any(|o| o.as_ref() == Some(&self.keypoint)) {
+            out.push(format!(
+                "keypoint {} is compared with itself",
+                self.keypoint
+            ));
+        }
+        out
+    }
+}
+
+fn d_keypoint_confidence() -> f32 {
+    0.3
 }
 
 fn d_max() -> usize {
