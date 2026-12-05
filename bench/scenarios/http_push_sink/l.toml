@@ -1,0 +1,30 @@
+id = "http_push_sink.l"
+version = 1
+title = "HTTP push sink (SSE), 100 subscriber(s), ack delivered: 1024 B"
+description = """
+Every event broadcast on channel "bench" to 100 SSE subscribers on the load
+machine: each event arrives 100 time(s). ack_mode delivered: acknowledged once a subscriber has written it.
+"""
+
+[nodes.src]
+plugin = "ws-source"
+args = { listen = "0.0.0.0:${port.src}", paths = ["/in"], auth = "none" }
+
+[nodes.sink]
+plugin = "http-push-sink"
+args = { listen = "0.0.0.0:${port.sink}", auth = "none", ack_mode = "delivered" }
+
+[[edges]]
+from = "src"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = "data" }, { target = "channel", value = "bench" }, { target = "content_type", value = "application/json" }] }
+
+[load]
+injector = { kind = "ws", urls = ["ws://${target}:${port.src}/in"], connections = 1 }
+receivers = [{ kind = "sse", url = "http://${target}:${port.sink}/subscribe/bench", count = 100 }]
+payload = { bytes = 1024, keys = 10 }
+copies = 100
+
+[run]
+max = { concurrency = 32 }
+rates = [10, 100, 300]

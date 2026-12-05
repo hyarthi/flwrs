@@ -1,0 +1,221 @@
+{
+ "nodes": {
+  "camera": {
+   "type": "source"
+  },
+  "pose": {
+   "type": "model",
+   "model": "movenet_multi.onnx",
+   "pre": {
+    "width": 256,
+    "height": 256,
+    "resize": "letterbox",
+    "color": "rgb",
+    "dtype": "i32",
+    "layout": "nhwc"
+   },
+   "decode": {
+    "type": "movenet",
+    "output": "output_0",
+    "multi": true
+   },
+   "min_confidence": 0.3,
+   "labels": [
+    "person"
+   ],
+   "keypoint_layout": "coco17"
+  },
+  "people": {
+   "type": "tracker",
+   "smooth_keypoints": {},
+   "max_lost_s": 1.0
+  },
+  "left_hand_roi": {
+   "type": "crop",
+   "max": 4,
+   "center_keypoint": "left_wrist",
+   "size_keypoints": [
+    "left_elbow",
+    "left_wrist"
+   ],
+   "rotate": {
+    "from": "left_elbow",
+    "to": "left_wrist",
+    "angle": 90.0
+   },
+   "scale": 0.9,
+   "shift_y": -0.3,
+   "square": true
+  },
+  "left_hand": {
+   "type": "model",
+   "model": "gesture_hand_lm.onnx",
+   "pre": {
+    "width": 224,
+    "height": 224,
+    "resize": "stretch",
+    "color": "rgb",
+    "dtype": "f32",
+    "scale": 0.0039215686,
+    "layout": "nhwc"
+   },
+   "decode": {
+    "type": "landmarks",
+    "output": "Identity",
+    "points": 21,
+    "dims": 3,
+    "presence": "Identity_1",
+    "world": "Identity_3",
+    "handedness": "Identity_2"
+   },
+   "min_confidence": 0.5,
+   "keypoint_layout": "hand21"
+  },
+  "left_gesture": {
+   "type": "model",
+   "model": "gesture_classifier.onnx",
+   "tensor_input": {
+    "embedder": "gesture_embedder.onnx"
+   },
+   "decode": {
+    "type": "classify",
+    "output": "Identity",
+    "softmax": false,
+    "topk": 1
+   },
+   "labels": [
+    "none",
+    "closed_fist",
+    "open_palm",
+    "pointing_up",
+    "thumb_down",
+    "thumb_up",
+    "victory",
+    "i_love_you"
+   ]
+  },
+  "right_hand_roi": {
+   "type": "crop",
+   "max": 4,
+   "center_keypoint": "right_wrist",
+   "size_keypoints": [
+    "right_elbow",
+    "right_wrist"
+   ],
+   "rotate": {
+    "from": "right_elbow",
+    "to": "right_wrist",
+    "angle": 90.0
+   },
+   "scale": 0.9,
+   "shift_y": -0.3,
+   "square": true
+  },
+  "right_hand": {
+   "type": "model",
+   "model": "gesture_hand_lm.onnx",
+   "pre": {
+    "width": 224,
+    "height": 224,
+    "resize": "stretch",
+    "color": "rgb",
+    "dtype": "f32",
+    "scale": 0.0039215686,
+    "layout": "nhwc"
+   },
+   "decode": {
+    "type": "landmarks",
+    "output": "Identity",
+    "points": 21,
+    "dims": 3,
+    "presence": "Identity_1",
+    "world": "Identity_3",
+    "handedness": "Identity_2"
+   },
+   "min_confidence": 0.5,
+   "keypoint_layout": "hand21"
+  },
+  "right_gesture": {
+   "type": "model",
+   "model": "gesture_classifier.onnx",
+   "tensor_input": {
+    "embedder": "gesture_embedder.onnx"
+   },
+   "decode": {
+    "type": "classify",
+    "output": "Identity",
+    "softmax": false,
+    "topk": 1
+   },
+   "labels": [
+    "none",
+    "closed_fist",
+    "open_palm",
+    "pointing_up",
+    "thumb_down",
+    "thumb_up",
+    "victory",
+    "i_love_you"
+   ]
+  },
+  "dog": {
+   "type": "lua",
+   "script": "-- Dog commands from one person's gestures.\n--\n-- The body of `function(frame, objects, tracks, state)` in a flwrs vision\n-- source's Lua rule node (see graph.json). `objects` are the tracked people,\n-- each with its COCO-17 pose (`kp`) and, under `children`, what the hand\n-- models found in a crop around each wrist: `left_hand` / `right_hand`\n-- (21 landmarks, `kp`), each with its gesture class (`left_gesture` /\n-- `right_gesture`). Only hands at the owner's own wrists are ever seen, so\n-- other people's gestures are ignored by construction.\n--\n-- Returns events {event = \"dog\", action = <command>, data = {...}}; the\n-- scene's edge mapping turns them into the page's SSE messages.\n\n---------------------------------------------------------------------------\n-- Settings\n---------------------------------------------------------------------------\n\n-- Seconds a gesture or pose must hold before the dog reacts.\nlocal HOLD_S = 0.5\n-- ...and the frames in a row it must be read on. `held` alone takes two (one\n-- as it starts, one HOLD_S later); at camera rates a hold is many more. On a\n-- slow machine (a frame or two a second) two misread frames in a row would\n-- already make a command, so it takes a third. Above ~4 fps this changes\n-- nothing.\nlocal MIN_READINGS = 3\n-- Least classifier confidence for a hand gesture to count.\nlocal MIN_GESTURE = 0.5\n-- Least confidence for a body keypoint to count.\nlocal MIN_KEYPOINT = 0.3\n-- After the owner leaves: seconds before another person is picked.\nlocal COOLOFF_S = 5.0\n\n-- Static hand gestures and the commands they give.\nlocal COMMANDS = {\n  thumb_up = \"wag\",\n  closed_fist = \"sit\",\n  open_palm = \"stand\",\n  thumb_down = \"play_dead\",\n  victory = \"jump\",\n  pointing_up = \"turn\",\n}\n\n-- Bark: the hand opening and closing (fist <-> palm) this many times...\nlocal BARK_SWITCHES = 3\n-- ...within this many seconds.\nlocal BARK_WINDOW_S = 2.0\n-- Each fist or palm in a bark is shown for at most this long (a longer one\n-- is a sit or a stand, and starts the count over).\nlocal BARK_MAX_PHASE_S = 0.6\n-- After a bark: seconds the static fist / palm commands stay quiet.\nlocal BARK_QUIET_S = 0.8\n\n-- Walking / running: the owner's horizontal speed, in frame widths per\n-- second, smoothed over about SPEED_SMOOTH_S.\nlocal SPEED_SMOOTH_S = 0.4\nlocal WALK_SPEED = 0.12\nlocal RUN_SPEED = 0.5\n-- Below this the owner has stopped (lower than WALK_SPEED: hysteresis).\nlocal STOP_SPEED = 0.06\n-- Seconds a new speed band must hold before the dog changes gait...\nlocal GAIT_HOLD_S = 0.3\n-- ...except from running to walking: slowing down from a run passes through\n-- walking speed for a moment, so only a sustained walk counts.\nlocal RUN_TO_WALK_HOLD_S = 0.8\n\n---------------------------------------------------------------------------\n\nlocal now = frame.time\nlocal out = {}\n\nlocal function emit(command, extra)\n  local data = {command = command, person = state.owner}\n  for k, v in pairs(extra or {}) do data[k] = v end\n  out[#out + 1] = {event = \"dog\", action = command, tracker_id = state.owner, data = data}\n  state.last = command\nend\n\nlocal function seen(p) return p and pose.visible(p, MIN_KEYPOINT) end\n\n-- `held`, and read on at least MIN_READINGS frames in a row.\nstate.readings = state.readings or {}\nlocal function steady(key, on, seconds)\n  local n = on and (state.readings[key] or 0) + 1 or 0\n  state.readings[key] = n\n  return held(key, on, seconds) and n >= MIN_READINGS\nend\n\n-- People present now, by track id.\nlocal people = {}\nfor _, o in ipairs(objects) do\n  if o.tracker_id then people[o.tracker_id] = o end\nend\n-- Tracks still known (a person hidden for a moment keeps theirs).\nlocal alive = {}\nfor _, t in ipairs(tracks) do alive[t.id] = t end\n\n-- Owner bookkeeping ---------------------------------------------------------\n\nlocal function forget_owner_state()\n  state.speed, state.gait, state.prev_x, state.prev_t = nil, nil, nil, nil\n  state.switches, state.last_shape, state.shape_since, state.quiet_until = {}, nil, nil, nil\nend\n\nif state.owner and not alive[state.owner] then\n  emit(\"owner_lost\")\n  state.owner = nil\n  state.lost_at = now\n  forget_owner_state()\nend\n\nif not state.owner then\n  local cooling = state.lost_at and now - state.lost_at < COOLOFF_S\n  if not cooling then\n    -- The person who's been here longest: the first to enter, or, after a\n    -- cool-off, anyone present.\n    local pick, oldest\n    for _, t in ipairs(tracks) do\n      if people[t.id] and not t.lost and (not oldest or t.age > oldest) then\n        pick, oldest = t.id, t.age\n      end\n    end\n    if pick then\n      state.owner = pick\n      state.lost_at = nil\n      forget_owner_state()\n      emit(\"owner\")\n    elseif state.lost_at then\n      -- The cool-off is over and nobody is here.\n      state.lost_at = nil\n      emit(\"idle\")\n    end\n  end\nend\n\nlocal me = state.owner and people[state.owner]\nif not me then return out end\n\n-- Hands -----------------------------------------------------------------------\n\n-- Each wrist's hand: its gesture (or \"none\") and the hand object.\nlocal hands = {}\nfor _, side in ipairs({\"right\", \"left\"}) do\n  local list = me.children[side .. \"_hand\"]\n  local hand = list and list[1]\n  local g = \"none\"\n  if hand then\n    local c = hand.children[side .. \"_gesture\"]\n    c = c and c[1]\n    if c and c.confidence >= MIN_GESTURE and c.class_name then g = c.class_name end\n  end\n  hands[#hands + 1] = {side = side, hand = hand, gesture = g}\nend\n-- The gesture shown: the first hand showing one (right first).\nlocal shown = \"none\"\nfor _, h in ipairs(hands) do\n  if h.gesture ~= \"none\" then shown = h.gesture; break end\nend\n\n-- Bark: fist <-> palm switches within the window.\nlocal shape = (shown == \"closed_fist\" or shown == \"open_palm\") and shown or nil\nif shape and shape ~= state.last_shape then\n  if state.last_shape then\n    if now - (state.shape_since or now) > BARK_MAX_PHASE_S then\n      state.switches = {}\n    end\n    state.switches[#state.switches + 1] = now\n  end\n  state.last_shape = shape\n  state.shape_since = now\nend\nlocal recent = {}\nfor _, t in ipairs(state.switches) do\n  if now - t <= BARK_WINDOW_S then recent[#recent + 1] = t end\nend\nstate.switches = recent\nif #recent >= BARK_SWITCHES then\n  emit(\"bark\")\n  state.switches = {}\n  state.quiet_until = now + BARK_QUIET_S\nend\nlocal quiet = state.quiet_until and now < state.quiet_until\n\n-- Static gestures: held, then once per hold.\nfor gesture, command in pairs(COMMANDS) do\n  local on = shown == gesture\n  local fire = once(\"g:\" .. gesture, steady(\"g:\" .. gesture, on, HOLD_S))\n  local barking = (gesture == \"closed_fist\" or gesture == \"open_palm\") and quiet\n  if fire and not barking then emit(command) end\nend\n\n-- Paws up: both wrists above their shoulders.\nlocal k = me.kp\nlocal up = seen(k.left_wrist) and seen(k.left_shoulder) and seen(k.right_wrist)\n  and seen(k.right_shoulder) and k.left_wrist.y < k.left_shoulder.y\n  and k.right_wrist.y < k.right_shoulder.y\nif once(\"beg\", steady(\"beg\", up, HOLD_S)) then emit(\"beg\") end\n\n-- Walking / running: the owner's box centre, smoothed.\nlocal x = (me.box.x1 + me.box.x2) / 2\nif state.prev_t and now > state.prev_t then\n  local v = (x - state.prev_x) / (now - state.prev_t) / frame.width\n  local a = 1 - math.exp(-(now - state.prev_t) / SPEED_SMOOTH_S)\n  state.speed = (state.speed or 0) + a * (v - (state.speed or 0))\nend\nstate.prev_x, state.prev_t = x, now\nlocal speed = math.abs(state.speed or 0)\nlocal band\nif speed >= RUN_SPEED then band = \"run\"\nelseif speed >= WALK_SPEED then band = \"walk\"\nelseif speed < STOP_SPEED then band = \"stop\"\nelse band = state.gait or \"stop\" end\nlocal gait = state.gait or \"stop\"\nfor _, b in ipairs({\"run\", \"walk\", \"stop\"}) do\n  local hold = (gait == \"run\" and b == \"walk\") and RUN_TO_WALK_HOLD_S or GAIT_HOLD_S\n  if held(\"gait:\" .. b, band == b, hold) and b ~= gait then\n    state.gait = b\n    if b == \"stop\" then\n      emit(\"stop\")\n    else\n      emit(b, {direction = (state.speed or 0) >= 0 and \"right\" or \"left\", speed = speed})\n    end\n  end\nend\n\nreturn out\n"
+  },
+  "emit": {
+   "type": "emit",
+   "mode": "frames",
+   "min_interval_ms": 0
+  }
+ },
+ "links": [
+  {
+   "from": "camera.frame",
+   "to": "pose.frame"
+  },
+  {
+   "from": "pose.objects",
+   "to": "people.objects"
+  },
+  {
+   "from": "camera.frame",
+   "to": "left_hand_roi.frame"
+  },
+  {
+   "from": "people.objects",
+   "to": "left_hand_roi.objects"
+  },
+  {
+   "from": "left_hand_roi.regions",
+   "to": "left_hand.frame"
+  },
+  {
+   "from": "left_hand.objects",
+   "to": "left_gesture.objects"
+  },
+  {
+   "from": "camera.frame",
+   "to": "right_hand_roi.frame"
+  },
+  {
+   "from": "people.objects",
+   "to": "right_hand_roi.objects"
+  },
+  {
+   "from": "right_hand_roi.regions",
+   "to": "right_hand.frame"
+  },
+  {
+   "from": "right_hand.objects",
+   "to": "right_gesture.objects"
+  },
+  {
+   "from": "people.objects",
+   "to": "dog.objects"
+  },
+  {
+   "from": "people.objects",
+   "to": "emit.objects"
+  }
+ ]
+}

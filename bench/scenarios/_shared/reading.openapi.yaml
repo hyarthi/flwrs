@@ -1,0 +1,33 @@
+# OpenAPI document for the HTTP source: readings POSTed to /in.
+openapi: 3.1.0
+info: { title: Bench readings, version: "1" }
+paths:
+  /in:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Reading"
+      responses:
+        "202": { description: Taken }
+components:
+  schemas:
+    Reading:
+      type: object
+      required: [bid, bt, device, v]
+      properties:
+        bid: { type: integer }
+        bt: { type: integer }
+        device: { type: string }
+        v: { type: number }
+        readings:
+          type: array
+          items:
+            type: object
+            required: [t, v]
+            properties:
+              t: { type: integer }
+              v: { type: number }
+        pad: { type: string }

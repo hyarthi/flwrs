@@ -1,0 +1,29 @@
+id = "http_sink.m"
+version = 1
+title = "HTTP sink, 16 requests at once: 1 KB"
+description = """
+A POST per event to the load machine's HTTP server (keep-alive), acknowledged
+after its response. max_concurrent_requests 16.
+"""
+
+[nodes.src]
+plugin = "ws-source"
+args = { listen = "0.0.0.0:${port.src}", paths = ["/in"], auth = "none" }
+
+[nodes.sink]
+plugin = "http-sink"
+args = { max_concurrent_requests = 16 }
+
+[[edges]]
+from = "src"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "url", value = "http://${loadgen}:${recv.http}/out" }, { target = "method", value = "POST" }, { target = "body", source = "data" }] }
+
+[load]
+injector = { kind = "ws", urls = ["ws://${target}:${port.src}/in"], connections = 1 }
+receivers = [{ kind = "http" }]
+payload = { bytes = 1024, keys = 10 }
+
+[run]
+max = { concurrency = 64 }
+rates = [100, 1000, 3000]

@@ -1,0 +1,31 @@
+id = "http_source.m"
+version = 1
+title = "HTTP source, typed by OpenAPI: 16 connections, 1 KB JSON validated → WebSocket sink"
+description = """
+Requests answered once the hub confirmed their event (ack_mode confirmed), so
+each connection carries one request at a time: closed-loop concurrency is
+the number of connections.
+"""
+
+[nodes.src]
+plugin = "http-source"
+args = { listen = "0.0.0.0:${port.src}", auth = "none", enqueue_timeout_ms = 30000, limits = { max_concurrent_requests = 1024, max_connections = 2048 } }
+args_text = { openapi = "../_shared/reading.openapi.yaml" }
+
+[nodes.sink]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out" }
+
+[[edges]]
+from = "src"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = 'paths["/in"].post.body', encode = "json" }] }
+
+[load]
+injector = { kind = "http", urls = ["http://${target}:${port.src}/in"], connections = 16 }
+receivers = [{ kind = "ws" }]
+payload = { bytes = 1024, keys = 10, readings = 4 }
+
+[run]
+max = { concurrency = 16 }
+rates = [100, 1000, 3000]

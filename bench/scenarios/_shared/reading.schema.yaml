@@ -1,0 +1,17 @@
+# The load generator's events, as JSON Schema (README: "Events").
+type: object
+required: [bid, bt, device, v]
+properties:
+  bid: { type: integer }
+  bt: { type: integer }
+  device: { type: string }
+  v: { type: number }
+  readings:
+    type: array
+    items:
+      type: object
+      required: [t, v]
+      properties:
+        t: { type: integer }
+        v: { type: number }
+  pad: { type: string }

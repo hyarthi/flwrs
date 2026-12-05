@@ -8,7 +8,7 @@ With flwrs you build workflows (data flows) of any complexity from **pre-compile
 
 > **Status:** early development; expect breaking changes. What works today:
 >
-> - the server core, the [plugin protocol](docs/protocol.md) (version 2) with its Rust SDK ([`flwrs-plugin`](https://crates.io/crates/flwrs-plugin)) and a plugin developer toolkit ([`flwrs-trellis`](https://crates.io/crates/flwrs-trellis): package, audit, test, bench), and the plugin registry (package upload);
+> - the server core, the [plugin protocol](docs/protocol.md) (version 2) with its Rust SDK ([`flwrs-plugin`](https://crates.io/crates/flwrs-plugin)) and a plugin developer toolkit ([`flwrs-trellis`](https://crates.io/crates/flwrs-trellis): package, audit, test, bench, and a benchmark suite for a server and its plugins on a machine; [results](#benchmarks) on a Raspberry Pi 3), and the plugin registry (package upload);
 > - a **web UI** served by the server: a visual scene editor (drafts with undo, review and submit; node settings generated from each plugin's schema; an edge mapping editor with a live test; groups with shared core budgets; a canvas for plugins whose settings are a graph, with live per-node stats and video), the live scenes list, plugin pages, an overview with live charts, and the server's own configuration; everything it does is also in the REST API;
 > - running scenes: the director launches and supervises plugins (local, or remote over TLS with tokens or client certificates), checks each node before it starts (pre-flight), routes events through bounded queues (credit-based flow control, at-least-once delivery with acks, optionally durable on disk), applies edge mappings (dot notation and Lua), and applies edits to a running scene as a diff, restarting only what changed;
 > - scene export / import between servers, status endpoints, and telemetry export (OpenTelemetry, or local files);
@@ -79,6 +79,36 @@ The scene's page in the web UI shows the flow live, and its *Stats* tab the coun
 
 [**flwrs-demos**](https://github.com/hyarthi/flwrs-demos) holds self-contained demos: each one's installer checks out flwrs, builds the server and the plugins it needs, downloads its models and sets up its scene, and a runner starts it. The first is **cv-dog**: a cartoon dog on a web page that obeys hand gestures and poses seen by a webcam (the vision source with MediaPipe hands and a pose model, a Lua rule, and the HTTP push sink to the page).
 
+## Benchmarks
+
+[`bench/`](bench) is flwrs' benchmark suite, run by trellis (`cargo trellis-release suite run --target <machine>`). It has 42 scenarios: the hub on its own, the queues, and each plugin in a simple, medium and large set-up. The load is generated and timed on a second machine, so the target runs only the server and its plugins. Every event goes out from the load machine through a source, the hub and a sink, and comes back to it, so latency is end to end on one clock, network included. Scenarios have versions, so runs on other machines compare like for like.
+
+**Raspberry Pi 3 Model B+** (4 × Cortex-A53 at 1.4 GHz, 1 GB, Debian 13, SD card), wired to the load machine, flwrs `c67f4f1`. The figures are from the run with the CPU governor set to `performance`:
+
+| What | Events/s at most | Latency p50 / p99 |
+|---|---:|---|
+| The hub alone: WebSocket source → sink, 100 B (`hub.s`) | 1,837 | 1.7 / 7.4 ms at 1,000/s; 1.9 / 2.5 ms at 100/s |
+| 4 scenes, 20 plugin processes, 4 KB fan-out (`hub.l`) | 585 | 3.3 / 4.3 ms at 100/s |
+| Sinks: MQTT, WebSocket push, HTTP push (SSE), 100 B | 3,195 / 3,282 / 3,251 | 1.8 / 4.9 ms at 1,000/s (MQTT) |
+| WebSocket sink, 1 KB, 16 at once (`ws_sink.m`) | 3,977 | 1.9 / 5.3 ms at 1,000/s |
+| HTTP sink, 1 KB, 64 requests at once (`http_sink.m`) | 2,170 | 2.4 / 3.1 ms at 100/s |
+| Sources: WebSocket, MQTT, HTTP (1 connection), 100 B | 1,815 / 1,739 / 532 | 1.9–2.3 / 2.6–3.2 ms at 100/s |
+| Lua script transform, state committed per event (`script_transform.s`) | 410 | 4.0 / 198 ms at 100/s |
+| Durable queue (`queue.s`) | 531 | 20 / 76 ms at 100/s |
+| Vision: pose model on a looped clip (`cv_source.s`) | 2.8 frames/s | all 4 cores busy |
+
+- **Footprint:** idle, the server takes 33–37 MB of memory and each plugin process 4–18 MB (`hub.l`'s 20 processes take 102 MB together), at about 0% CPU. The server binary (edge build) is 40 MB, and the server answers within 0.5 s of starting. No events were lost below saturation.
+- **Storage:** the script transform's and the durable queue's p99 latencies come from SQLite's fsync on the SD card, the cost of exactly-once state and durability there.
+- **Temperature:** sustained full-load phases reached 70–74 °C and set the Pi's soft temperature-limit flag, but the clock stayed at 1.4 GHz throughout.
+- **CPU governor:** an earlier run with the default `ondemand` governor reached the same throughput (within a few percent, run to run). Pinning `performance` lowered p99 latency at 100 events/s by about 10–20%. Results record the governor, so compare runs with the same one.
+
+Runs (each with per-scenario JSON, `summary.csv` and a Markdown report):
+
+- [pi3, governor `performance`](bench/results/pi3/20261205-112828-c67f4f1/report.md)
+- [pi3, governor `ondemand`](bench/results/pi3/20261204-192842-c67f4f1/report.md)
+
+[bench/README.md](bench/README.md) has how to run it, the phases, the scenario format and what results hold.
+
 ## Concepts
 
 - **Plugins** are standalone executables, **written in any language**. The server launches each one as a child process, and it connects back over TCP, usually on loopback, but plugins can also run on other machines. They exchange length-prefixed protobuf messages. That way flwrs can support a varied ecosystem of plugins: anything that speaks the [plugin protocol](#plugin-protocol) works, whether it's Rust, Python, Go, C++ or something else. There are three types:
@@ -99,7 +129,8 @@ The scene's page in the web UI shows the flow live, and its *Stats* tab the coun
 | `plugins/` | — | Base plugin library. Currently `http_sink`, `ticker`, `script_transform`, `accumulator`, `mqtt_sink`, `mqtt_source`, `ws_sink`, `http_source`, `ws_source`, `http_push_sink`, `ws_push_sink` and an early `cv_source` (Rust), and `kit` (code they share: the HTTP server core, the push sinks' broadcast core). Plugins in other languages can live here too. |
 | `e2e/` | `flwrs-e2e` | End-to-end tests: the real server and plugin packages built from the workspace, installed and wired through the REST API, with real clients (HTTP → MQTT → SSE). |
 | `examples/plugins/` | — | Minimal, unsupported demo plugins (HTTP sinks in Python, Go, TypeScript and Java). |
-| `trellis/` | `flwrs-trellis` | Developer toolkit for plugins (any language): `package`, `audit` (protocol conformance), `test`, `bench`. `cargo trellis <command>` in this repo. |
+| `trellis/` | `flwrs-trellis` | Developer toolkit for plugins (any language): `package`, `audit` (protocol conformance), `test`, `bench`, and `suite` (the benchmark suite). `cargo trellis <command>` in this repo (`cargo trellis-release …`: an optimised build). |
+| `bench/` | — | The benchmark suite's scenarios, machines and results ([below](#benchmarks)). |
 | `docs/` | — | Specifications for plugin authors: the [plugin protocol](docs/protocol.md) and the [plugin specification](docs/plugin-spec.md) (packages, manifests, launching). |
 | `ideas/` | — | Design notes for possible future work. |
 
@@ -563,7 +594,7 @@ flwrs is in early development. The main things still missing, roughly in order:
    - the vision source, early ([plugins/cv_source](plugins/cv_source): a graph of ONNX models on a camera, video or image folder, with tracking, rules and Lua; no IP cameras yet).
 2. **Alternative storage back-ends**, such as PostgreSQL. Today scenes, nodes, edges and the plugin registry live in SQLite only (the `Database` enum in `flwrs-core` has a single variant); a shared database is also a step towards running several servers.
 3. **Running as a cluster.** The server currently runs in **single-node mode only**: one server runs every scene it has, and there's no swarming, no handover of scenes between servers, and no load balancing. Remote plugins can run on other machines, but they all connect to one hub. Running properly in a data-centre environment (in-cluster) needs scenes spread across servers, failover, and load balancing.
-4. **Profiling and optimisation.** Throughput, latency and memory are measured per plugin with `trellis bench` (each plugin's README has a *Footprint* section), so far on an Apple M2 (but needs a proper dedicated benchmark test - just playing around so far, no serious measurements yet); edge devices (an Intel NUC, a Raspberry Pi) are next. Done so far: credit handed to a source's waiting senders in order, longest-waiting first (up to 1.7× for sources whose clients outrun their credit); per-connection buffer settings for the WebSocket plugins (~130 → ~11 KiB per push-sink client); a small HTTP/2 send buffer for the server plugins (1 000 HTTP/2 SSE subscribers: ~3.7× the throughput at a fifth of the memory); trellis's own timer lateness kept out of its latency numbers. Open: batching writes to many WebSocket clients, durable queues' fixed 5 ms batching window, keyed parallelism in the script transforms, TLS handshake cost when connections churn, and the HTTP and WebSocket sources' binary sizes (18–22 MB). See `ideas/` for the designs.
+4. **Profiling and optimisation.** Throughput, latency and memory are measured per plugin with `trellis bench` (each plugin's README has a *Footprint* section), and for the server with its plugins by the [benchmark suite](#benchmarks): so far on a Raspberry Pi 3; more machines (an Intel NUC, a laptop, a server) are next. Done so far: credit handed to a source's waiting senders in order, longest-waiting first (up to 1.7× for sources whose clients outrun their credit); per-connection buffer settings for the WebSocket plugins (~130 → ~11 KiB per push-sink client); a small HTTP/2 send buffer for the server plugins (1 000 HTTP/2 SSE subscribers: ~3.7× the throughput at a fifth of the memory); trellis's own timer lateness kept out of its latency numbers. Open: batching writes to many WebSocket clients, durable queues' fixed 5 ms batching window, keyed parallelism in the script transforms, TLS handshake cost when connections churn, and the HTTP and WebSocket sources' binary sizes (18–22 MB). See `ideas/` for the designs.
 5. **The web UI, beyond a single admin.** The UI itself is in: login with the secret key, the overview (live charts while it's open), the scenes list, the scene editor (canvas, drafts with undo and review, node settings with templates, the edge mapping editor with a live test, live flow and health on the canvas), node logs and stats, plugin pages and the remote plugin wizard, and the server's configuration with guarded restarts. Next: users in a database and single sign-on (OIDC), drafts per user (today one per scene), history beyond what an open page has seen (from the telemetry files), and settings that apply without a restart.
 
 Beyond these, [`ideas/`](ideas) collects design notes for possible future work, one per idea with its status: for example event-time windows, keyed parallelism, byte-based credits, idempotency keys, TLS certificate hot reload, HTTP/3 and WebTransport, a WebSocket client source, persistent replay for the push sinks, settings that apply without a restart, and UI history from the telemetry files. They aren't commitments: each is weighed before it's built.

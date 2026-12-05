@@ -1,0 +1,53 @@
+{
+  "schemas": {
+    "in": {
+      "fields": [
+        {
+          "key": "bid",
+          "type": "I64"
+        },
+        {
+          "key": "bt",
+          "type": "I64"
+        },
+        {
+          "key": "device",
+          "type": "STRING"
+        },
+        {
+          "key": "v",
+          "type": "F64"
+        },
+        {
+          "key": "pad",
+          "type": "STRING"
+        }
+      ]
+    },
+    "out": {
+      "fields": [
+        {
+          "key": "bid",
+          "type": "I64"
+        },
+        {
+          "key": "bt",
+          "type": "I64"
+        },
+        {
+          "key": "device",
+          "type": "STRING"
+        },
+        {
+          "key": "v",
+          "type": "F64"
+        },
+        {
+          "key": "pad",
+          "type": "STRING"
+        }
+      ]
+    }
+  },
+  "script": "return payload"
+}

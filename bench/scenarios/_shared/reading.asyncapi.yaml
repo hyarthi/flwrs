@@ -1,0 +1,30 @@
+# AsyncAPI document for the WebSocket source: readings on /in.
+asyncapi: 3.0.0
+info: { title: Bench readings, version: "1" }
+channels:
+  readings:
+    address: /in
+    messages:
+      reading:
+        contentType: application/json
+        payload:
+          type: object
+          required: [bid, bt, device, v]
+          properties:
+            bid: { type: integer }
+            bt: { type: integer }
+            device: { type: string }
+            v: { type: number }
+            readings:
+              type: array
+              items:
+                type: object
+                required: [t, v]
+                properties:
+                  t: { type: integer }
+                  v: { type: number }
+            pad: { type: string }
+operations:
+  receiveReadings:
+    action: receive
+    channel: { $ref: "#/channels/readings" }

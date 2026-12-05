@@ -6,8 +6,9 @@ Developer toolkit for [flwrs](https://github.com/hyarthi/flwrs) plugins, a light
 - **`audit`** runs the plugin against a fake hub and checks that it follows the [plugin protocol](https://github.com/hyarthi/flwrs/blob/main/docs/protocol.md) (version 2).
 - **`test`** runs behavioural end-to-end tests: send events, trigger sources, and check ACKs, NACKs and outputs, through redeliveries, disconnects and restarts.
 - **`bench`** measures the plugin's throughput, latency, startup time, CPU and memory.
+- **`suite`** benchmarks a flwrs server and its plugins on a machine (a Raspberry Pi, a server), with the load generated and timed on another one, from versioned scenario files.
 
-> **Status:** early development; expect breaking changes. 0.0.1 was the protocol audit alone (then the `flwrs-trellis <package>` command); 0.0.2 adds `package`, `test` and `bench`, and the audit is now `flwrs-trellis audit <package>` (in Rust, `Audit::new(target).run()` instead of `run(&target, &[])`). 0.0.3 reads manifest version 2 packages and runs plugins as the server now does: in a node folder (a link to each of the package's top-level entries, and `config/` with the files the server delivers), with launch args delivered as arguments, environment variables or files, the node's own payload schemas, and uploaded files (`[uploads]`, `uploads` in test files, `--upload`, `Target::with_upload`). It needs `flwrs-plugin` 0.0.6. 0.0.4 fixes two bugs: `package` now includes the files the launch-args schema names (a code field's `definitions`), and `test` no longer matches a new connection's events with the previous connection's answers and outputs (after a `disconnect` or `restart` step). It needs `flwrs-plugin` 0.0.7. 0.0.5 adds `configure` and configurator tests (`*.configure.toml`; `Target::with_configurator_executable`, `Target::configure`, and `with_launch_args` running the configurator as the server does), quoted keys in output paths (`paths["/a/{b}"].x`), packaging a configurator binary, and paced open and step loops (a thread instead of tokio's timer, which woke about 1 ms late; the harness's own lateness is reported apart as `pacing_us`). It needs `flwrs-plugin` 0.0.8. 0.0.6 reads manifests with `threads` and `x-flwrs-listen`, and doesn't repeat a flavor in the package's file name when the plugin's id already ends with it (`http-source-edge-0.0.1-<platform>.zip`). It needs `flwrs-plugin` 0.0.9. 0.0.7 packages the files the launch-args schema names as `x-flwrs-template` (templates an editor fills an empty field with). It needs `flwrs-plugin` 0.0.10. 0.0.8 adds the `live-feed` audit case, configurator pre-flight tests (`mode = "preflight"` in `*.configure.toml`) and packages with the newer launch-args annotations (`x-flwrs-graph` catalogs among the packaged files). It needs `flwrs-plugin` 0.0.11. 0.0.9 adds nothing new: its locks are `parking_lot`'s, and the audit's waits are simpler timeouts (same limits, same messages). It needs `flwrs-plugin` 0.0.12. It speaks plugin protocol version 2.
+> **Status:** early development; expect breaking changes. 0.0.1 was the protocol audit alone (then the `flwrs-trellis <package>` command); 0.0.2 adds `package`, `test` and `bench`, and the audit is now `flwrs-trellis audit <package>` (in Rust, `Audit::new(target).run()` instead of `run(&target, &[])`). 0.0.3 reads manifest version 2 packages and runs plugins as the server now does: in a node folder (a link to each of the package's top-level entries, and `config/` with the files the server delivers), with launch args delivered as arguments, environment variables or files, the node's own payload schemas, and uploaded files (`[uploads]`, `uploads` in test files, `--upload`, `Target::with_upload`). It needs `flwrs-plugin` 0.0.6. 0.0.4 fixes two bugs: `package` now includes the files the launch-args schema names (a code field's `definitions`), and `test` no longer matches a new connection's events with the previous connection's answers and outputs (after a `disconnect` or `restart` step). It needs `flwrs-plugin` 0.0.7. 0.0.5 adds `configure` and configurator tests (`*.configure.toml`; `Target::with_configurator_executable`, `Target::configure`, and `with_launch_args` running the configurator as the server does), quoted keys in output paths (`paths["/a/{b}"].x`), packaging a configurator binary, and paced open and step loops (a thread instead of tokio's timer, which woke about 1 ms late; the harness's own lateness is reported apart as `pacing_us`). It needs `flwrs-plugin` 0.0.8. 0.0.6 reads manifests with `threads` and `x-flwrs-listen`, and doesn't repeat a flavor in the package's file name when the plugin's id already ends with it (`http-source-edge-0.0.1-<platform>.zip`). It needs `flwrs-plugin` 0.0.9. 0.0.7 packages the files the launch-args schema names as `x-flwrs-template` (templates an editor fills an empty field with). It needs `flwrs-plugin` 0.0.10. 0.0.8 adds the `live-feed` audit case, configurator pre-flight tests (`mode = "preflight"` in `*.configure.toml`) and packages with the newer launch-args annotations (`x-flwrs-graph` catalogs among the packaged files). It needs `flwrs-plugin` 0.0.11. 0.0.9 adds nothing new: its locks are `parking_lot`'s, and the audit's waits are simpler timeouts (same limits, same messages). It needs `flwrs-plugin` 0.0.12. 0.0.10 adds `suite`, a benchmark suite for the flwrs server and its plugins on a target machine (scenarios as versioned files, an embedded load generator timing events end to end on one clock, per-process resource sampling on the target, Markdown reports and run comparisons). It needs `flwrs-plugin` 0.0.12. It speaks plugin protocol version 2.
 
 ## Install
 
@@ -228,7 +229,23 @@ in_flight = 64
 
 Each run starts with a **calibration** against a no-op peer, which shows the fake hub's own ceiling. Results are reported per repetition and as medians with their spread. The report warns about conditions that make numbers unreliable, such as a debug build or a CPU frequency governor that isn't set to `performance`. `--baseline` compares against earlier JSON results and exits 1 on a regression. Shared CI runners are noisy, so use it to catch large regressions.
 
-This benchmarks the plugin alone. The server's own costs (queues, mappings, other plugins) aren't included.
+This benchmarks the plugin alone. The server's own costs (queues, mappings, other plugins) aren't included: that's what `suite` measures.
+
+## `suite`
+
+The benchmark suite: a flwrs server and its plugins measured on a machine (the *target*: a Raspberry Pi, a laptop, a server), with the load generated and timed on this one. Scenarios are TOML files with versions, so runs on different machines compare like for like. flwrs' own suite, with its scenarios and results, is the repo's [`bench/`](https://github.com/hyarthi/flwrs/tree/main/bench) folder; its README documents the scenario format.
+
+```sh
+flwrs-trellis suite build  --target pi3 --flwrs path/to/flwrs   # a kit: the server and plugin packages for the target's platform
+flwrs-trellis suite deploy --target pi3                         # copied over ssh, plugins installed
+flwrs-trellis suite run    --target pi3 'hub.*' ws_sink.m       # every scenario, or ids and globs
+flwrs-trellis suite report results/pi3/<run> [results/<other>/<run>]
+flwrs-trellis suite list
+```
+
+`--dir` names the suite folder (default `bench`): `scenarios/<family>/<tier>.toml`, `targets/<name>.toml` (the machines: platform, addresses, ssh, an optional `cpu_governor`), `results/`, and the git-ignored `.build/` and `.state/`. A kit is `bin/flwrs-app` and `packages/*.zip` in `.build/<platform>/`: `build` makes one from a flwrs checkout (natively, or in a `linux/arm64` container with Podman or Docker on an Apple Silicon Mac), and one put together by hand (a released server, packages from `package`) works the same.
+
+Each scenario runs on a freshly started server: the scene is created through the REST API, then phases: idle, a closed loop (most events/s), open loops at fixed rates (latency at a load), or a steady phase for sources that make their own events. Every event carries its id and send time and comes back to the load generator through a sink, so latency is end to end on one clock. A sampler on the target (Python 3, standard library) records CPU and memory per process, and the machine's CPU, memory, disk, network, temperature and throttling. Results: `run.json` (the machine, build and suite), `scenarios/<id>.json`, `summary.csv`; `report` prints Markdown tables and compares two runs. `run` refuses a debug build of trellis: its load generator would be the bottleneck.
 
 ## `trellis.toml`
 
@@ -269,7 +286,7 @@ Everything above is available as a library, for example in a Rust plugin's own i
 
 ```toml
 [dev-dependencies]
-flwrs-trellis = "0.0.9"
+flwrs-trellis = "0.0.10"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

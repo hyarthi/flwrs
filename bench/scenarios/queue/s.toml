@@ -1,0 +1,33 @@
+id = "queue.s"
+version = 1
+title = "Durable queue on the sink, 100 B: every event committed before it's confirmed"
+description = """
+The sink's queue kept on disk (SQLite, synchronous = FULL, batched commits): what durability costs over hub.s. On a Pi, the SD card.
+"""
+
+[scene]
+replicas = 1
+
+[nodes.src]
+plugin = "ws-source"
+args = { listen = "0.0.0.0:${port.src}", paths = ["/in"], auth = "none" }
+
+[nodes.sink1]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out" }
+runtime = { queue = { durable = true } }
+
+[[edges]]
+from = "src"
+to = "sink1"
+mapping = { mode = "replace", rules = [{ target = "data", source = "data" }] }
+
+[load]
+injector = { kind = "ws", urls = ["ws://${target}:${port.src}/in"], connections = 1 }
+receivers = [{ kind = "ws" }]
+payload = { bytes = 100, keys = 10 }
+copies = 1
+
+[run]
+max = { concurrency = 16 }
+rates = [100, 500, 2000]

@@ -1,0 +1,6 @@
+# Kits (trellis suite build), deploys, downloaded models, quick runs
+.build/
+.state/
+# Machines: addresses and logins (start from targets/example.toml)
+targets/*.toml
+!targets/example.toml

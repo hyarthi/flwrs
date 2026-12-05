@@ -1,0 +1,31 @@
+id = "mqtt_sink.s"
+version = 1
+title = "MQTT sink, QoS 0: 100 B"
+description = """
+Publishes to the broker in the load generator (on the load machine); QoS 1
+events are acknowledged after the broker's PUBACK. A subscriber there
+receives them.
+"""
+
+[nodes.src]
+plugin = "ws-source"
+args = { listen = "0.0.0.0:${port.src}", paths = ["/in"], auth = "none" }
+
+[nodes.sink]
+plugin = "mqtt-sink"
+args = { broker_url = "mqtt://${loadgen}:${recv.broker}", default_topic = "bench/out", default_qos = 0, max_inflight = 16 }
+
+[[edges]]
+from = "src"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "payload", source = "data" }] }
+
+[load]
+broker = true
+injector = { kind = "ws", urls = ["ws://${target}:${port.src}/in"], connections = 1 }
+receivers = [{ kind = "mqtt", filter = "bench/out", qos = 0 }]
+payload = { bytes = 100, keys = 10 }
+
+[run]
+max = { concurrency = 16 }
+rates = [100, 1000, 5000]

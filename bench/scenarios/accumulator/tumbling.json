@@ -1,0 +1,60 @@
+{
+  "schemas": {
+    "in": {
+      "fields": [
+        {
+          "key": "bid",
+          "type": "I64"
+        },
+        {
+          "key": "bt",
+          "type": "I64"
+        },
+        {
+          "key": "device",
+          "type": "STRING"
+        },
+        {
+          "key": "v",
+          "type": "F64"
+        },
+        {
+          "key": "pad",
+          "type": "STRING"
+        }
+      ]
+    },
+    "out": {
+      "fields": [
+        {
+          "key": "bid",
+          "type": "I64"
+        },
+        {
+          "key": "bt",
+          "type": "I64"
+        },
+        {
+          "key": "device",
+          "type": "STRING"
+        },
+        {
+          "key": "n",
+          "type": "I64"
+        },
+        {
+          "key": "sum",
+          "type": "F64"
+        }
+      ]
+    }
+  },
+  "key": "device",
+  "init": "return { n = 0, sum = 0, bt = 0 }",
+  "step": "state.n = state.n + 1\nstate.sum = state.sum + payload.v\nif payload.bt > state.bt then state.bt = payload.bt end\nreturn state",
+  "finish": "-- bid 0: windows aren't told apart; bt: the window's last event.\nreturn { bid = 0, bt = state.bt, device = key, n = state.n, sum = state.sum }",
+  "window": {
+    "type": "tumbling",
+    "size": "1s"
+  }
+}

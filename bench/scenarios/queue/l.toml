@@ -1,0 +1,38 @@
+id = "queue.l"
+version = 1
+title = "2 scenes × durable fan-out to 2 sinks, 4 KB: 4 durable queues"
+description = """
+Several durable queues committing at once, with bigger events.
+"""
+
+[scene]
+replicas = 2
+
+[nodes.src]
+plugin = "ws-source"
+args = { listen = "0.0.0.0:${port.src}", paths = ["/in"], auth = "none" }
+
+[nodes.sink1]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out" }
+runtime = { queue = { durable = true } }
+
+[nodes.sink2]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out" }
+runtime = { queue = { durable = true } }
+
+[[edges]]
+from = "src"
+to = ["sink1", "sink2"]
+mapping = { mode = "replace", rules = [{ target = "data", source = "data" }] }
+
+[load]
+injector = { kind = "ws", urls = ["ws://${target}:${port.src}/in"], connections = 2 }
+receivers = [{ kind = "ws" }]
+payload = { bytes = 4096, keys = 10 }
+copies = 2
+
+[run]
+max = { concurrency = 64 }
+rates = [100, 500]

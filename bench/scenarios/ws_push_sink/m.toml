@@ -1,0 +1,30 @@
+id = "ws_push_sink.m"
+version = 1
+title = "WebSocket push sink, 10 subscriber(s), ack delivered: 1024 B"
+description = """
+Every event broadcast on channel "bench" to 10 WebSocket subscribers on the load
+machine: each event arrives 10 time(s). ack_mode delivered: acknowledged once a subscriber has written it.
+"""
+
+[nodes.src]
+plugin = "ws-source"
+args = { listen = "0.0.0.0:${port.src}", paths = ["/in"], auth = "none" }
+
+[nodes.sink]
+plugin = "ws-push-sink"
+args = { listen = "0.0.0.0:${port.sink}", auth = "none", ack_mode = "delivered", frame = "text" }
+
+[[edges]]
+from = "src"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = "data" }, { target = "channel", value = "bench" }, { target = "content_type", value = "application/json" }] }
+
+[load]
+injector = { kind = "ws", urls = ["ws://${target}:${port.src}/in"], connections = 1 }
+receivers = [{ kind = "ws_client", url = "ws://${target}:${port.sink}/ws/bench", count = 10 }]
+payload = { bytes = 1024, keys = 10 }
+copies = 10
+
+[run]
+max = { concurrency = 32 }
+rates = [100, 500, 1000]

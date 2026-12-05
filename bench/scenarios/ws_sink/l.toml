@@ -1,0 +1,28 @@
+id = "ws_sink.l"
+version = 1
+title = "WebSocket sink, ack on the server's reply, 64 at once: 16 KB"
+description = """
+Each event acknowledged only when the server answers it (request ids put into the JSON and matched in the replies).
+"""
+
+[nodes.src]
+plugin = "ws-source"
+args = { listen = "0.0.0.0:${port.src}", paths = ["/in"], auth = "none" }
+
+[nodes.sink]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out", ack = "reply", request_id_path = "rid", reply_id_path = "rid", max_concurrent = 64 }
+
+[[edges]]
+from = "src"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = "data" }] }
+
+[load]
+injector = { kind = "ws", urls = ["ws://${target}:${port.src}/in"], connections = 1 }
+receivers = [{ kind = "ws", reply_id_path = "rid" }]
+payload = { bytes = 16384, keys = 10 }
+
+[run]
+max = { concurrency = 128 }
+rates = [100, 500, 2000]

@@ -1,0 +1,1656 @@
+{
+  "files": {},
+  "hash": "ecb028948e57210e",
+  "id": "queue.l",
+  "loadgen": {
+    "bind_host": "0.0.0.0",
+    "broker": false,
+    "clock_offset_ns": 5741345,
+    "copies": 2,
+    "correlate": true,
+    "injector": {
+      "connections": 2,
+      "kind": "ws",
+      "urls": [
+        "ws://192.168.2.2:21002/in",
+        "ws://192.168.2.2:21052/in"
+      ]
+    },
+    "payload": {
+      "bytes": 4096,
+      "keys": 10,
+      "readings": 0
+    },
+    "receivers": [
+      {
+        "kind": "ws",
+        "reply_id_path": null
+      }
+    ],
+    "timeout_ms": 10000
+  },
+  "logs": ";208msqlx-sqlite-worker-1\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [/usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/logger.rs:121] \u001b[38;5;208mslow statement: execution time exceeded alert threshold summary=\"INSERT INTO plugins (id, …\" db.statement=\"\\n\\nINSERT INTO plugins (id, name, version, \\\"type\\\", description, manifest, launch_args_schema, in_schema, out_schema, install_path, archive_sha256) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *\\n\" rows_affected=0 rows_returned=1 elapsed=1.412823747s elapsed_secs=1.412823747 slow_threshold=1s\u001b[0m\n[\u001b[38;5;208m2026-12-04 19:15:51.301459 +10:00\u001b[0m] T[\u001b[38;5;208msqlx-sqlite-worker-1\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [/usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/logger.rs:121] \u001b[38;5;208mslow statement: execution time exceeded alert threshold summary=\"INSERT INTO plugins (id, …\" db.statement=\"\\n\\nINSERT INTO plugins (id, name, version, \\\"type\\\", description, manifest, launch_args_schema, in_schema, out_schema, install_path, archive_sha256) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *\\n\" rows_affected=0 rows_returned=1 elapsed=2.256203512s elapsed_secs=2.256203512 slow_threshold=1s\u001b[0m\n[\u001b[38;5;208m2026-12-04 19:16:12.198211 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M905DMMJHWQMVKDY1YA5CDFC/01M905DMR1T3C6BDV6H6DB9X2X] ws://192.168.2.1:55190/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;196m2026-12-04 19:16:13.714828 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M905DMMJHWQMVKDY1YA5CDFC/01M905DMR1T3C6BDV6H6DB9X2X] Error processing event: not connected to ws://192.168.2.1:55190/out\u001b[0m\n[\u001b[38;5;196m2026-12-04 19:16:14.716454 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M905DMMJHWQMVKDY1YA5CDFC/01M905DMR1T3C6BDV6H6DB9X2X] Error processing event: not connected to ws://192.168.2.1:55190/out\u001b[0m\n[\u001b[38;5;196m2026-12-04 19:16:15.718116 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M905DMMJHWQMVKDY1YA5CDFC/01M905DMR1T3C6BDV6H6DB9X2X] Error processing event: not connected to ws://192.168.2.1:55190/out\u001b[0m\n[\u001b[38;5;196m2026-12-04 19:16:16.719843 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M905DMMJHWQMVKDY1YA5CDFC/01M905DMR1T3C6BDV6H6DB9X2X] Error processing event: not connected to ws://192.168.2.1:55190/out\u001b[0m\n[\u001b[38;5;196m2026-12-04 19:16:17.721804 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M905DMMJHWQMVKDY1YA5CDFC/01M905DMR1T3C6BDV6H6DB9X2X] Error processing event: not connected to ws://192.168.2.1:55190/out\u001b[0m\n[\u001b[38;5;196m2026-12-04 19:16:18.723648 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M905DMMJHWQMVKDY1YA5CDFC/01M905DMR1T3C6BDV6H6DB9X2X] Error processing event: not connected to ws://192.168.2.1:55190/out\u001b[0m\n[\u001b[38;5;196m2026-12-04 19:16:19.725429 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M905DMMJHWQMVKDY1YA5CDFC/01M905DMR1T3C6BDV6H6DB9X2X] Error processing event: not connected to ws://192.168.2.1:55190/out\u001b[0m\n[\u001b[38;5;196m2026-12-04 19:16:20.727205 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M905DMMJHWQMVKDY1YA5CDFC/01M905DMR1T3C6BDV6H6DB9X2X] Error processing event: not connected to ws://192.168.2.1:55190/out\u001b[0m\n[\u001b[38;5;196m2026-12-04 19:16:21.728531 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M905DMMJHWQMVKDY1YA5CDFC/01M905DMR1T3C6BDV6H6DB9X2X] Error processing event: not connected to ws://192.168.2.1:55190/out\u001b[0m\n[\u001b[38;5;196m2026-12-04 19:16:22.730573 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M905DMMJHWQMVKDY1YA5CDFC/01M905DMR1T3C6BDV6H6DB9X2X] Error processing event: not connected to ws://192.168.2.1:55190/out\u001b[0m\n[\u001b[38;5;208m2026-12-04 19:16:34.230066 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M905EA49H2CVS2JS7399TJ3A/01M905EA84FPJW4H4K3B63W9V6] ws://192.168.2.1:55253/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;208m2026-12-04 19:16:51.082350 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M905ENDSZTYRGFHRZT2C1VHK/01M905ENHF5HQWJKSERZYCEGD2] ws://192.168.2.1:55293/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;208m2026-12-04 19:17:26.863361 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M905FK27KCHMRRYFSTJH5PYQ/01M905FRVTDEPR1GZE4SPY6SGZ] ws://192.168.2.1:55390/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;208m2026-12-04 19:17:45.892631 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M905G9TCMJ2N0CHJYGG8B1EV/01M905GD9AGR7JS2C99Z91BGQV] ws://192.168.2.1:55462/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;208m2026-12-04 19:18:02.053219 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M905GWBPF7SJ43NRPC7QG7GG/01M905GYNF5FYBS3TV8T8R03V2] ws://192.168.2.1:55529/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;208m2026-12-04 19:24:15.471220 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M905W5VMQB45971ZN24RYHC8/01M905W5Z0Q175DM21BHGABK9J] ws://192.168.2.1:57009/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;208m2026-12-04 19:24:32.949751 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M905WQXCB6B18DS5EGEG75Z9/01M905WR4RN8QYTJYX396WQ3EA] ws://192.168.2.1:57066/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;208m2026-12-04 19:24:49.888232 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M905X8ZKTQD3X9ERD6P7SKDS/01M905X94GPK5BMNHQFFH5X245] ws://192.168.2.1:57123/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;208m2026-12-04 19:24:59.736100 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M905XSF3M5810NA9CDN4SKVJ/01M905XSQQ006YG96X368K18F3] 1 tick(s) missed so far (no credit from the hub, disconnected, or the clock jumped); missed = Skip\u001b[0m\n[\u001b[38;5;208m2026-12-04 19:24:59.737696 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M905XSF3M5810NA9CDN4SKVJ/01M905XSN2RW7NTBA9M36AN14V] 1 tick(s) missed so far (no credit from the hub, disconnected, or the clock jumped); missed = Skip\u001b[0m\n[\u001b[38;5;208m2026-12-04 19:29:48.845089 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M906502YQPKHQ6NVFCTZKZV4/01M906506R4QK7W2FZEJGHVRV2] ws://192.168.2.1:59106/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;196m2026-12-04 19:29:48.845474 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M906502YQPKHQ6NVFCTZKZV4/01M906506R4QK7W2FZEJGHVRV2] Error processing event: not connected to ws://192.168.2.1:59106/out\u001b[0m\n[\u001b[38;5;196m2026-12-04 19:29:49.846663 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M906502YQPKHQ6NVFCTZKZV4/01M906506R4QK7W2FZEJGHVRV2] Error processing event: not connected to ws://192.168.2.1:59106/out\u001b[0m\n[\u001b[38;5;196m2026-12-04 19:29:50.848022 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M906502YQPKHQ6NVFCTZKZV4/01M906506R4QK7W2FZEJGHVRV2] Error processing event: not connected to ws://192.168.2.1:59106/out\u001b[0m\n[\u001b[38;5;208m2026-12-04 19:30:54.289204 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M9066ZZ3VAP3WJ55WW8E4AE6/01M906702HCGNHK9DFSR7307V7] ws://192.168.2.1:59250/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;196m2026-12-04 19:30:55.290218 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M9066ZZ3VAP3WJ55WW8E4AE6/01M906702HCGNHK9DFSR7307V7] Error processing event: not connected to ws://192.168.2.1:59250/out\u001b[0m\n[\u001b[38;5;196m2026-12-04 19:30:56.292169 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M9066ZZ3VAP3WJ55WW8E4AE6/01M906702HCGNHK9DFSR7307V7] Error processing event: not connected to ws://192.168.2.1:59250/out\u001b[0m\n[\u001b[38;5;196m2026-12-04 19:30:57.294109 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M9066ZZ3VAP3WJ55WW8E4AE6/01M906702HCGNHK9DFSR7307V7] Error processing event: not connected to ws://192.168.2.1:59250/out\u001b[0m\n[\u001b[38;5;196m2026-12-04 19:30:58.295633 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M9066ZZ3VAP3WJ55WW8E4AE6/01M906702HCGNHK9DFSR7307V7] Error processing event: not connected to ws://192.168.2.1:59250/out\u001b[0m\n[\u001b[38;5;196m2026-12-04 19:30:59.297487 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M9066ZZ3VAP3WJ55WW8E4AE6/01M906702HCGNHK9DFSR7307V7] Error processing event: not connected to ws://192.168.2.1:59250/out\u001b[0m\n[\u001b[38;5;196m2026-12-04 19:31:00.299497 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M9066ZZ3VAP3WJ55WW8E4AE6/01M906702HCGNHK9DFSR7307V7] Error processing event: not connected to ws://192.168.2.1:59250/out\u001b[0m\n[\u001b[38;5;196m2026-12-04 19:31:01.301510 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M9066ZZ3VAP3WJ55WW8E4AE6/01M906702HCGNHK9DFSR7307V7] Error processing event: not connected to ws://192.168.2.1:59250/out\u001b[0m\n[\u001b[38;5;196m2026-12-04 19:31:02.303204 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M9066ZZ3VAP3WJ55WW8E4AE6/01M906702HCGNHK9DFSR7307V7] Error processing event: not connected to ws://192.168.2.1:59250/out\u001b[0m\n[\u001b[38;5;196m2026-12-04 19:31:03.304013 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M9066ZZ3VAP3WJ55WW8E4AE6/01M906702HCGNHK9DFSR7307V7] Error processing event: not connected to ws://192.168.2.1:59250/out\u001b[0m\n[\u001b[38;5;196m2026-12-04 19:31:04.305777 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M9066ZZ3VAP3WJ55WW8E4AE6/01M906702HCGNHK9DFSR7307V7] Error processing event: not connected to ws://192.168.2.1:59250/out\u001b[0m\n[\u001b[38;5;208m2026-12-04 19:31:04.527950 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1192] \u001b[38;5;208mHub: [01M9066ZZ3VAP3WJ55WW8E4AE6/01M906702HCGNHK9DFSR7307V7] connection lost: closed by the plugin\u001b[0m\n[\u001b[38;5;208m2026-12-04 19:31:57.890218 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M90697G4Z956A9Z7BXQ31J3V/01M90697KN0H9JKRRKD8RKZV1J] ws://192.168.2.1:59399/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;208m2026-12-04 19:33:21.725282 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M906AWBK9VHGQQJAZ5AF6VHP/01M906AZZTYRD2DFP58MYXG0NH] ws://192.168.2.1:59515/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;208m2026-12-04 19:34:44.172905 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M906DE4MJ9GTQJ9HESQWFK6W/01M906DHCCB7NKHT9A3QDH2PR4] ws://192.168.2.1:59683/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;208m2026-12-04 19:36:04.461417 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M906FYQ0F82DVBFC74CPZFVK/01M906G14J9A560XMCXRWNR7DK] ws://192.168.2.1:59867/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;208m2026-12-04 20:05:08.468423 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M9085ZHNVRZPZMPW8CJWE8D8/01M9085ZN8KREPV0PP92KWT3RW] ws://192.168.2.1:63877/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;208m2026-12-04 20:06:01.375131 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M9087KBDQAGNHPMHN36B00D9/01M9087KET8DNVJKJRK8W6NET8] ws://192.168.2.1:63995/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;208m2026-12-04 20:06:54.266436 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M908970MY85JXT99YWQGHZA8/01M9089743DMKCB6TV5A5G7N0X] ws://192.168.2.1:64112/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;208m2026-12-04 20:07:31.081017 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M908ATNGT1C8R42JB8G2Y0A9/01M908ATX9T20BR7F6BCYVB01P] 1 tick(s) missed so far (no credit from the hub, disconnected, or the clock jumped); missed = Skip\u001b[0m\n[\u001b[38;5;208m2026-12-05 11:28:15.565727 +10:00\u001b[0m] T[\u001b[38;5;208msqlx-sqlite-worker-1\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [/usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/logger.rs:121] \u001b[38;5;208mslow statement: execution time exceeded alert threshold summary=\"INSERT INTO plugins (id, …\" db.statement=\"\\n\\nINSERT INTO plugins (id, name, version, \\\"type\\\", description, manifest, launch_args_schema, in_schema, out_schema, install_path, archive_sha256) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *\\n\" rows_affected=0 rows_returned=1 elapsed=1.725917182s elapsed_secs=1.7259171819999999 slow_threshold=1s\u001b[0m\n[\u001b[38;5;208m2026-12-05 11:29:34.240948 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M91X2BXC28JT7DY7Q7HJH9X7/01M91X2BZ3F3NGP5HC3P45FHYY] ws://192.168.2.1:62250/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;208m2026-12-05 11:30:37.130212 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M91X49B4JV0B2VF8GK58JSZH/01M91X49CTQBZFM6GVJR45Z0H2] ws://192.168.2.1:62374/out: the connection failed: IO error: Connection reset by peer (os error 104); retrying\u001b[0m\n[\u001b[38;5;196m2026-12-05 11:30:37.130706 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M91X49B4JV0B2VF8GK58JSZH/01M91X49CTQBZFM6GVJR45Z0H2] Error processing event: not connected to ws://192.168.2.1:62374/out\u001b[0m\n[\u001b[38;5;196m2026-12-05 11:30:38.134108 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M91X49B4JV0B2VF8GK58JSZH/01M91X49CTQBZFM6GVJR45Z0H2] Error processing event: not connected to ws://192.168.2.1:62374/out\u001b[0m\n[\u001b[38;5;196m2026-12-05 11:30:39.136005 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M91X49B4JV0B2VF8GK58JSZH/01M91X49CTQBZFM6GVJR45Z0H2] Error processing event: not connected to ws://192.168.2.1:62374/out\u001b[0m\n[\u001b[38;5;196m2026-12-05 11:30:40.137551 +10:00\u001b[0m] T[\u001b[38;5;196mtokio-rt-worker\u001b[0m] \u001b[38;5;196mERROR\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;196m[01M91X49B4JV0B2VF8GK58JSZH/01M91X49CTQBZFM6GVJR45Z0H2] Error processing event: not connected to ws://192.168.2.1:62374/out\u001b[0m\n[\u001b[38;5;208m2026-12-05 11:31:32.692332 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M91X69518EZMA5PSNCG2HF7Y/01M91X696RPJTA90KQBD4P3212] ws://192.168.2.1:62496/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;208m2026-12-05 11:32:57.236792 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M91X7Y6PTT5JKRNS3ZDVPN1C/01M91X7Y72MJR3K6V334H7M8R7] ws://192.168.2.1:62596/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;208m2026-12-05 11:34:20.369889 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M91XAGZNBXSYGCDNW7V0MADK/01M91XAH016PKK7Q3RXYNK0AC3] ws://192.168.2.1:62756/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;208m2026-12-05 11:35:41.129481 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M91XD20HCV5Y2XDTB9XJ3PPM/01M91XD20YTJDBV4J03JKQY0EN] ws://192.168.2.1:62915/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;208m2026-12-05 11:57:51.171627 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/supervisor/process.rs:184] \u001b[38;5;208m[01M91YN4TRMY70CJ0JPTPTKZTT/01M91YN4WDJDT8C6TZ3YP12XQV] stderr: [01M91YN4WDJDT8C6TZ3YP12XQV] WARN: broker 192.168.2.1:49181: Mqtt state: Connection closed by peer abruptly; retrying\u001b[0m\n[\u001b[38;5;208m2026-12-05 11:57:51.181400 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M91YN4TRMY70CJ0JPTPTKZTT/01M91YN4V4TVD4DFH8745X25NM] ws://192.168.2.1:49187/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n[\u001b[38;5;208m2026-12-05 12:00:15.033562 +10:00\u001b[0m] T[\u001b[38;5;208mtokio-rt-worker\u001b[0m] \u001b[38;5;208mWARN\u001b[0m [app/src/modules/hub/service.rs:1576] \u001b[38;5;208m[01M91YT8M6F58378SXMNDJZSX6/01M91YT8MP7W13KQ3CEYCCE0GN] ws://192.168.2.1:49499/out: the connection failed: WebSocket protocol error: Connection reset without closing handshake; retrying\u001b[0m\n",
+  "models": {},
+  "phases": [
+    {
+      "arrivals": 0,
+      "completed": 0,
+      "copies": 0,
+      "duplicates": 0,
+      "duration_s": 10.0027055,
+      "errors": {},
+      "failed": 0,
+      "latency_ms": null,
+      "lost": 0,
+      "name": "idle",
+      "nodes_end": {
+        "01M91YWERKDJQFVZMVKDZE9ZZY": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 0,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 0,
+            "disk_blocked": false,
+            "disk_bytes": 0,
+            "disk_bytes_written": 0,
+            "disk_len": 0,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 0,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 0,
+            "spilling": false
+          }
+        },
+        "01M91YWESY09EVDDXB8S2AA6FG": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 0,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 0,
+            "disk_blocked": false,
+            "disk_bytes": 0,
+            "disk_bytes_written": 0,
+            "disk_len": 0,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 0,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 0,
+            "spilling": false
+          }
+        },
+        "01M91YWETSDMSVSWVKSAFPN8JJ": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": null
+        },
+        "01M91YWF0R4BBEPZ9Y9EHEYJHH": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 0,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 0,
+            "disk_blocked": false,
+            "disk_bytes": 0,
+            "disk_bytes_written": 0,
+            "disk_len": 0,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 0,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 0,
+            "spilling": false
+          }
+        },
+        "01M91YWF26Q3PRNEA34FJAGGHW": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 0,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 0,
+            "disk_blocked": false,
+            "disk_bytes": 0,
+            "disk_bytes_written": 0,
+            "disk_len": 0,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 0,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 0,
+            "spilling": false
+          }
+        },
+        "01M91YWF36YZYMTC9A5AXMEEG7": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": null
+        }
+      },
+      "nodes_start": {
+        "01M91YWERKDJQFVZMVKDZE9ZZY": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 0,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 0,
+            "disk_blocked": false,
+            "disk_bytes": 0,
+            "disk_bytes_written": 0,
+            "disk_len": 0,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 0,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 0,
+            "spilling": false
+          }
+        },
+        "01M91YWESY09EVDDXB8S2AA6FG": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 0,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 0,
+            "disk_blocked": false,
+            "disk_bytes": 0,
+            "disk_bytes_written": 0,
+            "disk_len": 0,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 0,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 0,
+            "spilling": false
+          }
+        },
+        "01M91YWETSDMSVSWVKSAFPN8JJ": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": null
+        },
+        "01M91YWF0R4BBEPZ9Y9EHEYJHH": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 0,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 0,
+            "disk_blocked": false,
+            "disk_bytes": 0,
+            "disk_bytes_written": 0,
+            "disk_len": 0,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 0,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 0,
+            "spilling": false
+          }
+        },
+        "01M91YWF26Q3PRNEA34FJAGGHW": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 0,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 0,
+            "disk_blocked": false,
+            "disk_bytes": 0,
+            "disk_bytes_written": 0,
+            "disk_len": 0,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 0,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 0,
+            "spilling": false
+          }
+        },
+        "01M91YWF36YZYMTC9A5AXMEEG7": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": null
+        }
+      },
+      "offered_rate": null,
+      "pacing_us": null,
+      "phase": {
+        "drain_s": 0.0,
+        "duration_s": 10.0,
+        "model": "idle",
+        "name": "idle",
+        "warmup_s": 1.0
+      },
+      "refused": 0,
+      "resources": {
+        "machine": {
+          "cpu_busy_pct": 4.3329155231410965,
+          "cpu_count_s": 9.00086784362793,
+          "cpu_mhz_mean": 1400.0,
+          "cpu_mhz_min": 1400.0,
+          "disk_write_kbps": 1.333204776303351,
+          "iowait_pct": 0.0,
+          "mem_used_mb": 175.890625,
+          "net_rx_kbps": 9.334711860254835,
+          "net_tx_kbps": 1.1402980305133643,
+          "temp_max_c": 64.452,
+          "throttled_now": 0
+        },
+        "plugins_cpu_pct": 0.11110039802527925,
+        "plugins_rss_mb": 33.3046875,
+        "processes": {
+          "flwrs-app": {
+            "cpu_pct": 0.0,
+            "instances": 1,
+            "rss_max_mb": 36.0546875,
+            "rss_mean_mb": 36.0546875
+          },
+          "flwrs-ws-sink": {
+            "cpu_pct": 0.11110039802527925,
+            "instances": 4,
+            "rss_max_mb": 17.5625,
+            "rss_mean_mb": 17.559375
+          },
+          "flwrs-ws-source": {
+            "cpu_pct": 0.0,
+            "instances": 2,
+            "rss_max_mb": 15.7421875,
+            "rss_mean_mb": 15.7421875
+          }
+        },
+        "server_cpu_pct": 0.0,
+        "server_rss_mb": 36.0546875
+      },
+      "sent": 0,
+      "skipped": 0,
+      "throughput": 0.0,
+      "timed_out": 0
+    },
+    {
+      "arrivals": 0,
+      "completed": 6719,
+      "copies": 13438,
+      "duplicates": 0,
+      "duration_s": 15.001719125,
+      "errors": {},
+      "failed": 0,
+      "latency_ms": {
+        "count": 13438,
+        "max": 353.535,
+        "mean": 133.61254472391727,
+        "min": 18.688,
+        "p50": 128.319,
+        "p90": 174.463,
+        "p99": 260.735,
+        "p999": 347.391
+      },
+      "lost": 0,
+      "name": "max_c64",
+      "nodes_end": {
+        "01M91YWERKDJQFVZMVKDZE9ZZY": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 3064,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 54,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 3064,
+            "disk_blocked": false,
+            "disk_bytes": 0,
+            "disk_bytes_written": 12605296,
+            "disk_len": 0,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 3064,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 3064,
+            "spilling": false
+          }
+        },
+        "01M91YWESY09EVDDXB8S2AA6FG": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 3064,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 15,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 3064,
+            "disk_blocked": false,
+            "disk_bytes": 0,
+            "disk_bytes_written": 12605296,
+            "disk_len": 0,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 3064,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 3064,
+            "spilling": false
+          }
+        },
+        "01M91YWETSDMSVSWVKSAFPN8JJ": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 3064,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": null
+        },
+        "01M91YWF0R4BBEPZ9Y9EHEYJHH": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 4870,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 93,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 4870,
+            "disk_blocked": false,
+            "disk_bytes": 464882,
+            "disk_bytes_written": 20035180,
+            "disk_len": 113,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 4920,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 4870,
+            "spilling": false
+          }
+        },
+        "01M91YWF26Q3PRNEA34FJAGGHW": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 4870,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 22,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 4870,
+            "disk_blocked": false,
+            "disk_bytes": 464882,
+            "disk_bytes_written": 20035180,
+            "disk_len": 113,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 4920,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 4870,
+            "spilling": false
+          }
+        },
+        "01M91YWF36YZYMTC9A5AXMEEG7": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 4920,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": null
+        }
+      },
+      "nodes_start": {
+        "01M91YWERKDJQFVZMVKDZE9ZZY": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 706,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 11,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 706,
+            "disk_blocked": false,
+            "disk_bytes": 588302,
+            "disk_bytes_written": 2957966,
+            "disk_len": 143,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 13,
+            "len": 0,
+            "nacked": 0,
+            "queued": 765,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 719,
+            "spilling": false
+          }
+        },
+        "01M91YWESY09EVDDXB8S2AA6FG": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 716,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 3,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 716,
+            "disk_blocked": false,
+            "disk_bytes": 588302,
+            "disk_bytes_written": 2945624,
+            "disk_len": 143,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 765,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 716,
+            "spilling": false
+          }
+        },
+        "01M91YWETSDMSVSWVKSAFPN8JJ": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 765,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": null
+        },
+        "01M91YWF0R4BBEPZ9Y9EHEYJHH": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 513,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 13,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 513,
+            "disk_blocked": false,
+            "disk_bytes": 0,
+            "disk_bytes_written": 2110482,
+            "disk_len": 0,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 513,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 513,
+            "spilling": false
+          }
+        },
+        "01M91YWF26Q3PRNEA34FJAGGHW": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 513,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 1,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 513,
+            "disk_blocked": false,
+            "disk_bytes": 0,
+            "disk_bytes_written": 2110482,
+            "disk_len": 0,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 513,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 513,
+            "spilling": false
+          }
+        },
+        "01M91YWF36YZYMTC9A5AXMEEG7": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 513,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": null
+        }
+      },
+      "offered_rate": null,
+      "pacing_us": null,
+      "phase": {
+        "concurrency": 64,
+        "drain_s": 5.0,
+        "duration_s": 15.0,
+        "model": "closed",
+        "name": "max_c64",
+        "warmup_s": 3.0
+      },
+      "refused": 0,
+      "resources": {
+        "machine": {
+          "cpu_busy_pct": 229.02367781095558,
+          "cpu_count_s": 14.00291895866394,
+          "cpu_mhz_mean": 1400.0,
+          "cpu_mhz_min": 1400.0,
+          "disk_write_kbps": 6835.431975472387,
+          "iowait_pct": 49.632508911292796,
+          "mem_used_mb": 182.18359375,
+          "net_rx_kbps": 2011.1760300885546,
+          "net_tx_kbps": 3779.2670005068235,
+          "temp_max_c": 67.68,
+          "throttled_now": 0
+        },
+        "plugins_cpu_pct": 101.97873773428233,
+        "plugins_rss_mb": 35.15625,
+        "processes": {
+          "flwrs-app": {
+            "cpu_pct": 108.4773827859768,
+            "instances": 1,
+            "rss_max_mb": 39.0,
+            "rss_mean_mb": 38.82786458333333
+          },
+          "flwrs-ws-sink": {
+            "cpu_pct": 78.12656798410706,
+            "instances": 4,
+            "rss_max_mb": 19.03515625,
+            "rss_mean_mb": 19.023697916666666
+          },
+          "flwrs-ws-source": {
+            "cpu_pct": 23.852169750175285,
+            "instances": 2,
+            "rss_max_mb": 16.12109375,
+            "rss_mean_mb": 16.12109375
+          }
+        },
+        "server_cpu_pct": 108.4773827859768,
+        "server_rss_mb": 39.0
+      },
+      "sent": 6719,
+      "skipped": 0,
+      "throughput": 447.88200232351704,
+      "timed_out": 0
+    },
+    {
+      "arrivals": 0,
+      "completed": 1500,
+      "copies": 3000,
+      "duplicates": 0,
+      "duration_s": 15.002385375,
+      "errors": {},
+      "failed": 0,
+      "latency_ms": {
+        "count": 3000,
+        "max": 292.095,
+        "mean": 52.01074800000001,
+        "min": 14.736,
+        "p50": 34.111,
+        "p90": 118.463,
+        "p99": 198.911,
+        "p999": 267.007
+      },
+      "lost": 0,
+      "name": "rate_100",
+      "nodes_end": {
+        "01M91YWERKDJQFVZMVKDZE9ZZY": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 3064,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 54,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 3064,
+            "disk_blocked": false,
+            "disk_bytes": 0,
+            "disk_bytes_written": 12605296,
+            "disk_len": 0,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 3064,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 3064,
+            "spilling": false
+          }
+        },
+        "01M91YWESY09EVDDXB8S2AA6FG": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 3064,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 15,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 3064,
+            "disk_blocked": false,
+            "disk_bytes": 0,
+            "disk_bytes_written": 12605296,
+            "disk_len": 0,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 3064,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 3064,
+            "spilling": false
+          }
+        },
+        "01M91YWETSDMSVSWVKSAFPN8JJ": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 3064,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": null
+        },
+        "01M91YWF0R4BBEPZ9Y9EHEYJHH": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 6725,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 110,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 6725,
+            "disk_blocked": false,
+            "disk_bytes": 148104,
+            "disk_bytes_written": 27666650,
+            "disk_len": 36,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 6736,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 6725,
+            "spilling": false
+          }
+        },
+        "01M91YWF26Q3PRNEA34FJAGGHW": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 6728,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 26,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 6728,
+            "disk_blocked": false,
+            "disk_bytes": 172788,
+            "disk_bytes_written": 27678992,
+            "disk_len": 42,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 6736,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 6728,
+            "spilling": false
+          }
+        },
+        "01M91YWF36YZYMTC9A5AXMEEG7": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 6736,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": null
+        }
+      },
+      "nodes_start": {
+        "01M91YWERKDJQFVZMVKDZE9ZZY": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 3064,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 54,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 3064,
+            "disk_blocked": false,
+            "disk_bytes": 0,
+            "disk_bytes_written": 12605296,
+            "disk_len": 0,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 3064,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 3064,
+            "spilling": false
+          }
+        },
+        "01M91YWESY09EVDDXB8S2AA6FG": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 3064,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 15,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 3064,
+            "disk_blocked": false,
+            "disk_bytes": 0,
+            "disk_bytes_written": 12605296,
+            "disk_len": 0,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 3064,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 3064,
+            "spilling": false
+          }
+        },
+        "01M91YWETSDMSVSWVKSAFPN8JJ": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 3064,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": null
+        },
+        "01M91YWF0R4BBEPZ9Y9EHEYJHH": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 5232,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 96,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 5232,
+            "disk_blocked": false,
+            "disk_bytes": 37026,
+            "disk_bytes_written": 21524448,
+            "disk_len": 9,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 5236,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 5232,
+            "spilling": false
+          }
+        },
+        "01M91YWF26Q3PRNEA34FJAGGHW": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 5232,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 22,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 5232,
+            "disk_blocked": false,
+            "disk_bytes": 37026,
+            "disk_bytes_written": 21524448,
+            "disk_len": 9,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 5236,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 5232,
+            "spilling": false
+          }
+        },
+        "01M91YWF36YZYMTC9A5AXMEEG7": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 5236,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": null
+        }
+      },
+      "offered_rate": 100.0,
+      "pacing_us": {
+        "max": 964,
+        "p50": 33,
+        "p99": 102
+      },
+      "phase": {
+        "drain_s": 5.0,
+        "duration_s": 15.0,
+        "model": "open",
+        "name": "rate_100",
+        "rate": 100.0,
+        "warmup_s": 3.0
+      },
+      "refused": 0,
+      "resources": {
+        "machine": {
+          "cpu_busy_pct": 82.55924157585264,
+          "cpu_count_s": 14.002066612243652,
+          "cpu_mhz_mean": 1400.0,
+          "cpu_mhz_min": 1400.0,
+          "disk_write_kbps": 4477.624748990804,
+          "iowait_pct": 73.77482400324571,
+          "mem_used_mb": 183.6015625,
+          "net_rx_kbps": 454.7912643521274,
+          "net_tx_kbps": 837.2656368095558,
+          "temp_max_c": 65.528,
+          "throttled_now": 0
+        },
+        "plugins_cpu_pct": 22.139589003878218,
+        "plugins_rss_mb": 35.15625,
+        "processes": {
+          "flwrs-app": {
+            "cpu_pct": 35.70901452238424,
+            "instances": 1,
+            "rss_max_mb": 39.00390625,
+            "rss_mean_mb": 39.00390625
+          },
+          "flwrs-ws-sink": {
+            "cpu_pct": 16.640400767431046,
+            "instances": 4,
+            "rss_max_mb": 19.03515625,
+            "rss_mean_mb": 19.03515625
+          },
+          "flwrs-ws-source": {
+            "cpu_pct": 5.499188236447172,
+            "instances": 2,
+            "rss_max_mb": 16.12109375,
+            "rss_mean_mb": 16.12109375
+          }
+        },
+        "server_cpu_pct": 35.70901452238424,
+        "server_rss_mb": 39.00390625
+      },
+      "sent": 1500,
+      "skipped": 0,
+      "throughput": 99.98410002849297,
+      "timed_out": 0
+    },
+    {
+      "arrivals": 0,
+      "completed": 7501,
+      "copies": 15002,
+      "duplicates": 0,
+      "duration_s": 15.001700916,
+      "errors": {},
+      "failed": 0,
+      "latency_ms": {
+        "count": 15002,
+        "max": 739.839,
+        "mean": 281.69157339021484,
+        "min": 29.296,
+        "p50": 271.615,
+        "p90": 430.847,
+        "p99": 580.607,
+        "p999": 731.647
+      },
+      "lost": 0,
+      "name": "rate_500",
+      "nodes_end": {
+        "01M91YWERKDJQFVZMVKDZE9ZZY": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 6804,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 144,
+            "bytes": 41140,
+            "dead_lettered": 0,
+            "delivered": 6804,
+            "disk_blocked": false,
+            "disk_bytes": 267410,
+            "disk_bytes_written": 28098620,
+            "disk_len": 65,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 16,
+            "len": 10,
+            "nacked": 0,
+            "queued": 6841,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 6830,
+            "spilling": false
+          }
+        },
+        "01M91YWESY09EVDDXB8S2AA6FG": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 6777,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 56,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 6777,
+            "disk_blocked": false,
+            "disk_bytes": 378488,
+            "disk_bytes_written": 27880578,
+            "disk_len": 92,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 6841,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 6777,
+            "spilling": false
+          }
+        },
+        "01M91YWETSDMSVSWVKSAFPN8JJ": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 6841,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": null
+        },
+        "01M91YWF0R4BBEPZ9Y9EHEYJHH": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 11880,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 178,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 11880,
+            "disk_blocked": false,
+            "disk_bytes": 333234,
+            "disk_bytes_written": 48874320,
+            "disk_len": 81,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 11939,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 11880,
+            "spilling": false
+          }
+        },
+        "01M91YWF26Q3PRNEA34FJAGGHW": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 11880,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 63,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 11880,
+            "disk_blocked": false,
+            "disk_bytes": 333234,
+            "disk_bytes_written": 48874320,
+            "disk_len": 81,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 11939,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 11880,
+            "spilling": false
+          }
+        },
+        "01M91YWF36YZYMTC9A5AXMEEG7": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 11939,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": null
+        }
+      },
+      "nodes_start": {
+        "01M91YWERKDJQFVZMVKDZE9ZZY": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 3290,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 57,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 3290,
+            "disk_blocked": false,
+            "disk_bytes": 501908,
+            "disk_bytes_written": 13535060,
+            "disk_len": 122,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 3299,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 3290,
+            "spilling": false
+          }
+        },
+        "01M91YWESY09EVDDXB8S2AA6FG": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 3290,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 16,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 3290,
+            "disk_blocked": false,
+            "disk_bytes": 242726,
+            "disk_bytes_written": 13535060,
+            "disk_len": 59,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 3299,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 3290,
+            "spilling": false
+          }
+        },
+        "01M91YWETSDMSVSWVKSAFPN8JJ": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 3299,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": null
+        },
+        "01M91YWF0R4BBEPZ9Y9EHEYJHH": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 7896,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 123,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 7896,
+            "disk_blocked": false,
+            "disk_bytes": 390830,
+            "disk_bytes_written": 32484144,
+            "disk_len": 95,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 7947,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 7896,
+            "spilling": false
+          }
+        },
+        "01M91YWF26Q3PRNEA34FJAGGHW": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 0,
+            "mapping_errors": 0,
+            "received": 7896,
+            "restarts": 0
+          },
+          "queue": {
+            "blocked_ms": 31,
+            "bytes": 0,
+            "dead_lettered": 0,
+            "delivered": 7896,
+            "disk_blocked": false,
+            "disk_bytes": 399058,
+            "disk_bytes_written": 32484144,
+            "disk_len": 97,
+            "dropped_budget": 0,
+            "dropped_disk_error": 0,
+            "dropped_full": 0,
+            "dropped_oversized": 0,
+            "dropped_timeout": 0,
+            "durable": true,
+            "evicted": 0,
+            "in_flight": 0,
+            "len": 0,
+            "nacked": 0,
+            "queued": 7947,
+            "redelivered": 0,
+            "refilled": 0,
+            "spill": false,
+            "spilled": 7896,
+            "spilling": false
+          }
+        },
+        "01M91YWF36YZYMTC9A5AXMEEG7": {
+          "counters": {
+            "dropped": 0,
+            "emitted": 7947,
+            "mapping_errors": 0,
+            "received": 0,
+            "restarts": 0
+          },
+          "queue": null
+        }
+      },
+      "offered_rate": 500.0,
+      "pacing_us": {
+        "max": 9623,
+        "p50": 1,
+        "p99": 96
+      },
+      "phase": {
+        "drain_s": 5.0,
+        "duration_s": 15.0,
+        "model": "open",
+        "name": "rate_500",
+        "rate": 500.0,
+        "warmup_s": 3.0
+      },
+      "refused": 0,
+      "resources": {
+        "machine": {
+          "cpu_busy_pct": 255.93255648668202,
+          "cpu_count_s": 14.003689289093018,
+          "cpu_mhz_mean": 1400.0,
+          "cpu_mhz_min": 1400.0,
+          "disk_write_kbps": 7292.364025781241,
+          "iowait_pct": 60.26983194045599,
+          "mem_used_mb": 186.48828125,
+          "net_rx_kbps": 2241.7488873637903,
+          "net_tx_kbps": 4239.185481954511,
+          "temp_max_c": 68.756,
+          "throttled_now": 0
+        },
+        "plugins_cpu_pct": 110.39947888619074,
+        "plugins_rss_mb": 35.1953125,
+        "processes": {
+          "flwrs-app": {
+            "cpu_pct": 124.6100198294973,
+            "instances": 1,
+            "rss_max_mb": 40.78125,
+            "rss_mean_mb": 40.40989583333333
+          },
+          "flwrs-ws-sink": {
+            "cpu_pct": 89.47642111539263,
+            "instances": 4,
+            "rss_max_mb": 19.07421875,
+            "rss_mean_mb": 19.069010416666668
+          },
+          "flwrs-ws-source": {
+            "cpu_pct": 20.923057770798117,
+            "instances": 2,
+            "rss_max_mb": 16.12109375,
+            "rss_mean_mb": 16.12109375
+          }
+        },
+        "server_cpu_pct": 124.6100198294973,
+        "server_rss_mb": 40.78125
+      },
+      "sent": 7501,
+      "skipped": 0,
+      "throughput": 500.00996833631314,
+      "timed_out": 0
+    }
+  ],
+  "scenario": "id = \"queue.l\"\nversion = 1\ntitle = \"2 scenes × durable fan-out to 2 sinks, 4 KB: 4 durable queues\"\ndescription = \"\"\"\nSeveral durable queues committing at once, with bigger events.\n\"\"\"\n\n[scene]\nreplicas = 2\n\n[nodes.src]\nplugin = \"ws-source\"\nargs = { listen = \"0.0.0.0:${port.src}\", paths = [\"/in\"], auth = \"none\" }\n\n[nodes.sink1]\nplugin = \"ws-sink\"\nargs = { url = \"ws://${loadgen}:${recv.ws}/out\" }\nruntime = { queue = { durable = true } }\n\n[nodes.sink2]\nplugin = \"ws-sink\"\nargs = { url = \"ws://${loadgen}:${recv.ws}/out\" }\nruntime = { queue = { durable = true } }\n\n[[edges]]\nfrom = \"src\"\nto = [\"sink1\", \"sink2\"]\nmapping = { mode = \"replace\", rules = [{ target = \"data\", source = \"data\" }] }\n\n[load]\ninjector = { kind = \"ws\", urls = [\"ws://${target}:${port.src}/in\"], connections = 2 }\nreceivers = [{ kind = \"ws\" }]\npayload = { bytes = 4096, keys = 10 }\ncopies = 2\n\n[run]\nmax = { concurrency = 64 }\nrates = [100, 500]\n",
+  "scenes": [
+    {
+      "nodes": {
+        "sink1": "01M91YWERKDJQFVZMVKDZE9ZZY",
+        "sink2": "01M91YWESY09EVDDXB8S2AA6FG",
+        "src": "01M91YWETSDMSVSWVKSAFPN8JJ"
+      },
+      "replica": 0,
+      "scene_id": "01M91YWER71BY5APCN65DY3NS2"
+    },
+    {
+      "nodes": {
+        "sink1": "01M91YWF0R4BBEPZ9Y9EHEYJHH",
+        "sink2": "01M91YWF26Q3PRNEA34FJAGGHW",
+        "src": "01M91YWF36YZYMTC9A5AXMEEG7"
+      },
+      "replica": 1,
+      "scene_id": "01M91YWEZKK64M04Y1EK70BHA9"
+    }
+  ],
+  "seconds": 72,
+  "server_start_s": 0.403871542,
+  "setup_s": 1.063554458,
+  "title": "2 scenes × durable fan-out to 2 sinks, 4 KB: 4 durable queues",
+  "version": 1
+}

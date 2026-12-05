@@ -1,0 +1,58 @@
+{
+  "schemas": {
+    "in": {
+      "fields": [
+        {
+          "key": "bid",
+          "type": "I64"
+        },
+        {
+          "key": "bt",
+          "type": "I64"
+        },
+        {
+          "key": "device",
+          "type": "STRING"
+        },
+        {
+          "key": "v",
+          "type": "F64"
+        },
+        {
+          "key": "pad",
+          "type": "STRING"
+        }
+      ]
+    },
+    "out": {
+      "fields": [
+        {
+          "key": "bid",
+          "type": "I64"
+        },
+        {
+          "key": "bt",
+          "type": "I64"
+        },
+        {
+          "key": "device",
+          "type": "STRING"
+        },
+        {
+          "key": "n",
+          "type": "I64"
+        },
+        {
+          "key": "sum",
+          "type": "F64"
+        }
+      ]
+    }
+  },
+  "key": "device",
+  "init": "return { n = 0, sum = 0 }",
+  "step": "state.n = state.n + 1\nstate.sum = state.sum + payload.v\nreturn state, { bid = payload.bid, bt = payload.bt, device = key, n = state.n, sum = state.sum }",
+  "window": {
+    "type": "none"
+  }
+}

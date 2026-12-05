@@ -79,7 +79,7 @@ The flwrs repository's [`plugins/http_sink`](https://github.com/hyarthi/flwrs/tr
 
 ```toml
 [dev-dependencies]
-flwrs-trellis = "0.0.9"
+flwrs-trellis = "0.0.10"
 ```
 
 ```rust,ignore

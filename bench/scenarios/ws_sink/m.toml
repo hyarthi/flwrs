@@ -1,0 +1,28 @@
+id = "ws_sink.m"
+version = 1
+title = "WebSocket sink, ack on write, 16 at once: 1 KB"
+description = """
+Writes pipelined: up to 16 events in flight (max_concurrent 16), order not kept.
+"""
+
+[nodes.src]
+plugin = "ws-source"
+args = { listen = "0.0.0.0:${port.src}", paths = ["/in"], auth = "none" }
+
+[nodes.sink]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out", max_concurrent = 16 }
+
+[[edges]]
+from = "src"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = "data" }] }
+
+[load]
+injector = { kind = "ws", urls = ["ws://${target}:${port.src}/in"], connections = 1 }
+receivers = [{ kind = "ws" }]
+payload = { bytes = 1024, keys = 10 }
+
+[run]
+max = { concurrency = 64 }
+rates = [100, 1000, 5000]

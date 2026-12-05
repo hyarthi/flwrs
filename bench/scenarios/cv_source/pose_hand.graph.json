@@ -1,0 +1,139 @@
+{
+ "nodes": {
+  "camera": {
+   "type": "source"
+  },
+  "pose": {
+   "type": "model",
+   "model": "movenet_multi.onnx",
+   "pre": {
+    "width": 256,
+    "height": 256,
+    "resize": "letterbox",
+    "color": "rgb",
+    "dtype": "i32",
+    "layout": "nhwc"
+   },
+   "decode": {
+    "type": "movenet",
+    "output": "output_0",
+    "multi": true
+   },
+   "min_confidence": 0.3,
+   "labels": [
+    "person"
+   ],
+   "keypoint_layout": "coco17"
+  },
+  "people": {
+   "type": "tracker",
+   "smooth_keypoints": {},
+   "max_lost_s": 1.0
+  },
+  "left_hand_roi": {
+   "type": "crop",
+   "max": 1,
+   "center_keypoint": "left_wrist",
+   "size_keypoints": [
+    "left_elbow",
+    "left_wrist"
+   ],
+   "rotate": {
+    "from": "left_elbow",
+    "to": "left_wrist",
+    "angle": 90.0
+   },
+   "scale": 0.9,
+   "shift_y": -0.3,
+   "square": true,
+   "keypoints": [
+    {
+     "keypoint": "left_wrist",
+     "above": "left_elbow"
+    }
+   ]
+  },
+  "left_hand": {
+   "type": "model",
+   "model": "gesture_hand_lm.onnx",
+   "pre": {
+    "width": 224,
+    "height": 224,
+    "resize": "stretch",
+    "color": "rgb",
+    "dtype": "f32",
+    "scale": 0.0039215686,
+    "layout": "nhwc"
+   },
+   "decode": {
+    "type": "landmarks",
+    "output": "Identity",
+    "points": 21,
+    "dims": 3,
+    "presence": "Identity_1",
+    "world": "Identity_3",
+    "handedness": "Identity_2"
+   },
+   "min_confidence": 0.5,
+   "keypoint_layout": "hand21"
+  },
+  "left_gesture": {
+   "type": "model",
+   "model": "gesture_classifier.onnx",
+   "tensor_input": {
+    "embedder": "gesture_embedder.onnx"
+   },
+   "decode": {
+    "type": "classify",
+    "output": "Identity",
+    "softmax": false,
+    "topk": 1
+   },
+   "labels": [
+    "none",
+    "closed_fist",
+    "open_palm",
+    "pointing_up",
+    "thumb_down",
+    "thumb_up",
+    "victory",
+    "i_love_you"
+   ]
+  },
+  "emit": {
+   "type": "emit",
+   "mode": "frames",
+   "min_interval_ms": 0
+  }
+ },
+ "links": [
+  {
+   "from": "camera.frame",
+   "to": "pose.frame"
+  },
+  {
+   "from": "pose.objects",
+   "to": "people.objects"
+  },
+  {
+   "from": "camera.frame",
+   "to": "left_hand_roi.frame"
+  },
+  {
+   "from": "people.objects",
+   "to": "left_hand_roi.objects"
+  },
+  {
+   "from": "left_hand_roi.regions",
+   "to": "left_hand.frame"
+  },
+  {
+   "from": "left_hand.objects",
+   "to": "left_gesture.objects"
+  },
+  {
+   "from": "people.objects",
+   "to": "emit.objects"
+  }
+ ]
+}

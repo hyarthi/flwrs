@@ -1,0 +1,46 @@
+id = "hub.l"
+version = 1
+title = "4 scenes × (1 source → 4 sinks), 4 KB: 20 plugin processes"
+description = """
+Many nodes at once: four scenes, each a source fanning out to four sinks
+(dot-path mappings). 20 plugin processes on the machine, 16 copies of each
+event's bytes through the hub per four events sent.
+"""
+
+[scene]
+replicas = 4
+
+[nodes.src]
+plugin = "ws-source"
+args = { listen = "0.0.0.0:${port.src}", paths = ["/in"], auth = "none" }
+
+[nodes.sink1]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out" }
+
+[nodes.sink2]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out" }
+
+[nodes.sink3]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out" }
+
+[nodes.sink4]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out" }
+
+[[edges]]
+from = "src"
+to = ["sink1", "sink2", "sink3", "sink4"]
+mapping = { mode = "replace", rules = [{ target = "data", source = "data" }] }
+
+[load]
+injector = { kind = "ws", urls = ["ws://${target}:${port.src}/in"], connections = 4 }
+receivers = [{ kind = "ws" }]
+payload = { bytes = 4096, keys = 10 }
+copies = 4
+
+[run]
+max = { concurrency = 64 }
+rates = [100, 500, 2000]

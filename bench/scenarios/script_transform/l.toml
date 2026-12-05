@@ -1,0 +1,37 @@
+id = "script_transform.l"
+version = 1
+title = "Script transform, state + JSON + strings, sync full: 1000 keys, 1 KB"
+description = """
+A heavier script (a list in state, a JSON round trip, string work) with every commit synced to disk (state.sync full).
+"""
+
+[nodes.src]
+plugin = "ws-source"
+args = { listen = "0.0.0.0:${port.src}", paths = ["/in"], auth = "none" }
+
+[nodes.lua]
+plugin = "script-transform"
+args_file = "heavy.json"
+
+[nodes.sink]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out" }
+
+[[edges]]
+from = "src"
+to = "lua"
+mapping = { mode = "replace", rules = [{ target = ".", source = "data", decode = "json" }] }
+
+[[edges]]
+from = "lua"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = ".", encode = "json" }] }
+
+[load]
+injector = { kind = "ws", urls = ["ws://${target}:${port.src}/in"], connections = 1 }
+receivers = [{ kind = "ws" }]
+payload = { bytes = 1024, keys = 1000 }
+
+[run]
+max = { concurrency = 32 }
+rates = [100, 1000, 3000]

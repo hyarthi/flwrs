@@ -1,0 +1,24 @@
+# A machine to benchmark. Copy to targets/<name>.toml (git-ignored: it holds
+# addresses and logins) and use --target <name>.
+description = "Raspberry Pi 3 Model B+, 1 GB, Debian 13 (aarch64), wired to the load machine"
+# The platform packages are built for (trellis suite build): linux-aarch64,
+# linux-x86_64, macos-aarch64, ...
+platform = "linux-aarch64"
+# How the load machine reaches the target, and how the target reaches the
+# load machine (sinks send to it; the MQTT broker runs on it). Use a wired
+# link: WiFi's jitter ends up in the latencies.
+address = "192.168.2.2"
+loadgen_address = "192.168.2.1"
+# Where on the target the suite puts the server, packages and data
+# (relative to the login's home folder).
+dir = "flwrs-bench"
+# The CPU frequency governor runs need (Linux): checked before a run, set
+# with `sudo -n` if the login may (else the run stops and says how), and put
+# back after. Pin one: `ondemand` and the like change low-load latency.
+# cpu_governor = "performance"
+
+[ssh]
+host = "192.168.2.2"
+user = "pi"
+identity = "~/.ssh/id_ed25519"
+options = []

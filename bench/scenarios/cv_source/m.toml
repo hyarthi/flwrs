@@ -1,0 +1,36 @@
+id = "cv_source.m"
+version = 1
+title = "Vision: pose + tracker + one hand (only when raised) + gesture"
+description = """
+Pose and tracking every frame; the hand landmark model and gesture classifier only for a left wrist above its elbow (at most one hand). Frames read as fast as the graph takes them (the clip has no frame
+rate set, so none are skipped) and looped; one event per frame (an emit node,
+mode frames), so events/s is frames/s. Needs a clip: --var clip=<file.mjpeg>
+(its SHA-256 goes into the results; compare runs on the same clip only).
+"""
+
+[files]
+clip = "${var.clip}"
+
+[nodes.vision]
+plugin = "cv-source"
+args = { input = { type = "mjpeg", path = "${file.clip}", loop = true }, files = ["movenet_multi.onnx", "gesture_hand_lm.onnx", "gesture_embedder.onnx", "gesture_classifier.onnx"] }
+args_json = { graph = "pose_hand.graph.json" }
+uploads = ["movenet_multi.onnx", "gesture_hand_lm.onnx", "gesture_embedder.onnx", "gesture_classifier.onnx"]
+
+[nodes.sink]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out" }
+
+[[edges]]
+from = "vision"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = ".", encode = "json" }] }
+
+[load]
+receivers = [{ kind = "ws" }]
+correlate = false
+
+[run]
+idle_s = 0
+warmup_s = 10
+steady_s = 60

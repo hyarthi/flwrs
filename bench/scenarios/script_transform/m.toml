@@ -1,0 +1,37 @@
+id = "script_transform.m"
+version = 1
+title = "Script transform, a counter per key in state: 100 keys, 1 KB"
+description = """
+State per device in the node's SQLite store, every input's changes and outputs committed once (exactly once, sync normal).
+"""
+
+[nodes.src]
+plugin = "ws-source"
+args = { listen = "0.0.0.0:${port.src}", paths = ["/in"], auth = "none" }
+
+[nodes.lua]
+plugin = "script-transform"
+args_file = "counter.json"
+
+[nodes.sink]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out" }
+
+[[edges]]
+from = "src"
+to = "lua"
+mapping = { mode = "replace", rules = [{ target = ".", source = "data", decode = "json" }] }
+
+[[edges]]
+from = "lua"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = ".", encode = "json" }] }
+
+[load]
+injector = { kind = "ws", urls = ["ws://${target}:${port.src}/in"], connections = 1 }
+receivers = [{ kind = "ws" }]
+payload = { bytes = 1024, keys = 100 }
+
+[run]
+max = { concurrency = 32 }
+rates = [100, 1000, 3000]

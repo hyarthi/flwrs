@@ -1,4 +1,4 @@
-//! The command line: `flwrs-trellis <package|audit|test|bench> …`.
+//! The command line: `flwrs-trellis <package|audit|test|configure|bench|suite> …`.
 //!
 //! [`main`] is the whole program, so a plugin repo can run a pinned trellis
 //! from a dev-dependency with a one-line example
@@ -20,7 +20,7 @@ use std::process::ExitCode;
 #[command(
     name = "flwrs-trellis",
     version,
-    about = "Developer toolkit for flwrs plugins: package, audit, test, bench"
+    about = "Developer toolkit for flwrs plugins: package, audit, test, bench, and a benchmark suite"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -95,6 +95,69 @@ enum Command {
         max_regression: f64,
         #[arg(long, value_enum, default_value_t = BenchFormat::Table)]
         format: BenchFormat,
+    },
+    /// The benchmark suite: a flwrs server and its plugins on a machine, with
+    /// the load generated and timed on this one (scenarios, targets and
+    /// results in a suite folder).
+    Suite {
+        /// The suite folder (scenarios/, targets/, results/).
+        #[arg(long, global = true, default_value = "bench")]
+        dir: PathBuf,
+        #[command(subcommand)]
+        command: SuiteCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum SuiteCommand {
+    /// Build the server and every plugin for a target's platform (a kit in
+    /// <dir>/.build/<platform>), from a flwrs checkout.
+    Build {
+        #[arg(long)]
+        target: String,
+        /// The flwrs checkout.
+        #[arg(long, default_value = ".")]
+        flwrs: PathBuf,
+        /// Only these plugin folders (repeatable; default: every one).
+        #[arg(long = "plugin")]
+        plugins: Vec<String>,
+        /// flwrs-app's features.
+        #[arg(long, default_value = "edge")]
+        server_features: String,
+        /// Container volumes <prefix>-target, -cargo, -cache (kept between builds).
+        #[arg(long, default_value = "flwrs-bench")]
+        volume_prefix: String,
+    },
+    /// Copy the kit to the target and install the plugins.
+    Deploy {
+        #[arg(long)]
+        target: String,
+    },
+    /// Run scenarios (every one, or ids and globs: 'hub.*' ws_sink.m).
+    Run {
+        #[arg(long)]
+        target: String,
+        scenarios: Vec<String>,
+        /// A results folder to continue (scenarios with results are skipped).
+        #[arg(long)]
+        resume: Option<PathBuf>,
+        /// A value scenarios ask for (${var.NAME}), e.g. clip=path/to/clip.mjpeg.
+        #[arg(long = "var", value_name = "NAME=VALUE", value_parser = parse_var)]
+        vars: Vec<(String, String)>,
+        /// Short phases, results under <dir>/.state/quick: checks that scenarios run.
+        #[arg(long)]
+        quick: bool,
+        /// The CPU frequency governor the run needs (Linux targets; overrides
+        /// the target's cpu_governor).
+        #[arg(long)]
+        cpu_governor: Option<String>,
+    },
+    /// List the scenarios.
+    List,
+    /// Markdown tables of a run, or of two compared (also rewrites their summary.csv).
+    Report {
+        #[arg(required = true, num_args = 1..=2)]
+        runs: Vec<PathBuf>,
     },
 }
 
@@ -178,6 +241,10 @@ pub fn main() -> ExitCode {
 
 async fn run(command: Command) -> Result<ExitCode, String> {
     match command {
+        Command::Suite { dir, command } => suite(dir, command)
+            .await
+            .map(|()| ExitCode::SUCCESS)
+            .map_err(|e| format!("{e:#}")),
         Command::Package {
             dir,
             target,
@@ -522,4 +589,68 @@ fn vars(plugin: &PluginArgs) -> Vars {
 fn read_json(path: &Path) -> Result<serde_json::Value, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+async fn suite(dir: PathBuf, command: SuiteCommand) -> anyhow::Result<()> {
+    use crate::suite::{self, Suite, machine::Shell};
+    let suite = Suite::new(dir);
+    match command {
+        SuiteCommand::Build {
+            target,
+            flwrs,
+            plugins,
+            server_features,
+            volume_prefix,
+        } => {
+            let machine = suite.machine(&target)?;
+            tokio::task::spawn_blocking(move || {
+                suite::build::build(
+                    &suite,
+                    &machine,
+                    &suite::build::BuildOptions {
+                        flwrs,
+                        plugins,
+                        volume_prefix,
+                        server_features,
+                    },
+                )
+            })
+            .await?
+        }
+        SuiteCommand::Deploy { target } => {
+            let shell = Shell::new(suite.machine(&target)?);
+            suite::run::deploy(&suite, shell).await
+        }
+        SuiteCommand::Run {
+            target,
+            scenarios,
+            resume,
+            vars,
+            quick,
+            cpu_governor,
+        } => {
+            let shell = Shell::new(suite.machine(&target)?);
+            suite::run::run(
+                &suite,
+                shell,
+                suite::run::RunOptions {
+                    scenarios,
+                    resume,
+                    vars: vars.into_iter().collect(),
+                    quick,
+                    cpu_governor,
+                },
+            )
+            .await
+        }
+        SuiteCommand::List => {
+            print!("{}", suite::list(&suite)?);
+            Ok(())
+        }
+        SuiteCommand::Report { runs } => {
+            let runs: Vec<&Path> = runs.iter().map(PathBuf::as_path).collect();
+            print!("{}", suite::results::report(&runs)?);
+            Ok(())
+        }
+    }
 }

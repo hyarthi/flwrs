@@ -1,0 +1,30 @@
+id = "hub.s"
+version = 1
+title = "Baseline pipeline: WebSocket source → WebSocket sink, 100 B, raw bytes"
+description = """
+The hub's own cost with the cheapest pair of plugins around it: one source
+node, one sink node, the event's bytes copied across (a one-rule mapping).
+Every other scenario's numbers read against this one.
+"""
+
+[nodes.src]
+plugin = "ws-source"
+args = { listen = "0.0.0.0:${port.src}", paths = ["/in"], auth = "none" }
+
+[nodes.sink]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out" }
+
+[[edges]]
+from = "src"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = "data" }] }
+
+[load]
+injector = { kind = "ws", urls = ["ws://${target}:${port.src}/in"], connections = 1 }
+receivers = [{ kind = "ws" }]
+payload = { bytes = 100 }
+
+[run]
+max = { concurrency = 16 }
+rates = [100, 1000, 5000]

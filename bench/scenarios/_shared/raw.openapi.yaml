@@ -1,0 +1,13 @@
+# OpenAPI document for the HTTP source: any bytes POSTed to /in, untyped
+# (a bytes media type: the body is a BYTES field, nothing parsed or checked).
+openapi: 3.1.0
+info: { title: Bench raw, version: "1" }
+paths:
+  /in:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/octet-stream: {}
+      responses:
+        "202": { description: Taken }

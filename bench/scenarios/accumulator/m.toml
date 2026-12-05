@@ -1,0 +1,38 @@
+id = "accumulator.m"
+version = 1
+title = "Accumulator, 1 s tumbling windows: 100 keys (≈ 100 outputs/s)"
+description = """
+Outputs come per window and key, not per input: measured are the inputs taken (the source refuses what the hub can't take), the outputs, and how late a window's output is after its last input (includes up to 1 s of window).
+"""
+
+[nodes.src]
+plugin = "ws-source"
+args = { listen = "0.0.0.0:${port.src}", paths = ["/in"], auth = "none" }
+
+[nodes.acc]
+plugin = "accumulator"
+args_file = "tumbling.json"
+
+[nodes.sink]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out" }
+
+[[edges]]
+from = "src"
+to = "acc"
+mapping = { mode = "replace", rules = [{ target = ".", source = "data", decode = "json" }] }
+
+[[edges]]
+from = "acc"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = ".", encode = "json" }] }
+
+[load]
+injector = { kind = "ws", urls = ["ws://${target}:${port.src}/in"], connections = 1 }
+receivers = [{ kind = "ws" }]
+payload = { bytes = 100, keys = 100 }
+correlate = false
+
+[run]
+rates = [100, 1000, 3000]
+duration_s = 20

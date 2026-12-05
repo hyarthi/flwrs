@@ -1,0 +1,33 @@
+id = "queue.m"
+version = 1
+title = "Spilling queue on the sink, 1 KB: memory holds 8 events, the rest go to disk"
+description = """
+A spill queue with a tiny memory part, so a backlog goes through the disk (SQLite, synchronous = NORMAL).
+"""
+
+[scene]
+replicas = 1
+
+[nodes.src]
+plugin = "ws-source"
+args = { listen = "0.0.0.0:${port.src}", paths = ["/in"], auth = "none" }
+
+[nodes.sink1]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out" }
+runtime = { queue = { spill = { enabled = true, memory_max_events = 8 } } }
+
+[[edges]]
+from = "src"
+to = "sink1"
+mapping = { mode = "replace", rules = [{ target = "data", source = "data" }] }
+
+[load]
+injector = { kind = "ws", urls = ["ws://${target}:${port.src}/in"], connections = 1 }
+receivers = [{ kind = "ws" }]
+payload = { bytes = 1024, keys = 10 }
+copies = 1
+
+[run]
+max = { concurrency = 64 }
+rates = [100, 500, 2000]

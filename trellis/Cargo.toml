@@ -1,12 +1,12 @@
 [package]
 name = "flwrs-trellis"
-description = "Developer toolkit for flwrs plugins (any language): package, audit against the plugin protocol, test and benchmark"
+description = "Developer toolkit for flwrs plugins (any language): package, audit against the plugin protocol, test, benchmark, and a benchmark suite for a server and its plugins on a machine"
 readme = "README.md"
 homepage = "https://github.com/hyarthi/flwrs"
 documentation = "https://docs.rs/flwrs-trellis"
 keywords = ["flwrs", "plugin", "conformance", "testing", "benchmark"]
 categories = ["development-tools::testing", "command-line-utilities"]
-version = "0.0.9" # published on its own, like flwrs-plugin
+version = "0.0.10" # published on its own, like flwrs-plugin
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -37,6 +37,20 @@ sysinfo.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 webpki-roots.workspace = true
+# suite: the load generator (WebSocket, HTTP and MQTT clients and servers, an
+# MQTT broker), the orchestrator (hashes, times)
+anyhow.workspace = true
+async-channel.workspace = true
+bytes.workspace = true
+futures-util = { workspace = true, features = ["sink"] }
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client"] }
+hyper-util.workspace = true
+jiff.workspace = true
+rumqttc.workspace = true
+rumqttd.workspace = true
+sha256.workspace = true
+tokio-tungstenite.workspace = true
 
 [[bin]]
 name = "flwrs-trellis"

@@ -1,0 +1,30 @@
+id = "ws_source.m"
+version = 1
+title = "WebSocket source, typed by AsyncAPI: 8 connections, 1 KB JSON validated → WebSocket sink"
+description = """
+Each message validated against the AsyncAPI document's JSON Schema and
+turned into a typed event; the mapping encodes it back to JSON for the sink.
+"""
+
+[nodes.src]
+plugin = "ws-source"
+args = { listen = "0.0.0.0:${port.src}", auth = "none" }
+args_text = { asyncapi = "../_shared/reading.asyncapi.yaml" }
+
+[nodes.sink]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out" }
+
+[[edges]]
+from = "src"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = 'channels["/in"].messages.reading', encode = "json" }] }
+
+[load]
+injector = { kind = "ws", urls = ["ws://${target}:${port.src}/in"], connections = 8 }
+receivers = [{ kind = "ws" }]
+payload = { bytes = 1024, keys = 10, readings = 4 }
+
+[run]
+max = { concurrency = 32 }
+rates = [100, 1000, 5000]

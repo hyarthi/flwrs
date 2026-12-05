@@ -1,0 +1,34 @@
+id = "hub.m"
+version = 1
+title = "Fan-out to 2 sinks through Lua mappings (filter + rule), 1 KB"
+description = """
+The hub doing work of its own: each event goes to two sinks, and each edge's
+mapping runs Lua (a filter and a rule) on the hub's router.
+"""
+
+[nodes.src]
+plugin = "ws-source"
+args = { listen = "0.0.0.0:${port.src}", paths = ["/in"], auth = "none" }
+
+[nodes.sink1]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out" }
+
+[nodes.sink2]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out" }
+
+[[edges]]
+from = "src"
+to = ["sink1", "sink2"]
+mapping = { mode = "replace", filter = { lua = "return #payload.data > 0" }, rules = [{ target = "data", lua = "return payload.data" }] }
+
+[load]
+injector = { kind = "ws", urls = ["ws://${target}:${port.src}/in"], connections = 2 }
+receivers = [{ kind = "ws" }]
+payload = { bytes = 1024, keys = 10 }
+copies = 2
+
+[run]
+max = { concurrency = 32 }
+rates = [100, 1000, 5000]

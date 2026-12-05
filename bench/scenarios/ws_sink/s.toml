@@ -1,0 +1,28 @@
+id = "ws_sink.s"
+version = 1
+title = "WebSocket sink, ack on write, in order: 100 B"
+description = """
+Each event written to the load machine's WebSocket server and acknowledged once written; one at a time (max_concurrent 1).
+"""
+
+[nodes.src]
+plugin = "ws-source"
+args = { listen = "0.0.0.0:${port.src}", paths = ["/in"], auth = "none" }
+
+[nodes.sink]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out" }
+
+[[edges]]
+from = "src"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = "data" }] }
+
+[load]
+injector = { kind = "ws", urls = ["ws://${target}:${port.src}/in"], connections = 1 }
+receivers = [{ kind = "ws" }]
+payload = { bytes = 100, keys = 10 }
+
+[run]
+max = { concurrency = 16 }
+rates = [100, 1000, 5000]

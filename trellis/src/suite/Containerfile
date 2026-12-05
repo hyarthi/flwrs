@@ -1,0 +1,7 @@
+# Builds flwrs for 64-bit Linux on arm64 (e.g. Raspberry Pi OS, Debian 13
+# Trixie): natively on an Apple Silicon Mac with Podman or Docker. Same Debian
+# release as the target = the same glibc.
+FROM docker.io/library/rust:1-trixie
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libclang-dev pkg-config nodejs npm rsync \
+ && rm -rf /var/lib/apt/lists/*

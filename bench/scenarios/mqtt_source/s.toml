@@ -1,0 +1,31 @@
+id = "mqtt_source.s"
+version = 1
+title = "MQTT source, QoS 0: 1 topic, 100 B → WebSocket sink"
+description = """
+The broker runs in the load generator (on the load machine): the target only
+runs the source's client. Messages are acknowledged to the broker once the
+hub confirmed their events (ack_mode confirmed).
+"""
+
+[nodes.src]
+plugin = "mqtt-source"
+args = { broker_url = "mqtt://${loadgen}:${recv.broker}", subscriptions = [{ filter = "bench/in/#", qos = 0 }], clean_start = true }
+
+[nodes.sink]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out" }
+
+[[edges]]
+from = "src"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = "payload" }] }
+
+[load]
+broker = true
+injector = { kind = "mqtt", topic = "bench/in/{key}", qos = 0, connections = 1 }
+receivers = [{ kind = "ws" }]
+payload = { bytes = 100, keys = 1 }
+
+[run]
+max = { concurrency = 16 }
+rates = [100, 1000, 5000]

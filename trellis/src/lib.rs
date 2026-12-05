@@ -5,6 +5,8 @@
 //!   the rules of the plugin protocol (`docs/protocol.md`) are checked.
 //! - [`testing`]: behavioural end-to-end tests from `*.test.toml` files.
 //! - [`bench`]: timings and resource use of the plugin alone.
+//! - [`suite`]: the benchmark suite: a server and its plugins measured on a
+//!   machine, with the load generated and timed on another.
 //!
 //! It works as a command (`flwrs-trellis <command>`; [`cli::main`]) and as a
 //! library, e.g. from a plugin's own integration tests:
@@ -32,6 +34,7 @@ pub mod package;
 pub mod payload;
 pub mod remote;
 pub mod stimulus;
+pub mod suite;
 pub mod target;
 pub mod testing;
 

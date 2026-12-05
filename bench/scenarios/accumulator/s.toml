@@ -1,0 +1,38 @@
+id = "accumulator.s"
+version = 1
+title = "Accumulator, running aggregate per key (an output per input): 10 keys"
+description = """
+No windows: every input updates its key's state and sends the running result.
+"""
+
+[nodes.src]
+plugin = "ws-source"
+args = { listen = "0.0.0.0:${port.src}", paths = ["/in"], auth = "none" }
+
+[nodes.acc]
+plugin = "accumulator"
+args_file = "running.json"
+
+[nodes.sink]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out" }
+
+[[edges]]
+from = "src"
+to = "acc"
+mapping = { mode = "replace", rules = [{ target = ".", source = "data", decode = "json" }] }
+
+[[edges]]
+from = "acc"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = ".", encode = "json" }] }
+
+[load]
+injector = { kind = "ws", urls = ["ws://${target}:${port.src}/in"], connections = 1 }
+receivers = [{ kind = "ws" }]
+payload = { bytes = 100, keys = 10 }
+correlate = true
+
+[run]
+max = { concurrency = 32 }
+rates = [100, 1000, 3000]

@@ -1,0 +1,56 @@
+{
+  "schemas": {
+    "in": {
+      "fields": [
+        {
+          "key": "bid",
+          "type": "I64"
+        },
+        {
+          "key": "bt",
+          "type": "I64"
+        },
+        {
+          "key": "device",
+          "type": "STRING"
+        },
+        {
+          "key": "v",
+          "type": "F64"
+        },
+        {
+          "key": "pad",
+          "type": "STRING"
+        }
+      ]
+    },
+    "out": {
+      "fields": [
+        {
+          "key": "bid",
+          "type": "I64"
+        },
+        {
+          "key": "bt",
+          "type": "I64"
+        },
+        {
+          "key": "device",
+          "type": "STRING"
+        },
+        {
+          "key": "n",
+          "type": "I64"
+        },
+        {
+          "key": "sum",
+          "type": "F64"
+        }
+      ]
+    }
+  },
+  "script": "-- State per key, a JSON round trip and some string work per event.\nlocal s = load(payload.device) or { n = 0, sum = 0, last = {} }\ns.n = s.n + 1\ns.sum = s.sum + payload.v\ntable.insert(s.last, 1, payload.v)\nif #s.last > 16 then table.remove(s.last) end\nlocal doc = json.decode(json.encode({ device = payload.device, last = s.last }))\nlocal tag = string.upper(string.sub(payload.pad, 1, 8)) .. tostring(#doc.last)\nstore(payload.device, s)\nreturn { bid = payload.bid, bt = payload.bt, device = payload.device .. ':' .. string.lower(tag), n = s.n, sum = s.sum }",
+  "state": {
+    "sync": "full"
+  }
+}

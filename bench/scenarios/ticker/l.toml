@@ -1,0 +1,110 @@
+id = "ticker.l"
+version = 1
+title = "Ticker: 10 nodes, every 10 ms each (1000/s) → one WebSocket sink"
+description = """
+A source that makes its own events: nothing is sent. Measured: the events
+that arrive, how late they are (tick_time on the target's clock, corrected by
+the clock offset measured at the run's start), and the cost.
+"""
+
+[nodes.tick1]
+plugin = "ticker"
+args = { interval = "10ms", label = "t1" }
+
+[nodes.tick2]
+plugin = "ticker"
+args = { interval = "10ms", label = "t2" }
+
+[nodes.tick3]
+plugin = "ticker"
+args = { interval = "10ms", label = "t3" }
+
+[nodes.tick4]
+plugin = "ticker"
+args = { interval = "10ms", label = "t4" }
+
+[nodes.tick5]
+plugin = "ticker"
+args = { interval = "10ms", label = "t5" }
+
+[nodes.tick6]
+plugin = "ticker"
+args = { interval = "10ms", label = "t6" }
+
+[nodes.tick7]
+plugin = "ticker"
+args = { interval = "10ms", label = "t7" }
+
+[nodes.tick8]
+plugin = "ticker"
+args = { interval = "10ms", label = "t8" }
+
+[nodes.tick9]
+plugin = "ticker"
+args = { interval = "10ms", label = "t9" }
+
+[nodes.tick10]
+plugin = "ticker"
+args = { interval = "10ms", label = "t10" }
+
+[nodes.sink]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out" }
+
+[[edges]]
+from = "tick1"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = ".", encode = "json" }] }
+
+[[edges]]
+from = "tick2"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = ".", encode = "json" }] }
+
+[[edges]]
+from = "tick3"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = ".", encode = "json" }] }
+
+[[edges]]
+from = "tick4"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = ".", encode = "json" }] }
+
+[[edges]]
+from = "tick5"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = ".", encode = "json" }] }
+
+[[edges]]
+from = "tick6"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = ".", encode = "json" }] }
+
+[[edges]]
+from = "tick7"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = ".", encode = "json" }] }
+
+[[edges]]
+from = "tick8"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = ".", encode = "json" }] }
+
+[[edges]]
+from = "tick9"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = ".", encode = "json" }] }
+
+[[edges]]
+from = "tick10"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = ".", encode = "json" }] }
+
+[load]
+receivers = [{ kind = "ws" }]
+correlate = false
+
+[run]
+idle_s = 0
+steady_s = 30

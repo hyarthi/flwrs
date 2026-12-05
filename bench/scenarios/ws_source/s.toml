@@ -1,0 +1,29 @@
+id = "ws_source.s"
+version = 1
+title = "WebSocket source, untyped: 1 connection, 100 B → WebSocket sink"
+description = """
+The source taking messages as bytes (no document), one client connection.
+Same pipeline as hub.s, kept here so the source's family is complete.
+"""
+
+[nodes.src]
+plugin = "ws-source"
+args = { listen = "0.0.0.0:${port.src}", paths = ["/in"], auth = "none" }
+
+[nodes.sink]
+plugin = "ws-sink"
+args = { url = "ws://${loadgen}:${recv.ws}/out" }
+
+[[edges]]
+from = "src"
+to = "sink"
+mapping = { mode = "replace", rules = [{ target = "data", source = "data" }] }
+
+[load]
+injector = { kind = "ws", urls = ["ws://${target}:${port.src}/in"], connections = 1 }
+receivers = [{ kind = "ws" }]
+payload = { bytes = 100 }
+
+[run]
+max = { concurrency = 16 }
+rates = [100, 1000, 5000]

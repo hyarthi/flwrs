@@ -1,0 +1,44 @@
+{
+ "nodes": {
+  "camera": {
+   "type": "source"
+  },
+  "pose": {
+   "type": "model",
+   "model": "movenet_multi.onnx",
+   "pre": {
+    "width": 256,
+    "height": 256,
+    "resize": "letterbox",
+    "color": "rgb",
+    "dtype": "i32",
+    "layout": "nhwc"
+   },
+   "decode": {
+    "type": "movenet",
+    "output": "output_0",
+    "multi": true
+   },
+   "min_confidence": 0.3,
+   "labels": [
+    "person"
+   ],
+   "keypoint_layout": "coco17"
+  },
+  "emit": {
+   "type": "emit",
+   "mode": "frames",
+   "min_interval_ms": 0
+  }
+ },
+ "links": [
+  {
+   "from": "camera.frame",
+   "to": "pose.frame"
+  },
+  {
+   "from": "pose.objects",
+   "to": "emit.objects"
+  }
+ ]
+}
