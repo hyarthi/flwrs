@@ -51,7 +51,7 @@ paths["/devices/{id}"].post.query.verbose      bool
 paths["/devices/{id}"].post.body.temp          f64
 ```
 
-Only the matching operation's part is set. Edge mappings use these paths (quoted keys for the templates), e.g. a filter on `method` and a copy from `paths["/devices/{id}"].post.body.temp`.
+Only the matching operation's part is set. An operation with nothing typed (no parameters, an untyped body) has no part: its events carry the common fields alone. Edge mappings use these paths (quoted keys for the templates), e.g. a filter on `method` and a copy from `paths["/devices/{id}"].post.body.temp`.
 
 ### From JSON Schema to flwrs types
 

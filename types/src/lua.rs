@@ -74,8 +74,7 @@ pub struct Runtime {
     limits: Limits,
     budget: Arc<Budget>,
     env: Table,
-    readonly_error: Function,
-    next: Function,
+    proxies: Proxies,
 }
 
 impl std::fmt::Debug for Runtime {
@@ -122,7 +121,7 @@ impl Runtime {
             LuaOptions::default(),
         )
         .map_err(|e| format!("couldn't start Lua: {e}"))?;
-        let setup = || -> mlua::Result<(Table, Function, Function)> {
+        let setup = || -> mlua::Result<(Table, Proxies)> {
             let globals = lua.globals();
             let next: Function = globals.get("next")?;
             for name in [
@@ -135,9 +134,7 @@ impl Runtime {
             ] {
                 globals.raw_set(name, mlua::Nil)?;
             }
-            let readonly_error = lua.create_function(|_, ()| -> mlua::Result<()> {
-                Err(mlua::Error::runtime("this table is read-only"))
-            })?;
+            let proxies = Proxies::new(&lua, next)?;
             let no_globals = lua.create_function(|_, ()| -> mlua::Result<()> {
                 Err(mlua::Error::runtime(
                     "assigning globals isn't allowed (use local variables)",
@@ -150,9 +147,7 @@ impl Runtime {
             for pair in globals.pairs::<mlua::Value, mlua::Value>() {
                 let (key, value) = pair?;
                 let value = match value {
-                    mlua::Value::Table(t) => {
-                        mlua::Value::Table(readonly(&lua, t, &readonly_error, &next)?)
-                    }
+                    mlua::Value::Table(t) => mlua::Value::Table(readonly(&lua, t, &proxies)?),
                     other => other,
                 };
                 safe.raw_set(key, value)?;
@@ -163,10 +158,9 @@ impl Runtime {
             meta.raw_set("__newindex", no_globals)?;
             meta.raw_set("__metatable", false)?;
             env.set_metatable(Some(meta))?;
-            Ok((env, readonly_error, next))
+            Ok((env, proxies))
         };
-        let (env, readonly_error, next) =
-            setup().map_err(|e| format!("couldn't set up Lua: {e}"))?;
+        let (env, proxies) = setup().map_err(|e| format!("couldn't set up Lua: {e}"))?;
         lua.set_memory_limit(usize::try_from(limits.max_memory_bytes).unwrap_or(usize::MAX))
             .map_err(|e| format!("couldn't limit Lua's memory: {e}"))?;
 
@@ -203,8 +197,7 @@ impl Runtime {
             limits,
             budget,
             env,
-            readonly_error,
-            next,
+            proxies,
         })
     }
 
@@ -285,7 +278,7 @@ impl Runtime {
                 t.raw_set("create_time", epoch_ms(time))?;
             }
         }
-        readonly(&self.lua, t, &self.readonly_error, &self.next)
+        readonly(&self.lua, t, &self.proxies)
     }
 
     fn array_to_lua(&self, items: &[Value]) -> mlua::Result<mlua::Value> {
@@ -293,12 +286,7 @@ impl Runtime {
         for (i, item) in items.iter().enumerate() {
             t.raw_set(i + 1, self.to_lua(item)?)?;
         }
-        Ok(mlua::Value::Table(readonly(
-            &self.lua,
-            t,
-            &self.readonly_error,
-            &self.next,
-        )?))
+        Ok(mlua::Value::Table(readonly(&self.lua, t, &self.proxies)?))
     }
 
     /// A read-only Lua view of a value.
@@ -325,14 +313,14 @@ impl Runtime {
                 for (k, v) in map {
                     t.raw_set(k.as_str(), self.to_lua(v)?)?;
                 }
-                mlua::Value::Table(readonly(&self.lua, t, &self.readonly_error, &self.next)?)
+                mlua::Value::Table(readonly(&self.lua, t, &self.proxies)?)
             }
             Value::Object(fields) => {
                 let t = self.lua.create_table()?;
                 for (k, v) in fields {
                     t.raw_set(k.as_str(), self.to_lua(v)?)?;
                 }
-                mlua::Value::Table(readonly(&self.lua, t, &self.readonly_error, &self.next)?)
+                mlua::Value::Table(readonly(&self.lua, t, &self.proxies)?)
             }
         })
     }
@@ -525,24 +513,39 @@ pub fn plain_lua(lua: &Lua, value: &Value) -> mlua::Result<mlua::Value> {
 }
 
 /// A proxy that reads through to `real` and refuses writes.
-fn readonly(lua: &Lua, real: Table, error: &Function, next: &Function) -> mlua::Result<Table> {
+/// The metamethods every read-only proxy shares. Made once per state: they
+/// find the real table through the proxy's metatable, so a proxy holds no
+/// references from Rust and is plain garbage once unreachable (a closure
+/// per proxy capturing the table would need a finalizer to free it, and the
+/// emergency collection at the memory limit runs none).
+#[derive(Clone)]
+struct Proxies {
+    error: Function,
+    len: Function,
+    pairs: Function,
+}
+
+impl Proxies {
+    fn new(lua: &Lua, next: Function) -> mlua::Result<Self> {
+        Ok(Self {
+            error: lua.create_function(|_, ()| -> mlua::Result<()> {
+                Err(mlua::Error::runtime("this table is read-only"))
+            })?,
+            len: lua.create_function(|_, proxy: Table| Ok(unproxy(proxy).raw_len()))?,
+            pairs: lua.create_function(move |_, proxy: Table| {
+                Ok((next.clone(), unproxy(proxy), mlua::Nil))
+            })?,
+        })
+    }
+}
+
+fn readonly(lua: &Lua, real: Table, shared: &Proxies) -> mlua::Result<Table> {
     let proxy = lua.create_table()?;
     let meta = lua.create_table()?;
-    let len_of = real.clone();
-    let pairs_of = real.clone();
-    let next = next.clone();
     meta.raw_set("__index", real)?;
-    meta.raw_set("__newindex", error.clone())?;
-    meta.raw_set(
-        "__len",
-        lua.create_function(move |_, _: mlua::Value| Ok(len_of.raw_len()))?,
-    )?;
-    meta.raw_set(
-        "__pairs",
-        lua.create_function(move |_, _: mlua::Value| {
-            Ok((next.clone(), pairs_of.clone(), mlua::Nil))
-        })?,
-    )?;
+    meta.raw_set("__newindex", shared.error.clone())?;
+    meta.raw_set("__len", shared.len.clone())?;
+    meta.raw_set("__pairs", shared.pairs.clone())?;
     meta.raw_set(PROXY_MARK, true)?;
     // getmetatable() returns this instead, and setmetatable() refuses.
     meta.raw_set("__metatable", false)?;
@@ -760,6 +763,38 @@ mod tests {
         let chunk = runtime.chunk("test", code)?;
         let result = runtime.call(&chunk, &payload, None)?;
         from_lua(result, None)
+    }
+
+    #[test]
+    fn proxies_are_freed_without_finalizers() {
+        // Every call wraps the payload in read-only proxies. They must be
+        // plain garbage: an emergency collection (at the memory limit) runs
+        // no finalizers, so garbage that needs them piles up until calls fail.
+        let limits = Limits {
+            max_memory_bytes: 2 * 1024 * 1024,
+            ..Limits::default()
+        };
+        let runtime = Runtime::new(limits).unwrap();
+        let chunk = runtime
+            .chunk("test", "local n = 0 for _ in pairs(payload.readings) do n = n + 1 end return #payload.readings + n")
+            .unwrap();
+        let readings = (0..16)
+            .map(|i| {
+                Value::Object(vec![
+                    ("t".into(), Value::I64(i)),
+                    ("v".into(), Value::F64(0.5)),
+                ])
+            })
+            .collect();
+        let payload = Value::Object(vec![
+            ("pad".into(), Value::String("x".repeat(512))),
+            ("readings".into(), Value::Array(readings)),
+        ]);
+        for i in 0..20_000 {
+            runtime
+                .call(&chunk, &payload, None)
+                .unwrap_or_else(|e| panic!("call {i}: {e}"));
+        }
     }
 
     #[test]

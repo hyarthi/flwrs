@@ -80,7 +80,10 @@ pub fn out_schema(api: Option<&Api>) -> Result<SchemaDefinition, Vec<String>> {
     for op in &api.operations {
         match operation(api, op) {
             Err(e) => errors.extend(e),
-            Ok(method) => match paths.iter_mut().find(|p| p.key == op.path) {
+            // Nothing typed (no parameters, an untyped body): its requests
+            // carry the common fields only (an empty OBJECT isn't a schema).
+            Ok(None) => {}
+            Ok(Some(method)) => match paths.iter_mut().find(|p| p.key == op.path) {
                 Some(path) => path.object_fields.push(method),
                 None => paths.push(FieldDefinition {
                     object_fields: vec![method],
@@ -101,7 +104,7 @@ pub fn out_schema(api: Option<&Api>) -> Result<SchemaDefinition, Vec<String>> {
     Ok(SchemaDefinition { fields })
 }
 
-fn operation(api: &Api, op: &Operation) -> Result<FieldDefinition, Vec<String>> {
+fn operation(api: &Api, op: &Operation) -> Result<Option<FieldDefinition>, Vec<String>> {
     let at = format!("{} {}", op.method, op.path);
     let mut errors = vec![];
     let mut parts = vec![];
@@ -182,6 +185,9 @@ fn operation(api: &Api, op: &Operation) -> Result<FieldDefinition, Vec<String>> 
     if !errors.is_empty() {
         return Err(errors);
     }
+    if parts.is_empty() {
+        return Ok(None);
+    }
     let mut method = FieldDefinition {
         object_fields: parts,
         ..field(&op.method, FieldType::Object)
@@ -191,7 +197,7 @@ fn operation(api: &Api, op: &Operation) -> Result<FieldDefinition, Vec<String>> 
         .clone()
         .or_else(|| op.operation_id.clone())
         .unwrap_or_default();
-    Ok(method)
+    Ok(Some(method))
 }
 
 /// The out schema as JSON (what the configurator returns for `out_schema`).
@@ -299,6 +305,41 @@ mod tests {
             errors(json!({"type": "object", "properties": {"x": {}}}))
                 .contains("#/components/schemas/Thing/properties/x")
         );
+    }
+
+    #[test]
+    fn untyped_operations_add_nothing() {
+        // Raw bytes and no parameters: the common fields (`body` among them)
+        // carry it all; a typed operation beside it keeps its entry.
+        let doc = json!({
+            "openapi": "3.1.0", "info": {"title": "t", "version": "1"},
+            "paths": {
+                "/raw": {"post": {
+                    "requestBody": {"content": {"application/octet-stream": {}}},
+                    "responses": {"202": {"description": "ok"}}
+                }},
+                "/ping": {"get": {"responses": {"204": {"description": "ok"}}}},
+                "/things/{id}": {"get": {
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "responses": {"204": {"description": "ok"}}
+                }}
+            }
+        });
+        let schema = out_schema(Some(&api(doc))).unwrap();
+        assert!(flwrs_plugin::schema::rules::check_well_formed(&schema).is_empty());
+        let paths = schema.fields.iter().find(|f| f.key == "paths").unwrap();
+        let keys: Vec<&str> = paths.object_fields.iter().map(|f| f.key.as_str()).collect();
+        assert_eq!(keys, ["/things/{id}"]);
+        // Only untyped operations: no `paths` at all.
+        let doc = json!({
+            "openapi": "3.1.0", "info": {"title": "t", "version": "1"},
+            "paths": {"/raw": {"post": {
+                "requestBody": {"content": {"application/octet-stream": {}}},
+                "responses": {"202": {"description": "ok"}}
+            }}}
+        });
+        let schema = out_schema(Some(&api(doc))).unwrap();
+        assert_eq!(schema.fields.len(), common_fields().len());
     }
 
     #[test]
