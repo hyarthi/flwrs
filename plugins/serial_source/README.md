@@ -97,7 +97,7 @@ the [reference](https://github.com/hyarthi/flwrs/blob/main/docs/serial-packet-sc
 | `data` | The message's bytes, without a packet schema or with framing only. With `lines` framing, this is `text` instead. |
 | the fields | Single-message schemas. |
 | `message` + an object per type | Message types. |
-| `raw` | With `include_raw`, or with `on_decode_error = raw`. |
+| `raw` | The message's bytes: always with `include_raw`; with `on_decode_error = raw` alone, only for a message that didn't decode (null otherwise). |
 | `decode_error` | With `on_decode_error = raw`: why a message didn't decode. |
 
 The out schema follows from the packet schema, the decode script (which makes

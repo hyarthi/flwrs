@@ -225,9 +225,23 @@ fn check_float(f: &Field, v: f64) -> Result<(), Fail> {
     }
 }
 
+/// `v × scale + add`. A scale that's 1 / n for a whole n (0.01, 0.1, 0.5)
+/// divides by n instead: 2258 / 100 is 22.58, where 2258 × 0.01 is
+/// 22.580000000000002 (0.01 has no exact binary form).
+fn scaled(f: &Field, v: f64) -> f64 {
+    let scale = f.scale.unwrap_or(1.0);
+    let n = (1.0 / scale).round();
+    let v = if n.abs() >= 2.0 && (1.0 / scale - n).abs() <= 1e-9 * n.abs() {
+        v / n
+    } else {
+        v * scale
+    };
+    v + f.add.unwrap_or(0.0)
+}
+
 fn scaled_float(f: &Field, v: f64) -> Option<Value> {
     (f.scale.is_some() || f.add.is_some())
-        .then(|| Value::F64(v * f.scale.unwrap_or(1.0) + f.add.unwrap_or(0.0)))
+        .then(|| Value::F64(scaled(f, v)))
 }
 
 /// An integer's output: its name, scaled, or as its type.
@@ -236,7 +250,7 @@ fn number(f: &Field, n: i128, signed: bool, bytes: usize) -> Value {
         return Value::String(names.get(&n).cloned().unwrap_or_else(|| n.to_string()));
     }
     if f.scale.is_some() || f.add.is_some() {
-        return Value::F64(n as f64 * f.scale.unwrap_or(1.0) + f.add.unwrap_or(0.0));
+        return Value::F64(scaled(f, n as f64));
     }
     match (signed && f.mask.is_none() && f.shift == 0, bytes) {
         (false, 1..=4) => Value::U32(n as u32),
@@ -294,7 +308,7 @@ fn decode_line(m: &Message, line: &[u8]) -> Result<Values, Fail> {
                 if let Some(names) = &f.names {
                     Value::String(names.get(&n).cloned().unwrap_or_else(|| n.to_string()))
                 } else if f.scale.is_some() || f.add.is_some() {
-                    Value::F64(n as f64 * f.scale.unwrap_or(1.0) + f.add.unwrap_or(0.0))
+                    Value::F64(scaled(f, n as f64))
                 } else if f.wire_type == WireType::TextInt {
                     Value::I64(n as i64)
                 } else {
@@ -304,7 +318,7 @@ fn decode_line(m: &Message, line: &[u8]) -> Result<Values, Fail> {
             WireType::TextFloat => {
                 let v: f64 = s.parse().map_err(|_| bad("a number"))?;
                 check_float(f, v)?;
-                Value::F64(v * f.scale.unwrap_or(1.0) + f.add.unwrap_or(0.0))
+                Value::F64(scaled(f, v))
             }
             WireType::TextBool => {
                 let v = match s.to_ascii_lowercase().as_str() {
@@ -341,6 +355,18 @@ mod tests {
 
     fn ok(p: &Packet, m: &[u8]) -> Decoded {
         decode(p, m).unwrap().unwrap()
+    }
+
+    #[test]
+    fn scales_like_a_person_would() {
+        let p = Packet::parse(&super::super::packet::tests::gy906()).unwrap();
+        // 2258 hundredths: exactly 22.58, not 22.580000000000002.
+        let m = [0x5A, 0x5A, 0x45, 0x04, 0x08, 0xD2, 0x08, 0xEA, 0x00];
+        let sum = m[..8].iter().fold(0u8, |a, b| a.wrapping_add(*b));
+        let m = [&m[..8], &[sum]].concat();
+        let d = decode(&p, &m).unwrap().unwrap();
+        assert_eq!(d.values[0], ("object_c".into(), Some(Value::F64(22.58))));
+        assert_eq!(d.values[1], ("ambient_c".into(), Some(Value::F64(22.82))));
     }
 
     #[test]

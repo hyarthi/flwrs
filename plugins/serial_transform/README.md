@@ -84,7 +84,7 @@ outputs. Each event is shaped like the serial source's, plus `reply_to`:
 | `reply_to` | The command type it replies to (`raw` for a command without types); null for an unsolicited message. |
 | `data` / `text` | The message, without a packet schema or with framing only. |
 | the fields, or `message` + an object per type | As decoded. |
-| `raw`, `decode_error` | With `include_raw`, or with `on_decode_error = raw`. |
+| `raw`, `decode_error` | The message's bytes: always with `include_raw`; with `on_decode_error = raw` alone, only for a message that didn't decode, with the reason in `decode_error` (both null otherwise). |
 
 Replies continue the command's trace. Unsolicited messages start new ones.
 

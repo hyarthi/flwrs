@@ -272,7 +272,10 @@ pub fn payload(
         }
     }
     if shape.include_raw || shape.on_decode_error == OnDecodeError::Raw {
-        fields.push(field("raw", Some(Value::Bytes(message.to_vec()))));
+        // With `on_decode_error = raw` alone, only a message that didn't
+        // decode carries its bytes: a decoded one has its fields.
+        let bytes = (shape.include_raw || decoded.is_err()).then(|| Value::Bytes(message.to_vec()));
+        fields.push(field("raw", bytes));
     }
     if shape.on_decode_error == OnDecodeError::Raw {
         let reason = decoded.err().map(|e| Value::String(e.into()));
@@ -378,6 +381,21 @@ mod tests {
         assert_eq!(keys(&s), ["command", "set"]);
         let inner: Vec<_> = s.fields[1].object_fields.iter().map(|f| (f.key.as_str(), f.r#type)).collect();
         assert_eq!(inner, [("ch", FieldType::String as i32), ("v", FieldType::F64 as i32)]);
+    }
+
+    /// A decoded message carries its bytes only with `include_raw`.
+    #[test]
+    fn raw_only_when_asked_for_or_not_decoded() {
+        let p = Packet::parse(&super::super::packet::tests::gy906()).unwrap();
+        let m = [0x5A, 0x5A, 0x45, 0x04, 0x09, 0x74, 0x0A, 0x6B, 0xEF];
+        let d = super::super::decode::decode(&p, &m).unwrap().unwrap();
+        let raw = |shape: Shape| {
+            let p = payload(&p, shape, &m, Some(Ok(&d)), SystemTime::now(), None);
+            p.fields.iter().find(|f| f.key == "raw").unwrap().value.clone().unwrap().value
+        };
+        assert_eq!(raw(Shape::default()), None);
+        let with = Shape { include_raw: true, ..Shape::default() };
+        assert_eq!(raw(with), Some(Value::Bytes(m.to_vec())));
     }
 
     #[test]
