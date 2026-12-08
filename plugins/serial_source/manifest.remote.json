@@ -1,0 +1,22 @@
+{
+  "manifest_version": 2,
+  "id": "serial-source-remote",
+  "name": "Serial source (remote)",
+  "version": "0.0.1",
+  "type": "SOURCE",
+  "description": "A serial source running on another machine (built with --features tls), connecting to this server's hub. Set the node's out schema to what `flwrs-serial-source out-schema` prints for its settings.",
+  "launch": "remote",
+  "launch_args_schema": "schema/launch_args.json",
+  "launch_args_style": "flags",
+  "payload_schemas": {
+    "out": { "from_launch_args": "/out_schema", "default": "schema/out.raw.json" }
+  },
+  "configurator": {
+    "fields": ["out_schema"]
+  },
+  "ui": {
+    "icon": "ui/serial.svg",
+    "categories": ["Inputs", "Devices"],
+    "docs": "README.md"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "fields": [
+    { "key": "receive_time", "type": "DATETIME", "description": "When the message's last byte was read" },
+    { "key": "data", "type": "BYTES", "description": "The message's bytes" }
+  ]
+}

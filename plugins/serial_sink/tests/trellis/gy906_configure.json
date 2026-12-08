@@ -1,0 +1,69 @@
+{
+  "device": "/dev/ttyS1",
+  "packet": {
+    "description": "An infrared thermometer module of the GY-906 kind (an MLX90614 behind a small microcontroller), at 9600 baud. Its readings: 5A 5A, the kind of reading (45 = temperatures), the number of data bytes (4), the object and ambient temperatures (big-endian, hundredths of a degree), and the low byte of the sum of the bytes before it. Its commands: A5, the command, the low byte of the sum. Only one is listed here: A5 45 EA, which turns continuous output on; the reply is the first reading. These modules also take commands that change the baud rate or save settings: leave them out unless you know what they do.",
+    "framing": {
+      "type": "binary",
+      "sync": "5A 5A",
+      "length": {
+        "at": 1,
+        "type": "u1",
+        "extra": 1
+      },
+      "checksum": {
+        "algorithm": "sum8"
+      },
+      "max_size": 32
+    },
+    "fields": [
+      {
+        "name": "kind",
+        "type": "u1",
+        "const": 69,
+        "emit": false
+      },
+      {
+        "name": "length",
+        "type": "u1",
+        "emit": false
+      },
+      {
+        "name": "object_c",
+        "type": "u2be",
+        "scale": 0.01,
+        "description": "What the sensor looks at, \u00b0C"
+      },
+      {
+        "name": "ambient_c",
+        "type": "u2be",
+        "scale": 0.01,
+        "description": "The sensor itself, \u00b0C"
+      }
+    ],
+    "command_framing": {
+      "type": "binary",
+      "sync": "A5",
+      "size": 3,
+      "checksum": {
+        "algorithm": "sum8"
+      }
+    },
+    "commands": [
+      {
+        "name": "continuous_output",
+        "description": "Turns continuous output of temperatures on",
+        "fields": [
+          {
+            "name": "op",
+            "type": "u1",
+            "const": 69
+          }
+        ],
+        "reply": {
+          "timeout_ms": 1500
+        },
+        "retry_on_restart": true
+      }
+    ]
+  }
+}

@@ -1,0 +1,700 @@
+{
+  "$defs": {
+    "command": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "fields": {
+          "items": {
+            "$ref": "#/$defs/field"
+          },
+          "type": "array"
+        },
+        "format": {
+          "description": "Text commands: the text, with {field} or {field:[<>][0][width][.precision][dxXobfesc]} placeholders",
+          "type": "string"
+        },
+        "name": {
+          "$ref": "#/$defs/name"
+        },
+        "reply": {
+          "$ref": "#/$defs/reply"
+        },
+        "retry_on_restart": {
+          "description": "Overrides the node's retry_on_restart for this command",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "field": {
+      "additionalProperties": false,
+      "description": "A value in a message or command. Binary framing: read from (or written to) the body (after the sync bytes, before the checksum), one after the other unless `at` says where. Lines: from the pattern's named group. Text commands: into the format's {placeholder}.",
+      "properties": {
+        "add": {
+          "type": "number"
+        },
+        "at": {
+          "description": "Byte offset in the body (binary)",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "auto": {
+          "const": "length",
+          "description": "Commands: the framing's length field, filled in"
+        },
+        "const": {
+          "description": "The value this field has (messages: what picks the type)"
+        },
+        "default": {
+          "description": "Commands: the value when the event leaves the field out"
+        },
+        "description": {
+          "type": "string"
+        },
+        "emit": {
+          "default": true,
+          "type": "boolean"
+        },
+        "enum": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Integer values → names (the event carries the name)",
+          "type": "object"
+        },
+        "group": {
+          "$ref": "#/$defs/name",
+          "description": "Lines: the pattern's group (default: the field's name)"
+        },
+        "mask": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "name": {
+          "$ref": "#/$defs/name"
+        },
+        "scale": {
+          "not": {
+            "const": 0
+          },
+          "type": "number"
+        },
+        "septets": {
+          "description": "Each byte holds 7 bits (MIDI, Pololu): u2le is a 14-bit value",
+          "type": "boolean"
+        },
+        "shift": {
+          "maximum": 63,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "size": {
+          "description": "bytes / str / skip: a number of bytes, \"rest\", or the name of an earlier integer field",
+          "oneOf": [
+            {
+              "maximum": 65536,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "minLength": 1,
+              "type": "string"
+            }
+          ]
+        },
+        "trim": {
+          "default": true,
+          "type": "boolean"
+        },
+        "type": {
+          "description": "Binary: u1 s1 u2le … s8be (integers), f4le … f8be (floats), bytes, str, skip. Lines, text commands and scripts' fields: str, int, uint, float, bool (scripts: bytes too).",
+          "enum": [
+            "u1",
+            "s1",
+            "u2le",
+            "u2be",
+            "u4le",
+            "u4be",
+            "u8le",
+            "u8be",
+            "s2le",
+            "s2be",
+            "s4le",
+            "s4be",
+            "s8le",
+            "s8be",
+            "f4le",
+            "f4be",
+            "f8le",
+            "f8be",
+            "bytes",
+            "str",
+            "skip",
+            "int",
+            "uint",
+            "float",
+            "bool"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "type"
+      ],
+      "type": "object"
+    },
+    "framing": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "gap_ms": {
+              "default": 20,
+              "maximum": 10000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "max_size": {
+              "default": 4096,
+              "maximum": 65536,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "type": {
+              "const": "idle"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "Quiet gaps",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "delimiter": {
+              "default": "\n",
+              "minLength": 1,
+              "type": "string"
+            },
+            "max_size": {
+              "default": 4096,
+              "maximum": 65536,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "skip_empty": {
+              "default": true,
+              "type": "boolean"
+            },
+            "strip_cr": {
+              "default": true,
+              "type": "boolean"
+            },
+            "type": {
+              "const": "lines"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "Lines",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "checksum": {
+              "additionalProperties": false,
+              "properties": {
+                "algorithm": {
+                  "enum": [
+                    "sum8",
+                    "twos8",
+                    "xor8",
+                    "crc8",
+                    "crc8_maxim",
+                    "crc16_modbus",
+                    "crc16_ccitt",
+                    "crc16_xmodem",
+                    "crc32"
+                  ]
+                },
+                "endian": {
+                  "enum": [
+                    "le",
+                    "be"
+                  ]
+                },
+                "include_sync": {
+                  "default": true,
+                  "description": "The sum covers the sync (start) bytes too",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "algorithm"
+              ],
+              "type": "object"
+            },
+            "end": {
+              "$ref": "#/$defs/hex"
+            },
+            "frame_timeout_ms": {
+              "default": 1000,
+              "maximum": 60000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "length": {
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "counts": {
+                  "default": "rest",
+                  "enum": [
+                    "rest",
+                    "message"
+                  ]
+                },
+                "extra": {
+                  "type": "integer"
+                },
+                "type": {
+                  "enum": [
+                    "u1",
+                    "u2le",
+                    "u2be",
+                    "u4le",
+                    "u4be"
+                  ]
+                }
+              },
+              "required": [
+                "at",
+                "type"
+              ],
+              "type": "object"
+            },
+            "max_size": {
+              "default": 4096,
+              "maximum": 65536,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "size": {
+              "maximum": 65536,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "sync": {
+              "$ref": "#/$defs/hex"
+            },
+            "type": {
+              "const": "binary"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "Binary",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "checksum": {
+              "additionalProperties": false,
+              "properties": {
+                "algorithm": {
+                  "enum": [
+                    "sum8",
+                    "twos8",
+                    "xor8",
+                    "crc8",
+                    "crc8_maxim",
+                    "crc16_modbus",
+                    "crc16_ccitt",
+                    "crc16_xmodem",
+                    "crc32"
+                  ]
+                },
+                "endian": {
+                  "enum": [
+                    "le",
+                    "be"
+                  ]
+                },
+                "include_sync": {
+                  "default": true,
+                  "description": "The sum covers the sync (start) bytes too",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "algorithm"
+              ],
+              "type": "object"
+            },
+            "end": {
+              "$ref": "#/$defs/hex"
+            },
+            "frame_timeout_ms": {
+              "default": 1000,
+              "maximum": 60000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "max_size": {
+              "default": 4096,
+              "maximum": 65536,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "start": {
+              "$ref": "#/$defs/hex"
+            },
+            "type": {
+              "const": "delimited"
+            }
+          },
+          "required": [
+            "type",
+            "end"
+          ],
+          "title": "Start and end bytes",
+          "type": "object"
+        }
+      ]
+    },
+    "hex": {
+      "description": "Hex bytes: \"5A 5A\", \"5a5a\", \"0x5A,0x5A\"",
+      "pattern": "^\\s*(0[xX])?[0-9A-Fa-f]{2}([\\s,:]*(0[xX])?[0-9A-Fa-f]{2})*\\s*$",
+      "type": "string"
+    },
+    "message": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "fields": {
+          "items": {
+            "$ref": "#/$defs/field"
+          },
+          "type": "array"
+        },
+        "name": {
+          "$ref": "#/$defs/name"
+        },
+        "pattern": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": {
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$",
+      "type": "string"
+    },
+    "packet": {
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "fields",
+          "messages"
+        ]
+      },
+      "properties": {
+        "command_framing": {
+          "$ref": "#/$defs/framing",
+          "description": "How commands are framed, when it differs from framing"
+        },
+        "commands": {
+          "items": {
+            "$ref": "#/$defs/command"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "description": {
+          "type": "string"
+        },
+        "echo": {
+          "default": false,
+          "description": "The device echoes what it's sent: the echo isn't a reply",
+          "type": "boolean"
+        },
+        "fields": {
+          "items": {
+            "$ref": "#/$defs/field"
+          },
+          "type": "array"
+        },
+        "framing": {
+          "$ref": "#/$defs/framing"
+        },
+        "init": {
+          "$ref": "#/$defs/hex",
+          "description": "Bytes written once the port opens"
+        },
+        "messages": {
+          "items": {
+            "$ref": "#/$defs/message"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "min_gap_ms": {
+          "default": 0,
+          "description": "The least time between one command's exchange and the next",
+          "maximum": 60000,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pattern": {
+          "description": "Lines: a regular expression with named groups",
+          "type": "string"
+        },
+        "poll": {
+          "additionalProperties": false,
+          "description": "Bytes written at an interval (devices that answer requests)",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/hex"
+            },
+            "every_ms": {
+              "minimum": 10,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "data",
+            "every_ms"
+          ],
+          "type": "object"
+        },
+        "reply": {
+          "$ref": "#/$defs/reply",
+          "description": "The reply to a command, unless the command says otherwise"
+        }
+      },
+      "type": "object"
+    },
+    "reply": {
+      "oneOf": [
+        {
+          "const": "none",
+          "description": "Nothing to wait for"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "error": {
+              "description": "Message types that end it as a failure",
+              "items": {
+                "$ref": "#/$defs/name"
+              },
+              "type": "array"
+            },
+            "expect": {
+              "description": "Message types that end the exchange (default: any message)",
+              "items": {
+                "$ref": "#/$defs/name"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "interim": {
+              "description": "Message types that come first and don't end it (an acknowledgement)",
+              "items": {
+                "$ref": "#/$defs/name"
+              },
+              "type": "array"
+            },
+            "match": {
+              "description": "Fields a reply has with the command's values (an address, an id)",
+              "items": {
+                "$ref": "#/$defs/name"
+              },
+              "type": "array"
+            },
+            "retries": {
+              "default": 0,
+              "maximum": 10,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "timeout_ms": {
+              "default": 1000,
+              "maximum": 600000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "baud": {
+      "default": 9600,
+      "description": "Bits per second: any the system and the port's driver take (opening the port fails otherwise)",
+      "maximum": 4294967295,
+      "minimum": 1,
+      "title": "Speed",
+      "type": "integer",
+      "x-flwrs-order": 2
+    },
+    "data_bits": {
+      "default": 8,
+      "maximum": 8,
+      "minimum": 5,
+      "title": "Data bits",
+      "type": "integer",
+      "x-flwrs-group": "Line",
+      "x-flwrs-order": 3
+    },
+    "decode": {
+      "contentMediaType": "text/x-lua",
+      "description": "Lua (builds with Lua): decodes a message instead of the packet schema. bytes: the whole message; body: without the framing's parts. Return a table of the fields the packet schema declares (with message types, plus message = the type's name), or nil to drop it. state lasts as long as the plugin.",
+      "minLength": 1,
+      "title": "Decode script",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-code": {
+        "language": "lua",
+        "params": [
+          "bytes",
+          "body",
+          "state"
+        ],
+        "signature": "fun(bytes: string, body: string, state: table): table|nil"
+      },
+      "x-flwrs-group": "Scripts",
+      "x-flwrs-launch": {
+        "file_name": "decode.lua",
+        "via": "file"
+      },
+      "x-flwrs-order": 8,
+      "x-flwrs-widget": "code"
+    },
+    "device": {
+      "description": "The serial port: /dev/ttyUSB0, /dev/ttyS1, /dev/cu.usbserial-…, COM3",
+      "minLength": 1,
+      "title": "Port",
+      "type": "string",
+      "x-flwrs-device": {
+        "kind": "serial"
+      },
+      "x-flwrs-order": 1
+    },
+    "encode": {
+      "contentMediaType": "text/x-lua",
+      "description": "Lua (builds with Lua): writes a command's body instead of the packet schema (the command framing goes around it). command: the command type's name; values: its fields. Return the bytes as a string. state lasts as long as the plugin.",
+      "minLength": 1,
+      "title": "Encode script",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-code": {
+        "language": "lua",
+        "params": [
+          "command",
+          "values",
+          "state"
+        ],
+        "signature": "fun(command: string, values: table, state: table): string"
+      },
+      "x-flwrs-group": "Scripts",
+      "x-flwrs-launch": {
+        "file_name": "encode.lua",
+        "via": "file"
+      },
+      "x-flwrs-order": 9,
+      "x-flwrs-widget": "code"
+    },
+    "flow_control": {
+      "default": "none",
+      "description": "hardware: RTS/CTS; software: XON/XOFF",
+      "enum": [
+        "none",
+        "hardware",
+        "software"
+      ],
+      "title": "Flow control",
+      "x-flwrs-group": "Line",
+      "x-flwrs-order": 6
+    },
+    "in_schema": {
+      "description": "Set by the plugin's configurator from the packet schema: the command events it takes.",
+      "readOnly": true,
+      "title": "In schema (derived)",
+      "type": "object",
+      "x-flwrs-advanced": true,
+      "x-flwrs-launch": {
+        "file_name": "in_schema.json",
+        "via": "file"
+      },
+      "x-flwrs-order": 11
+    },
+    "packet": {
+      "$ref": "#/$defs/packet",
+      "description": "The device's protocol: how messages are cut out of the stream (framing), decoded (fields, or message types picked by their constant fields), the commands it takes and their replies. Left out: messages end at quiet gaps and are sent as bytes; commands are written as they come.",
+      "title": "Packet schema",
+      "x-flwrs-launch": {
+        "file_name": "packet.json",
+        "via": "file"
+      },
+      "x-flwrs-order": 7,
+      "x-flwrs-template": "templates/packet.json"
+    },
+    "parity": {
+      "default": "none",
+      "enum": [
+        "none",
+        "even",
+        "odd"
+      ],
+      "title": "Parity",
+      "x-flwrs-group": "Line",
+      "x-flwrs-order": 4
+    },
+    "retry_on_restart": {
+      "default": false,
+      "description": "A command the hub delivers again after the plugin restarted or lost its connection is written again. It may have reached the device already: leave it off for commands that mustn't run twice (a relative move). Command types can say otherwise (retry_on_restart). The plugin never guarantees a command reached the device.",
+      "title": "Retry on restart",
+      "type": "boolean",
+      "x-flwrs-order": 10
+    },
+    "stop_bits": {
+      "default": 1,
+      "maximum": 2,
+      "minimum": 1,
+      "title": "Stop bits",
+      "type": "integer",
+      "x-flwrs-group": "Line",
+      "x-flwrs-order": 5
+    }
+  },
+  "required": [
+    "device"
+  ],
+  "title": "Serial sink",
+  "type": "object"
+}

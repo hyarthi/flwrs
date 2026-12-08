@@ -1,0 +1,47 @@
+{
+  "description": "A starting point: a device that takes text commands ending in CR and answers OK, or ERR and a code when it refuses one. A query answers with a VAL line, then OK. Replace the commands and replies with your device's. Binary commands (fields, checksums, lengths filled in) and the rest are in the packet schema reference, docs/serial-packet-schema.md.",
+  "framing": { "type": "lines", "delimiter": "\r" },
+  "messages": [
+    { "name": "ok", "pattern": "^OK$" },
+    {
+      "name": "error",
+      "pattern": "^ERR (?<code>[0-9]+)$",
+      "fields": [{ "name": "code", "type": "int" }]
+    },
+    {
+      "name": "value",
+      "pattern": "^VAL (?<value>-?[0-9.]+)$",
+      "fields": [{ "name": "value", "type": "float" }]
+    }
+  ],
+  "commands": [
+    {
+      "name": "power",
+      "description": "Turns the device on or off (ON / OFF). Harmless to repeat, so a redelivery is written again.",
+      "format": "PWR {state}",
+      "fields": [{ "name": "state", "type": "str", "default": "ON" }],
+      "retry_on_restart": true
+    },
+    {
+      "name": "set_level",
+      "description": "Sets the output level. Harmless to repeat.",
+      "format": "LVL {level:.1f}",
+      "fields": [{ "name": "level", "type": "float" }],
+      "retry_on_restart": true
+    },
+    {
+      "name": "step",
+      "description": "Moves n steps. Not harmless to repeat, so a redelivery that may have run already isn't written again.",
+      "format": "STEP {n}",
+      "fields": [{ "name": "n", "type": "int" }]
+    },
+    {
+      "name": "read",
+      "description": "Asks for the current value: a VAL line, then OK.",
+      "format": "READ?",
+      "fields": [],
+      "retry_on_restart": true
+    }
+  ],
+  "reply": { "expect": ["ok"], "interim": ["value"], "error": ["error"], "timeout_ms": 1000 }
+}

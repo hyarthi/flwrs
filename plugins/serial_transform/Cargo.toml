@@ -1,0 +1,51 @@
+[package]
+name = "flwrs-serial-transform"
+description = "flwrs transform plugin: talks to a device on a serial port both ways: each event a command, its replies the outputs; messages nobody asked for become events of their own."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+default-run = "flwrs-serial-transform"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "flwrs-serial-transform"
+path = "src/main.rs"
+
+[[bin]]
+name = "flwrs-serial-transform-config"
+path = "src/bin/config.rs"
+test = false # no unit tests of its own
+
+[features]
+default = ["lua"]
+# Lua decode, filter and encode scripts (vendored Lua: needs a C compiler for the target).
+lua = ["flwrs-plugin-kit/serial-lua"]
+# The SDK's TLS client: for the remote flavour, whose plugin may reach the hub
+# over a network ([hub.tls]). A local plugin talks to the hub over loopback,
+# so the package (the local flavour) is built without it.
+tls = ["flwrs-plugin/tls"]
+
+[dependencies]
+flwrs-plugin = { workspace = true, features = ["cli"] }
+flwrs-plugin-kit = { workspace = true, features = ["serial"] }
+tokio.workspace = true
+clap.workspace = true
+log.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+jsonschema.workspace = true # the launch-args schema against the CLI and the parser
+flwrs-plugin = { workspace = true, features = ["cli", "package"] }
+flwrs-trellis.workspace = true # tests/trellis.rs: audit and behaviour tests
+parking_lot.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { workspace = true, features = ["term", "fs"] } # pseudo-terminals stand in for ports
+
+[lib]
+# No doc examples to run.
+doctest = false

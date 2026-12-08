@@ -1,0 +1,36 @@
+# Commands to a made-up line device on a pseudo-terminal (tests/trellis.rs
+# answers as the device: PING → VAL 7, OK; BAD → ERROR 3; SLOW → nothing; the
+# stimulus makes it send RING).
+name = "replies are the outputs"
+launch_args = "at.json"
+
+[[steps]]
+send = "payloads/ping.json"
+expect_ack = "ack"
+expect_outputs = [
+  { path = "value.v", eq = 7 },
+  { path = "message", eq = "ok" },
+]
+
+[[steps]]
+send = "payloads/ping.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "reply_to", eq = "at" }, { path = "reply_to", eq = "at" }]
+
+# Nobody asked: an event of its own (a new trace), reply_to null.
+[[steps]]
+stimulus = true
+expect_outputs = [{ path = "message", eq = "ring" }]
+
+[[steps]]
+send = "payloads/bad.json"
+expect_ack = { nack = { retryable = false } }
+
+[[steps]]
+send = "payloads/slow.json"
+expect_ack = { nack = { retryable = false } }
+
+[[steps]]
+redeliver = 1
+expect_ack = "ack"
+expect_outputs = [{ count = 0 }]

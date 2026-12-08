@@ -1,0 +1,25 @@
+{
+  "manifest_version": 2,
+  "id": "serial-transform",
+  "name": "Serial transform",
+  "version": "0.0.1",
+  "type": "TRANSFORM",
+  "description": "Talks to a device on a serial port both ways: each event is a command (bytes or text, or encoded by a packet schema or a Lua script), the device's replies are the outputs, and messages nobody asked for become events of their own.",
+  "executable": "bin/flwrs-serial-transform",
+  "launch_args_schema": "schema/launch_args.json",
+  "launch_args_style": "flags",
+  "threads": { "via": "arg", "name": "threads" },
+  "payload_schemas": {
+    "in": { "from_launch_args": "/in_schema", "default": "schema/in.raw.json" },
+    "out": { "from_launch_args": "/out_schema", "default": "schema/out.raw.json" }
+  },
+  "configurator": {
+    "executable": "bin/flwrs-serial-transform-config",
+    "fields": ["in_schema", "out_schema"]
+  },
+  "ui": {
+    "icon": "ui/serial.svg",
+    "categories": ["Devices"],
+    "docs": "README.md"
+  }
+}

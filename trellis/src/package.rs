@@ -34,7 +34,7 @@ pub struct PackageOptions {
     /// Release build (Rust crates); a debug build otherwise.
     pub release: bool,
     /// Where the ZIP goes (default: `<cargo target dir>/plugins/` for a Rust
-    /// crate, `<dir>/dist/` otherwise).
+    /// crate, a remote plugin definition's included, `<dir>/dist/` otherwise).
     pub out: Option<PathBuf>,
     /// A `trellis.toml` other than `<dir>/trellis.toml`.
     pub config: Option<PathBuf>,
@@ -182,6 +182,22 @@ pub fn build_remote_executable(opts: &PackageOptions) -> Result<PathBuf, String>
     Ok(build(opts, &config, None, &manifest, MANIFEST_FILE)?.executable)
 }
 
+/// Where a remote plugin definition's ZIP goes by default: where the
+/// plugin's builds go (`<cargo target dir>/plugins/` for a Rust crate without
+/// `[build]`), else `<dir>/dist/`. Nothing is built.
+fn remote_default_out(
+    dir: &Path,
+    config: &Config,
+    opts: &PackageOptions,
+) -> Result<PathBuf, String> {
+    if config.build.is_none() && dir.join("Cargo.toml").is_file() {
+        let metadata = cargo_metadata(&dir.join("Cargo.toml"), opts)?;
+        Ok(target_directory(&metadata).join("plugins"))
+    } else {
+        Ok(dir.join("dist"))
+    }
+}
+
 /// Builds and packages the plugin in `opts.dir`.
 pub fn package(opts: &PackageOptions) -> Result<Packaged, String> {
     let dir = &opts.dir;
@@ -211,7 +227,7 @@ pub fn package(opts: &PackageOptions) -> Result<Packaged, String> {
 
     // Build (a remote plugin definition: nothing to build or pack).
     let (executable, platform, default_out, configurator_built) = if remote {
-        (None, None, dir.join("dist"), None)
+        (None, None, remote_default_out(dir, &config, opts)?, None)
     } else {
         let built = build(opts, &config, flavor, &manifest, &manifest_file)?;
         (
@@ -374,6 +390,37 @@ fn cargo() -> Command {
     Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
 }
 
+/// `cargo metadata` (no dependencies) of the crate whose `Cargo.toml` is
+/// `manifest_path`, with `opts.target_dir` as its target directory if given.
+fn cargo_metadata(manifest_path: &Path, opts: &PackageOptions) -> Result<Value, String> {
+    let mut command = cargo();
+    if let Some(target_dir) = &opts.target_dir {
+        command.env("CARGO_TARGET_DIR", target_dir);
+    }
+    let output = command
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--manifest-path",
+        ])
+        .arg(manifest_path)
+        .output()
+        .map_err(|e| format!("couldn't run cargo metadata: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    serde_json::from_slice(&output.stdout).map_err(|e| format!("cargo metadata: {e}"))
+}
+
+fn target_directory(metadata: &Value) -> PathBuf {
+    PathBuf::from(metadata["target_directory"].as_str().unwrap_or("target"))
+}
+
 /// `cargo build` of the crate in `dir`; returns its binary.
 fn cargo_build(
     dir: &Path,
@@ -389,25 +436,7 @@ fn cargo_build(
         }
         command
     };
-    let output = cargo()
-        .args([
-            "metadata",
-            "--format-version",
-            "1",
-            "--no-deps",
-            "--manifest-path",
-        ])
-        .arg(&manifest_path)
-        .output()
-        .map_err(|e| format!("couldn't run cargo metadata: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    let metadata: Value =
-        serde_json::from_slice(&output.stdout).map_err(|e| format!("cargo metadata: {e}"))?;
+    let metadata = cargo_metadata(&manifest_path, opts)?;
     let wanted = manifest_path
         .canonicalize()
         .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
@@ -458,7 +487,7 @@ fn cargo_build(
             ));
         }
     };
-    let target_dir = PathBuf::from(metadata["target_directory"].as_str().unwrap_or("target"));
+    let target_dir = target_directory(&metadata);
 
     let mut build = cargo();
     build
@@ -621,6 +650,55 @@ mod tests {
             archive.by_name("run.sh").unwrap().unix_mode().unwrap() & 0o777,
             0o755
         );
+    }
+
+    /// A remote plugin definition builds nothing, but its ZIP goes where the
+    /// folder's builds go: the crate's target folder, else `dist/`.
+    #[test]
+    fn remote_definitions_go_where_builds_go() {
+        let manifest = r#"{"manifest_version":2,"id":"demo-remote","name":"Demo","version":"0.1.0","type":"SINK","launch":"remote","payload_schemas":{"in":"schema/in.json"}}"#;
+        let write = |root: &Path| {
+            std::fs::create_dir_all(root.join("schema")).unwrap();
+            std::fs::write(
+                root.join("schema/in.json"),
+                r#"{"fields":[{"key":"t","type":"STRING"}]}"#,
+            )
+            .unwrap();
+            std::fs::write(root.join("manifest.json"), manifest).unwrap();
+        };
+
+        let plain = tempfile::tempdir().unwrap();
+        write(plain.path());
+        let packaged = package(&PackageOptions::new(plain.path())).unwrap();
+        assert_eq!(
+            packaged.path,
+            plain.path().join("dist/demo-remote-0.1.0.zip")
+        );
+
+        let krate = tempfile::tempdir().unwrap();
+        let root = krate.path();
+        write(root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        let target_dir = root.join("elsewhere");
+        let opts = PackageOptions {
+            target_dir: Some(target_dir.clone()),
+            ..PackageOptions::new(root)
+        };
+        let packaged = package(&opts).unwrap();
+        assert_eq!(
+            packaged.path.canonicalize().unwrap(),
+            target_dir
+                .join("plugins/demo-remote-0.1.0.zip")
+                .canonicalize()
+                .unwrap()
+        );
+        assert!(!root.join("dist").exists());
     }
 
     #[test]

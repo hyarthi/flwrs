@@ -32,7 +32,7 @@ How the plugin is built depends on what its folder contains:
 - **A Rust crate** (`Cargo.toml`): `cargo build` (release unless `--debug`). The crate's version must equal `manifest.json`'s, and the manifest's `platforms` becomes the build's platform.
 - **A `[build]` section in `trellis.toml`**: its command runs, and its `executable` goes into the package. The command gets `TRELLIS_PROFILE`, `TRELLIS_FLAVOR` and `TRELLIS_TARGET` in its environment.
 - **Neither**: the manifest's executable goes in as it is, e.g. a script.
-- **A remote plugin definition** (`"launch": "remote"` in the manifest: a plugin that runs elsewhere, which the server only describes): nothing is built. The package holds the manifest and its files, without an executable or a platform (`<id>-<version>.zip`), and the server takes it like any package.
+- **A remote plugin definition** (`"launch": "remote"` in the manifest: a plugin that runs elsewhere, which the server only describes): nothing is built. The package holds the manifest and its files, without an executable or a platform (`<id>-<version>.zip`), and the server takes it like any package. It goes where the folder's builds go: `<cargo target dir>/plugins/` in a Rust crate (without `[build]`), `dist/` otherwise.
 
 The package holds the manifest, the executable (mode 0755), the files the manifest references, the files its launch-args schema names (a code field's `definitions`, a field's `x-flwrs-template`, a graph setting's catalog), and the `[package] include` patterns. It's reproducible: the same input gives the same bytes.
 

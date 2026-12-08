@@ -1,0 +1,31 @@
+{
+  "device": "${pty}",
+  "packet": {
+    "framing": {
+      "type": "lines"
+    },
+    "messages": [
+      {
+        "name": "reading",
+        "pattern": "^T=(?<t>-?[0-9.]+)$",
+        "fields": [
+          {
+            "name": "t",
+            "type": "float"
+          }
+        ]
+      },
+      {
+        "name": "status",
+        "pattern": "^S (?<text>.*)$",
+        "fields": [
+          {
+            "name": "text",
+            "type": "str"
+          }
+        ]
+      }
+    ]
+  },
+  "on_decode_error": "drop"
+}

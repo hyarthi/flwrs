@@ -1,0 +1,11 @@
+# Without fields, lines are sent as text.
+name = "raw lines"
+launch_args = "raw_lines.json"
+
+[[steps]]
+stimulus = true
+expect_outputs = [{ path = "text", eq = "T=-1.5" }]
+
+[[steps]]
+stimulus = true
+expect_outputs = [{ path = "text", eq = "S ready" }]

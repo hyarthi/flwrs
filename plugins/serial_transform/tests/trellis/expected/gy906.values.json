@@ -1,0 +1,45 @@
+{
+  "in_schema": {
+    "fields": [
+      {
+        "description": "The command type: which of the objects below is read",
+        "key": "command",
+        "type": "STRING"
+      }
+    ]
+  },
+  "out_schema": {
+    "fields": [
+      {
+        "description": "When the message's last byte was read",
+        "key": "receive_time",
+        "type": "DATETIME"
+      },
+      {
+        "description": "The command this replies to (null: a message nobody asked for)",
+        "key": "reply_to",
+        "type": "STRING"
+      },
+      {
+        "description": "What the sensor looks at, \u00b0C",
+        "key": "object_c",
+        "type": "F64"
+      },
+      {
+        "description": "The sensor itself, \u00b0C",
+        "key": "ambient_c",
+        "type": "F64"
+      },
+      {
+        "description": "The whole message's bytes",
+        "key": "raw",
+        "type": "BYTES"
+      },
+      {
+        "description": "Why the message didn't decode (its fields are then null)",
+        "key": "decode_error",
+        "type": "STRING"
+      }
+    ]
+  }
+}

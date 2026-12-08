@@ -1,0 +1,1 @@
+{ "device": "/dev/null", "packet": { "fields": [ { "name": "a", "type": "u1", "scal": 2 } ] } }

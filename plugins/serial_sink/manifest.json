@@ -1,0 +1,24 @@
+{
+  "manifest_version": 2,
+  "id": "serial-sink",
+  "name": "Serial sink",
+  "version": "0.0.1",
+  "type": "SINK",
+  "description": "Writes each event to a device on a serial port as a command: bytes or text as they come, or encoded by a packet schema (or a Lua script), and waits for the device's reply.",
+  "executable": "bin/flwrs-serial-sink",
+  "launch_args_schema": "schema/launch_args.json",
+  "launch_args_style": "flags",
+  "threads": { "via": "arg", "name": "threads" },
+  "payload_schemas": {
+    "in": { "from_launch_args": "/in_schema", "default": "schema/in.raw.json" }
+  },
+  "configurator": {
+    "executable": "bin/flwrs-serial-sink-config",
+    "fields": ["in_schema"]
+  },
+  "ui": {
+    "icon": "ui/serial.svg",
+    "categories": ["Outputs", "Devices"],
+    "docs": "README.md"
+  }
+}

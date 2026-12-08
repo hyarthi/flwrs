@@ -1,0 +1,4 @@
+name = "a packet schema with a mistake: refused, naming it"
+launch_args = "bad_packet.json"
+expect = "error"
+errors_contain = ["scal"]

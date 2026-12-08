@@ -1,0 +1,31 @@
+{
+  "out_schema": {
+    "fields": [
+      {
+        "description": "When the message's last byte was read",
+        "key": "receive_time",
+        "type": "DATETIME"
+      },
+      {
+        "description": "What the sensor looks at, °C",
+        "key": "object_c",
+        "type": "F64"
+      },
+      {
+        "description": "The sensor itself, °C",
+        "key": "ambient_c",
+        "type": "F64"
+      },
+      {
+        "description": "The whole message's bytes",
+        "key": "raw",
+        "type": "BYTES"
+      },
+      {
+        "description": "Why the message didn't decode (its fields are then null)",
+        "key": "decode_error",
+        "type": "STRING"
+      }
+    ]
+  }
+}

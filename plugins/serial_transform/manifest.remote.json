@@ -1,0 +1,23 @@
+{
+  "manifest_version": 2,
+  "id": "serial-transform-remote",
+  "name": "Serial transform (remote)",
+  "version": "0.0.1",
+  "type": "TRANSFORM",
+  "description": "A serial transform running on another machine (built with --features tls), connecting to this server's hub. Set the node's in and out schemas to what `flwrs-serial-transform in-schema` and `out-schema` print for its settings.",
+  "launch": "remote",
+  "launch_args_schema": "schema/launch_args.json",
+  "launch_args_style": "flags",
+  "payload_schemas": {
+    "in": { "from_launch_args": "/in_schema", "default": "schema/in.raw.json" },
+    "out": { "from_launch_args": "/out_schema", "default": "schema/out.raw.json" }
+  },
+  "configurator": {
+    "fields": ["in_schema", "out_schema"]
+  },
+  "ui": {
+    "icon": "ui/serial.svg",
+    "categories": ["Devices"],
+    "docs": "README.md"
+  }
+}

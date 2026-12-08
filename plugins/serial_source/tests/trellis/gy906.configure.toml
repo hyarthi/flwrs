@@ -1,0 +1,3 @@
+name = "the out schema follows the packet schema"
+launch_args = "gy906_configure.json"
+values = "expected/gy906.values.json"

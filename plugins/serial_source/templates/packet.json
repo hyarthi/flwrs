@@ -1,0 +1,19 @@
+{
+  "description": "A starting point: a device that sends text lines, such as \"T=21.5 H=40.2\" for a reading and \"STATUS ready\" when its state changes. Replace the patterns and fields with your device's. Binary framing (sync bytes, lengths, checksums), bit fields, scaling and the rest are in the packet schema reference, docs/serial-packet-schema.md.",
+  "framing": { "type": "lines", "delimiter": "\n" },
+  "messages": [
+    {
+      "name": "reading",
+      "pattern": "^T=(?<temperature>-?[0-9.]+) H=(?<humidity>[0-9.]+)$",
+      "fields": [
+        { "name": "temperature", "type": "float", "description": "°C" },
+        { "name": "humidity", "type": "float", "description": "Relative humidity, %" }
+      ]
+    },
+    {
+      "name": "status",
+      "pattern": "^STATUS (?<state>[a-z_]+)$",
+      "fields": [{ "name": "state", "type": "str" }]
+    }
+  ]
+}

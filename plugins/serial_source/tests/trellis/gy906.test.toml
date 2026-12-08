@@ -1,0 +1,18 @@
+# The thermometer's messages, written to a pseudo-terminal by tests/trellis.rs
+# (`${pty}`), one per stimulus: a whole message; a message after noise and a
+# corrupt one (the noise and the corrupt message are dropped); a message of
+# another kind (sent with raw and decode_error).
+name = "decodes the thermometer's messages"
+launch_args = "gy906.json"
+
+[[steps]]
+stimulus = true
+expect_outputs = [{ path = "ambient_c", eq = 26.67 }]
+
+[[steps]]
+stimulus = true
+expect_outputs = [{ path = "object_c", eq = 24.2 }]
+
+[[steps]]
+stimulus = true
+expect_outputs = [{ path = "decode_error", eq = "kind is 21, not 69" }]

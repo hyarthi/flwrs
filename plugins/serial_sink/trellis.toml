@@ -1,0 +1,14 @@
+# flwrs-trellis settings for the serial sink.
+# The audit runs without a port: the plugin keeps trying to open it and
+# connects to the hub meanwhile (its commands are refused as retryable). The
+# behaviour tests need a pseudo-terminal that tests/trellis.rs makes, so they
+# run with `cargo test`.
+
+[audit]
+launch_args = "tests/trellis/audit.json"
+
+# The remote flavour: a remote plugin definition (no executable here) for
+# nodes whose plugin runs on another machine. Its binary is built there, or
+# cross-built, with `--features tls`.
+[flavors.remote]
+manifest = "manifest.remote.json"

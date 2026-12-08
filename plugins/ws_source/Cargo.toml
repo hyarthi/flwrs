@@ -21,7 +21,7 @@ test = false # no unit tests of its own
 
 [dependencies]
 flwrs-plugin = { workspace = true, features = ["cli", "tls"] }
-flwrs-plugin-kit.workspace = true
+flwrs-plugin-kit = { workspace = true, features = ["http"] }
 flwrs-types.workspace = true
 axum = { workspace = true, features = ["ws"] }
 parking_lot.workspace = true

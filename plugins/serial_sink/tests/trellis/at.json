@@ -1,0 +1,17 @@
+{
+  "device": "${pty}",
+  "packet": {
+    "description": "A made-up line device in the style of AT commands: VAL lines before OK, ERROR n for a refusal, RING when nobody asked.",
+    "framing": { "type": "lines", "delimiter": "\r" },
+    "messages": [
+      { "name": "ok", "pattern": "^OK$" },
+      { "name": "error", "pattern": "^ERROR (?<code>[0-9]+)$", "fields": [{ "name": "code", "type": "int" }] },
+      { "name": "value", "pattern": "^VAL (?<v>-?[0-9]+)$", "fields": [{ "name": "v", "type": "int" }] },
+      { "name": "ring", "pattern": "^RING$" }
+    ],
+    "commands": [
+      { "name": "at", "format": "{cmd}", "fields": [{ "name": "cmd", "type": "str" }] }
+    ],
+    "reply": { "expect": ["ok"], "interim": ["value"], "error": ["error"], "timeout_ms": 300 }
+  }
+}

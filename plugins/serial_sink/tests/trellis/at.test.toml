@@ -1,0 +1,23 @@
+# Commands to a made-up line device on a pseudo-terminal (tests/trellis.rs
+# answers as the device: PING → VAL 7, OK; BAD → ERROR 3; SLOW → nothing).
+name = "acks by the device's reply"
+launch_args = "at.json"
+
+[[steps]]
+send = "payloads/ping.json"
+expect_ack = "ack"
+
+[[steps]]
+send = "payloads/bad.json"
+expect_ack = { nack = { retryable = false } }
+
+# No reply in time; without retry_on_restart it isn't retried.
+[[steps]]
+send = "payloads/slow.json"
+expect_ack = { nack = { retryable = false } }
+
+# Delivered again: it may have reached the device, so it isn't written again
+# (tests/trellis.rs checks what the device read).
+[[steps]]
+redeliver = 1
+expect_ack = "ack"

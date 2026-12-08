@@ -1,6 +1,6 @@
 [package]
 name = "flwrs-plugin-kit"
-description = "Shared code for flwrs' own plugins: the HTTP server core (TLS / mTLS, HTTP/1.1 and HTTP/2, limits, health, inbound auth, header policy), JSON Schema in API documents, and the push sinks' broadcast core."
+description = "Shared code for flwrs' own plugins: the HTTP server core (TLS / mTLS, HTTP/1.1 and HTTP/2, limits, health, inbound auth, header policy), JSON Schema in API documents, the push sinks' broadcast core (feature http), and the serial plugins' core (feature serial)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,25 +11,55 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# All of it for the crate's own tests; plugins depend on it without default
+# features and pick theirs.
+default = ["http", "serial-lua"]
+# The HTTP server core, JSON Schema in API documents and the broadcast core
+# (the HTTP and WebSocket sources and push sinks).
+http = [
+    "dep:axum", "dep:hyper", "dep:hyper-util", "dep:tower", "dep:tokio", "dep:rustls",
+    "dep:tokio-rustls", "dep:x509-parser", "dep:sha256", "dep:log", "dep:jsonschema",
+    "dep:base64",
+]
+# The serial plugins' core: ports, the packet schema, framing, decoding,
+# encoding and the link (reader and writer threads, exchanges).
+serial = ["dep:memchr", "dep:regex", "dep:rustix", "dep:serialport", "dep:pbjson-types", "dep:tokio", "dep:log"]
+# Lua hooks for the serial plugins (vendored Lua: needs a C compiler for the target).
+serial-lua = ["serial", "flwrs-types/lua", "dep:mlua"]
+
 [dependencies]
 flwrs-plugin = { workspace = true, features = ["cli"] } # read_json for settings files
-axum.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
 parking_lot.workspace = true
-tower.workspace = true
-tokio.workspace = true
-rustls.workspace = true
-tokio-rustls.workspace = true
-x509-parser.workspace = true
-sha256.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-log.workspace = true
-jsonschema.workspace = true # validators inside OpenAPI / AsyncAPI documents
-flwrs-types.workspace = true # payloads → broadcast messages
-base64.workspace = true # binary data in JSON envelopes
+flwrs-types.workspace = true # payloads → broadcast messages; the serial plugins' Lua hooks
+axum = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+tower = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+x509-parser = { workspace = true, optional = true }
+sha256 = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+jsonschema = { workspace = true, optional = true } # validators inside OpenAPI / AsyncAPI documents
+base64 = { workspace = true, optional = true } # binary data in JSON envelopes
+regex = { workspace = true, optional = true } # serial: line patterns
+memchr = { workspace = true, optional = true } # serial: finding sync and delimiter bytes
+pbjson-types = { workspace = true, optional = true } # serial: DATETIME values
+mlua = { workspace = true, optional = true } # serial-lua: tables for the hooks
+
+# The serial port itself: termios on Unix (Linux, Android, macOS, the BSDs,
+# illumos) through rustix, which sets any speed the system takes (Linux:
+# TCSETS2 / BOTHER); the serialport crate's Win32 calls on Windows.
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["termios", "fs"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+serialport = { workspace = true, optional = true }
 
 [dev-dependencies]
 axum = { workspace = true, features = ["ws"] } # a WebSocket route through the core
@@ -38,6 +68,9 @@ futures-util.workspace = true
 reqwest.workspace = true
 rcgen.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { workspace = true, features = ["term", "fs"] } # pseudo-terminals stand in for ports
 
 [lib]
 # No doc examples to run: rustdoc would still take seconds per crate.

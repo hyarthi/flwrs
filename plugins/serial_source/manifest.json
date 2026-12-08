@@ -1,0 +1,24 @@
+{
+  "manifest_version": 2,
+  "id": "serial-source",
+  "name": "Serial source",
+  "version": "0.0.1",
+  "type": "SOURCE",
+  "description": "Reads a serial port, cuts the stream into messages and sends them as bytes, or decoded into typed fields by a packet schema.",
+  "executable": "bin/flwrs-serial-source",
+  "launch_args_schema": "schema/launch_args.json",
+  "launch_args_style": "flags",
+  "threads": { "via": "arg", "name": "threads" },
+  "payload_schemas": {
+    "out": { "from_launch_args": "/out_schema", "default": "schema/out.raw.json" }
+  },
+  "configurator": {
+    "executable": "bin/flwrs-serial-source-config",
+    "fields": ["out_schema"]
+  },
+  "ui": {
+    "icon": "ui/serial.svg",
+    "categories": ["Inputs", "Devices"],
+    "docs": "README.md"
+  }
+}

@@ -21,6 +21,9 @@ members = [
     "plugins/http_push_sink",
     "plugins/ws_push_sink",
     "plugins/cv_source",
+    "plugins/serial_source",
+    "plugins/serial_sink",
+    "plugins/serial_transform",
     "e2e",
     "trellis",
 ]
@@ -44,7 +47,7 @@ flwrs-plugin = { path = "plugin", version = "0.0.12", default-features = false }
 flwrs-types = { path = "types" }
 # The script transform's state store and Lua host (the accumulator builds on them).
 flwrs-script-transform = { path = "plugins/script_transform" }
-flwrs-plugin-kit = { path = "plugins/kit" }
+flwrs-plugin-kit = { path = "plugins/kit", default-features = false }
 # The developer toolkit, as a dev-dependency of the plugins here (their tests run it).
 flwrs-trellis = { path = "trellis" }
 
@@ -85,6 +88,9 @@ base64 = "0.22.1" # the JSON codec's bytes (flwrs-types)
 # libsqlite3-sys as sqlx (0.37): only one crate may link the C library.
 rusqlite = { version = "0.39.0", features = ["bundled"] }
 glob = "0.3.4" # trellis: test/bench file lists and package include/exclude patterns
+# The serial source: text lines decoded by a pattern with named groups (already in the tree).
+memchr = "2.8.3" # serial framing: SIMD searches for sync and delimiter bytes
+regex = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode"] }
 
 # time (ticker): jiff reads the system time zone database on Unix and bundles it
 # on Windows, so the binary stays small; croner on top of it for cron patterns.
@@ -101,7 +107,10 @@ fs4 = "1.1.0"
 flate2 = "1.1.10"
 # Lua 5.4 for edge mappings, compiled from vendored C sources (needs a C compiler for the target).
 mlua = { version = "0.12.2", features = ["lua54", "vendored", "send"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std"] } # serial ports: termios with any speed the system takes, no unsafe of ours
 nix = { version = "0.31.3", default-features = false, features = ["signal"] }
+# The serial source on Windows (Unix ports go through nix's termios).
+serialport = { version = "4.10.1", default-features = false }
 # Windows: node folders link the plugin's package folders as junctions (no special rights needed).
 junction = "2.1.0"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading"] }

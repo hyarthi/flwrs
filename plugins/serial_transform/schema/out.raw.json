@@ -1,0 +1,19 @@
+{
+  "fields": [
+    {
+      "key": "receive_time",
+      "description": "When the message's last byte was read",
+      "type": "DATETIME"
+    },
+    {
+      "key": "reply_to",
+      "description": "The command this replies to (null: a message nobody asked for)",
+      "type": "STRING"
+    },
+    {
+      "key": "data",
+      "description": "The message's bytes",
+      "type": "BYTES"
+    }
+  ]
+}

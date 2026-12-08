@@ -1,0 +1,22 @@
+# Text lines with two message types; a line neither fits is dropped
+# (on_decode_error = drop). Each stimulus writes a line from tests/trellis.rs.
+name = "message types in text lines"
+launch_args = "lines.json"
+
+[[steps]]
+stimulus = true
+expect_outputs = [{ path = "reading.t", eq = -1.5 }]
+
+[[steps]]
+stimulus = true
+expect_outputs = [{ path = "status.text", eq = "ready" }]
+
+# "hello" fits neither type: no event.
+[[steps]]
+stimulus = true
+within_ms = 500
+expect_outputs = [{ count = 0 }]
+
+[[steps]]
+stimulus = true
+expect_outputs = [{ path = "message", eq = "reading" }]

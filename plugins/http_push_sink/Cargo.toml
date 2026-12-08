@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 flwrs-plugin = { workspace = true, features = ["cli", "tls"] }
-flwrs-plugin-kit.workspace = true
+flwrs-plugin-kit = { workspace = true, features = ["http"] }
 axum.workspace = true
 tokio.workspace = true
 clap.workspace = true

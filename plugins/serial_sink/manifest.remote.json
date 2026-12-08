@@ -1,0 +1,22 @@
+{
+  "manifest_version": 2,
+  "id": "serial-sink-remote",
+  "name": "Serial sink (remote)",
+  "version": "0.0.1",
+  "type": "SINK",
+  "description": "A serial sink running on another machine (built with --features tls), connecting to this server's hub. Set the node's in schema to what `flwrs-serial-sink in-schema` prints for its settings.",
+  "launch": "remote",
+  "launch_args_schema": "schema/launch_args.json",
+  "launch_args_style": "flags",
+  "payload_schemas": {
+    "in": { "from_launch_args": "/in_schema", "default": "schema/in.raw.json" }
+  },
+  "configurator": {
+    "fields": ["in_schema"]
+  },
+  "ui": {
+    "icon": "ui/serial.svg",
+    "categories": ["Outputs", "Devices"],
+    "docs": "README.md"
+  }
+}

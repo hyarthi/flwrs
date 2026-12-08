@@ -1,0 +1,14 @@
+{
+  "fields": [
+    {
+      "key": "data",
+      "description": "The command's bytes (its body: the framing is put around it); or text",
+      "type": "BYTES"
+    },
+    {
+      "key": "text",
+      "description": "The command as text (its body: the framing is put around it); or data",
+      "type": "STRING"
+    }
+  ]
+}

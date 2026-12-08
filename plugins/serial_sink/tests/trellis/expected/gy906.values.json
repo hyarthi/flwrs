@@ -1,0 +1,11 @@
+{
+  "in_schema": {
+    "fields": [
+      {
+        "description": "The command type: which of the objects below is read",
+        "key": "command",
+        "type": "STRING"
+      }
+    ]
+  }
+}
