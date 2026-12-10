@@ -15,6 +15,7 @@
 //! features = []
 //! no_default_features = true
 //! manifest = "manifest.edge.json"
+//! binaries = []                   # more binaries of the crate, packed beside the executable
 //!
 //! [uploads]                       # files uploaded to the node (manifest v2)
 //! "model.onnx" = "tests/model.onnx"
@@ -85,6 +86,9 @@ pub struct Flavor {
     pub no_default_features: bool,
     /// A manifest to use instead of `manifest.json`.
     pub manifest: Option<String>,
+    /// More binaries of the crate (Rust crates), built with the plugin and
+    /// packed beside its executable, e.g. a helper the plugin runs.
+    pub binaries: Vec<String>,
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]

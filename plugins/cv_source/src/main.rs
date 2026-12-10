@@ -158,10 +158,17 @@ mod package_tests {
     #[test]
     fn launch_args_schema_matches_the_cli() {
         let schema = json("schema/launch_args.json");
-        let from_schema: BTreeSet<String> = schema["properties"]
-            .as_object()
-            .unwrap()
+        let properties = schema["properties"].as_object().unwrap();
+        // Settings that come as environment variables have no flag.
+        let env: Vec<&str> = properties
+            .values()
+            .filter(|v| v["x-flwrs-launch"]["via"] == "env")
+            .filter_map(|v| v["x-flwrs-launch"]["alias"].as_str())
+            .collect();
+        assert_eq!(env, [flwrs_cv_source::ingest::PASSWORD_ENV]);
+        let from_schema: BTreeSet<String> = properties
             .iter()
+            .filter(|(_, v)| v["x-flwrs-launch"]["via"] != "env")
             .map(|(k, v)| match v["x-flwrs-launch"]["alias"].as_str() {
                 Some(alias) => alias.to_string(),
                 None => k.replace('_', "-"),

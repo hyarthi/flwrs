@@ -2,6 +2,7 @@
 //! REST, validated, unpacked into `[plugins] dir`, and tracked in `plugins`.
 
 pub(crate) mod api;
+mod bundled;
 pub(crate) mod config;
 pub(crate) mod definition;
 pub(crate) mod manifest;
@@ -36,6 +37,13 @@ pub(crate) async fn init(director: DirectorHandle) -> &'static Service {
             service
         })
         .await
+}
+
+/// Installs or upgrades the packages in `[plugins] install_dir`, if set.
+/// Called at start-up after the scene service, so upgrades can run
+/// configurators; a package that fails is logged and skipped.
+pub(crate) async fn install_bundled() {
+    bundled::install_from_dir(service()).await;
 }
 
 /// The plugin service. Panics if [`init`] hasn't run.

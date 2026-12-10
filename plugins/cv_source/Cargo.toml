@@ -23,21 +23,45 @@ name = "flwrs-cv-source"
 path = "src/main.rs"
 
 [[bin]]
+name = "flwrs-cv-gst"
+path = "src/bin/gst.rs"
+required-features = ["gstreamer-helper"]
+test = false
+
+[[bin]]
 name = "flwrs-cv-source-config"
 path = "src/bin/config.rs"
 test = false # no unit tests of its own
 
 [features]
-default = ["ort", "camera-nokhwa", "lua"]
+default = ["ort", "camera-nokhwa", "lua", "rtsp", "openh264", "v4l2-m2m"]
 # Inference runtimes (at least one).
 ort = ["dep:ort"]
 tract = ["dep:tract-onnx"]
 # macOS: nokhwa as the fallback camera backend.
 camera-nokhwa = ["dep:nokhwa"]
+# IP cameras over RTSP (retina, pure Rust).
+rtsp = ["dep:retina", "dep:futures-util"]
+# H.264 in software through Cisco's OpenH264, loaded at run time (not on
+# static musl builds: they can't load libraries).
+openh264 = ["dep:openh264", "dep:openh264-sys2"]
+# Linux hardware decoders through V4L2 memory-to-memory devices.
+v4l2-m2m = ["dep:v4l2r", "dep:anyhow"]
+# Builds the GStreamer helper, `flwrs-cv-gst` (needs the GStreamer development
+# files; the plugin itself never links GStreamer).
+gstreamer-helper = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video"]
 # Lua rule nodes (vendored Lua 5.4).
 lua = ["flwrs-types/lua"]
 # The debug mode's window (without it, the debug mode prints to the console).
 debug-window = ["dep:winit", "dep:softbuffer"]
+# Linux (glibc) builds for older systems: ONNX Runtime with libstdc++ and
+# libgcc linked statically and glibc 2.38's C23 `strto*` symbols provided by
+# a C file, so the binaries need glibc 2.35 (Debian 12, Ubuntu 22.04) instead
+# of 2.38. Build with `ORT_CXX_STDLIB=` (empty). No effect elsewhere.
+compat = ["ort"]
+
+[build-dependencies]
+cc.workspace = true
 
 [dependencies]
 flwrs-plugin = { workspace = true, features = ["cli", "tls"] } # TLS for remote use
@@ -56,6 +80,14 @@ image.workspace = true # still images (PNG; a folder input)
 zune-jpeg.workspace = true
 zune-core.workspace = true
 yuvutils-rs.workspace = true
+retina = { workspace = true, optional = true }
+url.workspace = true
+futures-util = { workspace = true, optional = true }
+openh264 = { workspace = true, optional = true }
+openh264-sys2 = { workspace = true, optional = true }
+gstreamer = { workspace = true, optional = true }
+gstreamer-app = { workspace = true, optional = true }
+gstreamer-video = { workspace = true, optional = true }
 winit = { workspace = true, optional = true }
 softbuffer = { workspace = true, optional = true }
 
@@ -71,6 +103,8 @@ objc2-core-video.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 v4l.workspace = true
+v4l2r = { workspace = true, optional = true }
+anyhow = { workspace = true, optional = true } # v4l2r's callbacks return it
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true

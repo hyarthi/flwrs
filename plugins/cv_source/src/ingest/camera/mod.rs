@@ -235,6 +235,14 @@ pub fn open(
     )]
     workdir: &Path,
 ) -> Result<Box<dyn FrameSource>, IngestError> {
+    if config.backend == CameraBackend::Libcamera {
+        let what = format!(
+            "libcamera camera {}",
+            config.device.as_deref().unwrap_or("(the first)")
+        );
+        return super::video::gst::PipelineSource::open(None, &libcamera_pipeline(config), what)
+            .map(|s| Box::new(s) as Box<dyn FrameSource>);
+    }
     #[cfg(target_os = "macos")]
     {
         #[cfg_attr(not(feature = "camera-nokhwa"), allow(unused_mut))]
@@ -252,6 +260,7 @@ pub fn open(
             CameraBackend::Auto => native(),
             #[cfg(not(feature = "camera-nokhwa"))]
             CameraBackend::Nokhwa => Err(IngestError::fatal("nokhwa isn't in this build")),
+            CameraBackend::Libcamera => unreachable!("handled above"),
         }
     }
     #[cfg(target_os = "linux")]
@@ -277,14 +286,54 @@ pub fn open(
     }
 }
 
+/// The helper's pipeline for a libcamera camera: `libcamerasrc`, then the
+/// size and rate asked for (the rest is the camera's choice).
+pub(crate) fn libcamera_pipeline(config: &CameraConfig) -> String {
+    let mut out = "libcamerasrc".to_string();
+    if let Some(name) = config
+        .device
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    {
+        let quoted = name.replace('\\', "\\\\").replace('"', "\\\"");
+        out.push_str(&format!(" camera-name=\"{quoted}\""));
+    }
+    let mut caps = vec![];
+    if let (Some(w), Some(h)) = (config.width, config.height) {
+        caps.push(format!("width={w},height={h}"));
+    }
+    if let Some(fps) = config.fps {
+        caps.push(format!("framerate={fps}/1"));
+    }
+    if !caps.is_empty() {
+        out.push_str(&format!(" ! video/x-raw,{}", caps.join(",")));
+    }
+    out
+}
+
 /// Finds the configured camera among those the OS lists, opening none, so
 /// it's safe while something else (a running node) holds the device. Returns
 /// its name.
 pub fn find(config: &CameraConfig) -> Result<String, IngestError> {
+    if config.backend == CameraBackend::Libcamera {
+        let missing = super::video::gst::missing_elements(None, &["libcamerasrc"])
+            .map_err(IngestError::fatal)?;
+        if !missing.is_empty() {
+            return Err(IngestError::fatal(
+                "the host's GStreamer has no libcamerasrc (install libcamera's GStreamer plugin, \
+                 e.g. the gstreamer1.0-libcamera package)",
+            ));
+        }
+        return Ok(config
+            .device
+            .clone()
+            .unwrap_or_else(|| "the first libcamera camera".into()));
+    }
     #[cfg(target_os = "macos")]
     let listed = macos::list()?;
     #[cfg(target_os = "linux")]
-    let listed = v4l2::list();
+    let listed = v4l2::list(config.device.as_deref())?;
     #[cfg(windows)]
     let listed = windows::list()?;
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]

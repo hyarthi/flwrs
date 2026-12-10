@@ -101,7 +101,7 @@ pub struct DebugArgs {
     #[arg(long)]
     pub max_frames: Option<u64>,
 
-    /// Cores the models may use (default: the runtime's choice)
+    /// Cores the models may use (default: one thread per model)
     #[arg(long, default_value_t = 0)]
     pub threads: usize,
 }

@@ -29,7 +29,7 @@ flwrs-trellis package path/to/plugin --flavor edge --debug --out dist/
 
 How the plugin is built depends on what its folder contains:
 
-- **A Rust crate** (`Cargo.toml`): `cargo build` (release unless `--debug`). The crate's version must equal `manifest.json`'s, and the manifest's `platforms` becomes the build's platform.
+- **A Rust crate** (`Cargo.toml`): `cargo build` (release unless `--debug`). The crate's version must equal `manifest.json`'s, and the manifest's `platforms` becomes the build's platform. For a Windows target the executables are packed with `.exe` (in the ZIP and the packed manifest) when the manifest's paths have no extension.
 - **A `[build]` section in `trellis.toml`**: its command runs, and its `executable` goes into the package. The command gets `TRELLIS_PROFILE`, `TRELLIS_FLAVOR` and `TRELLIS_TARGET` in its environment.
 - **Neither**: the manifest's executable goes in as it is, e.g. a script.
 - **A remote plugin definition** (`"launch": "remote"` in the manifest: a plugin that runs elsewhere, which the server only describes): nothing is built. The package holds the manifest and its files, without an executable or a platform (`<id>-<version>.zip`), and the server takes it like any package. It goes where the folder's builds go: `<cargo target dir>/plugins/` in a Rust crate (without `[build]`), `dist/` otherwise.
@@ -265,6 +265,7 @@ exclude = ["**/__pycache__/**"]
 features = []
 no_default_features = true
 manifest = "manifest.edge.json"
+binaries = []                    # Rust crates: more of its binaries, built and packed beside the executable
 
 [uploads]                        # files uploaded to the node, for "source": "upload" launch args
 "model.onnx" = "tests/model.onnx"

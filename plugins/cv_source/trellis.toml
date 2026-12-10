@@ -1,3 +1,33 @@
 # flwrs-trellis settings (cargo trellis audit plugins/cv_source)
 [audit]
 launch_args = "tests/trellis/minimal.json"
+
+# Release flavours (same plugin id; the zip name carries the flavour).
+# The glibc Linux ones carry the GStreamer helper (flwrs-cv-gst) beside the
+# plugin; it links GStreamer's libraries, which the host provides (building
+# it needs them for the target: see release/build.sh).
+
+# gstreamer: the default build plus the helper.
+[flavors.gstreamer]
+features = ["gstreamer-helper"]
+binaries = ["flwrs-cv-gst"]
+
+# compat: ONNX Runtime for glibc 2.35+ (Debian 12, Ubuntu 22.04); needs
+# ORT_CXX_STDLIB= (empty).
+[flavors.compat]
+no_default_features = true
+features = ["ort", "lua", "compat", "rtsp", "openh264", "v4l2-m2m", "gstreamer-helper"]
+binaries = ["flwrs-cv-gst"]
+
+# tract: the pure-Rust runtime, for systems without ONNX Runtime builds (musl,
+# older glibc). No OpenH264 and no helper: the static musl build can't load
+# libraries.
+[flavors.tract]
+no_default_features = true
+features = ["tract", "lua", "rtsp", "v4l2-m2m"]
+
+# tract-gstreamer: tract for older glibc, with OpenH264 and the helper.
+[flavors.tract-gstreamer]
+no_default_features = true
+features = ["tract", "lua", "rtsp", "openh264", "v4l2-m2m", "gstreamer-helper"]
+binaries = ["flwrs-cv-gst"]

@@ -81,6 +81,8 @@ struct Build {
     default_out: PathBuf,
     /// A Rust crate's configurator binary.
     configurator: Option<PathBuf>,
+    /// The flavor's other binaries (`binaries`), by name.
+    extras: Vec<(String, PathBuf)>,
 }
 
 /// Builds the plugin's executable: `[build]`, cargo, or the manifest's file.
@@ -104,6 +106,10 @@ fn build(
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default()
         });
+    let extras = flavor.map(|f| f.binaries.as_slice()).unwrap_or_default();
+    if !extras.is_empty() && (config.build.is_some() || !dir.join("Cargo.toml").is_file()) {
+        return Err("a flavor's binaries are binaries of a Rust crate: this plugin isn't one".into());
+    }
     let built = if let Some(build) = &config.build {
         let (program, args) = build
             .command
@@ -129,9 +135,10 @@ fn build(
             platform: None,
             default_out: dir.join("dist"),
             configurator: None,
+            extras: vec![],
         }
     } else if dir.join("Cargo.toml").is_file() {
-        let built = cargo_build(dir, opts, flavor, configurator_bin.as_deref())?;
+        let built = cargo_build(dir, opts, flavor, configurator_bin.as_deref(), extras)?;
         if built.version != manifest.version {
             return Err(format!(
                 "{manifest_file} version {} doesn't match Cargo.toml version {}",
@@ -143,6 +150,7 @@ fn build(
             platform: Some(platform_of(opts.target.as_deref())?),
             default_out: built.target_dir.join("plugins"),
             configurator: built.configurator,
+            extras: built.extras,
         }
     } else if manifest.executable.is_empty() {
         return Err(format!(
@@ -154,6 +162,7 @@ fn build(
             platform: None,
             default_out: dir.join("dist"),
             configurator: None,
+            extras: vec![],
         }
     };
     if !built.executable.is_file() {
@@ -198,6 +207,20 @@ fn remote_default_out(
     }
 }
 
+/// The path a built executable is packed at: the manifest's, plus `.exe`
+/// for a Windows build (Windows starts a program only by its extension) when
+/// the manifest names none.
+fn packed_name(built: &Path, path: &str) -> String {
+    let is_exe = built
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    if is_exe && Path::new(path).extension().is_none() {
+        format!("{path}.exe")
+    } else {
+        path.to_string()
+    }
+}
+
 /// Builds and packages the plugin in `opts.dir`.
 pub fn package(opts: &PackageOptions) -> Result<Packaged, String> {
     let dir = &opts.dir;
@@ -226,8 +249,8 @@ pub fn package(opts: &PackageOptions) -> Result<Packaged, String> {
     let remote = manifest.is_remote_only();
 
     // Build (a remote plugin definition: nothing to build or pack).
-    let (executable, platform, default_out, configurator_built) = if remote {
-        (None, None, remote_default_out(dir, &config, opts)?, None)
+    let (executable, platform, default_out, configurator_built, extras) = if remote {
+        (None, None, remote_default_out(dir, &config, opts)?, None, vec![])
     } else {
         let built = build(opts, &config, flavor, &manifest, &manifest_file)?;
         (
@@ -235,6 +258,7 @@ pub fn package(opts: &PackageOptions) -> Result<Packaged, String> {
             built.platform,
             built.default_out,
             built.configurator,
+            built.extras,
         )
     };
     if let Some(platform) = &platform {
@@ -244,7 +268,9 @@ pub fn package(opts: &PackageOptions) -> Result<Packaged, String> {
     // Files: path in the ZIP → (source, mode).
     let mut files: BTreeMap<String, (PathBuf, u32)> = BTreeMap::new();
     if let Some(executable) = &executable {
-        files.insert(manifest.executable.clone(), (executable.clone(), 0o755));
+        let name = packed_name(executable, &manifest.executable);
+        manifest_value["executable"] = Value::String(name.clone());
+        files.insert(name, (executable.clone(), 0o755));
     }
     if let Some(c) = manifest
         .configurator
@@ -260,7 +286,28 @@ pub fn package(opts: &PackageOptions) -> Result<Packaged, String> {
                 source.display()
             ));
         }
-        files.insert(c.executable.clone(), (source, 0o755));
+        let name = packed_name(&source, &c.executable);
+        manifest_value["configurator"]["executable"] = Value::String(name.clone());
+        files.insert(name, (source, 0o755));
+    }
+    // The flavor's other binaries, beside the executable.
+    if let Some(executable) = &executable {
+        let beside = Path::new(&packed_name(executable, &manifest.executable))
+            .parent()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        for (bin, path) in &extras {
+            let name = packed_name(path, bin);
+            let name = if beside.is_empty() {
+                name
+            } else {
+                format!("{beside}/{name}")
+            };
+            if files.contains_key(&name) {
+                return Err(format!("the binary {bin} would replace {name} in the package"));
+            }
+            files.insert(name, (path.clone(), 0o755));
+        }
     }
     for (field, path) in manifest.file_references() {
         if !matches!(field, "executable" | "configurator.executable") {
@@ -382,6 +429,8 @@ struct Built {
     binary: PathBuf,
     /// The configurator's binary (a second binary of the crate).
     configurator: Option<PathBuf>,
+    /// More binaries asked for, by name.
+    extras: Vec<(String, PathBuf)>,
     version: String,
     target_dir: PathBuf,
 }
@@ -427,6 +476,7 @@ fn cargo_build(
     opts: &PackageOptions,
     flavor: Option<&Flavor>,
     configurator_bin: Option<&str>,
+    extras: &[String],
 ) -> Result<Built, String> {
     let manifest_path = dir.join("Cargo.toml");
     let cargo = || {
@@ -471,9 +521,12 @@ fn cargo_build(
             "the manifest's configurator is {c:?}, but the crate {name} has no binary of that name"
         ));
     }
+    if let Some(missing) = extras.iter().find(|e| !bins.contains(e)) {
+        return Err(format!("the crate {name} has no binary {missing:?}"));
+    }
     let plugin_bins: Vec<String> = bins
         .iter()
-        .filter(|b| Some(b.as_str()) != configurator_bin)
+        .filter(|b| Some(b.as_str()) != configurator_bin && !extras.contains(b))
         .cloned()
         .collect();
     let bin = match plugin_bins.as_slice() {
@@ -496,6 +549,9 @@ fn cargo_build(
         .args(["--package", &name, "--bin", &bin]);
     if let Some(c) = configurator_bin {
         build.args(["--bin", c]);
+    }
+    for extra in extras {
+        build.args(["--bin", extra]);
     }
     if opts.release {
         build.arg("--release");
@@ -529,6 +585,7 @@ fn cargo_build(
     let exe = |b: &str| binary_dir.join(format!("{b}{}", if windows { ".exe" } else { "" }));
     Ok(Built {
         configurator: configurator_bin.map(exe),
+        extras: extras.iter().map(|e| (e.clone(), exe(e))).collect(),
         binary: exe(&bin),
         version,
         target_dir,
@@ -584,6 +641,17 @@ pub fn platform_of(triple: Option<&str>) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_executables_are_packed_with_their_extension() {
+        let exe = Path::new("target/release/plugin.exe");
+        assert_eq!(packed_name(exe, "bin/plugin"), "bin/plugin.exe");
+        assert_eq!(packed_name(exe, "bin/plugin.exe"), "bin/plugin.exe");
+        assert_eq!(
+            packed_name(Path::new("target/release/plugin"), "bin/plugin"),
+            "bin/plugin"
+        );
+    }
 
     #[test]
     fn platforms_of_targets() {

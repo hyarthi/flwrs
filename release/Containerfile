@@ -1,0 +1,87 @@
+# The release build image: every Linux, musl and Windows flavour, for both
+# architectures, from one container (native or cross, whatever the host's
+# architecture is). macOS builds run on a Mac, outside it.
+#
+#   gcc / g++ (+ the other architecture's cross g++): glibc builds against the
+#     image's own glibc (Debian 13: the CV source's main flavour); GCC 14's
+#     libstdc++ is what ONNX Runtime's prebuilt libraries need.
+#   zig + cargo-zigbuild: glibc builds for an older glibc (the core release,
+#     the CV source's nix-tract flavour) and musl builds.
+#   clang / lld / llvm + cargo-xwin: Windows (MSVC) builds.
+#   Node.js + npm: the web UI.
+#   cargo-about: third-party licence notices.
+FROM docker.io/library/rust:1-trixie
+
+ARG ZIG_VERSION=0.17.1
+ARG CARGO_ZIGBUILD_VERSION=0.24.1
+ARG CARGO_XWIN_VERSION=0.24.2
+ARG CARGO_ABOUT_VERSION=0.9.3
+
+RUN set -eu; \
+    arch=$(dpkg --print-architecture); \
+    case "$arch" in \
+      arm64) cross="g++-x86-64-linux-gnu linux-libc-dev-amd64-cross" ;; \
+      amd64) cross="g++-aarch64-linux-gnu linux-libc-dev-arm64-cross" ;; \
+      *) echo "unsupported build host: $arch"; exit 1 ;; \
+    esac; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      $cross clang lld llvm libclang-dev pkg-config nodejs npm rsync zip xz-utils file binutils; \
+    rm -rf /var/lib/apt/lists/*
+
+# zig, checked against the published index's hash.
+RUN set -eu; \
+    case "$(uname -m)" in aarch64) z=aarch64-linux ;; x86_64) z=x86_64-linux ;; esac; \
+    curl -fsSL https://ziglang.org/download/index.json -o /tmp/index.json; \
+    url=$(python3 -c "import json;print(json.load(open('/tmp/index.json'))['$ZIG_VERSION']['$z']['tarball'])" 2>/dev/null \
+      || sed -n "s/.*\"tarball\": *\"\([^\"]*zig-$z-$ZIG_VERSION.tar.xz\)\".*/\1/p" /tmp/index.json | head -1); \
+    sum=$(grep -A2 "zig-$z-$ZIG_VERSION.tar.xz" /tmp/index.json | sed -n 's/.*"shasum": *"\([0-9a-f]*\)".*/\1/p' | head -1); \
+    curl -fsSL "$url" -o /tmp/zig.tar.xz; \
+    echo "$sum  /tmp/zig.tar.xz" | sha256sum -c -; \
+    mkdir -p /opt/zig; tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1; \
+    ln -s /opt/zig/zig /usr/local/bin/zig; rm /tmp/zig.tar.xz /tmp/index.json
+
+RUN cargo install --locked cargo-zigbuild@$CARGO_ZIGBUILD_VERSION cargo-xwin@$CARGO_XWIN_VERSION \
+ && cargo install --locked --features cli cargo-about@$CARGO_ABOUT_VERSION \
+ && rm -rf /usr/local/cargo/registry
+
+RUN rustup target add \
+      x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
+      x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
+      x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+
+# Cross linkers for the other architecture's glibc builds (the native one
+# uses the default cc).
+ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
+    CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
+    CXX_x86_64_unknown_linux_gnu=x86_64-linux-gnu-g++ \
+    AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+    CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+    CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++ \
+    AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
+    XWIN_ACCEPT_LICENSE=1
+
+# A clang that also takes cargo-xwin's clang-cl flags (see clang-shim.sh).
+COPY --chmod=755 clang-shim.sh /usr/local/bin/clang
+
+# GStreamer's libraries for both architectures, to link the vision source's
+# GStreamer helper against (its build reads them through SYSTEM_DEPS_*, see
+# build.sh; no pkg-config, no headers). Only the libraries it links,
+# extracted from Debian's packages, not installed: the host's GStreamer is
+# what the helper runs with.
+RUN set -eu; \
+    for a in amd64 arm64; do dpkg --add-architecture $a; done; \
+    apt-get update; \
+    mkdir -p /tmp/debs; cd /tmp/debs; \
+    for a in amd64 arm64; do \
+      apt-get download libgstreamer1.0-0:$a libgstreamer-plugins-base1.0-0:$a libglib2.0-0t64:$a; \
+      mkdir -p /tmp/x/$a /opt/gst/$a; \
+      for d in *_$a.deb; do dpkg-deb -x "$d" /tmp/x/$a; done; \
+      case $a in amd64) t=x86_64-linux-gnu ;; arm64) t=aarch64-linux-gnu ;; esac; \
+      for l in glib-2.0 gobject-2.0 gio-2.0 gstreamer-1.0 gstbase-1.0 gstapp-1.0 gstvideo-1.0; do \
+        cp -L /tmp/x/$a/usr/lib/$t/lib$l.so.0 /opt/gst/$a/; \
+        ln -s lib$l.so.0 /opt/gst/$a/lib$l.so; \
+      done; \
+    done; \
+    rm -rf /tmp/debs /tmp/x /var/lib/apt/lists/*

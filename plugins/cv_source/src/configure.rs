@@ -223,6 +223,20 @@ fn check_input(node: &Node) -> Result<(), Problem> {
                 retryable: e.retryable,
             })
         }
+        Some(InputConfig::Rtsp(r)) => {
+            let env = crate::ingest::video::DecoderEnv {
+                openh264: r
+                    .openh264_library
+                    .as_ref()
+                    .map(|p| node.files.get(p).cloned().unwrap_or_else(|| p.into())),
+                helper: crate::ingest::video::gst::default_helper(),
+            };
+            crate::ingest::video::probe(r.decoder, &env)
+                .map_err(|e| Problem::permanent(format!("input: {e}")))
+        }
+        Some(InputConfig::Gstreamer(_)) => crate::ingest::video::gst::missing_elements(None, &[])
+            .map(|_| ())
+            .map_err(|e| Problem::permanent(format!("input: {e}"))),
         Some(InputConfig::Images(f) | InputConfig::Mjpeg(f)) => {
             let path = Path::new(&f.path);
             // A relative path that's no node file is in the node's folder,

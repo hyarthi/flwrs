@@ -66,7 +66,7 @@ The executable is made executable when the package is unpacked; other permission
 | `type` | yes | `SOURCE`, `SINK` or `TRANSFORM`. |
 | `description` | no | Free text. |
 | `launch` | no | `remote`: a **remote plugin definition** ([section 4.2](#42-remote-plugin-definitions)), a plugin that runs elsewhere and that the server only describes. Absent: the package has an executable, and its nodes may be local or remote. Version 2 only. |
-| `executable` | yes, unless `launch` is `remote` | A path in the package: a native binary, or a script with a shebang. A remote plugin definition has none. |
+| `executable` | yes, unless `launch` is `remote` | A path in the package: a native binary, or a script with a shebang. On Windows it needs its extension (`bin/plugin.exe`; `cargo trellis package` adds it for Windows targets). A remote plugin definition has none. |
 | `platforms` | no | `<os>-<arch>` targets (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `windows-x86_64`, …). The upload fails on another platform. Omit it for packages that run anywhere. |
 | `launch_args_schema` | no | A JSON Schema (draft 2020-12) of a node's settings. External `$ref`s aren't resolved. |
 | `launch_args_style` | no | `flags` (default; a node's settings are a JSON object) or `positional` (a list of strings, passed as they are; no annotations). |

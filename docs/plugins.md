@@ -13,7 +13,7 @@ In the web UI's scene editor, the palette lists every installed plugin by its fi
 | [WebSocket source](../plugins/ws_source) | `ws-source` | A WebSocket server typed by an AsyncAPI 3.x document; messages become typed events. |
 | [MQTT source](../plugins/mqtt_source) | `mqtt-source` | Turns MQTT messages into events, acknowledged to the broker once the hub has them; shared subscriptions. |
 | [Serial source](../plugins/serial_source) | `serial-source` | A serial port's messages as bytes, or decoded by a [packet schema](serial-packet-schema.md) with message types. Local and remote (`serial-source-remote`) flavours. |
-| [Vision source](../plugins/cv_source) (early) | `cv-source` | A graph of ONNX models on a camera, video or image folder, with tracking, rules and Lua. No IP cameras yet. |
+| [Vision source](../plugins/cv_source) | `cv-source` | A graph of ONNX models on a camera (USB, built-in, CSI through V4L2 or libcamera), an IP camera (RTSP, H.264 / H.265), a GStreamer pipeline, a video or an image folder, with tracking, rules and Lua. |
 
 ## Transforms
 

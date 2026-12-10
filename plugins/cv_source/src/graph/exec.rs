@@ -548,12 +548,14 @@ fn compile_with(
             "control.background needs at least 2 cores: the detector runs on the frame loop".into(),
         );
     }
-    // The detector runs on few frames, so the frame loop's models keep every
-    // core, and the detector overlaps them on half.
-    let (frame_threads, detector_threads) = if background {
-        (cores, cores / 2)
-    } else {
-        (threads, threads)
+    // A node given no core count runs each model on one thread: more spin
+    // while idle, which costs far more than they save (several cameras on a
+    // machine). With a count, the detector runs on few frames, so the frame
+    // loop's models keep every core, and the detector overlaps them on half.
+    let (frame_threads, detector_threads) = match (threads, background) {
+        (0, _) => (1, 1),
+        (_, true) => (cores, (cores / 2).max(1)),
+        (_, false) => (threads, threads),
     };
     // What an execution group that leaves `threads` open may use.
     let allowance = {

@@ -2,7 +2,8 @@
 
 use crate::frame::{Frame, MAX_FRAME_SIDE};
 use yuvutils_rs::{
-    YuvBiPlanarImage, YuvConversionMode, YuvPackedImage, YuvRange, YuvStandardMatrix,
+    YuvBiPlanarImage, YuvConversionMode, YuvPackedImage, YuvPlanarImage, YuvRange,
+    YuvStandardMatrix,
 };
 use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace;
@@ -149,6 +150,46 @@ pub fn nv12(y: (&[u8], u32), uv: (&[u8], u32), w: u32, h: u32, c: Colour) -> Res
     Frame::new(w, h, rgb)
 }
 
+/// Three planes, 4:2:0: Y, U, V (I420, what video decoders give). Each plane
+/// with its row stride.
+pub fn i420(
+    y: (&[u8], u32),
+    u: (&[u8], u32),
+    v: (&[u8], u32),
+    w: u32,
+    h: u32,
+    c: Colour,
+) -> Result<Frame, String> {
+    let mut rgb = buffer(w, h)?;
+    let (cw, ch) = (w.div_ceil(2) as usize, h.div_ceil(2) as usize);
+    let fits = |plane: &[u8], stride: u32, width: usize, rows: usize| {
+        let stride = stride as usize;
+        stride >= width && plane.len() >= stride * (rows - 1) + width
+    };
+    if !fits(y.0, y.1, w as usize, h as usize) || !fits(u.0, u.1, cw, ch) || !fits(v.0, v.1, cw, ch)
+    {
+        return Err(format!(
+            "I420: planes of {}, {} and {} bytes for {w}x{h}",
+            y.0.len(),
+            u.0.len(),
+            v.0.len()
+        ));
+    }
+    let image = YuvPlanarImage {
+        y_plane: y.0,
+        y_stride: y.1,
+        u_plane: u.0,
+        u_stride: u.1,
+        v_plane: v.0,
+        v_stride: v.1,
+        width: w,
+        height: h,
+    };
+    yuvutils_rs::yuv420_to_rgb(&image, &mut rgb, w * 3, c.range(), c.matrix())
+        .map_err(|e| format!("I420: {e}"))?;
+    Frame::new(w, h, rgb)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +219,17 @@ mod tests {
         let chroma = [u, v, 0, 0];
         let f = nv12((&luma, 4), (&chroma, 4), 2, 2, Colour::video(2)).unwrap();
         assert!(near(&f.rgb()[9..12], [255, 0, 0]), "{:?}", f.rgb());
+    }
+
+    #[test]
+    fn i420_honours_strides() {
+        // Planes padded as decoders pad them: luma rows of 8, chroma of 4.
+        let (y, u, v) = RED;
+        let luma = [y, y, y, y, 0, 0, 0, 0].repeat(4);
+        let (cb, cr) = ([u, u, 0, 0].repeat(2), [v, v, 0, 0].repeat(2));
+        let f = i420((&luma, 8), (&cb, 4), (&cr, 4), 4, 4, Colour::video(4)).unwrap();
+        assert!(near(&f.rgb()[45..48], [255, 0, 0]), "{:?}", f.rgb());
+        assert!(i420((&luma[..8], 8), (&cb, 4), (&cr, 4), 4, 4, Colour::video(4)).is_err());
     }
 
     #[test]

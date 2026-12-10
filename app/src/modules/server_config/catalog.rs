@@ -371,7 +371,7 @@ pub(crate) fn sections() -> &'static [Section] {
                 parse: parse::<plugin::config::PluginsConfig>,
                 extra: none,
                 secrets: &["/admin_token"],
-                locked: &["/admin_token", "/allow_upload", "/dir"],
+                locked: &["/admin_token", "/allow_upload", "/dir", "/install_dir"],
             },
             Section {
                 key: "telemetry",

@@ -16,7 +16,6 @@ serde.workspace = true
 chrono.workspace = true
 log.workspace = true
 flexi_logger.workspace = true
-syslog.workspace = true
 clap.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -29,6 +28,10 @@ tower-service.workspace = true
 tower-layer.workspace = true
 async-trait.workspace = true
 utoipa.workspace = true # config sections' schemas (the server page's forms)
+
+# syslog is a Unix facility (the crate doesn't build elsewhere).
+[target.'cfg(unix)'.dependencies]
+syslog.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

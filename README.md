@@ -12,7 +12,7 @@ With flwrs you build workflows (data flows) of any complexity from **pre-compile
 > - a **web UI** served by the server: a visual scene editor (drafts with undo, review and submit; node settings generated from each plugin's schema; an edge mapping editor with a live test; groups with shared core budgets; a canvas for plugins whose settings are a graph, with live per-node stats and video), the live scenes list, plugin pages, an overview with live charts, and the server's own configuration; everything it does is also in the REST API;
 > - running scenes: the director launches and supervises plugins (local, or remote over TLS with tokens or client certificates), checks each node before it starts (pre-flight), routes events through bounded queues (credit-based flow control, at-least-once delivery with acks, optionally durable on disk), applies edge mappings (dot notation and Lua), and applies edits to a running scene as a diff, restarting only what changed;
 > - scene export / import between servers, status endpoints, and telemetry export (OpenTelemetry, or local files);
-> - fourteen base plugins in Rust (HTTP, WebSocket and MQTT in and out, push to browsers, serial devices in, out and both ways by a packet schema, a ticker, Lua scripting, windowed aggregation) and an early **vision source** (ML models on a camera or video: detection, pose, hands and gestures, tracking, rules), plus minimal demo plugins in Python, Go, TypeScript and Java.
+> - twenty-one base plugins in Rust (HTTP, WebSocket and MQTT in and out, push to browsers, serial devices in, out and both ways by a packet schema, a ticker, Lua scripting, windowed aggregation, flow control presets, a debug sink with an event log) and a **vision source** (ML models on a camera, an IP camera over RTSP, a GStreamer pipeline or a video: detection, pose, hands and gestures, tracking, rules), plus minimal demo plugins in Python, Go, TypeScript and Java.
 >
 > Ready-made demos live in [flwrs-demos](https://github.com/hyarthi/flwrs-demos) (below).
 >
@@ -165,6 +165,8 @@ cargo trellis package plugins/http_sink --out dist/   # release build of a plugi
 ```
 
 `--target <triple>` cross-builds either (e.g. `aarch64-unknown-linux-gnu` for a Raspberry Pi), and `--flavor edge` packages a plugin's edge flavour where it has one. Then put the server binary next to a `config.toml` (below) and start it; install the packages from the web UI's Plugins page (with `[plugins] allow_upload = true`) or with `curl` (*Plugin packages*, below).
+
+**Release builds** for every supported system (Linux glibc and musl, Windows, macOS; x86_64 and arm64) come from `release/release.sh`, in containers: the server alone, the plugins alone, or both (packages put in the folder `[plugins] install_dir` names are installed at start-up), and the CV source in its own flavours, with a `SHA256SUMS` signed with minisign (public key `U0w5pulHdkpxGrx3+oJ2KyG5Xm8z2zHRT9+gx4Sy3kfSq9dReAHIfm6M`, also in `release/minisign.pub`). See [`release/README.md`](release/README.md), also for verifying a download. Hardware: [`docs/system-requirements.md`](docs/system-requirements.md) (from the Raspberry Pi 3 B+ benchmarks; a Pi Zero 2 W or Pi 3 class board runs the server, the vision source needs at least a Pi 3 B+).
 
 ## Running the server
 

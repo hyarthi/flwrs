@@ -33,6 +33,12 @@ pub(crate) struct PluginsConfig {
     /// configurators are off. A prefix matches itself and what follows it
     /// after a `/` or `?`.
     pub remote_configurator_urls: Vec<String>,
+    /// A folder of plugin packages (ZIPs) installed at start-up: a plugin
+    /// that isn't installed yet is installed, one installed in an older
+    /// version is upgraded; the rest are left alone. For bundles that ship
+    /// the server with its plugins. Unset (the default): none.
+    #[schema(value_type = Option<String>)]
+    pub install_dir: Option<PathBuf>,
 }
 
 impl Default for PluginsConfig {
@@ -48,6 +54,7 @@ impl Default for PluginsConfig {
             configure_timeout_ms: 30_000,
             configure_max_response_bytes: 1024 * 1024,
             remote_configurator_urls: vec![],
+            install_dir: None,
         }
     }
 }

@@ -91,7 +91,7 @@
     },
     "input": {
       "title": "Input",
-      "description": "Where frames come from: a camera (built-in, USB, CSI, virtual), a folder of images, or an MJPEG file. Left out: the plugin loads its graph and reads no frames.",
+      "description": "Where frames come from: a camera (built-in, USB, CSI, virtual), an IP camera over RTSP, a GStreamer pipeline, a folder of images, or an MJPEG file. Left out: the plugin loads its graph and reads no frames.",
       "$ref": "#/$defs/input",
       "x-flwrs-device": {
         "kind": "camera",
@@ -214,6 +214,17 @@
       },
       "x-flwrs-order": 8,
       "x-flwrs-advanced": true
+    },
+    "input_password": {
+      "title": "Input password",
+      "type": "string",
+      "writeOnly": true,
+      "description": "The IP camera's password (an rtsp input with a username)",
+      "x-flwrs-launch": {
+        "via": "env",
+        "alias": "CV_INPUT_PASSWORD"
+      },
+      "x-flwrs-order": 2
     }
   },
   "$defs": {
@@ -1368,13 +1379,15 @@
               "enum": [
                 "auto",
                 "native",
-                "nokhwa"
+                "nokhwa",
+                "libcamera"
               ],
               "default": "auto",
-              "description": "Capture code. auto: AVFoundation, then nokhwa if that fails.",
+              "description": "Capture code. macOS: auto = AVFoundation, then nokhwa if that fails. Linux: auto = V4L2; libcamera = libcamera through the GStreamer helper, for Raspberry Pi CSI cameras (device: libcamera's camera name, as `cam -l` lists it; the host needs libcamera's GStreamer plugin).",
               "x-flwrs-advanced": true,
               "x-flwrs-platforms": [
-                "macos"
+                "macos",
+                "linux"
               ]
             },
             "rotate": {
@@ -1386,6 +1399,65 @@
           },
           "required": [
             "type"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "title": "IP camera (RTSP)",
+          "properties": {
+            "type": {
+              "const": "rtsp"
+            },
+            "url": {
+              "type": "string",
+              "pattern": "^rtsps?://",
+              "description": "rtsp://host[:port]/path, as the camera's manual gives it. No password here: it goes in the secret input_password"
+            },
+            "username": {
+              "type": "string",
+              "description": "The camera account's user name, if it asks for one"
+            },
+            "transport": {
+              "enum": [
+                "tcp",
+                "udp"
+              ],
+              "default": "tcp",
+              "description": "tcp: video inside the RTSP connection (works through NAT and firewalls). udp: less latency on a LAN, but lost packets cost frames"
+            },
+            "stream": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Which of the camera's streams, in the order it lists them (e.g. 1 for a sub-stream, if the camera lists them in one URL). Left out: the first H.264 or H.265 video",
+              "x-flwrs-advanced": true
+            },
+            "decoder": {
+              "enum": [
+                "auto",
+                "v4l2",
+                "openh264",
+                "gstreamer"
+              ],
+              "default": "auto",
+              "description": "auto: a V4L2 hardware decoder, then OpenH264 (H.264 only), then the GStreamer helper. v4l2: a V4L2 memory-to-memory decoder (Raspberry Pi 3 / 4 H.264). openh264: Cisco's OpenH264 library, loaded at run time. gstreamer: the host's GStreamer (H.265, Raspberry Pi 5, other hardware decoders)",
+              "x-flwrs-advanced": true
+            },
+            "openh264_library": {
+              "type": "string",
+              "description": "Cisco's OpenH264 library (2.6.0 or 2.7.0, as Cisco publishes it): an uploaded file's name or a path. Left out: FLWRS_OPENH264, then /usr/local/lib/flwrs, /usr/local/lib, /opt/openh264 (%LOCALAPPDATA%\\flwrs\\openh264 on Windows)",
+              "x-flwrs-advanced": true
+            },
+            "rotate": {
+              "$ref": "#/$defs/input_rotate"
+            },
+            "flip": {
+              "$ref": "#/$defs/input_flip"
+            }
+          },
+          "required": [
+            "type",
+            "url"
           ]
         },
         {
@@ -1458,6 +1530,31 @@
           "required": [
             "type",
             "path"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "title": "GStreamer pipeline",
+          "properties": {
+            "type": {
+              "const": "gstreamer"
+            },
+            "pipeline": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A gst-launch-1.0 description ending in video, e.g. `v4l2src device=/dev/video0 ! jpegdec`; the conversion to RGB is added. Runs in the plugin's GStreamer helper with the host's GStreamer (Linux packages)"
+            },
+            "rotate": {
+              "$ref": "#/$defs/input_rotate"
+            },
+            "flip": {
+              "$ref": "#/$defs/input_flip"
+            }
+          },
+          "required": [
+            "type",
+            "pipeline"
           ]
         }
       ]

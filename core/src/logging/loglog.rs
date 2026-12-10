@@ -1,7 +1,6 @@
 use super::{FormatType, LogError, LogLevel, LoggerConfig, SinkConfig, SinkType};
 use flexi_logger::{Age, Cleanup, Criterion, FileSpec, LoggerHandle, Naming};
 use log::{Level, Metadata, Record};
-use syslog::Facility;
 
 /// `log::Log` that fans records out to every configured sink.
 pub(crate) struct LogLogger {
@@ -101,9 +100,15 @@ impl LogLogger {
                     sinks.push(sink);
                     handles.push(handle);
                 }
+                #[cfg(not(unix))]
+                SinkType::SYSLOG => {
+                    // The logger isn't up yet: stderr is the only place to say so.
+                    eprintln!("logging: the SYSLOG sink is only available on Unix; skipped");
+                }
+                #[cfg(unix)]
                 SinkType::SYSLOG => {
                     let logger = syslog::unix(syslog::Formatter3164 {
-                        facility: Facility::LOG_USER,
+                        facility: syslog::Facility::LOG_USER,
                         hostname: None,
                         process: config.id.clone(),
                         pid: std::process::id(),

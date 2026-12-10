@@ -2,7 +2,9 @@
 
 A flwrs source plugin that runs computer-vision models on a camera or video and emits what they see as events: objects with their boxes, keypoints and classes. One node is one camera.
 
-**Status: early.** At start, the plugin checks its model graph and loads every model on its device, then connects to the hub. It reads frames from a camera or files, runs the graph on them, follows objects across frames and evaluates rules. It sends rule events, and optionally the objects it sees, to the hub.
+At start, the plugin checks its model graph and loads every model on its device, then connects to the hub. It reads frames from a camera, an IP camera, a GStreamer pipeline or files, runs the graph on them, follows objects across frames and evaluates rules. It sends rule events, and optionally the objects it sees, to the hub.
+
+**Status:** complete for what it sets out to do, with these limits: Windows builds are made but haven't run on a real machine yet, and the Raspberry Pi 4 / 5 hardware paths (V4L2 memory-to-memory decoding, libcamera, the Pi 5's HEVC decoder) were checked with the Linux kernel's virtual drivers, not on the boards. Planned later: the model graph as a transform (ML on events, not frames), more decoder families as models need them, and vendor NPUs (Hailo, RKNN) as runtimes.
 
 
 ## Input
@@ -15,7 +17,9 @@ The `input` setting says where frames come from. Without it, the plugin loads it
 
 | `type` | Settings | Notes |
 |---|---|---|
-| `camera` | `device`, `width`, `height`, `fps`, `format` (`auto`, `mjpeg`, `yuyv`, `uyvy`, `nv12`), `backend` (`auto`, `native`, `nokhwa`) | Any camera the OS exposes: built-in, USB, CSI through a video node, virtual. `device` is an index, a device id or path, or a unique part of the name; left out, the first camera. |
+| `camera` | `device`, `width`, `height`, `fps`, `format` (`auto`, `mjpeg`, `yuyv`, `uyvy`, `nv12`), `backend` (`auto`, `native`, `nokhwa`, `libcamera`) | Any camera the OS exposes: built-in, USB, CSI through a video node, virtual. `device` is an index, a device id or path, or a unique part of the name; left out, the first camera. |
+| `rtsp` | `url`, `username`, `transport` (`tcp`, `udp`), `stream`, `decoder` (`auto`, `v4l2`, `openh264`, `gstreamer`), `openh264_library` | An IP camera: H.264 or H.265 over RTSP. The password is the node's secret `input_password`, never part of the URL. |
+| `gstreamer` | `pipeline` | A `gst-launch-1.0` description ending in video (`v4l2src ! jpegdec`, a BSD camera, a file): the conversion to RGB is added. Through the GStreamer helper (below). |
 | `images` | `path`, `fps`, `loop` | A folder of JPEG / PNG files, in name order. |
 | `mjpeg` | `path`, `fps`, `loop` | A file of concatenated JPEG frames. |
 
@@ -26,9 +30,17 @@ File inputs without `fps` deliver every frame and wait for the graph, so runs ar
 | OS | Capture | Notes |
 |---|---|---|
 | macOS | AVFoundation, `nokhwa` as a fallback | `auto` falls back when the native backend can't open, gives no first frame, or killed the process during start-up (then for a day). `nokhwa` always reads YUYV. |
-| Linux | V4L2 (the `v4l` crate) | Building needs libclang and the Linux headers. Raspberry Pi CSI cameras will need `libcamera`, which isn't in yet. |
+| Linux | V4L2 (the `v4l` crate); `libcamera` through the GStreamer helper | Building needs libclang and the Linux headers. Raspberry Pi CSI cameras: `backend: libcamera` (the host needs libcamera's GStreamer plugin, e.g. `gstreamer1.0-libcamera`; `device` is the camera's name as `cam -l` lists it). A video node the plugin may not open is named, with the `video` group as the usual fix. |
 | Windows | Media Foundation | Type-checked only so far. |
-| Others | none yet | Use a file input. |
+| Others (BSDs, illumos) | the `gstreamer` input | Or a file or RTSP input. |
+
+**IP cameras (`rtsp`).** The client is pure Rust ([retina](https://crates.io/crates/retina)): TCP by default (`transport: udp` for less latency on a LAN), the first H.264 or H.265 video unless `stream` picks another, frames from the first key frame on, a lost connection reopened with a backoff. Credentials the camera refuses stop the node instead of retrying (cameras lock accounts after a few failures). Decoders, tried in order with `decoder: auto` (the log names the one in use):
+
+1. **V4L2** (`v4l2`, Linux): a hardware memory-to-memory decoder, such as the Raspberry Pi 3 / 4 H.264 block (`bcm2835-codec`), Amlogic or Rockchip parts. Nothing to install.
+2. **OpenH264** (`openh264`, H.264 only): Cisco's prebuilt library, loaded at run time. It isn't shipped with flwrs: downloading Cisco's binary keeps the H.264 patent licence Cisco pays for. Get version 2.6.0 or 2.7.0 for your platform from `http://ciscobinary.openh264.org/` (e.g. `curl -O http://ciscobinary.openh264.org/libopenh264-2.6.0-linux-arm64.8.so.bz2 && bunzip2 libopenh264-*.bz2`) and put it in `/usr/local/lib/flwrs` (Windows: `%LOCALAPPDATA%\flwrs\openh264`), name it in `FLWRS_OPENH264`, or upload it to the node and name it in `openh264_library`. Only Cisco's builds load (their hashes are checked). Not in the `nix-musl` package, which can't load libraries.
+3. **GStreamer** (`gstreamer`): the host's GStreamer through the helper, H.264 or H.265 with the best decoder the host has: hardware ones first (`v4l2slh265dec` on a Raspberry Pi 5, VA-API, …), then software (`avdec_h264`, `avdec_h265`).
+
+**The GStreamer helper** (`flwrs-cv-gst`) runs GStreamer in a process of its own, so the plugin never links it: the `gstreamer` input, `backend: libcamera` and the `gstreamer` decoder use it. It's looked for beside the plugin's executable, then on `PATH`. The Linux packages for glibc (`linux`, `linux-bookworm`, `nix-tract`) carry it beside the plugin, so nothing is built at installation; it uses the host's GStreamer 1.14 or newer, which must be installed for these inputs (Debian, Ubuntu, Raspberry Pi OS: `apt install gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav`, plus `gstreamer1.0-libcamera` for libcamera; decoding needs `h264parse` / `h265parse` from plugins-bad). Without GStreamer only the nodes that use it fail, saying what to install; the other packages (`nix-musl`, macOS, Windows) have no helper. For a build of your own: `cargo trellis package plugins/cv_source --flavor gstreamer` (needs the GStreamer development packages, `libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev`). `flwrs-cv-gst probe --elements libcamerasrc --decoders h265` shows what the host's GStreamer has. The configurator checks that a node's helper, elements and decoders are there.
 
 **macOS camera permission.** The plugin is a child of the server, so macOS asks on behalf of the app that started it (your terminal, for example). If it's denied, allow that app under System Settings → Privacy & Security → Camera and restart it.
 
@@ -128,6 +140,8 @@ Only `time` (seconds) is required; `width` and `height` default to 1280 x 720. K
 | `allow_fallback` | Default off: a model that won't load or run on its device stops the node from starting. On: it runs on the CPU instead, with a warning in the node's log. |
 
 Loading a model includes one run on a zero input, so a model that compiles for a device but fails on it is caught at start. A device other than the CPU may change results: on an Apple M2, CoreML (GPU or Neural Engine) with its default model format computes in float16, and a sixth to a third of the example graphs' runs differed from the CPU's; with `"ModelFormat": "MLProgram"` the results matched, but some models didn't compile. Check a model's results before choosing another device.
+
+**Threads.** A node that sets no `runtime.threads` runs each model on one thread. A node given cores (`runtime.threads`, or its group's share) lets its models use them all; idle inference threads spin, so more threads cost CPU even where they save little time. Execution groups below divide them.
 
 ### Execution groups
 
@@ -367,6 +381,23 @@ Cargo features choose the inference runtimes: `ort` (ONNX Runtime, the default) 
 
 - **ONNX Runtime** runs a model on the device its `execution` names, picked explicitly from ONNX Runtime's device list. A session left to ONNX Runtime's defaults puts parts of a graph on other devices (CoreML on macOS), which changed results: a YOLO26 export lost its best detection that way.
 - **tract** runs on the CPU, on one thread. It compiles each model for its input's shape, symbolic dimensions (`batch_size`, `height`) made concrete. Of the example graphs, it can't run `depth_anything_s`, `rfdetr_nano` and `rtmo_s` (operators its analysis doesn't support); the others give the same results as ONNX Runtime.
+
+### Release flavours and system requirements
+
+Minimum hardware: a Raspberry Pi 3 Model B+ (measured: about 2.8 frames/s on a pose graph, three of its four cores); see [`docs/system-requirements.md`](../../docs/system-requirements.md).
+
+ONNX Runtime's prebuilt libraries set what a build needs, so releases come in flavours (built by the repo's `release/`):
+
+| Flavour | Runtime | Needs |
+|---|---|---|
+| `linux` | ONNX Runtime | glibc 2.38+ (Debian 13, Ubuntu 24.04+) |
+| `linux-bookworm` | ONNX Runtime, the `compat` feature | glibc 2.35+ (Debian 12, Ubuntu 22.04, Raspberry Pi OS bookworm) |
+| `nix-tract` | tract | glibc 2.28+ |
+| `nix-musl` | tract | any Linux (static) |
+| `windows` | ONNX Runtime (DirectML.dll beside the executable) | Windows 10+ with the Visual C++ Redistributable (ONNX Runtime's library uses the shared C++ runtime); cameras through Media Foundation (Windows "N" editions: the Media Feature Pack) |
+| `macos` | ONNX Runtime | macOS on Apple silicon |
+
+Every flavour reads IP cameras with V4L2 hardware decoders (Linux); all but `nix-musl` also load OpenH264, and the glibc Linux ones carry the GStreamer helper (trellis flavours `gstreamer`, `compat` and `tract-gstreamer`; `tract` has none). x86_64 and aarch64 each (macOS: aarch64 only; ONNX Runtime has no Intel Mac or 32-bit ARM build). The `compat` feature links libstdc++ statically and provides glibc 2.38's C23 `strto*` functions from a C file; build it with `ORT_CXX_STDLIB=` (empty), e.g. `ORT_CXX_STDLIB= cargo trellis package plugins/cv_source --flavor compat --target aarch64-unknown-linux-gnu` on Debian 13. The trellis flavour `tract` is the pure-Rust build.
 
 ## Tests
 

@@ -45,14 +45,24 @@ fn retry(what: &str, e: std::io::Error) -> IngestError {
     IngestError::retryable(format!("{what}: {e}"))
 }
 
-/// The capture nodes, in device order. Asking a node what it is doesn't
+/// The capture nodes, in device order, and the video nodes this process may
+/// not open (so "no camera" can say why). Asking a node what it is doesn't
 /// start it, so this is safe while another process streams from it.
-fn capture_nodes() -> Vec<(Listed, std::path::PathBuf)> {
+fn capture_nodes() -> (Vec<(Listed, std::path::PathBuf)>, Vec<std::path::PathBuf>) {
+    let mut denied = vec![];
     // Video nodes include metadata and output ones: only real capture nodes.
     let mut nodes: Vec<(Listed, std::path::PathBuf)> = v4l::context::enum_devices()
         .into_iter()
         .filter_map(|n| {
-            let dev = Device::with_path(n.path()).ok()?;
+            let dev = match Device::with_path(n.path()) {
+                Ok(dev) => dev,
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::PermissionDenied {
+                        denied.push(n.path().to_path_buf());
+                    }
+                    return None;
+                }
+            };
             let caps = dev.query_caps().ok()?;
             caps.capabilities.contains(Flags::VIDEO_CAPTURE).then(|| {
                 (
@@ -65,28 +75,71 @@ fn capture_nodes() -> Vec<(Listed, std::path::PathBuf)> {
             })
         })
         .collect();
-    nodes.sort_by_key(|(_, p)| {
-        let digits: String = p
-            .to_string_lossy()
-            .chars()
-            .rev()
-            .take_while(char::is_ascii_digit)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        digits.parse::<u32>().unwrap_or(u32::MAX)
-    });
-    nodes
+    nodes.sort_by_key(|(_, p)| node_number(p));
+    denied.sort_by_key(|p| node_number(p));
+    (nodes, denied)
 }
 
-pub(super) fn list() -> Vec<Listed> {
-    capture_nodes().into_iter().map(|(l, _)| l).collect()
+/// `/dev/video12` → 12, for device order.
+fn node_number(p: &std::path::Path) -> u32 {
+    let digits: String = p
+        .to_string_lossy()
+        .chars()
+        .rev()
+        .take_while(char::is_ascii_digit)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    digits.parse::<u32>().unwrap_or(u32::MAX)
+}
+
+/// The error for video nodes we may not open, when they may be the camera
+/// wanted: a permission problem, which retrying won't fix.
+fn denied_error(
+    wanted: Option<&str>,
+    listed: &[Listed],
+    denied: &[std::path::PathBuf],
+) -> Option<IngestError> {
+    let wanted = wanted.map(str::trim).filter(|w| !w.is_empty());
+    let named = wanted.and_then(|w| {
+        let target = std::fs::canonicalize(w).ok()?;
+        denied
+            .iter()
+            .find(|d| std::fs::canonicalize(d).is_ok_and(|d| d == target))
+    });
+    let relevant = named.is_some() || (listed.is_empty() && !denied.is_empty());
+    relevant.then(|| {
+        let names: Vec<String> = named
+            .map_or_else(|| denied.to_vec(), |d| vec![d.clone()])
+            .iter()
+            .map(|d| d.display().to_string())
+            .collect();
+        IngestError::fatal(format!(
+            "permission denied opening {}: the user running the plugin needs access \
+             to the video devices (on most Linux systems, the `video` group)",
+            names.join(", ")
+        ))
+    })
+}
+
+/// The capture nodes, or why the wanted one can't be used (it, or every
+/// video node, may not be opened).
+pub(super) fn list(wanted: Option<&str>) -> Result<Vec<Listed>, IngestError> {
+    let (nodes, denied) = capture_nodes();
+    let listed: Vec<Listed> = nodes.into_iter().map(|(l, _)| l).collect();
+    match denied_error(wanted, &listed, &denied) {
+        Some(e) => Err(e),
+        None => Ok(listed),
+    }
 }
 
 pub(super) fn open(config: &CameraConfig) -> Result<V4l2Camera, IngestError> {
-    let nodes = capture_nodes();
+    let (nodes, denied) = capture_nodes();
     let listed: Vec<Listed> = nodes.iter().map(|(l, _)| l.clone()).collect();
+    if let Some(e) = denied_error(config.device.as_deref(), &listed, &denied) {
+        return Err(e);
+    }
     let i = pick(config.device.as_deref(), &listed)?;
     let dev = Device::with_path(&nodes[i].1).map_err(|e| retry(&listed[i].id, e))?;
 
@@ -194,6 +247,38 @@ impl FrameSource for V4l2Camera {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn listed(id: &str) -> Listed {
+        Listed {
+            id: id.into(),
+            name: "cam".into(),
+        }
+    }
+
+    #[test]
+    fn nodes_we_may_not_open_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("video0"), dir.path().join("video2"));
+        std::fs::write(&a, "").unwrap();
+        std::fs::write(&b, "").unwrap();
+        let denied = vec![a.clone(), b.clone()];
+        // Nothing usable: every denied node is named.
+        let e = denied_error(None, &[], &denied).unwrap().to_string();
+        assert!(
+            e.contains("video0") && e.contains("video2") && e.contains("`video` group"),
+            "{e}"
+        );
+        // The wanted one is denied: only it is named, whatever else works.
+        let wanted = b.display().to_string();
+        let e = denied_error(Some(&wanted), &[listed("/dev/video4")], &denied)
+            .unwrap()
+            .to_string();
+        assert!(e.contains("video2") && !e.contains("video0"), "{e}");
+        // Another camera works and isn't the denied one: no error.
+        assert!(denied_error(None, &[listed("/dev/video4")], &denied).is_none());
+        assert!(denied_error(Some("/dev/video4"), &[listed("/dev/video4")], &denied).is_none());
+        assert!(denied_error(None, &[], &[]).is_none());
+    }
 
     #[test]
     fn auto_prefers_mjpeg_for_hd() {

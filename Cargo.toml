@@ -175,6 +175,8 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 
 # testing
 tempfile = "3.27.0"
+# The CV source's compat build: a C file (glibc symbols for older systems).
+cc = "1.11.0"
 # trellis bench: latency histograms and process sampling
 hdrhistogram = { version = "7.6.0", default-features = false }
 sysinfo = { version = "0.40.3", default-features = false, features = ["system"] }
@@ -201,6 +203,15 @@ objc2-core-video = { version = "0.3.2", default-features = false, features = ["s
 winit = "0.30.13"
 softbuffer = "0.4.8"
 v4l = { version = "0.14.0", default-features = false, features = ["v4l2"] }
+v4l2r = "0.0.8" # V4L2 memory-to-memory decoders (the vision source)
+retina = "0.4.22" # RTSP client (the vision source)
+url = "2.5.4"
+# H.264 in software: Cisco's prebuilt library, loaded at run time (patent-covered); never compiled from source.
+openh264 = { version = "0.9.10", default-features = false, features = ["libloading"] }
+openh264-sys2 = { version = "0.9.10", default-features = false, features = ["libloading"] } # its error type
+gstreamer = "0.25.4" # the vision source's GStreamer helper
+gstreamer-app = "0.25.2"
+gstreamer-video = "0.25.4"
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com"] }
 windows-core = "0.62.2" # names the `#[implement]` macro expands to
 

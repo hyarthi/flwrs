@@ -49,6 +49,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let director = modules::director::init()?;
     modules::plugin::init(director.clone()).await;
     modules::scene::init(director.clone()).await;
+    modules::plugin::install_bundled().await;
 
     modules::server_config::watch_pending();
     let registry = build_registry().await;

@@ -7,6 +7,13 @@ pub mod config;
 pub mod convert;
 pub mod files;
 pub mod orient;
+#[cfg(feature = "rtsp")]
+pub mod rtsp;
+pub mod video;
+
+/// The environment variable an IP camera's password comes in (the node's
+/// secret `input_password`).
+pub const PASSWORD_ENV: &str = "CV_INPUT_PASSWORD";
 
 use crate::frame::Frame;
 use config::InputConfig;
@@ -103,6 +110,23 @@ pub fn opener(input: &InputConfig, files: &BTreeMap<String, PathBuf>, workdir: &
             let workdir = workdir.to_path_buf();
             Box::new(move || camera::open(&c, &workdir))
         }
+        #[cfg(feature = "rtsp")]
+        InputConfig::Rtsp(r) => {
+            let env = video::DecoderEnv {
+                openh264: r.openh264_library.as_deref().map(resolve),
+                helper: video::gst::default_helper(),
+            };
+            Box::new(move || {
+                let password = std::env::var(PASSWORD_ENV).ok();
+                Ok(Box::new(rtsp::RtspSource::open(&r, password, &env)?) as _)
+            })
+        }
+        #[cfg(not(feature = "rtsp"))]
+        InputConfig::Rtsp(_) => Box::new(|| Err(IngestError::fatal("RTSP isn't in this build"))),
+        InputConfig::Gstreamer(g) => Box::new(move || {
+            let what = format!("GStreamer `{}`", g.pipeline);
+            Ok(Box::new(video::gst::PipelineSource::open(None, &g.pipeline, what)?) as _)
+        }),
     };
     let orientation = input.orientation();
     if orientation.is_identity() {

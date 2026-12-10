@@ -1,5 +1,6 @@
 //! The `input` setting: where frames come from.
 
+use super::video::DecoderChoice;
 use serde::Deserialize;
 
 /// Where a node's frames come from.
@@ -12,6 +13,57 @@ pub enum InputConfig {
     Images(FileInput),
     /// A file of concatenated JPEG frames.
     Mjpeg(FileInput),
+    /// An IP camera over RTSP (H.264 or H.265).
+    Rtsp(RtspInput),
+    /// A GStreamer pipeline, through the GStreamer helper.
+    Gstreamer(GstreamerInput),
+}
+
+/// An IP camera over RTSP. Its password is the node's secret
+/// `input_password`, never part of these settings.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RtspInput {
+    /// `rtsp://host[:port]/path`, without a password.
+    pub url: String,
+    pub username: Option<String>,
+    #[serde(default)]
+    pub transport: RtspTransport,
+    /// Which of the camera's streams (as it lists them); left out: the first
+    /// H.264 or H.265 video.
+    pub stream: Option<usize>,
+    #[serde(default)]
+    pub decoder: DecoderChoice,
+    /// Cisco's OpenH264 library, or a folder holding it.
+    pub openh264_library: Option<String>,
+    #[serde(default)]
+    pub rotate: Rotate,
+    #[serde(default)]
+    pub flip: Flip,
+}
+
+/// How RTP packets travel.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RtspTransport {
+    /// Inside the RTSP connection: works through NAT and firewalls.
+    #[default]
+    Tcp,
+    /// UDP: less latency on a LAN; lost packets cost frames.
+    Udp,
+}
+
+/// A GStreamer pipeline that ends in video; the helper adds the conversion to
+/// RGB and the sink.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GstreamerInput {
+    /// A `gst-launch-1.0` description, e.g. `rtspsrc location=… ! decodebin`.
+    pub pipeline: String,
+    #[serde(default)]
+    pub rotate: Rotate,
+    #[serde(default)]
+    pub flip: Flip,
 }
 
 /// A camera and how to read it. What's left out is the camera's choice.
@@ -56,6 +108,9 @@ pub enum CameraBackend {
     Native,
     /// `nokhwa` (macOS builds with the `camera-nokhwa` feature).
     Nokhwa,
+    /// libcamera through the GStreamer helper (`libcamerasrc`): Raspberry Pi
+    /// CSI cameras. `device` is libcamera's camera name.
+    Libcamera,
 }
 
 /// A file input.
@@ -169,6 +224,14 @@ impl InputConfig {
                 rotate: f.rotate,
                 flip: f.flip,
             },
+            Self::Rtsp(r) => Orientation {
+                rotate: r.rotate,
+                flip: r.flip,
+            },
+            Self::Gstreamer(g) => Orientation {
+                rotate: g.rotate,
+                flip: g.flip,
+            },
         }
     }
 
@@ -177,6 +240,8 @@ impl InputConfig {
         let (rotate, flip) = match self {
             Self::Camera(c) => (&mut c.rotate, &mut c.flip),
             Self::Images(f) | Self::Mjpeg(f) => (&mut f.rotate, &mut f.flip),
+            Self::Rtsp(r) => (&mut r.rotate, &mut r.flip),
+            Self::Gstreamer(g) => (&mut g.rotate, &mut g.flip),
         };
         (*rotate, *flip) = (o.rotate, o.flip);
     }
@@ -203,6 +268,9 @@ impl InputConfig {
                 if c.width.is_some() != c.height.is_some() {
                     out.push("input: width and height go together".into());
                 }
+                if c.backend == CameraBackend::Libcamera && !cfg!(target_os = "linux") {
+                    out.push("input.backend: libcamera is for Linux".into());
+                }
                 if c.backend == CameraBackend::Nokhwa
                     && !cfg!(all(target_os = "macos", feature = "camera-nokhwa"))
                 {
@@ -218,6 +286,34 @@ impl InputConfig {
                 }
                 if f.fps.is_some_and(|v| !(0.1..=1000.0).contains(&v)) {
                     out.push("input.fps: must be 0.1 to 1000".into());
+                }
+            }
+            Self::Rtsp(r) => {
+                match url::Url::parse(&r.url) {
+                    Err(e) => out.push(format!("input.url: {e}")),
+                    Ok(u) if !matches!(u.scheme(), "rtsp" | "rtsps") => {
+                        out.push("input.url: must start with rtsp:// or rtsps://".into());
+                    }
+                    Ok(u) if u.password().is_some() => out.push(
+                        "input.url: holds a password; put it in the secret `input_password`".into(),
+                    ),
+                    Ok(_) => {}
+                }
+                if r.decoder == DecoderChoice::Openh264 && !cfg!(feature = "openh264") {
+                    out.push("input.decoder: openh264 isn't in this build".into());
+                }
+                if r.decoder == DecoderChoice::V4l2
+                    && !cfg!(all(target_os = "linux", feature = "v4l2-m2m"))
+                {
+                    out.push("input.decoder: v4l2 isn't in this build (Linux only)".into());
+                }
+                if !cfg!(feature = "rtsp") {
+                    out.push("input: RTSP isn't in this build".into());
+                }
+            }
+            Self::Gstreamer(g) => {
+                if g.pipeline.trim().is_empty() {
+                    out.push("input.pipeline: empty".into());
                 }
             }
         }
@@ -256,6 +352,46 @@ mod tests {
         let plain = parse(json!({"type": "camera"})).unwrap();
         assert!(plain.orientation().is_identity());
         assert_eq!(plain.orientation().to_string(), "as read");
+    }
+
+    #[test]
+    fn rtsp_and_gstreamer_inputs_are_read_and_checked() {
+        let rtsp = parse(
+            json!({"type": "rtsp", "url": "rtsp://cam.local/s1", "username": "viewer",
+            "decoder": "openh264", "transport": "udp", "rotate": 180}),
+        )
+        .unwrap();
+        let InputConfig::Rtsp(r) = &rtsp else {
+            panic!()
+        };
+        assert_eq!(
+            (r.transport, r.decoder),
+            (RtspTransport::Udp, DecoderChoice::Openh264)
+        );
+        assert_eq!(rtsp.orientation().rotate, Rotate::Deg180);
+        let bad = parse(json!({"type": "rtsp", "url": "rtsp://u:pw@cam.local/s1"})).unwrap();
+        assert!(
+            bad.problems().iter().any(|p| p.contains("input_password")),
+            "{:?}",
+            bad.problems()
+        );
+        let bad = parse(json!({"type": "rtsp", "url": "http://cam.local/"})).unwrap();
+        assert!(bad.problems().iter().any(|p| p.contains("rtsp://")));
+        assert!(parse(json!({"type": "rtsp", "url": "rtsp://x", "password": "p"})).is_err());
+        let gst =
+            parse(json!({"type": "gstreamer", "pipeline": "videotestsrc", "flip": "vertical"}))
+                .unwrap();
+        assert_eq!(gst.orientation().flip, Flip::Vertical);
+        let empty = parse(json!({"type": "gstreamer", "pipeline": " "})).unwrap();
+        assert_eq!(empty.problems(), ["input.pipeline: empty"]);
+        let cam = parse(json!({"type": "camera", "backend": "libcamera"})).unwrap();
+        assert!(matches!(
+            cam,
+            InputConfig::Camera(CameraConfig {
+                backend: CameraBackend::Libcamera,
+                ..
+            })
+        ));
     }
 
     #[test]

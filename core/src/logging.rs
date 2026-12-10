@@ -110,6 +110,7 @@ pub struct SinkConfig {
 pub enum LogError {
     #[error("failed to read logging config struct")]
     ConfigReadError,
+    #[cfg(unix)]
     #[error("syslog error: {0}")]
     SyslogError(
         #[from]
