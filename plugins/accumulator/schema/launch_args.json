@@ -30,7 +30,7 @@
     },
     "key": {
       "title": "Group by",
-      "description": "Dot path of the grouping key in the input (e.g. device, or tags[\"site\"]). Empty: everything is one group.",
+      "description": "Dot path of the grouping key in the input (e.g. device, or tags[\"site\"]); . groups by the whole payload (equal payloads are one group). Empty: everything is one group.",
       "type": "string",
       "x-flwrs-order": 2
     },
@@ -104,6 +104,31 @@
       "x-flwrs-widget": "code",
       "x-flwrs-order": 5
     },
+    "on_timer": {
+      "title": "On timer",
+      "description": "When a timer set_timer set is due: return the group's new state (nil forgets it) and, optionally, an output. Only without windows.",
+      "type": "string",
+      "minLength": 1,
+      "contentMediaType": "text/x-lua",
+      "x-flwrs-launch": {
+        "via": "file",
+        "file_name": "on_timer.lua"
+      },
+      "x-flwrs-code": {
+        "language": "lua",
+        "params": [
+          "state",
+          "key",
+          "name",
+          "time"
+        ],
+        "definitions": "types/accumulator.d.lua",
+        "signature": "fun(state: any, key: string, name: string, time: integer): any, Out|Many|nil"
+      },
+      "x-flwrs-widget": "code",
+      "x-flwrs-order": 6,
+      "x-flwrs-advanced": true
+    },
     "window": {
       "title": "Windows",
       "description": "On processing time. none: one running aggregate per key (idle_ttl forgets idle keys); tumbling: back-to-back windows of size; hopping: windows of size every hop; session: open while events come within gap.",
@@ -140,7 +165,7 @@
           "x-flwrs-widget": "duration"
         }
       },
-      "x-flwrs-order": 6
+      "x-flwrs-order": 7
     },
     "late_close": {
       "title": "Windows that ended while stopped",
@@ -150,7 +175,7 @@
         "drop"
       ],
       "default": "run",
-      "x-flwrs-order": 7
+      "x-flwrs-order": 8
     },
     "on_error": {
       "title": "When the script fails",
@@ -161,7 +186,7 @@
         "drop"
       ],
       "default": "nack",
-      "x-flwrs-order": 8
+      "x-flwrs-order": 9
     },
     "limits": {
       "title": "Limits per event",

@@ -20,6 +20,12 @@
   }: { plugins: Plugin[] | null; error: string | null; disabled?: boolean; onadd: (plugin: Plugin) => void } = $props();
 
   let filter = $state('');
+  let search: HTMLInputElement;
+  /** Puts the cursor in the search box (the editor's `/` shortcut). */
+  export function focusSearch() {
+    search?.focus();
+    search?.select();
+  }
   const failedIcons = new SvelteSet<string>();
 
   const TYPE_ORDER = { SOURCE: 0, TRANSFORM: 1, SINK: 2 } as const;
@@ -47,7 +53,21 @@
 </script>
 
 <aside class="palette" aria-label="Plugins">
-  <input class="input" type="search" placeholder="Filter plugins" aria-label="Filter plugins" bind:value={filter} />
+  <input
+    class="input"
+    type="search"
+    placeholder="Search plugins ( / )"
+    aria-label="Search plugins by name, id or category"
+    title="Search by name, id or category; / to get here, Esc to clear"
+    bind:this={search}
+    bind:value={filter}
+    onkeydown={(e) => {
+      if (e.key === 'Escape' && filter) {
+        e.stopPropagation();
+        filter = '';
+      }
+    }}
+  />
   <div class="list">
     {#if error}
       <p class="muted small">{error}</p>

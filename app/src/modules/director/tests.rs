@@ -2,7 +2,10 @@
 //! plugin processes. The plugins are this test binary, re-run as children in
 //! a chosen mode, built on the Rust SDK.
 
+mod catch;
 mod groups;
+mod inject;
+mod tunnel;
 mod preflight;
 mod stores;
 
@@ -498,12 +501,19 @@ impl Setup {
             files_dir: self.dir.path().join("files"),
             plugin_threads: None,
             preflight_retry: Default::default(),
+            tunnels: Default::default(),
         };
         let (handle, commands): (DirectorHandle, mpsc::Receiver<DirectorCommand>) =
             DirectorHandle::channel();
         self.director = handle;
         let engine = Engine::new(ctx, self.f.service);
         self.engine = Some(tokio::spawn(engine.run(commands, self.stop.clone())));
+        // Answered once the engine has started the enabled scenes: a scene a
+        // test builds afterwards isn't caught half-built by that start.
+        tokio::time::timeout(WAIT, self.director.overview())
+            .await
+            .expect("the director starts")
+            .expect("the director answers");
     }
 
     /// Stops the director (and its hub), as a server shutdown does.
@@ -877,7 +887,8 @@ async fn a_failed_node_that_isnt_critical_doesnt_hold_up_the_others() {
 async fn a_cycle_is_stopped_by_the_scenes_hop_limit() {
     let mut s = setup().await;
     s.start_director(32).await; // server default
-    let scene = s.enabled_scene().await;
+    // Enabled once it's whole: the source emits as soon as it runs.
+    let scene = s.f.scene().await.id;
     let limit = crate::modules::scene::service::SceneInput {
         name: "scene".into(),
         max_hops: Some(6), // the scene's own limit wins
@@ -892,6 +903,7 @@ async fn a_cycle_is_stopped_by_the_scenes_hop_limit() {
     s.edge(&scene, &t1, &t2).await;
     s.edge(&scene, &t2, &t1).await;
     s.edge(&scene, &t2, &sink).await;
+    s.f.service.set_enabled(&scene, true).await.unwrap();
     s.director.reload(&scene).await.unwrap();
 
     // Each event reaches the sink at hop 3 (s→t1→t2→sink) and 5 (one more

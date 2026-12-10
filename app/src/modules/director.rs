@@ -1,12 +1,15 @@
 //! The director: runs scene workflows. Other services talk to it through
 //! [`DirectorHandle`].
 
+pub(crate) mod catch;
 pub(crate) mod config;
 mod engine;
 pub(crate) mod handle;
+pub(crate) mod inject;
 pub(crate) mod preflight;
 pub(crate) mod queue;
 pub(crate) mod running;
+pub(crate) mod tunnel;
 mod service;
 // The tests run real plugin processes through shell scripts.
 #[cfg(all(test, unix))]

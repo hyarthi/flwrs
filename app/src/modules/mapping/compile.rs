@@ -40,7 +40,35 @@ pub(crate) fn compile(
     schemas: Schemas,
 ) -> Result<Arc<dyn Mapping>, Vec<String>> {
     let mut errors = vec![];
-    let lua = LuaParts::compile(spec, schemas)?;
+    let when = match spec.when.as_ref().map(|w| super::when::compile(w, schemas.source)) {
+        None => None,
+        Some(Ok(w)) => Some(w),
+        Some(Err(e)) => {
+            errors.extend(e);
+            None
+        }
+    };
+    let sources: Vec<(usize, &str)> = spec
+        .rules
+        .iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(i, r)| Some((i, r.template.as_deref()?)))
+        .collect();
+    let templates = match super::template::Templates::compile(&sources) {
+        Ok(t) => t,
+        Err(e) => {
+            errors.extend(e);
+            Default::default()
+        }
+    };
+    let lua = match LuaParts::compile(spec, schemas) {
+        Ok(lua) => lua,
+        Err(e) => {
+            errors.extend(e);
+            return Err(errors);
+        }
+    };
     let mut rules = vec![];
     for (i, rule) in spec.rules.iter().flatten().enumerate() {
         let label = format!("mapping.rules[{i}]");
@@ -72,7 +100,24 @@ pub(crate) fn compile(
                 continue;
             }
         };
-        if rule.lua.is_some() {
+        if rule.template.is_some() {
+            let as_string = match target_def.map(|d| d.r#type()) {
+                None | Some(FieldType::String) => true,
+                Some(FieldType::Bytes) => false,
+                Some(other) => {
+                    errors.push(format!(
+                        "{label}: {target} is a {}; a template renders into STRING or BYTES",
+                        other.as_str_name()
+                    ));
+                    continue;
+                }
+            };
+            rules.push(Rule::Template {
+                target,
+                index: i,
+                as_string,
+            });
+        } else if rule.lua.is_some() {
             match lua.rule_chunk(i) {
                 Some(chunk) => rules.push(Rule::Lua {
                     target,
@@ -118,10 +163,12 @@ pub(crate) fn compile(
         return Err(errors);
     }
     Ok(Arc::new(DotMapping {
+        when,
         mode: spec.mode.unwrap_or_default(),
         rules,
         target_schema: schemas.target.cloned(),
         lua,
+        templates,
     }))
 }
 
@@ -252,6 +299,13 @@ enum Rule {
     Delete {
         target: Path,
     },
+    /// Rule `index`'s template, rendered into `target` (STRING, else BYTES).
+    #[cfg_attr(not(feature = "mapping-template"), allow(dead_code))]
+    Template {
+        target: Path,
+        index: usize,
+        as_string: bool,
+    },
     /// The chunk's result goes to `target`; `nil` removes it.
     #[cfg_attr(not(feature = "mapping-lua"), allow(dead_code))]
     Lua {
@@ -263,11 +317,13 @@ enum Rule {
 
 #[derive(Debug)]
 struct DotMapping {
+    when: Option<super::when::When>,
     mode: MappingMode,
     rules: Vec<Rule>,
     /// The output is shaped to it (lossless conversions; undeclared fields dropped).
     target_schema: Option<SchemaDefinition>,
     lua: LuaParts,
+    templates: super::template::Templates,
 }
 
 impl Mapping for DotMapping {
@@ -277,6 +333,11 @@ impl Mapping for DotMapping {
         meta: Option<&EventMetadata>,
     ) -> Result<Option<PluginPayload>, String> {
         let input = Value::from_payload(input);
+        if let Some(when) = &self.when
+            && !when.holds(&input)
+        {
+            return Ok(None);
+        }
         if !self.lua.filter(&input, meta)? {
             return Ok(None);
         }
@@ -357,6 +418,22 @@ impl Mapping for DotMapping {
                 Rule::Set { target, value } => target.set(&mut out, value.clone())?,
                 Rule::Delete { target } => {
                     target.delete(&mut out);
+                }
+                Rule::Template {
+                    target,
+                    index,
+                    as_string,
+                } => {
+                    let text = self
+                        .templates
+                        .render(*index, &input, meta)
+                        .map_err(|e| format!("{target}: {e}"))?;
+                    let text = if *as_string {
+                        Value::String(text)
+                    } else {
+                        Value::Bytes(text.into_bytes())
+                    };
+                    target.set(&mut out, text)?;
                 }
                 Rule::Lua {
                     target,

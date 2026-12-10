@@ -1,0 +1,14 @@
+name = "silence raises an alarm; the next event reports the recovery"
+launch_args = "watchdog.json"
+
+[[steps]]
+send = "payloads/d1.json"
+expect_outputs = [{ count = 0 }]
+
+[[steps]]
+wait_ms = 1000
+expect_outputs = [{ match = "subset", payload = "expected/alarm.json" }, { count = 1 }]
+
+[[steps]]
+send = "payloads/d2.json"
+expect_outputs = [{ path = "status", eq = "recovered" }]

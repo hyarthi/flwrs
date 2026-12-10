@@ -1,0 +1,343 @@
+//! Scene tunnels in the scene service (`modules/tunnel.rs`): one sink per
+//! broadcast id among the live scenes, the sources' copies of their sink's
+//! payload schema, the checks, and the server-wide list.
+
+use super::{Node, Service, ServiceError};
+use crate::modules::node_config::NodeConfig;
+use crate::modules::tunnel::{self, TunnelNodeRow};
+use crate::storage::{NodeValues, Ops, Store};
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use utoipa::ToSchema;
+
+/// A tunnel node somewhere: what the rules need of it.
+#[derive(Debug, Clone)]
+pub(super) struct End {
+    pub scene_name: String,
+    pub node_id: String,
+    pub broadcast_id: String,
+    pub sink: bool,
+    pub schema: Option<Value>,
+}
+
+impl End {
+    fn of_row(row: &TunnelNodeRow) -> Option<Self> {
+        let args = row.launch_args();
+        Some(Self {
+            scene_name: row.scene_name.clone(),
+            node_id: row.node_id.clone(),
+            broadcast_id: tunnel::broadcast_id(&args)?.to_string(),
+            sink: row.is_sink(),
+            schema: tunnel::schema(&args).cloned(),
+        })
+    }
+
+    fn of_node(node: &Node, scene_name: &str) -> Option<Self> {
+        if !tunnel::is_tunnel(&node.plugin_id) {
+            return None;
+        }
+        Some(Self {
+            scene_name: scene_name.to_string(),
+            node_id: node.id.clone(),
+            broadcast_id: tunnel::broadcast_id(&node.config.launch_args)?.to_string(),
+            sink: node.plugin_id == tunnel::SINK,
+            schema: tunnel::schema(&node.config.launch_args).cloned(),
+        })
+    }
+
+    fn label(&self) -> String {
+        format!("node {} in scene {:?}", self.node_id, self.scene_name)
+    }
+}
+
+/// The tunnel nodes a scene's store sees: the other scenes' live ones, and
+/// this store's own (a draft's in place of the scene's live ones).
+pub(super) async fn world(
+    conn: &mut (impl Ops + ?Sized),
+    store: Store,
+    scene_id: &str,
+    scene_name: &str,
+) -> Result<Vec<End>, ServiceError> {
+    let mut ends: Vec<End> = conn
+        .tunnel_nodes()
+        .await?
+        .iter()
+        .filter(|r| r.scene_id != scene_id)
+        .filter_map(End::of_row)
+        .collect();
+    for row in conn.list_nodes(store, scene_id).await? {
+        if tunnel::is_tunnel(&row.plugin_id) {
+            let node = Node::try_from(row)?;
+            ends.extend(End::of_node(&node, scene_name));
+        }
+    }
+    Ok(ends)
+}
+
+fn sinks<'a>(world: &'a [End], broadcast_id: &str) -> Vec<&'a End> {
+    world
+        .iter()
+        .filter(|e| e.sink && e.broadcast_id == broadcast_id)
+        .collect()
+}
+
+/// A tunnel node's problems and warnings, against `world` (which holds it).
+pub(super) fn check(world: &[End], node: &Node) -> (Vec<String>, Vec<String>) {
+    let (mut problems, mut warnings) = (vec![], vec![]);
+    let Some(id) = tunnel::broadcast_id(&node.config.launch_args) else {
+        return (problems, warnings); // the launch-args check says so
+    };
+    let found = sinks(world, id);
+    if node.plugin_id == tunnel::SINK {
+        let others: Vec<String> = found
+            .iter()
+            .filter(|e| e.node_id != node.id)
+            .map(|e| e.label())
+            .collect();
+        if !others.is_empty() {
+            problems.push(format!(
+                "broadcast_id {id:?} is taken by another tunnel sink ({}); each id has one sink on the server",
+                others.join(", ")
+            ));
+        }
+    } else {
+        match found.as_slice() {
+            [] => problems.push(format!(
+                "no tunnel sink has broadcast_id {id:?}: add one (in this scene or another) or pick another id"
+            )),
+            [sink] if sink.schema.as_ref() != tunnel::schema(&node.config.launch_args) => {
+                warnings.push(format!(
+                    "its copy of the sink's payload schema ({}) is out of date; it's updated when the node is saved or the change goes live",
+                    sink.label()
+                ));
+            }
+            _ => {} // the sinks' own problem
+        }
+    }
+    (problems, warnings)
+}
+
+/// Broadcast ids with more than one live sink.
+fn duplicates(rows: &[TunnelNodeRow]) -> BTreeMap<String, Vec<String>> {
+    let mut by_id: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for end in rows.iter().filter_map(End::of_row).filter(|e| e.sink) {
+        by_id.entry(end.broadcast_id.clone()).or_default().push(end.label());
+    }
+    by_id.retain(|_, sinks| sinks.len() > 1);
+    by_id
+}
+
+/// The broadcast ids already shared by several live sinks (an import can
+/// leave such a clash; only new ones refuse a live save).
+pub(super) async fn duplicate_ids(
+    conn: &mut (impl Ops + ?Sized),
+) -> Result<BTreeSet<String>, ServiceError> {
+    Ok(duplicates(&conn.tunnel_nodes().await?).into_keys().collect())
+}
+
+/// Refuses a live change (in its transaction) that gives a broadcast id a
+/// second sink.
+pub(super) async fn refuse_new_duplicates(
+    tx: &mut (impl Ops + ?Sized),
+    before: &BTreeSet<String>,
+) -> Result<(), ServiceError> {
+    let details: Vec<String> = duplicates(&tx.tunnel_nodes().await?)
+        .into_iter()
+        .filter(|(id, _)| !before.contains(id))
+        .map(|(id, sinks)| format!("broadcast_id {id:?}: tunnel sinks {}", sinks.join(", ")))
+        .collect();
+    if details.is_empty() {
+        Ok(())
+    } else {
+        Err(ServiceError::Conflict(
+            "a broadcast id has one tunnel sink on the server".into(),
+            details,
+        ))
+    }
+}
+
+/// The sink's schema for a tunnel source, as its world sees it: `None` when
+/// there's no single sink with its id.
+fn sink_schema(world: &[End], launch_args: &Value) -> Option<Value> {
+    let id = tunnel::broadcast_id(launch_args)?;
+    match sinks(world, id).as_slice() {
+        [sink] => sink.schema.clone(),
+        _ => None,
+    }
+}
+
+/// Sets `launch_args.schema` (or removes it); whether it changed.
+fn set_schema(launch_args: &mut Value, schema: Option<Value>) -> bool {
+    let Some(args) = launch_args.as_object_mut() else {
+        return false;
+    };
+    let before = args.get("schema").cloned();
+    match schema {
+        Some(s) => {
+            args.insert("schema".into(), s);
+        }
+        None => {
+            args.remove("schema");
+        }
+    }
+    before != args.get("schema").cloned()
+}
+
+/// One tunnel in the server-wide list.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+pub(crate) struct TunnelInfo {
+    pub broadcast_id: String,
+    /// Its sink(s): one, unless an import left a clash (a check problem).
+    pub sinks: Vec<TunnelEnd>,
+    pub sources: Vec<TunnelEnd>,
+}
+
+/// A live tunnel node, for the list.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+pub(crate) struct TunnelEnd {
+    pub scene_id: String,
+    pub scene_name: String,
+    pub scene_enabled: bool,
+    pub node_id: String,
+    pub node_name: Option<String>,
+}
+
+impl Service {
+    /// A tunnel source's copy of its sink's schema, for a save in `store`.
+    pub(super) async fn fill_tunnel_schema(
+        &self,
+        store: Store,
+        scene_id: &str,
+        config: &mut NodeConfig,
+    ) -> Result<(), ServiceError> {
+        let mut conn = self.conn().await?;
+        let name = match conn.get_scene(scene_id).await {
+            Ok(scene) => scene.name,
+            Err(_) => String::new(),
+        };
+        let world = world(&mut *conn, store, scene_id, &name).await?;
+        let schema = sink_schema(&world, &config.launch_args);
+        set_schema(&mut config.launch_args, schema);
+        Ok(())
+    }
+
+    /// Brings every live tunnel source's schema copy up to date with its
+    /// sink, and reloads the enabled scenes that changed. Returns how many
+    /// sources changed.
+    pub(crate) async fn sync_tunnels(&self) -> Result<usize, ServiceError> {
+        let _guard = self.lock.lock().await;
+        let mut conn = self.conn().await?;
+        let rows = conn.tunnel_nodes().await?;
+        let world: Vec<End> = rows.iter().filter_map(End::of_row).collect();
+        let mut stale = vec![];
+        for row in rows.iter().filter(|r| !r.is_sink()) {
+            let mut args = row.launch_args();
+            // Several sinks (a clash): left alone until it's resolved.
+            let Some(id) = tunnel::broadcast_id(&args) else {
+                continue;
+            };
+            if sinks(&world, id).len() > 1 {
+                continue;
+            }
+            let schema = sink_schema(&world, &args);
+            if set_schema(&mut args, schema) {
+                stale.push((row, args));
+            }
+        }
+        if stale.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = conn.begin().await?;
+        let mut scenes = BTreeSet::new();
+        for (row, args) in &stale {
+            let node = tx
+                .get_node(Store::Live, &row.scene_id, &row.node_id)
+                .await?;
+            let mut config: Value = serde_json::from_str(&node.config)
+                .map_err(|e| ServiceError::Unknown(format!("node {}: config: {e}", node.id)))?;
+            config["launch_args"] = args.clone();
+            let config = config.to_string();
+            tx.update_node(
+                Store::Live,
+                &row.scene_id,
+                &row.node_id,
+                &NodeValues {
+                    name: node.name.as_deref(),
+                    node_type: &node.node_type,
+                    plugin_id: &node.plugin_id,
+                    plugin_version: node.plugin_version.as_deref(),
+                    config: &config,
+                },
+            )
+            .await?;
+            if scenes.insert(row.scene_id.clone()) {
+                tx.bump_revision(&row.scene_id).await?;
+            }
+        }
+        tx.commit().await?;
+        for row in &stale {
+            log::info!(
+                "Tunnel source {} in scene {:?}: now typed as its sink's events",
+                row.0.node_id,
+                row.0.scene_name
+            );
+        }
+        for scene_id in scenes {
+            if stale
+                .iter()
+                .any(|(r, _)| r.scene_id == scene_id && r.scene_enabled)
+            {
+                self.director.request_reload(&scene_id);
+            }
+        }
+        Ok(stale.len())
+    }
+
+    /// Keeps the tunnel sources in step with their sinks: a sync after each
+    /// change to the scenes (and once at start).
+    pub(crate) fn watch_tunnels(&'static self) {
+        let mut changes = self.changes();
+        tokio::spawn(async move {
+            loop {
+                if let Err(e) = self.sync_tunnels().await {
+                    log::warn!("Scene tunnels: couldn't update the sources' schemas: {e}");
+                }
+                // The sync's own change wakes this once more; it finds nothing.
+                changes.borrow_and_update();
+                if changes.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Every broadcast id with a live tunnel node, server-wide.
+    pub(crate) async fn tunnels(&self) -> Result<Vec<TunnelInfo>, ServiceError> {
+        let mut conn = self.conn().await?;
+        let mut list: BTreeMap<String, TunnelInfo> = BTreeMap::new();
+        for row in conn.tunnel_nodes().await? {
+            let Some(id) = tunnel::broadcast_id(&row.launch_args()).map(str::to_string) else {
+                continue;
+            };
+            let info = list.entry(id.clone()).or_insert_with(|| TunnelInfo {
+                broadcast_id: id,
+                sinks: vec![],
+                sources: vec![],
+            });
+            let end = TunnelEnd {
+                scene_id: row.scene_id.clone(),
+                scene_name: row.scene_name.clone(),
+                scene_enabled: row.scene_enabled,
+                node_id: row.node_id.clone(),
+                node_name: row.node_name.clone(),
+            };
+            if row.is_sink() {
+                info.sinks.push(end);
+            } else {
+                info.sources.push(end);
+            }
+        }
+        Ok(list.into_values().collect())
+    }
+}

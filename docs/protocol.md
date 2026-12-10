@@ -26,6 +26,7 @@ Contents:
 16. [Writing a minimal plugin](#16-writing-a-minimal-plugin)
 17. [Open questions](#17-open-questions)
 18. [Live feed](#18-live-feed-capability-live_feed)
+19. [Event log](#19-event-log-capability-event_log)
 
 The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
@@ -130,13 +131,16 @@ Each code names exactly one body type. The table also says who may send it.
 | 12 | `PONG` | `Pong` | both | |
 | 13 | `LIVE_FEED` | `LiveFeed` | plugin | Only with capability `LIVE_FEED` ([section 18](#18-live-feed-capability-live_feed)). |
 | 14 | `LIVE_FEED_CONTROL` | `LiveFeedControl` | hub | Only with capability `LIVE_FEED`. |
+| 15 | `EVENT_LOG_QUERY` | `EventLogQuery` | hub | Only with capability `EVENT_LOG` ([section 19](#19-event-log-capability-event_log)). |
+| 16 | `EVENT_LOG_RESULT` | `EventLogResult` | plugin | Only with capability `EVENT_LOG`. |
+| 17 | `EVENT_LOG_CANCEL` | `EventLogCancel` | hub | Only with capability `EVENT_LOG`. |
 
 Code `0` (`UNDEFINED`) is never valid. What each plugin type may send and receive after the handshake:
 
 | | Source | Transform | Sink |
 |---|---|---|---|
-| plugin → hub | `EVENT`, `LOG`, `ERROR`, `EXIT`, `PING`, `PONG`, `LIVE_FEED` | all of the source's, plus `ACK`, `NACK` | `LOG`, `ERROR`, `EXIT`, `PING`, `PONG`, `LIVE_FEED`, `ACK`, `NACK` |
-| hub → plugin | `SHUTDOWN`, `PING`, `PONG`, `CREDIT`, `ACK`, `NACK`, `LIVE_FEED_CONTROL` | all of the source's, plus `EVENT` | `SHUTDOWN`, `PING`, `PONG`, `EVENT`, `LIVE_FEED_CONTROL` |
+| plugin → hub | `EVENT`, `LOG`, `ERROR`, `EXIT`, `PING`, `PONG`, `LIVE_FEED`, `EVENT_LOG_RESULT` | all of the source's, plus `ACK`, `NACK` | `LOG`, `ERROR`, `EXIT`, `PING`, `PONG`, `LIVE_FEED`, `EVENT_LOG_RESULT`, `ACK`, `NACK` |
+| hub → plugin | `SHUTDOWN`, `PING`, `PONG`, `CREDIT`, `ACK`, `NACK`, `LIVE_FEED_CONTROL`, `EVENT_LOG_QUERY`, `EVENT_LOG_CANCEL` | all of the source's, plus `EVENT` | `SHUTDOWN`, `PING`, `PONG`, `EVENT`, `LIVE_FEED_CONTROL`, `EVENT_LOG_QUERY`, `EVENT_LOG_CANCEL` |
 
 `ACK` and `NACK` go from consumers to the hub (for events the hub delivered), and from the hub to producers (for events they sent). A code outside its row is a protocol violation ([section 13](#13-errors-and-protocol-violations)).
 
@@ -146,7 +150,7 @@ The definitions are in [`plugin/schema/protocol.proto`](../plugin/schema/protoco
 
 | Message | Fields |
 |---|---|
-| `Initialize` | `instance_id`, `plugin_version`, `plugin_type`, `token`, `in_schema`, `out_schema`, `min_protocol_version`, `max_protocol_version`, `capabilities`, `max_unacked` |
+| `Initialize` | `instance_id`, `plugin_version`, `plugin_type`, `token`, `in_schema`, `out_schema`, `min_protocol_version`, `max_protocol_version`, `capabilities`, `max_unacked`, `event_log` (`EventLogFeatures`: `text_search`) |
 | `InitializeResponse` | `protocol_version`, `capabilities`, `heartbeat_interval_ms`, `max_unacked` |
 | `Event` | `payload` (a `PluginPayload`) |
 | `Ack` | `up_to`, `seqs` |
@@ -159,6 +163,9 @@ The definitions are in [`plugin/schema/protocol.proto`](../plugin/schema/protoco
 | `Exit` | `code` (`OK`, `INTERRUPTED`, `ERROR`), `message` |
 | `LiveFeed` | `channel`, `media_type`, `data`, `seq`, `capture_time` |
 | `LiveFeedControl` | `channels` |
+| `EventLogQuery` | `query_id`, `filter` (`EventLogFilter`: `after_seq`, `before_seq`, `from_time`, `to_time`, `event_ids`, `trace_ids`, `origin_node_ids`, `text`), `newest_first`, `limit`, `follow`, `max_payload_bytes` |
+| `EventLogResult` | `query_id`, `log_id`, `entries` (`EventLogEntry`: `log_seq`, `receive_time`, `metadata`, `attempt`, `size`, `payload`, `payload_omitted`), `more`, `missed`, `error`, `done` |
+| `EventLogCancel` | `query_id` |
 
 Every enum's zero value is `UNDEFINED`, so a field that was never set can't be mistaken for a real value. Enums are wrapped in a message (`MsgCode.Enum`, `PluginType.Enum`, …) to keep their value names scoped.
 
@@ -187,7 +194,7 @@ The hub may also close a new connection right away, before reading anything, whe
 - `instance_id`, `plugin_version`, `plugin_type` and `token` (empty when the node uses a client certificate instead, [section 14](#14-security));
 - the payload schemas: `in_schema` for sinks and transforms, `out_schema` for sources and transforms ([section 11](#11-payloads-and-schemas));
 - the protocol versions the plugin speaks, `min_protocol_version` ..= `max_protocol_version`. Version 2 is the one described here;
-- the optional `capabilities` it supports (`ACKS`, `CREDITS`), and, for a consumer with `ACKS`, its `max_unacked` window.
+- the optional `capabilities` it supports (`ACKS`, `CREDITS`, `LIVE_FEED`, `EVENT_LOG`), and, for a consumer with `ACKS`, its `max_unacked` window; with `EVENT_LOG`, what its log offers (`event_log`).
 
 The hub then checks, in order:
 
@@ -205,7 +212,7 @@ A plugin MUST honour `SHUTDOWN` at any time. When it comes **before** `INITIALIZ
 
 ### 6.3 Running
 
-After `INITIALIZE_RESPONSE`, data flows ([sections 7 to 9](#7-data-events)), and either side may send `PING` ([section 10](#10-heartbeats)). The plugin reports logs with `LOG` and failures with `ERROR`. The hub writes both to the server log, tagged with the scene and node. An `ErrorEvent` is only logged: the plugin keeps running and isn't restarted. A record with level `UNDEFINED` is logged as a warning.
+After `INITIALIZE_RESPONSE`, data flows ([sections 7 to 9](#7-data-events)), and either side may send `PING` ([section 10](#10-heartbeats)). The plugin reports logs with `LOG` and failures with `ERROR`. The hub writes both to the server log, tagged with the scene and node. An `ErrorEvent` doesn't change how the hub treats the plugin: it keeps running and isn't restarted. Besides the log, the server may hand it to the scene's error catch nodes as an event (its `message`, and its `details` as JSON), so keep secrets out of both. A record with level `UNDEFINED` is logged as a warning.
 
 ### 6.4 Shutdown
 
@@ -400,6 +407,7 @@ Every implementation enforces the same limits, so a frame accepted by one side i
 | Nesting depth of payload values and schemas | at most 32 levels |
 | `LiveFeed` body, as kept by the hub | 4 MiB by default (`[hub] max_live_feed_bytes`; a node's lower event limit also applies). Larger frames are dropped; the connection stays. |
 | Live feed channels | 16 per connection, names of 1 to 64 characters |
+| Event log queries | 16 open per connection; pages of 1 to 1000 entries; a result at most 4 MiB |
 
 Protobuf itself allows messages up to 2 GiB, and most libraries limit decoding to 100 levels of nesting, so these limits are below every library default. Keep events small: results, labels, detections, small crops. For anything over about 1 MiB, pass a reference (a key in an object store, a file name in a shared folder) instead of the data.
 
@@ -480,3 +488,27 @@ An optional side channel for observing a running node: stats, a preview image. I
 - A plugin MUST NOT queue live frames without bound. It keeps at most the newest one per channel, and replaces it when a newer one is ready.
 - All frames share the one connection, so a large frame delays what's behind it. A plugin SHOULD keep frames small and write them one at a time, so an event or `PONG` waits for at most one. For a preview, a low frame rate and a modest resolution are the right defaults.
 - The hub reads live frames without waiting, keeps only the newest per watched channel, in memory, and never writes them to disk, telemetry or a scene export. A viewer that's too slow skips frames.
+
+## 19. Event log (capability `EVENT_LOG`)
+
+An optional way for the hub to read what a plugin keeps: a plugin that logs the events it receives (a debug sink, an audit sink) offers its log, and the server shows it to people (pages, search, a live view) without keeping a copy. Like the live feed, it's separate from the data flow: its messages have no `seq` in the header, no credit and no acks.
+
+**Negotiation.** A plugin offers `EVENT_LOG` in `Initialize` and fills `Initialize.event_log` with what its log can do: `text_search` if queries may search the entries' contents. The hub enables it in `InitializeResponse`. Without it, none of `EVENT_LOG_QUERY`, `EVENT_LOG_RESULT` and `EVENT_LOG_CANCEL` may be sent: doing so is a protocol violation ([section 13](#13-errors-and-protocol-violations)). Any plugin type may offer it.
+
+**Entries.** Each entry is one received event: `log_seq` (strictly increasing within the log, in the order the plugin logged them), `receive_time`, the hub's `metadata` from the event's header, the delivery `attempt`, the body's encoded `size` and the `payload` (or `payload_omitted`, when it's left out). How long entries are kept is the plugin's business. `log_id` names the log: when the log starts over and its numbers restart (its files were removed, say), `log_id` changes, so a reader knows its positions are void. A log that survives the plugin's restart keeps its `log_id` and carries on numbering.
+
+**Filters.** Queries filter on the common fields only: `log_seq` bounds (`after_seq`, `before_seq`, exclusive; 0 = none), receive time (`from_time` inclusive, `to_time` exclusive), and lists of event ids, trace ids and origin node ids (each: any of; empty = any). Every condition set must hold. `text` is allowed only with `text_search`; how text matches is up to the plugin, but it SHOULD at least find a case-insensitive substring of the payload's JSON form.
+
+**Queries.** The hub sends `EventLogQuery` with a `query_id` that's not 0 and not open on the connection, a `filter`, the page's order (`newest_first`), its `limit` (1 to 1000), `follow`, and `max_payload_bytes` (payloads larger than this, encoded, are left out; 0 = no limit). The plugin answers with `EventLogResult`s carrying the same `query_id`:
+
+- Without `follow`: exactly one result, the page, in the query's order, with `done` set. `more` says more entries match beyond it. The plugin MAY return fewer entries than `limit`, to stay within 4 MiB, and sets `more` then.
+- With `follow`: first the page (`done` not set), then, as new matching entries are logged, results with them, oldest first. A follow ends with a result with `done` set: after `EventLogCancel`, or when it fails.
+- A query the plugin can't run (a bad `limit`, `query_id` 0 or already open, `text` without `text_search`, too many open queries) gets one result with `error` set and `done`. An error isn't a protocol violation; the connection stays.
+
+**Cancelling.** `EventLogCancel` ends a query that's still open. The plugin answers with a last result with `done` set, unless it already sent one. Results for a query the hub no longer has open are ignored. All of a connection's queries end with it; the hub asks again on the next one.
+
+**Rules for senders.** Reading the log must never get in the way of the data:
+
+- A plugin answers queries off the path that handles events (another thread or task), and writes results one at a time.
+- A plugin MUST NOT queue follow updates without bound. When the hub reads slower than entries arrive, it leaves entries out and says how many in the next result's `missed`; a reader reads the gap with a page. The hub does the same towards its own readers.
+- The hub drops a result larger than its event limit ([section 12](#12-limits)), and logs it; the query then times out on the hub's side.

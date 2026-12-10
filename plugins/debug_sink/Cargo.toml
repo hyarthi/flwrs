@@ -1,0 +1,30 @@
+[package]
+name = "flwrs-debug-sink"
+description = "flwrs sink plugin that keeps every event it receives in rotating SQLite files, readable through the hub's event log."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+flwrs-plugin = { workspace = true, features = ["cli", "tls"] } # bootstrap args; TLS for remote use
+flwrs-types.workspace = true # payloads as JSON (text search, log lines)
+tokio.workspace = true
+clap.workspace = true
+log.workspace = true
+rusqlite.workspace = true
+prost.workspace = true
+pbjson-types.workspace = true
+serde_json.workspace = true
+jiff.workspace = true
+ulid.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+jsonschema.workspace = true # the launch-args schema against the CLI
+flwrs-trellis.workspace = true # tests/trellis.rs: audit and behaviour tests

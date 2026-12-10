@@ -115,6 +115,7 @@ Runs (each with per-scenario JSON, `summary.csv` and a Markdown report):
   - **Source:** emits events, such as a trigger or an input.
   - **Transform:** receives events and emits changed events.
   - **Sink:** consumes events, such as sending an HTTP request.
+  The plugins that come with flwrs are listed in [docs/plugins.md](docs/plugins.md).
 - Each plugin declares a **schema** for the payloads it accepts and/or produces: typed fields such as string, number, bool, datetime, bytes, array, map and object.
 - **Scenes** are stored workflow definitions: graphs of plugin instances (nodes) and the handovers between them (edges), built in the web UI's editor or through the REST API.
 
@@ -126,7 +127,7 @@ Runs (each with per-scenario JSON, `summary.csv` and a Markdown report):
 | `app/` | `flwrs-app` | The flwrs server, and its web UI (`app/web/`: Svelte + Vite, built and embedded by the server's build). |
 | `plugin/` | `flwrs-plugin` | Plugin protocol definition (`schema/*.proto`) and the reference Rust SDK: wire framing, `Source`/`Transform`/`Sink` traits and runners. |
 | `types/` | `flwrs-types` | Types shared by the server and plugins: the typed value tree, dot paths and the Lua sandbox (unpublished). |
-| `plugins/` | — | Base plugin library. Currently `http_sink`, `ticker`, `script_transform`, `accumulator`, `mqtt_sink`, `mqtt_source`, `ws_sink`, `http_source`, `ws_source`, `http_push_sink`, `ws_push_sink`, `serial_source`, `serial_sink`, `serial_transform` and an early `cv_source` (Rust), and `kit` (code they share: the HTTP server core, the push sinks' broadcast core, the serial plugins' core). Plugins in other languages can live here too. |
+| `plugins/` | — | Base plugin library (listed in [docs/plugins.md](docs/plugins.md)), and `kit` (code they share: the HTTP server core, the push sinks' broadcast core, the serial plugins' core). Plugins in other languages can live here too. |
 | `e2e/` | `flwrs-e2e` | End-to-end tests: the real server and plugin packages built from the workspace, installed and wired through the REST API, with real clients (HTTP → MQTT → SSE). |
 | `examples/plugins/` | — | Minimal, unsupported demo plugins (HTTP sinks in Python, Go, TypeScript and Java). |
 | `trellis/` | `flwrs-trellis` | Developer toolkit for plugins (any language): `package`, `audit` (protocol conformance), `test`, `bench`, and `suite` (the benchmark suite). `cargo trellis <command>` in this repo (`cargo trellis-release …`: an optimised build). |
@@ -152,7 +153,7 @@ cargo test --workspace             # all tests without nextest (one test binary 
 
 Binaries end up in `target/debug/` (or `target/release/`). The tests run fastest with [cargo-nextest](https://nexte.st) (`cargo install cargo-nextest --locked`): each test is its own process, and all test binaries run at once.
 
-**Build flavours** of the server, as cargo features: `full` (the default: everything), `edge` (for mid-range edge devices: `mapping-lua` for Lua edge mappings, `otel` for OpenTelemetry export, `telemetry-file` for telemetry files, `remote` for remote plugins with tokens, `remote_id`, the TLS listener and client certificates, and `web-ui` for the web UI; no Swagger UI), and barebones, `--no-default-features` (low-end devices: none of them, a server that only runs local plugins), e.g. `cargo build -p flwrs-app --no-default-features --features edge`. Features can be added one by one too (`--no-default-features --features telemetry-file`). A server built without a feature can still import scenes that use it (Lua mappings, remote nodes), but lists them as problems and won't run them.
+**Build flavours** of the server, as cargo features: `full` (the default: everything), `edge` (for mid-range edge devices: `mapping-lua` for Lua edge mappings, `mapping-template` for template rules, `otel` for OpenTelemetry export, `telemetry-file` for telemetry files, `remote` for remote plugins with tokens, `remote_id`, the TLS listener and client certificates, and `web-ui` for the web UI; no Swagger UI), and barebones, `--no-default-features` (low-end devices: none of them, a server that only runs local plugins), e.g. `cargo build -p flwrs-app --no-default-features --features edge`. Features can be added one by one too (`--no-default-features --features telemetry-file`). A server built without a feature can still import scenes that use it (Lua mappings, templates, remote nodes), but lists them as problems and won't run them.
 
 ### Building for a deployment
 
@@ -297,10 +298,29 @@ A **scene** is a workflow: a directed graph whose **nodes** are plugin instances
 | `GET …/nodes/by-id/{node_id}/live`, `…/live/{channel}/stream` | A running node's **live channels** (plugins with `LIVE_FEED`): the list, and one channel as a stream, JSON as Server-Sent Events, images as `multipart/x-mixed-replace` for an `<img>`. Watching a channel is what makes the plugin produce it. Kept in memory only. |
 | `POST …/nodes/by-id/{node_id}/configure`, `…/describe` | Run a node's configurator again on its saved settings; ask it about uploaded files without storing anything (what an editor prefills for a picked file). |
 | `DELETE /api/scenes/by-id/{id}/spool`, `…/nodes/by-id/{node_id}/spool` | Start the queues of the scene's nodes over, or one node's: the lever for corrupted, overflowing or lagging spool files. Every queued event goes, including those handed to a plugin and not acknowledged yet (they aren't delivered again), and spool files are deleted (running queues start fresh ones). For a disabled scene, that's what its durable queues kept. Also brings back a durable queue whose file couldn't be opened. Returns `purged_events`. |
+| `GET /api/tunnels` | **Scene tunnels**: every broadcast id with its tunnel sink and sources, and their scenes (see below). |
 
 Invalid requests return **422** with every problem listed in `details`.
 
 Every scene has a **`revision`**: it counts committed changes to its live graph (settings, nodes, edges, uploads).
+
+### Tunnels between scenes
+
+Two node types are built into the server (listed with the plugins, under *Flow*): a **tunnel sink** publishes the events it receives under a **broadcast id**, and every **tunnel source** with that id, in any scene (its own included), emits them through its own edges. So one scene's events can feed others without a network hop in between.
+
+- A broadcast id has **one sink** on the server: saving a second is refused (an import that brings one is a `check` problem). Sources may be many.
+- The sink declares the events' **payload schema**; its sources carry a copy the server keeps up to date (a change to the sink's schema reloads the running scenes with its sources).
+- A source receives events **while its scene runs**, into its own queue (memory, spill or durable, as configured), which never holds the sink back: when it's full, events are dropped by its `when_full` policy (`drop_newest` by default; `block` isn't used). A sink with no running source drops its events (counted as `unsubscribed`).
+- Events keep their trace across the tunnel, and the hop count goes on (the receiving scene's hop limit applies).
+
+### Catching errors
+
+The **error catch** (built in, under *Flow*) turns failures in its scene into events, to route like any others: to a debug sink, an alert, a retry branch.
+
+- **Kinds** (`kinds`): `dead_letter` (an event given up on), `mapping_error` (an edge's mapping failed), `plugin_error` (a plugin reported an error) by default; `dropped` (a full queue, the hop limit) and `node_failed` (a node failed or restarted) when asked for.
+- **Whose** (`nodes`, `groups`): every node of the scene by default, or the named nodes and the members of the named groups. Several catch nodes per scene are fine; failures at catch nodes themselves aren't caught.
+- **The event**: what happened, where (node, plugin, edge, target) and when, the failed event's ids, hop count and attempts, and its payload as JSON text (`include_payload`, cut at `max_payload_bytes`). It continues the failed event's trace.
+- It never slows the failing nodes down: its queue drops when full (`drop_newest` by default), and it catches only while its scene runs.
 
 ### Drafts and batches
 
@@ -398,7 +418,31 @@ Rules run in order. Each sets its `target` path from exactly one of:
 - `source`: a path in the **input** event (rules never read each other's output). If the input doesn't have it, the rule does nothing;
 - `value`: a constant, converted to the target field's type (for a `BYTES` field a string becomes its UTF-8 bytes; for `DATETIME` a string is read as RFC 3339);
 - `delete: true`: remove the target;
-- `lua`: Lua code that `return`s the value (see *Lua*, below). Returning `nil` removes the target, like `delete`.
+- `lua`: Lua code that `return`s the value (see *Lua*, below). Returning `nil` removes the target, like `delete`;
+- `template`: text from a template into a STRING or BYTES target (see *Templates*, below).
+
+**Conditions** (`when`, optional): only events that meet it go along the edge; the rest are skipped there, like a filter (a switch: give each out-edge its own condition). No Lua needed, so it works on every build.
+
+```json
+{ "when": { "all": [
+    { "field": "status", "op": "eq", "value": "error" },
+    { "any": [ { "field": "temp", "op": "gt", "value": 80 }, { "field": "tags", "op": "contains", "value": "urgent" } ] }
+] } }
+```
+
+- A condition is `all` (a list), `any` (a list), `not` (one condition), or a comparison: `field` (a path in the input), `op`, and `value` for the operators that take one. Operators: `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in` / `not_in` (a list of values), `contains` (a substring, or an array element), `starts_with`, `ends_with`, `matches` (a regular expression), `exists` (set and not null), `missing`.
+- Values are converted to the field's type when it's known (a DATETIME compares with an RFC 3339 string); numbers compare by value across types. A field that isn't there fails every comparison but `ne`, `not_in` and `missing`.
+- It's checked before the Lua `filter`. In the editor: *Condition*, with groups (*all of*, *any of*, *none of*).
+
+**Templates** (the `mapping-template` feature, in `edge`): a `template` rule renders Jinja text (MiniJinja) into its target:
+
+```json
+{ "rules": [ { "target": "body", "template": "Hello {{ name | upper }}: {% if status == 'error' %}failed{% else %}ok{% endif %} ({{ meta.hops }} hops)" } ] }
+```
+
+- Variables: the input's fields by name, `payload` (the whole input) and `meta` (`event_id`, `trace_id`, `hops`, `origin_node_id`, `create_time`). Values come as JSON (datetimes as RFC 3339, bytes as base64). A missing variable renders as nothing (`{{ x | default("none") }}` for a fallback).
+- `{% if %}`, `{% for %}` (with `loop.index0`, `loop.last`), and filters such as `upper`, `lower`, `trim`, `replace`, `round(1)`, `join(", ")`, `length`, `default`, `tojson`. Nothing is escaped.
+- Syntax is checked when saved. Each render has a step budget, and its output at most 4 MiB; a template that breaks either, or fails, is a mapping error.
 
 **JSON in bytes.** Bodies usually travel as BYTES (or STRING) holding JSON. A copy rule can decode or encode it:
 
@@ -415,7 +459,7 @@ Rules run in order. Each sets its `target` path from exactly one of:
 
 The output is then shaped to the target node's input schema. Conversions that lose nothing happen on their own (I32 → I64, a whole F64 → I32 that fits, OBJECT ↔ MAP). Fields the target doesn't declare are dropped. A value that can't be converted is a **mapping error**: the event isn't sent along that edge, and it's logged (rate-limited) and counted per node.
 
-**Checked when saved:** paths must exist in the source node's output schema and the target node's input schema, constants must fit their target field, and a copy can't go between incompatible types (e.g. I32 into STRING). Problems come back as 422, all at once, and Lua code is compiled to check its syntax.
+**Checked when saved:** condition fields must exist in the source's output schema with values of their type, paths must exist in the source node's output schema and the target node's input schema, constants must fit their target field, and a copy can't go between incompatible types (e.g. I32 into STRING). Problems come back as 422, all at once, and Lua code is compiled to check its syntax.
 
 **Lua** (5.4). Beyond single `lua` rules, a mapping can have:
 
@@ -579,22 +623,7 @@ Plugins are packaged and run as described in the [plugin specification](docs/plu
 
 flwrs is in early development. The main things still missing, roughly in order:
 
-1. **More base plugins.** Common sources, transforms and sinks, so typical workflows need no custom plugin: still missing are files, databases and general ML inference as a transform, among others. Today there are:
-   - the HTTP sink ([plugins/http_sink](plugins/http_sink): a request per event);
-   - the ticker ([plugins/ticker](plugins/ticker): interval or cron);
-   - the script transform ([plugins/script_transform](plugins/script_transform): Lua per event, keyed state kept exactly once);
-   - the accumulator ([plugins/accumulator](plugins/accumulator): per-key aggregates over tumbling, hopping or session windows);
-   - the MQTT sink ([plugins/mqtt_sink](plugins/mqtt_sink): MQTT 5 or 3.1.1, acknowledged once the broker has the message);
-   - the MQTT source ([plugins/mqtt_source](plugins/mqtt_source): messages acknowledged to the broker once the hub has their events; shared subscriptions);
-   - the WebSocket sink ([plugins/ws_sink](plugins/ws_sink): acknowledged when written, or when the server replies);
-   - the HTTP source ([plugins/http_source](plugins/http_source): an OpenAPI 3.1 API whose requests become typed events);
-   - the WebSocket source ([plugins/ws_source](plugins/ws_source): an AsyncAPI 3.x document's channels, messages typed by their payload schemas);
-   - the HTTP push sink ([plugins/http_push_sink](plugins/http_push_sink): events broadcast to subscribers over Server-Sent Events and long polling, with replay);
-   - the WebSocket push sink ([plugins/ws_push_sink](plugins/ws_push_sink): events broadcast to connected WebSocket clients, with replay);
-   - the serial source ([plugins/serial_source](plugins/serial_source): a serial port's messages as bytes, or decoded by a packet schema with message types; local and remote flavours);
-   - the serial sink ([plugins/serial_sink](plugins/serial_sink): events written to a device as commands, encoded by the packet schema or Lua, acknowledged by the device's reply; local and remote flavours);
-   - the serial transform ([plugins/serial_transform](plugins/serial_transform): commands in, the device's replies out, its unsolicited messages as events; local and remote flavours);
-   - the vision source, early ([plugins/cv_source](plugins/cv_source): a graph of ONNX models on a camera, video or image folder, with tracking, rules and Lua; no IP cameras yet).
+1. **More base plugins.** Common sources, transforms and sinks, so typical workflows need no custom plugin: still missing are files, databases and general ML inference as a transform, among others. What there is today is listed in [docs/plugins.md](docs/plugins.md).
 2. **Alternative storage back-ends**, such as PostgreSQL. Today scenes, nodes, edges and the plugin registry live in SQLite only (the `Database` enum in `flwrs-core` has a single variant); a shared database is also a step towards running several servers.
 3. **Running as a cluster.** The server currently runs in **single-node mode only**: one server runs every scene it has, and there's no swarming, no handover of scenes between servers, and no load balancing. Remote plugins can run on other machines, but they all connect to one hub. Running properly in a data-centre environment (in-cluster) needs scenes spread across servers, failover, and load balancing.
 4. **Profiling and optimisation.** Throughput, latency and memory are measured per plugin with `trellis bench` (each plugin's README has a *Footprint* section), and for the server with its plugins by the [benchmark suite](#benchmarks): so far on a Raspberry Pi 3; more machines (an Intel NUC, a laptop, a server) are next. Done so far: credit handed to a source's waiting senders in order, longest-waiting first (up to 1.7× for sources whose clients outrun their credit); per-connection buffer settings for the WebSocket plugins (~130 → ~11 KiB per push-sink client); a small HTTP/2 send buffer for the server plugins (1 000 HTTP/2 SSE subscribers: ~3.7× the throughput at a fifth of the memory); trellis's own timer lateness kept out of its latency numbers. Open: batching writes to many WebSocket clients, durable queues' fixed 5 ms batching window, keyed parallelism in the script transforms, TLS handshake cost when connections churn, and the HTTP and WebSocket sources' binary sizes (18–22 MB). See `ideas/` for the designs.

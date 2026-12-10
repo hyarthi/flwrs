@@ -32,6 +32,11 @@ function delete(key) end
 ---@return Many
 function emit_all(outputs) end
 
+---The event being processed, as an output: unchanged (every field, with its
+---type), whatever the out schema declares: `return pass_through()`.
+---@return table
+function pass_through() end
+
 json = {}
 ---@param value any
 ---@return string

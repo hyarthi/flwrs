@@ -56,6 +56,8 @@ export interface GraphNode {
 
 /** An edge mapping (`MappingSpec` on the server). */
 export interface Mapping {
+  /** Only events meeting it go along the edge (checked before the filter). */
+  when?: Condition;
   mode?: 'merge' | 'replace';
   /** Lua returning whether the event goes on. */
   filter?: { lua: string };
@@ -66,8 +68,35 @@ export interface Mapping {
   lua?: { max_instructions?: number; timeout_ms?: number; max_memory_bytes?: number };
 }
 
-/** One rule: a `target` path and exactly one of source / value / lua / delete (copies may decode or encode). */
+export type ConditionOp =
+  | 'eq'
+  | 'ne'
+  | 'gt'
+  | 'gte'
+  | 'lt'
+  | 'lte'
+  | 'in'
+  | 'not_in'
+  | 'contains'
+  | 'starts_with'
+  | 'ends_with'
+  | 'matches'
+  | 'exists'
+  | 'missing';
+
+/** A mapping's condition: exactly one of all / any / not, or a comparison. */
+export interface Condition {
+  all?: Condition[];
+  any?: Condition[];
+  not?: Condition;
+  field?: string;
+  op?: ConditionOp;
+  value?: unknown;
+}
+
+/** One rule: a `target` path and exactly one of source / value / lua / template / delete (copies may decode or encode). */
 export interface MappingRule {
+  template?: string;
   target: string;
   source?: string;
   value?: unknown;
@@ -207,10 +236,15 @@ export interface NodeReport {
   plugin_id: string;
   plugin_version: string;
   status: { state: NodeState; launches: number; failed_launches: number; pid: number | null; last_error: string | null };
-  counters: { emitted: number; received: number; dropped: number; mapping_errors: number; restarts: number };
+  /** `injected`: events injected as the node's (left out by older servers). */
+  counters: { emitted: number; received: number; dropped: number; mapping_errors: number; restarts: number; injected?: number };
   queue: QueueStats | null;
   dropped_hops: number;
   mapping_errors: number;
+  /** The node's event log, while its plugin runs with one (a debug sink). */
+  event_log?: { text_search: boolean } | null;
+  /** A tunnel end's id and counters (a sink's: published, nobody listening, sources running). */
+  tunnel?: { broadcast_id: string; subscribers: number; published: number; unsubscribed: number } | null;
   link: {
     heartbeats: { last_rtt_ms: number | null; answered: number; missed: number; unexpected: number };
     connections: {
@@ -481,4 +515,61 @@ export function messagesFor(messages: string[], nodeId: string): string[] {
 
 export function edgeMessages(messages: string[], source: string, target: string): string[] {
   return messages.filter((m) => m.startsWith(`edge ${source} → ${target}`));
+}
+
+// ---- inject: events sent into the running scene as a node's ----
+
+/** When a preset repeats: `every_ms`, or `cron` (+ `timezone`, default the server's). */
+export interface InjectRepeat {
+  every_ms?: number;
+  cron?: string;
+  timezone?: string;
+  /** Off: kept, nothing sent. Default on. */
+  enabled?: boolean;
+}
+
+/** A saved inject (`config.inject[]`): set values (`payload`) or a script (`lua`). */
+export interface InjectPreset {
+  name: string;
+  payload?: Record<string, unknown>;
+  lua?: string;
+  repeat?: InjectRepeat;
+}
+
+/** How an injected event was routed, edge by edge. */
+export interface InjectReport {
+  payload: Record<string, unknown>;
+  targets: number;
+  queued: number;
+  filtered: number;
+  dropped: number;
+  mapping_errors: number;
+  stored: boolean;
+}
+
+/** Sends an event into the running scene as `nodeId`'s: one of `payload`, `lua`, `preset`. */
+export const injectEvent = (
+  id: string,
+  nodeId: string,
+  body: { payload: Record<string, unknown> } | { lua: string } | { preset: string },
+) => api<InjectReport>(`${scene(id)}/nodes/by-id/${part(nodeId)}/inject`, { method: 'POST', json: body });
+
+/** A node's saved presets. */
+export function presetsOf(config: Record<string, unknown> | undefined): InjectPreset[] {
+  const list = config?.inject;
+  return Array.isArray(list) ? (list as InjectPreset[]) : [];
+}
+
+/** Whether a node has a preset that repeats now (its canvas mark). */
+export const repeats = (config: Record<string, unknown> | undefined) =>
+  presetsOf(config).some((p) => p.repeat && p.repeat.enabled !== false);
+
+/** A repeat in words. */
+export function describeRepeat(r: InjectRepeat): string {
+  if (r.every_ms !== undefined) {
+    const ms = r.every_ms;
+    const every = ms % 60_000 === 0 ? `${ms / 60_000} min` : ms % 1000 === 0 ? `${ms / 1000} s` : `${ms} ms`;
+    return `every ${every}`;
+  }
+  return `cron ${r.cron ?? '?'}${r.timezone ? ` (${r.timezone})` : ''}`;
 }

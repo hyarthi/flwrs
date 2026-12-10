@@ -293,6 +293,7 @@ async fn run_raw(mode: &str, id: &str, addr: &str, token: &str) {
         max_protocol_version: PROTOCOL_VERSION,
         capabilities: vec![],
         max_unacked: 0,
+        event_log: None,
     };
     write_message(&mut stream, &init).await.unwrap();
     // Accept, or Shutdown if rejected (then just exit).

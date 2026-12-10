@@ -40,6 +40,33 @@ pub(crate) struct NodeValues<'a> {
     pub config: &'a str,
 }
 
+/// A live tunnel node (`modules/tunnel.rs`), as `SceneOps::tunnel_nodes`
+/// lists it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TunnelNodeRow {
+    pub scene_id: String,
+    pub scene_name: String,
+    pub scene_enabled: bool,
+    pub node_id: String,
+    pub node_name: Option<String>,
+    pub plugin_id: String,
+    /// The node's config (JSON).
+    pub config: String,
+}
+
+impl TunnelNodeRow {
+    pub(crate) fn is_sink(&self) -> bool {
+        self.plugin_id == crate::modules::tunnel::SINK
+    }
+
+    pub(crate) fn launch_args(&self) -> serde_json::Value {
+        serde_json::from_str::<serde_json::Value>(&self.config)
+            .ok()
+            .and_then(|c| c.get("launch_args").cloned())
+            .unwrap_or(serde_json::Value::Null)
+    }
+}
+
 /// An edge's own columns, for inserts and updates.
 pub(crate) struct EdgeValues<'a> {
     pub name: Option<&'a str>,
@@ -165,6 +192,11 @@ pub(crate) trait SceneOps: Send {
 
     /// Which nodes use which plugins: live ones, and nodes only in a draft.
     async fn plugin_usage(&mut self) -> Result<Vec<PluginUse>, StoreError>;
+
+    /// Every live tunnel node (`modules/tunnel.rs`), in every scene.
+    async fn tunnel_nodes(
+        &mut self,
+    ) -> Result<Vec<TunnelNodeRow>, StoreError>;
 }
 
 #[async_trait]

@@ -57,6 +57,9 @@ pub(crate) enum Launch {
     Local(Box<LocalLaunch>),
     /// The plugin runs elsewhere and connects with these credentials.
     Remote { auth: NodeAuth },
+    /// A node type built into the server (`modules/tunnel.rs`): the
+    /// director runs it; there's no process and no connection.
+    Builtin,
 }
 
 #[derive(Debug, Clone)]
@@ -506,7 +509,15 @@ impl NodeSpec {
         let in_schema = schema(Side::In);
         let out_schema = schema(Side::Out);
 
+        let builtin = crate::modules::builtin::is_builtin(&plugin.id);
+        if builtin && config.launch == LaunchMode::Remote {
+            errors.push(format!(
+                "config.launch: {} is built into the server; its nodes can't be remote",
+                plugin.id
+            ));
+        }
         let launch = match config.launch {
+            _ if builtin => Launch::Builtin,
             LaunchMode::Remote => {
                 if let Some(unsupported) = config.unsupported() {
                     errors.push(unsupported);

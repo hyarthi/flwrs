@@ -1,6 +1,6 @@
 <script lang="ts">
-  // A node's modal (route `…/nodes/by-id/{node}`): Settings, Uploads and
-  // Stats. It shows the node as the draft has it (if the scene has a
+  // A node's modal (route `…/nodes/by-id/{node}`): Settings, Uploads,
+  // Inject (sources and transforms), Stats and Logs. It shows the node as the draft has it (if the scene has a
   // draft), else as live; edits go to the draft.
   import { untrack } from 'svelte';
   import Trash from '@lucide/svelte/icons/trash-2';
@@ -12,6 +12,8 @@
   import NodeUploads from './NodeUploads.svelte';
   import NodeStats from './NodeStats.svelte';
   import NodeLogs from './NodeLogs.svelte';
+  import EventsView from '../events/EventsView.svelte';
+  import NodeInject from './NodeInject.svelte';
   import GraphEditor from '../graph/GraphEditor.svelte';
   import Wand from '@lucide/svelte/icons/wand-sparkles';
   import { ApiError } from '../../lib/api';
@@ -24,9 +26,11 @@
     getPlugin,
     listUploads,
     messagesFor,
+    presetsOf,
     removeDraftNode,
     restoreDraftNode,
     type GraphNode,
+    type InjectPreset,
     type Plugin,
     type SceneStatusEvent,
     type SceneView,
@@ -46,7 +50,7 @@
   const node = $derived<GraphNode | undefined>(view.draft ? draftNode : liveNode);
   const removed = $derived(draftNode?.change === 'removed');
 
-  type TabId = 'graph' | 'settings' | 'uploads' | 'stats' | 'logs';
+  type TabId = 'graph' | 'settings' | 'uploads' | 'inject' | 'events' | 'stats' | 'logs';
   let tab = $state<TabId>('settings');
   /** Tabs shown so far: they stay mounted (hidden), so their inputs survive switching. */
   let visited = $state(new Set<TabId>(['settings']));
@@ -124,6 +128,12 @@
   $effect(() => {
     if (node && !formNode) untrack(() => (formNode = node));
   });
+  /** The node's inject presets as last saved: both the Inject tab and the
+   *  settings form save them (the form's own copy of the config is older). */
+  let presets = $state<InjectPreset[] | null>(null);
+  $effect(() => {
+    if (node && presets === null) untrack(() => (presets = presetsOf(node!.config)));
+  });
 
   const check = $derived(view.draft_check ?? view.check);
   const problems = $derived(messagesFor(check.problems, nodeId));
@@ -174,6 +184,13 @@
   }
 
   const title = $derived(node ? (node.name ?? plugin?.name ?? node.plugin_id) : 'Node');
+
+  /** The node's event log, while it runs with one. */
+  const eventLog = $derived(status?.nodes.find((n) => n.node_id === nodeId)?.event_log ?? null);
+  function nameOf(id: string): string {
+    const n = (view.draft?.nodes ?? view.nodes).find((n) => n.id === id) ?? view.nodes.find((n) => n.id === id);
+    return n?.name ?? n?.plugin_id ?? id;
+  }
 </script>
 
 <Modal {title} {onclose} size={tab === 'graph' ? 'full' : 'lg'} fixed>
@@ -220,6 +237,8 @@
         ...(graphField && !removed ? [{ id: 'graph', label: 'Graph' }] : []),
         { id: 'settings', label: 'Settings' },
         { id: 'uploads', label: `Uploads${uploads.length ? ` (${uploads.length})` : ''}` },
+        ...(node.type !== 'SINK' && !removed ? [{ id: 'inject', label: `Inject${presets?.length ? ` (${presets.length})` : ''}` }] : []),
+        ...(liveNode && (eventLog || tab === 'events') ? [{ id: 'events', label: 'Events' }] : []),
         { id: 'stats', label: 'Stats' },
         ...(liveNode ? [{ id: 'logs', label: 'Logs' }] : []),
       ]}
@@ -276,8 +295,10 @@
               graphField={graphField?.key ?? null}
               onopengraph={() => select('graph')}
               justSaved={formKey > 0}
+              inject={presets ?? []}
               onsaved={(saved, token) => {
                 formNode = saved;
+                presets = presetsOf(saved.config);
                 savedToken = token ?? savedToken;
                 formKey++;
               }}
@@ -288,6 +309,30 @@
       {#if visited.has('uploads')}
         <div class="pane scroll" hidden={tab !== 'uploads'}>
           <NodeUploads {sceneId} {nodeId} {uploads} inDraft={!!view.draft} {usedBy} onchanged={fetchLive} />
+        </div>
+      {/if}
+      {#if node.type !== 'SINK' && formNode && visited.has('inject') && !removed}
+        <div class="pane scroll" hidden={tab !== 'inject'}>
+          <NodeInject
+            {sceneId}
+            node={formNode}
+            presets={presets ?? []}
+            livePresets={presetsOf(liveNode?.config)}
+            running={!!liveNode && (status?.state === 'RUNNING' || status?.state === 'WAITING')}
+            onsaved={(saved) => {
+              formNode = saved;
+              presets = presetsOf(saved.config);
+            }}
+          />
+        </div>
+      {/if}
+      {#if liveNode && visited.has('events')}
+        <div class="pane" hidden={tab !== 'events'}>
+          {#if eventLog}
+            <EventsView {sceneId} {nodeId} {nameOf} textSearch={eventLog.text_search} />
+          {:else}
+            <p class="muted">The node’s events can be read while it runs.</p>
+          {/if}
         </div>
       {/if}
       {#if visited.has('stats')}

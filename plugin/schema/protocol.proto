@@ -35,6 +35,9 @@ message MsgCode {
     PONG = 12;                // Pong                  both
     LIVE_FEED = 13;           // LiveFeed              plugin -> hub (capability LIVE_FEED)
     LIVE_FEED_CONTROL = 14;   // LiveFeedControl       hub -> plugin (capability LIVE_FEED)
+    EVENT_LOG_QUERY = 15;     // EventLogQuery         hub -> plugin (capability EVENT_LOG)
+    EVENT_LOG_RESULT = 16;    // EventLogResult        plugin -> hub (capability EVENT_LOG)
+    EVENT_LOG_CANCEL = 17;    // EventLogCancel        hub -> plugin (capability EVENT_LOG)
   }
 }
 
@@ -101,6 +104,9 @@ message Capability {
     // Live observation data (stats, preview frames) outside the data flow:
     // LIVE_FEED and LIVE_FEED_CONTROL.
     LIVE_FEED = 3;
+    // A log of the events the plugin received, readable by the hub:
+    // EVENT_LOG_QUERY, EVENT_LOG_RESULT and EVENT_LOG_CANCEL.
+    EVENT_LOG = 4;
   }
 }
 
@@ -131,6 +137,14 @@ message Initialize {
   // have sent to this plugin that it hasn't ACKed or NACKed yet. 0 = the
   // hub's default.
   uint32 max_unacked = 10;
+  // With EVENT_LOG: what the plugin's event log can do.
+  EventLogFeatures event_log = 11;
+}
+
+// What a plugin's event log can do beyond the required queries.
+message EventLogFeatures {
+  // Queries may search the entries' contents (EventLogFilter.text).
+  bool text_search = 1;
 }
 
 // Hub -> plugin: the plugin is accepted. Data may flow after this.
@@ -266,4 +280,98 @@ message ExitCode {
 message Exit {
   ExitCode.Enum code = 1;
   string message = 2;
+}
+
+// --- Event log (capability EVENT_LOG) ---
+//
+// A plugin that keeps a log of the events it received (a debug sink) lets
+// the hub read it: pages of entries, filtered and ordered on the fields
+// below, and optionally entries as they arrive. Not part of the data flow:
+// no header seq, credit or acks.
+
+// Which entries a query is about. Every condition set must hold; an unset
+// one doesn't restrict.
+message EventLogFilter {
+  // Entries with log_seq greater than this (0 = no lower bound).
+  uint64 after_seq = 1;
+  // Entries with log_seq less than this (0 = no upper bound).
+  uint64 before_seq = 2;
+  // Entries received at or after this time.
+  google.protobuf.Timestamp from_time = 3;
+  // Entries received before this time.
+  google.protobuf.Timestamp to_time = 4;
+  // Entries whose metadata has one of these event ids, trace ids, origin
+  // node ids (each list: any of; empty = any).
+  repeated string event_ids = 5;
+  repeated string trace_ids = 6;
+  repeated string origin_node_ids = 7;
+  // Only with EventLogFeatures.text_search: entries whose contents contain
+  // this text. How text matches is the plugin's; it should at least find a
+  // case-insensitive substring of the payload's JSON form.
+  string text = 8;
+}
+
+// Hub -> plugin: read the log.
+message EventLogQuery {
+  // Names the query in its results and in EventLogCancel: not 0, and not
+  // the id of a query still open on this connection.
+  uint64 query_id = 1;
+  EventLogFilter filter = 2;
+  // Order of the page: newest entries first (else oldest first).
+  bool newest_first = 3;
+  // Most entries in the page: 1 to 1000. The plugin may return fewer (to
+  // keep the result small) and says so with `more`.
+  uint32 limit = 4;
+  // After the page, keep sending matching entries as they're logged, until
+  // EventLogCancel.
+  bool follow = 5;
+  // Payloads larger than this (encoded) are left out (payload_omitted);
+  // 0 = no limit.
+  uint32 max_payload_bytes = 6;
+}
+
+// One logged event.
+message EventLogEntry {
+  // Strictly increasing within a log, in the order entries were logged.
+  uint64 log_seq = 1;
+  // When the plugin received the event.
+  google.protobuf.Timestamp receive_time = 2;
+  // The hub's metadata of the event (from its EVENT header).
+  EventMetadata metadata = 3;
+  // The delivery attempt it arrived with.
+  uint32 attempt = 4;
+  // The size of the event's encoded body, in bytes.
+  uint32 size = 5;
+  // The event's payload, unless it's left out.
+  flwrs.payload.PluginPayload payload = 6;
+  // The payload is left out: larger than the query's max_payload_bytes, or
+  // not kept by the plugin.
+  bool payload_omitted = 7;
+}
+
+// Plugin -> hub: entries for a query. A query without follow gets exactly
+// one result, with done set. A following query gets the page first, then
+// results with newer entries (oldest first), and a last one with done set
+// once it's cancelled or fails.
+message EventLogResult {
+  uint64 query_id = 1;
+  // Names this log: it changes when the log starts over (its log_seq starts
+  // again), so a reader knows its positions are void.
+  string log_id = 2;
+  repeated EventLogEntry entries = 3;
+  // In the page: more entries match beyond it, in the query's order.
+  bool more = 4;
+  // In a follow update: entries left out since the last result because the
+  // plugin couldn't keep up (read them with a query).
+  uint64 missed = 5;
+  // The query failed (e.g. text search it doesn't support); ends it.
+  string error = 6;
+  // The query is over: no more results for it.
+  bool done = 7;
+}
+
+// Hub -> plugin: stop a query (a following one, or a page not sent yet).
+// The plugin answers with a result with done set, unless it already sent one.
+message EventLogCancel {
+  uint64 query_id = 1;
 }

@@ -1759,6 +1759,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
+ "croner",
  "flate2",
  "flwrs-core",
  "flwrs-plugin",
@@ -1768,9 +1769,11 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "http-body-util",
+ "jiff",
  "jsonschema",
  "junction",
  "log",
+ "minijinja",
  "nix 0.31.3",
  "parking_lot",
  "pbjson",
@@ -1781,6 +1784,7 @@ dependencies = [
  "prost-types",
  "protoc-bin-vendored",
  "rcgen",
+ "regex",
  "reqwest",
  "ring",
  "rust-embed",
@@ -1871,6 +1875,61 @@ dependencies = [
 ]
 
 [[package]]
+name = "flwrs-debug-sink"
+version = "0.0.1"
+dependencies = [
+ "clap",
+ "flwrs-plugin",
+ "flwrs-trellis",
+ "flwrs-types",
+ "jiff",
+ "jsonschema",
+ "log",
+ "parking_lot",
+ "pbjson-types",
+ "prost",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "ulid",
+]
+
+[[package]]
+name = "flwrs-dedupe"
+version = "0.0.1"
+dependencies = [
+ "clap",
+ "flwrs-accumulator",
+ "flwrs-plugin",
+ "flwrs-plugin-kit",
+ "flwrs-script-transform",
+ "flwrs-trellis",
+ "flwrs-types",
+ "jsonschema",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "flwrs-delay"
+version = "0.0.1"
+dependencies = [
+ "clap",
+ "flwrs-accumulator",
+ "flwrs-plugin",
+ "flwrs-plugin-kit",
+ "flwrs-script-transform",
+ "flwrs-trellis",
+ "flwrs-types",
+ "jsonschema",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "flwrs-e2e"
 version = "0.0.1"
 dependencies = [
@@ -1953,6 +2012,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "flwrs-join"
+version = "0.0.1"
+dependencies = [
+ "clap",
+ "flwrs-accumulator",
+ "flwrs-plugin",
+ "flwrs-plugin-kit",
+ "flwrs-script-transform",
+ "flwrs-trellis",
+ "flwrs-types",
+ "jsonschema",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "flwrs-mqtt-sink"
 version = "0.0.1"
 dependencies = [
@@ -1997,7 +2073,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-plugin"
-version = "0.0.12"
+version = "0.0.13"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2129,6 +2205,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "flwrs-split"
+version = "0.0.1"
+dependencies = [
+ "clap",
+ "flwrs-accumulator",
+ "flwrs-plugin",
+ "flwrs-plugin-kit",
+ "flwrs-script-transform",
+ "flwrs-trellis",
+ "flwrs-types",
+ "jsonschema",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "flwrs-ticker"
 version = "0.0.1"
 dependencies = [
@@ -2148,7 +2241,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-trellis"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -2181,6 +2274,23 @@ dependencies = [
  "toml 1.2.0+spec-1.1.0",
  "webpki-roots",
  "zip",
+]
+
+[[package]]
+name = "flwrs-trigger"
+version = "0.0.1"
+dependencies = [
+ "clap",
+ "flwrs-accumulator",
+ "flwrs-plugin",
+ "flwrs-plugin-kit",
+ "flwrs-script-transform",
+ "flwrs-trellis",
+ "flwrs-types",
+ "jsonschema",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

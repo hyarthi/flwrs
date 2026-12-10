@@ -1,0 +1,46 @@
+{
+  "manifest_version": 2,
+  "id": "dedupe",
+  "name": "Dedupe",
+  "version": "0.0.1",
+  "type": "TRANSFORM",
+  "description": "Drops repeats: an event whose key (a field, or the whole payload) was seen within a time window.",
+  "executable": "bin/flwrs-dedupe",
+  "launch_args_schema": "schema/launch_args.json",
+  "launch_args_style": "flags",
+  "threads": {
+    "via": "arg",
+    "name": "threads"
+  },
+  "payload_schemas": {
+    "in": {
+      "from_launch_args": "/schemas/in"
+    },
+    "out": {
+      "from_launch_args": "/schemas/out"
+    }
+  },
+  "configurator": {
+    "executable": "bin/flwrs-dedupe-config",
+    "fields": [
+      "schemas",
+      "key",
+      "init",
+      "step",
+      "finish",
+      "on_timer",
+      "window"
+    ]
+  },
+  "runtime_defaults": {
+    "is_critical_path": false
+  },
+  "ui": {
+    "icon": "ui/dedupe.svg",
+    "categories": [
+      "Flow",
+      "Transform"
+    ],
+    "docs": "README.md"
+  }
+}

@@ -1,6 +1,7 @@
 pub mod core;
 pub(crate) mod credits;
 pub mod error;
+pub mod event_log;
 pub mod frame;
 pub mod live;
 pub(crate) mod logger;

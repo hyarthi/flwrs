@@ -15,11 +15,13 @@
   import Tabs from '../Tabs.svelte';
   import CodeEditor from '../form/CodeEditor.svelte';
   import SchemaTree from '../mapping/SchemaTree.svelte';
+  import ConditionGroup from '../mapping/ConditionGroup.svelte';
   import { mappingScope } from '../../lib/lua/scope';
   import { ApiError } from '../../lib/api';
   import {
     FIELD_DRAG_TYPE,
     fromMapping,
+    newGroup,
     newRow,
     readDraggedField,
     samplePayload,
@@ -219,6 +221,8 @@
       return [path, ...collect(f.fields as { key: string }[] | undefined, path)];
     });
   const targetPaths = $derived(new Set(collect(test?.target)));
+  const sourcePaths = $derived(collect(test?.source));
+  const pathsListId = untrack(() => `when-paths-${edgeId}`);
   const usedSources = $derived(new Set(editor.rows.map((r) => r.source).filter(Boolean)));
   const usedTargets = $derived(new Set(editor.rows.map((r) => r.target).filter(Boolean)));
 
@@ -270,6 +274,7 @@
     { kind: 'copy', label: 'Copy', hint: 'the source field’s value (converted to the target’s type); a missing source changes nothing' },
     { kind: 'set', label: 'Set', hint: 'a constant (JSON)' },
     { kind: 'lua', label: 'Lua', hint: 'function(payload, meta) returning the value; nil removes the field' },
+    { kind: 'template', label: 'Template', hint: 'text from a template (Jinja syntax) into a STRING / BYTES target' },
     { kind: 'delete', label: 'Delete', hint: 'removes the field' },
     { kind: 'decode', label: 'Decode JSON', hint: 'parses a BYTES / STRING source as JSON into the target (`.` = the whole output, mode replace)' },
     { kind: 'encode', label: 'Encode JSON', hint: 'writes the source (`.` = the whole input) as JSON into a BYTES / STRING target' },
@@ -358,8 +363,19 @@
 
             <div class="block">
               <label class="check">
+                <input type="checkbox" checked={editor.when !== null} onchange={(e) => { editor.when = e.currentTarget.checked ? newGroup() : null; change(); }} />
+                Condition: only events that meet it go on
+              </label>
+              {#if editor.when}
+                <ConditionGroup group={editor.when} paths={sourcePaths} listId={pathsListId} onchange={change} />
+                <datalist id={pathsListId}>{#each sourcePaths as p (p)}<option value={p}></option>{/each}</datalist>
+              {/if}
+            </div>
+
+            <div class="block">
+              <label class="check">
                 <input type="checkbox" checked={editor.filter !== null} onchange={(e) => { editor.filter = e.currentTarget.checked ? 'return true' : null; change(); }} />
-                Filter: only events for which this returns true go on
+                Lua filter: only events for which this returns true go on
               </label>
               {#if editor.filter !== null}
                 <CodeEditor compact scope={luaScope} params={['payload', 'meta']} language="lua" value={editor.filter} onchange={(v) => { editor.filter = v; change(); }} />
@@ -396,6 +412,9 @@
                   </div>
                   {#if row.kind === 'lua'}
                     <CodeEditor compact scope={luaScope} params={['payload', 'meta']} language="lua" value={row.lua} onchange={(v) => { row.lua = v; change(); }} />
+                  {:else if row.kind === 'template'}
+                    <textarea class="input code" rows="3" spellcheck="false" placeholder={'Hello {{ name }}{% if status == "error" %} (failed){% endif %}'} bind:value={row.template} oninput={change}></textarea>
+                    <span class="hint">Jinja: <code>{'{{ field }}'}</code>, <code>{'{% if … %}'}</code>, <code>{'{% for x in list %}'}</code>, filters such as <code>upper</code>, <code>default("…")</code>, <code>round(1)</code>, <code>tojson</code>. Variables: the input’s fields, <code>payload</code>, <code>meta</code>.</span>
                   {/if}
                 </div>
               {:else}

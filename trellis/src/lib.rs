@@ -25,6 +25,7 @@
 //! [`stimulus::Stimulus`]: any async closure.
 
 pub mod audit;
+mod audit_event_log;
 pub mod bench;
 pub mod cli;
 pub mod config;

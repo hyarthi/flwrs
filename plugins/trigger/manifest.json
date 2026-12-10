@@ -1,0 +1,46 @@
+{
+  "manifest_version": 2,
+  "id": "trigger",
+  "name": "Trigger",
+  "version": "0.0.1",
+  "type": "TRANSFORM",
+  "description": "Acts on time: a watchdog that reports when events stop (and resume), or a trigger that sends an event now and again after a while.",
+  "executable": "bin/flwrs-trigger",
+  "launch_args_schema": "schema/launch_args.json",
+  "launch_args_style": "flags",
+  "threads": {
+    "via": "arg",
+    "name": "threads"
+  },
+  "payload_schemas": {
+    "in": {
+      "from_launch_args": "/schemas/in"
+    },
+    "out": {
+      "from_launch_args": "/schemas/out"
+    }
+  },
+  "configurator": {
+    "executable": "bin/flwrs-trigger-config",
+    "fields": [
+      "schemas",
+      "key",
+      "init",
+      "step",
+      "finish",
+      "on_timer",
+      "window"
+    ]
+  },
+  "runtime_defaults": {
+    "is_critical_path": false
+  },
+  "ui": {
+    "icon": "ui/trigger.svg",
+    "categories": [
+      "Flow",
+      "Transform"
+    ],
+    "docs": "README.md"
+  }
+}

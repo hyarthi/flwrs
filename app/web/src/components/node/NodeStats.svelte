@@ -43,6 +43,12 @@
         <dt>Launches</dt><dd>{n(report.status.launches)}{report.status.failed_launches ? ` (${report.status.failed_launches} failed in a row)` : ''}</dd>
         {#if report.status.pid}<dt>Process</dt><dd class="mono">pid {report.status.pid}</dd>{/if}
         {#if report.status.last_error}<dt>Last error</dt><dd class="error">{report.status.last_error}</dd>{/if}
+        {#if report.tunnel && report.plugin_id === 'flwrs.tunnel-sink'}
+          <dt>Tunnel</dt>
+          <dd><span class="mono">{report.tunnel.broadcast_id}</span>: {n(report.tunnel.subscribers)} source{report.tunnel.subscribers === 1 ? '' : 's'} running; {n(report.tunnel.published)} published, {n(report.tunnel.unsubscribed)} with nobody listening</dd>
+        {:else if report.tunnel}
+          <dt>Tunnel</dt><dd class="mono">{report.tunnel.broadcast_id}</dd>
+        {/if}
       </dl>
     </section>
 
@@ -55,6 +61,7 @@
         <dt>Mapping errors</dt><dd class:warn={report.mapping_errors > 0}>{n(report.mapping_errors)}</dd>
         <dt>Over the hop limit</dt><dd>{n(report.dropped_hops)}</dd>
         <dt>Restarts</dt><dd>{n(report.counters.restarts)}</dd>
+        {#if report.counters.injected}<dt>Injected</dt><dd>{n(report.counters.injected)}</dd>{/if}
       </dl>
     </section>
 

@@ -527,6 +527,11 @@ impl From<ServiceError> for ApiError {
                 api_error(StatusCode::UNPROCESSABLE_ENTITY, message, details)
             }
             ServiceError::InUse(nodes) => api_error(StatusCode::CONFLICT, message, nodes),
+            ServiceError::BuiltIn(_) => api_error(
+                StatusCode::CONFLICT,
+                message,
+                vec!["built-in node types can't be upgraded or deleted".into()],
+            ),
             ServiceError::IncompatibleNodes(problems) => {
                 api_error(StatusCode::CONFLICT, message, problems)
             }
@@ -1465,7 +1470,7 @@ mod tests {
         let (status, json) = call(&f, REMOTE, get("/plugins")).await;
         assert_eq!(
             (status, json.as_array().unwrap().len()),
-            (StatusCode::OK, 1)
+            (StatusCode::OK, 1 + crate::modules::builtin::builtins().len())
         );
         let (status, json) = call(
             &f,

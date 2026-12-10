@@ -71,6 +71,10 @@ pub const CASES: &[(&str, &str)] = &[
         "live-feed",
         "a plugin offering LIVE_FEED sends none while the hub hasn't enabled it",
     ),
+    (
+        "event-log",
+        "with EVENT_LOG: pages in order, done, refusals, follow until cancelled",
+    ),
 ];
 
 /// A conformance run against one plugin.
@@ -147,6 +151,7 @@ impl Audit {
             "reconnects" => reconnects(&mut fixture).await,
             "closes-on-violation" => closes_on_violation(&mut fixture).await,
             "live-feed" => live_feed(&mut fixture).await,
+            "event-log" => crate::audit_event_log::event_log(&mut fixture).await,
             other => Err(format!("unknown case {other}")),
         };
         fixture.stop().await;
@@ -154,7 +159,7 @@ impl Audit {
     }
 }
 
-type CaseResultInner = Result<Outcome, String>;
+pub(crate) type CaseResultInner = Result<Outcome, String>;
 
 // --- the cases ---
 

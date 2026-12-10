@@ -998,6 +998,7 @@ async fn noop_peer(target: Target, port: u16) -> Result<(), String> {
         max_protocol_version: PROTOCOL_VERSION,
         capabilities: vec![Capability::Acks as i32, Capability::Credits as i32],
         max_unacked: 1024,
+        ..Default::default()
     };
     write
         .write_all(&encode_message(&init))

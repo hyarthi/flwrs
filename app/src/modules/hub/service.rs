@@ -15,6 +15,7 @@
 
 use super::config::HubConfig;
 use super::link_stats::{HubConnections, LinkReport, LinkStats, Lost, Pings};
+use super::event_log::{EventLogInfo, EventLogs};
 use super::live::{self, LiveFeeds};
 use super::pending::{PendingLimits, PendingSlot};
 use super::wire::{self, DataEvent, InitInfo, Negotiated};
@@ -27,7 +28,7 @@ use flwrs_plugin::plugin::frame::{
 use flwrs_plugin::schema::payload::{Field, SchemaDefinition, field_value::Value};
 use flwrs_plugin::schema::protocol::{
     Ack, Credit, ErrorEvent, EventMetadata, Exit, FrameHeader, Initialize, InitializeResponse,
-    LiveFeed, LiveFeedControl, LogEvent, Nack, Ping, Pong, Shutdown,
+    EventLogResult, LiveFeed, LiveFeedControl, LogEvent, Nack, Ping, Pong, Shutdown,
     capability::Enum as Capability, log_level::Enum as LogLevel, msg_code::Enum as MsgCode,
 };
 use flwrs_plugin::schema::rules;
@@ -160,6 +161,11 @@ pub(crate) enum HubEvent {
         reason: String,
         retry: bool,
     },
+    /// The plugin reported an `ErrorEvent` (also logged by the hub).
+    PluginError {
+        message: String,
+        details: Vec<Field>,
+    },
     /// The plugin sent `Exit`.
     Exit { conn_id: u64, exit: Exit },
     /// The current connection was lost (closed by the plugin, an I/O error,
@@ -213,6 +219,8 @@ struct Inner {
     failed_handshakes: AtomicU64,
     /// Live observation data, per node.
     live: LiveFeeds,
+    /// Nodes' event logs.
+    event_logs: EventLogs,
 }
 
 struct NodeEntry {
@@ -353,6 +361,7 @@ impl Hub {
                 refused_busy: AtomicU64::new(0),
                 failed_handshakes: AtomicU64::new(0),
                 live: LiveFeeds::default(),
+                event_logs: EventLogs::default(),
             }),
         })
     }
@@ -381,6 +390,11 @@ impl Hub {
     /// Nodes' live feeds (what the live view reads).
     pub(crate) fn live(&self) -> LiveFeeds {
         self.inner.live.clone()
+    }
+
+    /// Nodes' event logs (what the events views read).
+    pub(crate) fn event_logs(&self) -> EventLogs {
+        self.inner.event_logs.clone()
     }
 
     /// The address plugins connect to (with the actual port if `port = 0`).
@@ -535,6 +549,11 @@ impl LinkSender {
     /// connections.
     pub(crate) fn link_report(&self) -> LinkReport {
         self.stats.report()
+    }
+
+    /// The node's event log, while it's connected with one.
+    pub(crate) fn event_log(&self) -> Option<EventLogInfo> {
+        self.inner.event_logs.info(&self.node_id)
     }
 
     /// The current connection's id and what it negotiated.
@@ -708,6 +727,7 @@ fn negotiate(config: &HubConfig, plugin_type: PluginType, init: &InitInfo) -> Ne
         credits,
         max_unacked,
         live_feed: init.capabilities.contains(&Capability::LiveFeed),
+        event_log: init.capabilities.contains(&Capability::EventLog),
     }
 }
 
@@ -1095,6 +1115,16 @@ async fn serve_connection(
         .negotiated
         .live_feed
         .then(|| inner.live.connected(&expected.node_id, conn.id));
+    if conn.negotiated.event_log {
+        inner.event_logs.connected(
+            &expected.node_id,
+            conn.id,
+            conn.out.clone(),
+            EventLogInfo {
+                text_search: init.event_log_text_search,
+            },
+        );
+    }
     tokio::spawn(write_frames(
         writer,
         out_rx,
@@ -1128,6 +1158,7 @@ async fn serve_connection(
         exited: false,
         max_event_bytes,
         live: inner.live.clone(),
+        event_logs: inner.event_logs.clone(),
         max_live_feed_bytes: inner.config.max_live_feed_bytes,
         live_drop_log: RateLimit::new(LIVE_DROP_LOG_INTERVAL),
     };
@@ -1182,6 +1213,9 @@ async fn serve_connection(
     if conn.negotiated.live_feed {
         inner.live.disconnected(&expected.node_id, conn.id);
     }
+    if conn.negotiated.event_log {
+        inner.event_logs.disconnected(&expected.node_id, conn.id);
+    }
     let was_current = unregister(&inner, &expected.node_id, conn.id);
     if let Some((cause, reason)) = lost
         && was_current
@@ -1215,6 +1249,7 @@ struct Running {
     exited: bool,
     max_event_bytes: usize,
     live: LiveFeeds,
+    event_logs: EventLogs,
     max_live_feed_bytes: usize,
     live_drop_log: RateLimit,
 }
@@ -1292,11 +1327,20 @@ impl Running {
                 return Ok(true);
             }
             MsgCode::Error => {
-                log_plugin_error(&self.tag, &self.node_id, decode(&frame)?);
-                return Ok(true);
+                let error: ErrorEvent = decode(&frame)?;
+                let (message, details) = (error.message.clone(), error.details.clone());
+                log_plugin_error(&self.tag, &self.node_id, error);
+                HubEvent::PluginError { message, details }
             }
             MsgCode::LiveFeed => {
                 self.live_feed(&frame)?;
+                return Ok(true);
+            }
+            MsgCode::EventLogResult => {
+                self.require_event_log()?;
+                let result: EventLogResult = decode(&frame)?;
+                self.event_logs
+                    .receive(&self.node_id, self.conn.id, result);
                 return Ok(true);
             }
             MsgCode::Ping => {
@@ -1326,6 +1370,16 @@ impl Running {
         if header.code() == MsgCode::LiveFeed {
             self.require_live_feed()?;
             self.live_frame_dropped(body_len);
+            return Ok(true);
+        }
+        if header.code() == MsgCode::EventLogResult {
+            // Its query waits until it times out (or the next result).
+            self.require_event_log()?;
+            log::warn!(
+                "Hub: {} dropped an event log result of {body_len} bytes (limit {})",
+                self.tag,
+                self.max_event_bytes
+            );
             return Ok(true);
         }
         if header.code() != MsgCode::Event
@@ -1388,6 +1442,14 @@ impl Running {
                 self.tag,
                 self.max_live_feed_bytes.min(self.max_event_bytes)
             );
+        }
+    }
+
+    fn require_event_log(&self) -> Result<(), String> {
+        if self.conn.negotiated.event_log {
+            Ok(())
+        } else {
+            Err("EventLogResult without the EVENT_LOG capability".into())
         }
     }
 
@@ -1693,6 +1755,7 @@ mod unit_tests {
             max_protocol_version: 2,
             capabilities: caps,
             max_unacked,
+            event_log_text_search: false,
         };
         let both = vec![Capability::Acks, Capability::Credits];
         let sink = negotiate(&config, PluginType::Sink, &init(both.clone(), 0));

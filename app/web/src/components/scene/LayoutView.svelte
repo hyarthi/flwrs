@@ -21,8 +21,11 @@
   import { untrack } from 'svelte';
   import X from '@lucide/svelte/icons/x';
   import Info from '@lucide/svelte/icons/info';
+  import ScrollText from '@lucide/svelte/icons/scroll-text';
+  import EventsPanel from './EventsPanel.svelte';
   import EditorHelp from './EditorHelp.svelte';
   import FlowNode, { type FlowNodeData } from './FlowNode.svelte';
+  import { broadcastIdOf, endLabel, isTunnel, listTunnels, nodePath, TUNNEL_SINK, type TunnelInfo } from '../../lib/tunnels';
   import FlowEdge, { type EdgeFlow, type FlowEdgeData } from './FlowEdge.svelte';
   import EdgeDialog from './EdgeDialog.svelte';
   import Palette, { PLUGIN_DRAG_TYPE } from './Palette.svelte';
@@ -43,6 +46,7 @@
     messagesFor,
     pluginIconUrl,
     removeDraftEdge,
+    repeats,
     removeDraftNode,
     restoreDraftEdge,
     restoreDraftNode,
@@ -72,6 +76,38 @@
     .then((list) => (plugins = list))
     .catch((e) => (pluginsError = `Couldn't load the plugins: ${e instanceof Error ? e.message : e}`));
   const pluginById = $derived(new Map((plugins ?? []).map((p) => [p.id, p])));
+
+  // ---- tunnels (the other ends of this scene's tunnel nodes) ----
+
+  let tunnels = $state<TunnelInfo[]>([]);
+  $effect(() => {
+    void view.scene.revision;
+    void view.draft;
+    listTunnels()
+      .then((list) => (tunnels = list))
+      .catch(() => {});
+  });
+
+  function tunnelOf(n: GraphNode): FlowNodeData['tunnel'] {
+    if (!isTunnel(n.plugin_id)) return null;
+    const id = broadcastIdOf(n.config);
+    if (!id) return { text: 'no broadcast id', title: 'Set its broadcast id in its settings', href: null, missing: true };
+    const info = tunnels.find((t) => t.broadcast_id === id);
+    if (n.plugin_id === TUNNEL_SINK) {
+      const sources = (info?.sources ?? []).filter((s) => s.node_id !== n.id);
+      const title = sources.length ? `Received by:\n${sources.map(endLabel).join('\n')}` : 'No tunnel source has this id yet';
+      return {
+        text: `⇢ ${id} · ${sources.length} source${sources.length === 1 ? '' : 's'}`,
+        title,
+        href: sources.length === 1 ? nodePath(sources[0]) : null,
+        missing: false,
+      };
+    }
+    const sink = info?.sinks[0];
+    return sink
+      ? { text: `⇠ ${id} · ${sink.scene_id === sceneId ? 'this scene' : sink.scene_name}`, title: `From ${endLabel(sink)}`, href: nodePath(sink), missing: false }
+      : { text: `⇠ ${id} · no sink`, title: 'No tunnel sink with this id on the server', href: null, missing: true };
+  }
 
   // ---- notices ----
 
@@ -267,6 +303,7 @@
           data: {
             title: n.name ?? plugin?.name ?? n.plugin_id,
             subtitle: n.name ? (plugin?.name ?? n.plugin_id) : n.plugin_id,
+            tunnel: tunnelOf(n),
             nodeType: n.type,
             pluginId: n.plugin_id,
             color: plugin?.ui?.color ?? null,
@@ -283,6 +320,7 @@
               color: colorOf.get(id) ?? 1,
               family: groupList.find((g) => g.id === id)?.family ?? 'unknown',
             })),
+            repeats: repeats(n.config),
             devices: (claims[n.id] ?? []).map((d) => ({
               kind: d.kind,
               device: d.device,
@@ -307,7 +345,7 @@
           conflict: e.conflict,
           parts: e.parts,
           mapped: !!e.mapping && (!!e.mapping.script || (e.mapping.rules?.length ?? 0) > 0),
-          filtered: !!e.mapping?.filter,
+          filtered: !!e.mapping?.filter || !!e.mapping?.when,
           problems: edgeMessages(problems, e.source_node_id, e.target_node_id),
           via: e.via,
           offset: spread.get(e.id) ?? 0,
@@ -348,6 +386,19 @@
       fail("Couldn't save the edge's position", e);
     }
   }
+
+  // ---- the Events panel ----
+
+  let eventsOpen = $state(false);
+  let palette = $state<Palette>();
+  function nodeLabel(id: string): string {
+    const n = (view.draft?.nodes ?? view.nodes).find((n) => n.id === id) ?? view.nodes.find((n) => n.id === id);
+    return n?.name ?? n?.plugin_id ?? id;
+  }
+  /** Nodes running with an event log now. */
+  const eventLogNodes = $derived(
+    (status?.nodes ?? []).flatMap((n) => (n.event_log ? [{ id: n.node_id, name: nodeLabel(n.node_id), text_search: n.event_log.text_search }] : [])),
+  );
 
   function openNode(id: string) {
     navigate(`/scenes/by-id/${encodeURIComponent(sceneId)}/nodes/by-id/${encodeURIComponent(id)}`);
@@ -403,6 +454,7 @@
             warnings: [],
             chips: [],
             devices: [],
+            repeats: false,
             onopen: openNode,
             onrestore: restoreNode,
           },
@@ -649,6 +701,12 @@
       helpOpen = true;
       return;
     }
+    // `/`: search the palette.
+    if (e.key === '/' && mine(e.target) && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      palette?.focusSearch();
+      return;
+    }
     if (!mine(e.target) || !(e.metaKey || e.ctrlKey) || e.altKey) return;
     const key = e.key.toLowerCase();
     if (key === 'z' || key === 'y') {
@@ -754,7 +812,7 @@
 <svelte:window {onkeydown} {oncopy} {onpaste} />
 
 <div class="layout">
-  <Palette {plugins} error={pluginsError} onadd={addAtCenter} />
+  <Palette bind:this={palette} {plugins} error={pluginsError} onadd={addAtCenter} />
   <div class="main">
     <DraftBar bind:this={draftBar} {view} {check} onfocus={(id) => flow.fitView({ nodes: [{ id }], padding: 0.6, maxZoom: 1.25, duration: 300 })} onerror={fail} />
     {#if notice}
@@ -820,6 +878,15 @@
           </Panel>
         {/if}
         <Controls showLock={false}>
+          <ControlButton
+            class={eventsOpen ? 'active' : ''}
+            onclick={() => (eventsOpen = !eventsOpen)}
+            title={eventLogNodes.length ? `Events from ${eventLogNodes.length} event log(s)` : 'Events (from debug sinks while they run)'}
+            aria-label="Events"
+            aria-pressed={eventsOpen}
+          >
+            <ScrollText size={14} strokeWidth={2} />
+          </ControlButton>
           <ControlButton class="help-button" onclick={() => (helpOpen = true)} title="How to work with the editor (?)" aria-label="How to work with the editor">
             <Info size={14} strokeWidth={2} />
           </ControlButton>
@@ -843,6 +910,9 @@
         <div class="empty muted">Drag a plugin from the palette onto the canvas to add a node.</div>
       {/if}
     </div>
+    {#if eventsOpen}
+      <EventsPanel sceneId={view.scene.id} nodes={eventLogNodes} nameOf={nodeLabel} onclose={() => (eventsOpen = false)} />
+    {/if}
   </div>
 </div>
 

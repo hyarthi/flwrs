@@ -50,6 +50,7 @@ metrics! {
     NODE_DROPPED = "flwrs.node.events.dropped", Counter, "{event}", "Events for the node that were dropped (all reasons)";
     NODE_MAPPING_ERRORS = "flwrs.node.mapping.errors", Counter, "{event}", "The node's events that an out-edge's mapping couldn't map";
     NODE_RESTARTS = "flwrs.node.restarts", Counter, "{restart}", "Relaunches of the node's plugin";
+    NODE_INJECTED = "flwrs.node.events.injected", Counter, "{event}", "Events injected as the node's (from the API or its repeating presets)";
     NODE_UP = "flwrs.node.up", Gauge, "1", "1 if the node's plugin is connected and accepted, else 0";
     QUEUE_DEPTH = "flwrs.node.queue.depth", Gauge, "{event}", "Events in the node's inbound queue (memory and disk)";
     QUEUE_BYTES = "flwrs.node.queue.size", Gauge, "By", "Bytes in the node's inbound queue (memory and disk)";
@@ -139,6 +140,7 @@ pub(crate) fn from_snapshot(snapshot: &StatsSnapshot, time: SystemTime) -> Sampl
             push(NODE_DROPPED, labels.clone(), c.dropped);
             push(NODE_MAPPING_ERRORS, labels.clone(), c.mapping_errors);
             push(NODE_RESTARTS, labels.clone(), c.restarts);
+            push(NODE_INJECTED, labels.clone(), c.injected);
             push(
                 NODE_UP,
                 labels.clone(),
@@ -227,6 +229,7 @@ mod tests {
                 dropped: 1,
                 mapping_errors: 0,
                 restarts: 2,
+                injected: 0,
             },
             queue: Some(QueueStats {
                 len: 2,
@@ -251,6 +254,8 @@ mod tests {
                     ..Default::default()
                 },
             },
+            event_log: None,
+            tunnel: None,
         };
         let snapshot = StatsSnapshot {
             overview: Overview {

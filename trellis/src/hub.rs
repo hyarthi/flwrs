@@ -133,6 +133,15 @@ impl Fixture {
 
     /// Handshake, then accept it with every capability it offered.
     pub async fn accepted(&self) -> Result<(Conn, Initialize, Negotiated), String> {
+        self.accepted_with(&[]).await
+    }
+
+    /// [`Fixture::accepted`], also enabling `extra` capabilities the plugin
+    /// offered (e.g. `EVENT_LOG`, which only its case enables).
+    pub async fn accepted_with(
+        &self,
+        extra: &[Capability],
+    ) -> Result<(Conn, Initialize, Negotiated), String> {
         let (mut conn, init) = self.handshake().await?;
         let has = |c: Capability| init.capabilities.contains(&(c as i32));
         let negotiated = Negotiated {
@@ -151,6 +160,7 @@ impl Fixture {
         if negotiated.credits {
             caps.push(Capability::Credits as i32);
         }
+        caps.extend(extra.iter().filter(|c| has(**c)).map(|c| *c as i32));
         conn.writer
             .send(&InitializeResponse {
                 protocol_version: PROTOCOL_VERSION,

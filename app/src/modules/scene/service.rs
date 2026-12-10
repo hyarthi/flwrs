@@ -9,6 +9,9 @@ mod groups_tests;
 pub(crate) mod mapping_test;
 pub(crate) mod preflight;
 mod transfer;
+pub(crate) mod tunnels;
+#[cfg(test)]
+mod tunnels_tests;
 mod uploads;
 
 pub(crate) use uploads::{NodeFiles, NodeUpload, stored_name};
@@ -891,7 +894,10 @@ impl Service {
         groups: &[Group],
     ) -> Result<SceneCheck, ServiceError> {
         let mut check = SceneCheck::default();
-        for row in conn.list_nodes(store, scene_id).await? {
+        let mut tunnel_world = None;
+        let rows = conn.list_nodes(store, scene_id).await?;
+        let node_ids: BTreeSet<String> = rows.iter().map(|r| r.id.clone()).collect();
+        for row in rows {
             let node = Node::try_from(row)?;
             let label = match &node.name {
                 Some(name) => format!("node {} ({name})", node.id),
@@ -944,10 +950,45 @@ impl Service {
                     .into_iter()
                     .map(|p| format!("{label}: {p}")),
             );
+            if plugin.id == crate::modules::catch::CATCH {
+                let settings = crate::modules::catch::Settings::of(&node.config.launch_args);
+                for id in settings.nodes.iter().filter(|id| !node_ids.contains(*id)) {
+                    check
+                        .warnings
+                        .push(format!("{label}: config.launch_args.nodes: no node {id} in this scene"));
+                }
+                for id in settings.groups.iter().filter(|id| !groups.iter().any(|g| g.id == **id)) {
+                    check
+                        .warnings
+                        .push(format!("{label}: config.launch_args.groups: no group {id} in this scene"));
+                }
+            }
+            if crate::modules::tunnel::is_tunnel(&plugin.id) {
+                if tunnel_world.is_none() {
+                    let name = conn.get_scene(scene_id).await?.name;
+                    tunnel_world =
+                        Some(tunnels::world(&mut *conn, store, scene_id, &name).await?);
+                }
+                let (problems, warnings) =
+                    tunnels::check(tunnel_world.as_deref().unwrap_or_default(), &node);
+                check
+                    .problems
+                    .extend(problems.into_iter().map(|p| format!("{label}: {p}")));
+                check
+                    .warnings
+                    .extend(warnings.into_iter().map(|w| format!("{label}: {w}")));
+            }
             if let Some(problem) = self.queue_store_problem(&node, &plugin, defaults) {
                 check.problems.push(format!("{label}: {problem}"));
             }
             let rules = NodeRules::of(&plugin).map_err(ServiceError::Unknown)?;
+            let (problems, warnings) = inject_notes(&node.node_type, &node.config, &rules);
+            check
+                .problems
+                .extend(problems.into_iter().map(|p| format!("{label}: {p}")));
+            check
+                .warnings
+                .extend(warnings.into_iter().map(|w| format!("{label}: {w}")));
             // A local node's configured fields come from its plugin's configurator.
             if let Some(c) = &node.config.configurator {
                 if !configurator::url_allowed(
@@ -1214,6 +1255,28 @@ impl Service {
             .map_err(|e| ServiceError::Unavailable(format!("director: {e}")))
     }
 
+    /// Sends an event into the running scene as if `node_id` emitted it
+    /// (`crate::modules::inject`); how it was routed.
+    pub(crate) async fn inject(
+        &self,
+        scene_id: &str,
+        node_id: &str,
+        what: crate::modules::director::inject::InjectWhat,
+    ) -> Result<crate::modules::director::inject::InjectReport, ServiceError> {
+        use crate::modules::director::inject::InjectError as E;
+        self.get_scene(scene_id).await?;
+        self.get_node(scene_id, node_id).await?;
+        self.director
+            .inject(scene_id, node_id, what)
+            .await
+            .map_err(|e| match e {
+                E::NotRunning | E::UnknownNode(_) => ServiceError::Conflict(e.to_string(), vec![]),
+                E::UnknownPreset(..) => ServiceError::NotFound("inject preset"),
+                E::NoOutput(_) | E::Invalid(_) => ServiceError::Invalid(vec![e.to_string()]),
+                E::Unavailable => ServiceError::Unavailable(format!("director: {e}")),
+            })
+    }
+
     // ----- for the director -----
 
     /// Ids of the scenes that should run.
@@ -1392,8 +1455,12 @@ impl Service {
             p.check().map_err(|e| ServiceError::Invalid(vec![e]))?;
         }
         let prepared = self
-            .prepare_node(store, &id, input, existing.as_ref(), &defaults)
+            .prepare_node(store, scene_id, &id, input, existing.as_ref(), &defaults)
             .await?;
+        let duplicates = match store {
+            Store::Live => Some(tunnels::duplicate_ids(&mut *conn).await?),
+            Store::Draft => None,
+        };
         // A draft takes wrong memberships: its check lists them.
         if store == Store::Live {
             let config: NodeConfig = serde_json::from_str(&prepared.config_json)
@@ -1429,6 +1496,9 @@ impl Service {
         }
         self.store_configured(&mut *tx, store, &id, &prepared)
             .await?;
+        if let Some(before) = &duplicates {
+            tunnels::refuse_new_duplicates(&mut *tx, before).await?;
+        }
         self.committed(&mut *tx, store, scene_id).await?;
         tx.commit().await?;
         if store == Store::Live {
@@ -1697,6 +1767,7 @@ impl Service {
     pub(super) async fn prepare_node(
         &self,
         store: Store,
+        scene_id: &str,
         node_id: &str,
         input: NodeInput,
         existing: Option<&Node>,
@@ -1747,6 +1818,12 @@ impl Service {
                 .map_or(&empty, |e| &e.config.launch_args);
             config.launch_args = rules.merge_secrets(&config.launch_args, before);
         }
+        // A tunnel source's schema is its sink's (the server keeps the copy).
+        if let (Some(plugin), Some(config)) = (&plugin, config.as_mut())
+            && plugin.id == crate::modules::tunnel::SOURCE
+        {
+            self.fill_tunnel_schema(store, scene_id, config).await?;
+        }
         let mut configured = None;
         let mut pending: &[String] = &[];
         let rules = plugin
@@ -1760,6 +1837,21 @@ impl Service {
             errors.push(format!(
                 "type {t:?} doesn't match plugin {}, which is a {}",
                 plugin.id, plugin.plugin_type
+            ));
+        }
+        if let (Some(plugin), Some(config)) = (&plugin, &config)
+            && plugin.plugin_type == "SINK"
+            && !config.inject.is_empty()
+        {
+            errors.push("config.inject: a sink has no output to inject into".into());
+        }
+        if let (Some(plugin), Some(config)) = (&plugin, &config)
+            && crate::modules::builtin::is_builtin(&plugin.id)
+            && config.launch == crate::modules::node_config::LaunchMode::Remote
+        {
+            errors.push(format!(
+                "config.launch: {} is built into the server; its nodes can't be remote",
+                plugin.id
             ));
         }
         // Before the configurator: a definition has no program to run.
@@ -2308,6 +2400,54 @@ impl PreparedNode {
     }
 }
 
+/// A node's inject presets against its plugin: a sink has nothing to inject
+/// into (a problem), and set values that don't fit the node's out schema
+/// would fail when sent (a warning: they're the user's to fix, and a script's
+/// output is only known when it runs).
+fn inject_notes(
+    node_type: &str,
+    config: &NodeConfig,
+    rules: &NodeRules,
+) -> (Vec<String>, Vec<String>) {
+    use crate::modules::inject::{Ctx, Make, build};
+    if config.inject.is_empty() {
+        return (vec![], vec![]);
+    }
+    if node_type == "SINK" {
+        return (
+            vec!["config.inject: a sink has no output to inject into".into()],
+            vec![],
+        );
+    }
+    let Ok(schema) = rules.node_schema(Side::Out, &config.launch_args) else {
+        return (vec![], vec![]); // reported with the launch args
+    };
+    let ctx = Ctx {
+        scene_id: "",
+        node_id: "",
+        preset: None,
+        count: 0,
+        time_ms: 0,
+    };
+    let warnings = config
+        .inject
+        .iter()
+        .enumerate()
+        .filter_map(|(i, preset)| {
+            let values = preset.payload.clone()?;
+            build(&Make::Values(values), &ctx, schema.as_ref())
+                .err()
+                .map(|e| {
+                    format!(
+                        "config.inject[{i}] ({}): its values don't fit the node's out schema: {e}",
+                        preset.name
+                    )
+                })
+        })
+        .collect();
+    (vec![], warnings)
+}
+
 /// Checks a node's config against its plugin's manifest and launch-args schema.
 fn validate_against_plugin(
     config: &NodeConfig,
@@ -2650,6 +2790,9 @@ pub(crate) mod tests {
                     DirectorCommand::Purge {
                         scene_id, node_id, ..
                     } => format!("purge {scene_id} {}", node_id.unwrap_or_default()),
+                    DirectorCommand::Inject {
+                        scene_id, node_id, ..
+                    } => format!("inject {scene_id} {node_id}"),
                     DirectorCommand::Overview { .. } => "overview".to_string(),
                     DirectorCommand::Snapshot { .. } => "snapshot".to_string(),
                 });
@@ -2701,6 +2844,63 @@ pub(crate) mod tests {
             errors[0].contains("doesn't match plugin test-sink, which is a SINK"),
             "{errors:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn inject_presets_are_checked() {
+        let f = fixture().await;
+        let s = f.scene().await;
+        // Not on a sink.
+        let preset = json!({"inject": [{"name": "p", "payload": {}}]});
+        let errors = invalid(
+            f.service
+                .create_node(&s.id, node_input("test-sink", preset.clone()))
+                .await
+                .unwrap_err(),
+        );
+        assert!(errors.iter().any(|e| e.contains("config.inject: a sink")), "{errors:?}");
+        // Their own rules, on save.
+        let errors = invalid(
+            f.service
+                .create_node(
+                    &s.id,
+                    node_input("test-source", json!({"inject": [{"name": "p"}]})),
+                )
+                .await
+                .unwrap_err(),
+        );
+        assert!(errors[0].contains("config.inject[0]: give either"), "{errors:?}");
+        // Values that don't fit the out schema: saved, with a warning.
+        // (test-script's out schema: `text`, a string.)
+        let text = json!({"fields": [{"key": "text", "type": "STRING"}]});
+        f.node(
+            &s.id,
+            "test-script",
+            json!({
+                "launch_args": {"schemas": {"in": text}},
+                "inject": [
+                    {"name": "fine", "payload": {"text": "x"}},
+                    {"name": "odd", "payload": {"definitely_not_a_field": 1}},
+                ],
+            }),
+        )
+        .await;
+        let check = f.service.check(&s.id).await.unwrap();
+        // (test-script is registered without files.)
+        assert!(
+            check.problems.iter().all(|p| p.contains("files are missing")),
+            "{:?}",
+            check.problems
+        );
+        assert!(
+            check
+                .warnings
+                .iter()
+                .any(|w| w.contains("config.inject[1] (odd): its values don't fit")),
+            "{:?}",
+            check.warnings
+        );
+        assert!(!check.warnings.iter().any(|w| w.contains("(fine)")));
     }
 
     #[tokio::test]

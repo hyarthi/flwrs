@@ -1,0 +1,17 @@
+{
+  "mode": "debounce",
+  "quiet": "300ms",
+  "group_by": "device",
+  "schema": {
+    "fields": [
+      {
+        "key": "device",
+        "type": "STRING"
+      },
+      {
+        "key": "n",
+        "type": "I64"
+      }
+    ]
+  }
+}

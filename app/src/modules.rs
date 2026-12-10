@@ -5,6 +5,7 @@ pub(crate) mod configurator;
 pub(crate) mod director;
 pub(crate) mod duration;
 pub(crate) mod hub;
+pub(crate) mod inject;
 pub(crate) mod lua_api;
 pub(crate) mod mapping;
 pub(crate) mod node_config;
@@ -16,5 +17,8 @@ pub(crate) mod server_config;
 pub(crate) mod status_api;
 pub(crate) mod supervisor;
 pub(crate) mod telemetry;
+pub(crate) mod builtin;
+pub(crate) mod catch;
+pub(crate) mod tunnel;
 #[cfg(feature = "web-ui")]
 pub(crate) mod web_ui;

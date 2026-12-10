@@ -5,6 +5,8 @@
   export interface FlowNodeData extends Record<string, unknown> {
     title: string;
     subtitle: string;
+    /** A tunnel end: its broadcast id and the other end(s), with a link. */
+    tunnel?: { text: string; title: string; href: string | null; missing: boolean } | null;
     nodeType: NodeType;
     pluginId: string;
     color: string | null;
@@ -21,6 +23,8 @@
     chips: { id: string; color: number; family: string }[];
     /** The devices it claims. */
     devices: { kind: string; device: string; clash: boolean }[];
+    /** It has an inject preset that repeats while the scene runs. */
+    repeats: boolean;
     onopen: (id: string) => void;
     onrestore: (id: string) => void;
   }
@@ -36,6 +40,7 @@
   import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
   import Camera from '@lucide/svelte/icons/camera';
   import Cpu from '@lucide/svelte/icons/cpu';
+  import RepeatIcon from '@lucide/svelte/icons/repeat';
   import { useGroupFocus } from '../../lib/groupFocus.svelte';
 
   let { id, data, selected }: { id: string; data: FlowNodeData; selected?: boolean } = $props();
@@ -113,9 +118,19 @@
   <span class="text">
     <span class="title">{data.title}</span>
     <span class="subtitle">{data.subtitle}</span>
+    {#if data.tunnel}
+      {#if data.tunnel.href}
+        <a class="tunnel nodrag" class:missing={data.tunnel.missing} href={data.tunnel.href} title={data.tunnel.title}>{data.tunnel.text}</a>
+      {:else}
+        <span class="tunnel" class:missing={data.tunnel.missing} title={data.tunnel.title}>{data.tunnel.text}</span>
+      {/if}
+    {/if}
   </span>
 
   <span class="marks">
+    {#if data.repeats && !removed}
+      <span class="mark" title="Sends a repeating inject preset while the scene runs (the node’s Inject tab)"><RepeatIcon size={14} strokeWidth={2} /></span>
+    {/if}
     {#if data.problems.length}
       <span class="mark danger" title={data.problems.join('\n')}><CircleAlert size={14} strokeWidth={2} /></span>
     {:else if data.warnings.length}
@@ -339,6 +354,18 @@
     font-weight: 600;
   }
 
+  .tunnel {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--text-xs);
+    color: var(--node-color, var(--text-muted));
+  }
+
+  .tunnel.missing {
+    color: var(--danger, var(--text-muted));
+  }
+
   .subtitle {
     color: var(--text-muted);
     font-family: var(--font-mono);
@@ -355,6 +382,10 @@
   .mark {
     display: grid;
     place-items: center;
+  }
+
+  .mark {
+    color: var(--text-muted);
   }
 
   .mark.danger {

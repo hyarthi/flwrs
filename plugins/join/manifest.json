@@ -1,0 +1,46 @@
+{
+  "manifest_version": 2,
+  "id": "join",
+  "name": "Join",
+  "version": "0.0.1",
+  "type": "TRANSFORM",
+  "description": "Collects events per group into one event with a list: by count, by a count field (e.g. a split's), or a timeout.",
+  "executable": "bin/flwrs-join",
+  "launch_args_schema": "schema/launch_args.json",
+  "launch_args_style": "flags",
+  "threads": {
+    "via": "arg",
+    "name": "threads"
+  },
+  "payload_schemas": {
+    "in": {
+      "from_launch_args": "/schemas/in"
+    },
+    "out": {
+      "from_launch_args": "/schemas/out"
+    }
+  },
+  "configurator": {
+    "executable": "bin/flwrs-join-config",
+    "fields": [
+      "schemas",
+      "key",
+      "init",
+      "step",
+      "finish",
+      "on_timer",
+      "window"
+    ]
+  },
+  "runtime_defaults": {
+    "is_critical_path": false
+  },
+  "ui": {
+    "icon": "ui/join.svg",
+    "categories": [
+      "Flow",
+      "Transform"
+    ],
+    "docs": "README.md"
+  }
+}

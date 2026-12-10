@@ -108,6 +108,10 @@ pub enum Via {
     Env,
     /// A file in the node's `config/` folder; the plugin gets `--<flag> <path>`.
     File,
+    /// Not delivered: a setting only the plugin's configurator (and editors)
+    /// read, e.g. a preset's form whose configurator writes the settings
+    /// the plugin does take.
+    None,
 }
 
 /// A top-level property of the launch-args schema and how it's delivered.
@@ -353,7 +357,9 @@ impl LaunchSpec {
         // The thread count's flag or variable must not be a launch arg's.
         if let Some(threads) = &manifest.threads {
             let clash = spec.fields.values().any(|f| match threads.via {
-                crate::package::ThreadsVia::Arg => f.via != Via::Env && f.target == threads.name,
+                crate::package::ThreadsVia::Arg => {
+                    !matches!(f.via, Via::Env | Via::None) && f.target == threads.name
+                }
                 crate::package::ThreadsVia::Env => f.via == Via::Env && f.target == threads.name,
             });
             if clash {
@@ -1247,15 +1253,16 @@ fn field(name: &str, prop: &Value) -> Result<LaunchField, Vec<String>> {
         Some(Some("arg")) => Via::Arg,
         Some(Some("env")) => Via::Env,
         Some(Some("file")) => Via::File,
+        Some(Some("none")) => Via::None,
         Some(_) => {
             return Err(vec![format!(
-                "{at}: x-flwrs-launch.via must be \"arg\", \"env\" or \"file\""
+                "{at}: x-flwrs-launch.via must be \"arg\", \"env\", \"file\" or \"none\""
             )]);
         }
     };
-    if structured && via != Via::File {
+    if structured && !matches!(via, Via::File | Via::None) {
         errors.push(format!(
-            "{at}: objects and arrays can only be delivered as files (\"via\": \"file\")"
+            "{at}: objects and arrays can only be delivered as files (\"via\": \"file\"), or not at all (\"none\")"
         ));
     }
     if secret && via == Via::Arg {
@@ -1292,6 +1299,12 @@ fn field(name: &str, prop: &Value) -> Result<LaunchField, Vec<String>> {
                 errors.push(format!("{at}: environment variable {name:?}: {e}"));
             }
             name
+        }
+        Via::None => {
+            if alias.is_some() {
+                errors.push(format!("{at}: x-flwrs-launch.alias doesn't apply to \"via\": \"none\""));
+            }
+            name.to_string()
         }
         Via::Arg | Via::File => {
             let flag = alias.unwrap_or_else(|| name.replace('_', "-"));
@@ -1393,6 +1406,7 @@ fn deliver(
     };
     let flag = format!("--{}", field.target);
     match field.via {
+        Via::None => {}
         Via::Arg => match value {
             Value::Bool(true) => plan.argv.push(flag),
             Value::Bool(false) => {}
@@ -1465,6 +1479,7 @@ fn check_unique(fields: &BTreeMap<String, LaunchField>, errors: &mut Vec<String>
     let mut files: HashMap<&str, &str> = HashMap::new();
     for f in fields.values() {
         let (map, what) = match f.via {
+            Via::None => continue,
             Via::Env => (&mut envs, "environment variable"),
             _ => (&mut flags, "flag"),
         };
@@ -1904,6 +1919,45 @@ mod tests {
         assert_eq!(spec.code_fields()[0].params, ["payload", "meta"]);
         assert_eq!(spec.schema_pointers(), (Some("/schemas/in"), None));
         assert_eq!(spec.file_references()[0].1, "types/script.d.lua");
+    }
+
+    #[test]
+    fn fields_for_the_configurator_alone_are_not_delivered() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "schemas": {"type": "object", "properties": {"in": {"type": "object"}}},
+                "form": {"type": "object", "x-flwrs-launch": {"via": "none"}},
+                "mode": {"type": "string", "x-flwrs-launch": {"via": "none"}},
+                "step": {"type": "string", "x-flwrs-launch": {"via": "file"}},
+                // a flag of a field that isn't delivered doesn't clash
+                "other": {"type": "string", "x-flwrs-launch": {"alias": "mode"}}
+            }
+        });
+        let (spec, report) = LaunchSpec::new(&manifest(2), Some(&schema));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(spec.field("form").unwrap().via, Via::None);
+        let plan = spec
+            .plan(
+                &json!({"form": {"a": 1}, "mode": "x", "step": "return 1", "other": "y"}),
+                Path::new("/n/config"),
+            )
+            .unwrap();
+        let step = Path::new("/n/config").join("step");
+        assert_eq!(
+            plan.argv,
+            ["--mode", "y", "--step", step.to_str().unwrap()]
+        );
+        assert_eq!(plan.files.len(), 1);
+        assert!(plan.env.is_empty());
+        let (_, report) = LaunchSpec::new(
+            &manifest(2),
+            Some(&json!({"type": "object", "properties": {
+                "schemas": {"type": "object", "properties": {"in": {"type": "object"}}},
+                "a": {"type": "string", "x-flwrs-launch": {"via": "none", "alias": "b"}}
+            }})),
+        );
+        assert!(report.errors[0].contains("alias"), "{:?}", report.errors);
     }
 
     #[test]

@@ -4,13 +4,16 @@
 pub(crate) mod api;
 pub(crate) mod api_draft;
 pub(crate) mod api_graph;
+pub(crate) mod api_events;
 pub(crate) mod api_live;
 pub(crate) mod api_mapping;
 pub(crate) mod api_preflight;
 pub(crate) mod api_scene_stream;
+pub(crate) mod api_inject;
 pub(crate) mod api_status;
 pub(crate) mod api_stream;
 pub(crate) mod api_transfer;
+pub(crate) mod api_tunnels;
 pub(crate) mod api_uploads;
 pub(crate) mod api_usage;
 pub(crate) mod archive;
@@ -32,7 +35,7 @@ static SERVICE: OnceCell<Service> = OnceCell::const_new();
 /// Creates the scene service. Called once at start-up, after the plugin
 /// registry and the director handle exist.
 pub(crate) async fn init(director: DirectorHandle) -> &'static Service {
-    SERVICE
+    let service = SERVICE
         .get_or_init(|| async {
             let paths = DirectorConfig::read();
             let preflight_retry = paths.preflight_retry.clone();
@@ -69,7 +72,9 @@ pub(crate) async fn init(director: DirectorHandle) -> &'static Service {
             }
             service
         })
-        .await
+        .await;
+    service.watch_tunnels();
+    service
 }
 
 /// The scene service. Panics if [`init`] hasn't run.

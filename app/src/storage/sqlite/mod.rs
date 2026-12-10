@@ -187,6 +187,12 @@ impl SceneOps for Handle<'_> {
     async fn plugin_usage(&mut self) -> Result<Vec<PluginUse>, StoreError> {
         Ok(scenes::plugin_usage(self.c()).await?)
     }
+
+    async fn tunnel_nodes(
+        &mut self,
+    ) -> Result<Vec<crate::storage::TunnelNodeRow>, StoreError> {
+        Ok(scenes::tunnel_nodes(self.c()).await?)
+    }
 }
 
 #[async_trait]

@@ -1,0 +1,11 @@
+name = "an event comes out after its delay, as it was"
+launch_args = "delay.json"
+
+[[steps]]
+send = "payloads/d1.json"
+expect_ack = "ack"
+expect_outputs = [{ count = 0 }]
+
+[[steps]]
+wait_ms = 1000
+expect_outputs = [{ match = "subset", payload = "payloads/d1.json" }, { count = 1 }]

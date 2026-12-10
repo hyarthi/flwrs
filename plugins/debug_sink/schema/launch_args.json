@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Debug sink settings",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "partition": {
+      "title": "File period",
+      "description": "Events go into one file per period (UTC-aligned), e.g. 30m, 1h, 1d. Old files are removed whole.",
+      "type": "string",
+      "pattern": "^[0-9]+(s|m|h|d|w)$",
+      "default": "1h",
+      "x-flwrs-group": "Retention",
+      "x-flwrs-order": 1
+    },
+    "max_files": {
+      "title": "Most files",
+      "description": "Files kept, the current one included; the oldest go first. 0 = no limit.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100000,
+      "default": 48,
+      "x-flwrs-group": "Retention",
+      "x-flwrs-order": 2
+    },
+    "max_bytes": {
+      "title": "Most bytes",
+      "description": "Bytes kept on disk, all files together; the oldest files go first (the current one never). 0 = no limit.",
+      "type": "integer",
+      "minimum": 0,
+      "default": 268435456,
+      "x-flwrs-group": "Retention",
+      "x-flwrs-order": 3
+    },
+    "max_age": {
+      "title": "Oldest",
+      "description": "Files whose period ended longer ago than this are removed, e.g. 7d. Unset = no age limit.",
+      "type": "string",
+      "pattern": "^[0-9]+(s|m|h|d|w)$",
+      "x-flwrs-group": "Retention",
+      "x-flwrs-order": 4
+    },
+    "max_payload_bytes": {
+      "title": "Largest payload kept",
+      "description": "Payloads larger than this (encoded) are logged without their contents. 0 = keep no payloads.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 16777216,
+      "default": 1048576,
+      "x-flwrs-group": "Contents",
+      "x-flwrs-order": 5
+    },
+    "text_search": {
+      "title": "Text search",
+      "description": "Index the payloads' text, so the events can be searched by their contents (costs disk and write time).",
+      "type": "string",
+      "enum": ["on", "off"],
+      "default": "on",
+      "x-flwrs-group": "Contents",
+      "x-flwrs-order": 6
+    },
+    "log_events": {
+      "title": "Log each event",
+      "description": "Also write a line per event to the node's log (its payload as JSON, cut at 1 KiB).",
+      "type": "boolean",
+      "default": false,
+      "x-flwrs-group": "Contents",
+      "x-flwrs-order": 7
+    },
+    "dir": {
+      "title": "Folder",
+      "description": "Where the files go, relative to the node's folder.",
+      "type": "string",
+      "minLength": 1,
+      "default": "events",
+      "x-flwrs-order": 8,
+      "x-flwrs-advanced": true
+    },
+    "in_schema": {
+      "title": "Payload schema",
+      "description": "Only matters on edges with a mapping: a mapping's output keeps the fields declared here. Events on edges without a mapping are kept as they are.",
+      "type": "object",
+      "x-flwrs-order": 9,
+      "x-flwrs-advanced": true
+    }
+  }
+}

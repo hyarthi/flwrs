@@ -11,7 +11,15 @@ use super::queue::{
     Budget, DropReason, DurableSettings, NodeQueue, Pushed, QueueId, QueueKind, QueueSettings,
     QueueStats, QueueStores, Queued, SpillSettings, SpillShared,
 };
+use super::catch::Catchers;
+use super::tunnel::{Publisher, Relay, Relayed, TunnelNode, TunnelReport, Tunnels, publish, relay};
+use crate::modules::catch::{Failure, Kind as FailureKind};
+use super::inject::{
+    INJECT_CAPACITY, InjectError, InjectReport, InjectTarget, InjectWhat, Injected, RouteCounts,
+    start_repeats,
+};
 use crate::modules::hub::wire::{DataEvent, Negotiated};
+use crate::modules::inject::{Make, Preset};
 use crate::modules::hub::{Hub, HubError, LinkReport, LinkSender, Routed};
 use crate::modules::mapping::{self, Mapping, MappingSpec, Schemas};
 use crate::modules::node_config::NodeConfig;
@@ -34,9 +42,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use ulid::Ulid;
 use utoipa::ToSchema;
 
@@ -64,6 +72,8 @@ pub(crate) struct Context {
     pub plugin_threads: Option<u32>,
     /// `[director] preflight_retry`.
     pub preflight_retry: crate::modules::node_config::PreflightRetryConfig,
+    /// The running tunnel sources' subscriptions, server-wide.
+    pub tunnels: Tunnels,
 }
 
 /// A node's run-time report, for status.
@@ -85,6 +95,10 @@ pub(crate) struct NodeReport {
     pub mapping_errors: u64,
     /// The plugin's link: heartbeat round trips and how its connections went.
     pub link: LinkReport,
+    /// A tunnel node's broadcast id and counters.
+    pub tunnel: Option<TunnelReport>,
+    /// The node's event log, while its plugin is connected with one.
+    pub event_log: Option<crate::modules::hub::event_log::EventLogInfo>,
 }
 
 /// The inbound queue a node gets, as the director sets it up: durable if
@@ -142,6 +156,8 @@ pub(crate) struct NodeCounters {
     pub mapping_errors: u64,
     /// Relaunches of the plugin (local nodes).
     pub restarts: u64,
+    /// Events injected as this node's (not counted in `emitted`).
+    pub injected: u64,
 }
 
 /// Restarts of a critical node or one a reload started, while it has never
@@ -150,14 +166,16 @@ pub(crate) struct NodeCounters {
 const FIRST_RUN_MAX_RESTARTS: u64 = 5;
 
 /// A node's config as far as a reload cares: whether it's critical is read
-/// by the director alone, and groups only matter through the threads they
-/// give the node (`NodeKey::threads`), so changing them doesn't restart the
+/// by the director alone, groups only matter through the threads they
+/// give the node (`NodeKey::threads`), and inject presets are the director's
+/// (a kept node takes the new ones), so changing them doesn't restart the
 /// plugin.
 fn restart_config(config: &NodeConfig) -> NodeConfig {
     let mut config = config.clone();
     config.runtime.is_critical_path = None;
     config.runtime.threads = None;
     config.groups = vec![];
+    config.inject = vec![];
     config
 }
 
@@ -195,6 +213,12 @@ struct PlannedNode {
     kind: QueueKind,
     /// Spill and durable queues: the store they keep events in.
     store: Option<String>,
+    /// The node's inject presets (not part of its key).
+    inject: Vec<Preset>,
+    /// A tunnel node: its broadcast id, and whether it's the sink.
+    tunnel: Option<(String, bool)>,
+    /// An error catch node: its settings.
+    catch: Option<crate::modules::catch::Settings>,
 }
 
 /// A scene's graph, checked and ready to run.
@@ -205,6 +229,8 @@ struct Plan {
     /// events through.
     mappings: HashMap<String, Arc<dyn Mapping>>,
     max_hops: u32,
+    /// Each catch node's watched nodes (`None`: every node).
+    catch_watched: HashMap<String, Option<HashSet<String>>>,
 }
 
 impl Plan {
@@ -341,13 +367,30 @@ impl Plan {
                     .find(|n| n.id == spec.node_id)
                     .expect("specs come from nodes");
                 let plugin = &snapshot.plugins[&node.plugin_id];
+                let tunnel = crate::modules::tunnel::is_tunnel(&plugin.id)
+                    .then(|| {
+                        crate::modules::tunnel::broadcast_id(&node.config.launch_args)
+                            .map(|id| (id.to_string(), plugin.id == crate::modules::tunnel::SINK))
+                    })
+                    .flatten();
+                let catch = (plugin.id == crate::modules::catch::CATCH)
+                    .then(|| crate::modules::catch::Settings::of(&node.config.launch_args));
+                // A tunnel source's subscription queue never blocks its sink;
+                // a catch node's never blocks the nodes it watches.
+                let subscription = matches!(&tunnel, Some((_, false))) || catch.is_some();
                 let (kind, when_full) = effective_queue(
                     &spec.queue,
                     snapshot.scene.defaults.durable,
                     ctx.spill.default_enabled,
                     cyclic.contains(spec.node_id.as_str()),
                 );
-                let store = (spec.plugin_type != PluginType::Source && kind != QueueKind::Memory)
+                let when_full = if subscription && when_full == WhenFull::Block {
+                    WhenFull::DropNewest
+                } else {
+                    when_full
+                };
+                let has_queue = spec.plugin_type != PluginType::Source || subscription;
+                let store = (has_queue && kind != QueueKind::Memory)
                     .then(|| {
                         effective_store(
                             &spec.queue,
@@ -355,7 +398,7 @@ impl Plan {
                             ctx.spill.stores.default_store(),
                         )
                     });
-                let queue = (spec.plugin_type != PluginType::Source).then_some(QueueSettings {
+                let queue = has_queue.then_some(QueueSettings {
                     capacity: spec.queue.capacity,
                     max_bytes: spec.queue.max_bytes,
                     when_full,
@@ -371,7 +414,7 @@ impl Plan {
                     config: restart_config(&node.config),
                     threads: match &spec.launch {
                         Launch::Local(local) => local.threads.clone(),
-                        Launch::Remote { .. } => None,
+                        Launch::Remote { .. } | Launch::Builtin => None,
                     },
                     when_full: queue.as_ref().map(|q| q.when_full),
                     kind: queue.is_some().then_some(kind),
@@ -388,6 +431,9 @@ impl Plan {
                     queue,
                     kind,
                     store,
+                    inject: node.config.inject.clone(),
+                    tunnel,
+                    catch,
                 }
             })
             .collect::<Vec<_>>();
@@ -407,11 +453,32 @@ impl Plan {
         if !unknown.is_empty() {
             return Err(unknown);
         }
+        // Whom each catch node watches: the nodes it names, and its groups'
+        // members (re-read on every load, so it follows group changes).
+        let catch_watched = nodes
+            .iter()
+            .filter_map(|n| {
+                let settings = n.catch.as_ref()?;
+                let watched = (!settings.nodes.is_empty() || !settings.groups.is_empty()).then(|| {
+                    snapshot
+                        .nodes
+                        .iter()
+                        .filter(|m| {
+                            settings.nodes.contains(&m.id)
+                                || m.config.groups.iter().any(|g| settings.groups.contains(g))
+                        })
+                        .map(|m| m.id.clone())
+                        .collect::<HashSet<String>>()
+                });
+                Some((n.spec.node_id.clone(), watched))
+            })
+            .collect();
         Ok(Self {
             nodes,
             edges: snapshot.edges.clone(),
             mappings,
             max_hops: snapshot.scene.max_hops.unwrap_or(ctx.max_hops),
+            catch_watched,
         })
     }
 
@@ -464,6 +531,15 @@ struct RunningNode {
     dropped_hops: Arc<AtomicU64>,
     mapping_errors: Arc<AtomicU64>,
     emitted: Arc<AtomicU64>,
+    injected: Arc<AtomicU64>,
+    /// Where injects as this node's go.
+    inject: InjectTarget,
+    /// Its inject presets as the scene has them now.
+    presets: Vec<Preset>,
+    /// The repeating presets' timers: they stop when this is dropped.
+    repeats: Option<DropGuard>,
+    /// A tunnel node's role and counters.
+    tunnel: Option<TunnelNode>,
 }
 
 /// A running deliverer; stopping it puts its in-flight events back into the
@@ -494,6 +570,18 @@ impl RunningNode {
                 || self.handle.status().state == NodeState::Running)
     }
 
+    /// Takes the scene's current presets; repeats start over.
+    fn set_presets(&mut self, presets: &[Preset]) {
+        if self.presets == presets {
+            return;
+        }
+        self.repeats = None; // stops the old timers
+        self.presets = presets.to_vec();
+        if self.plugin_type != PluginType::Sink {
+            self.repeats = start_repeats(&self.inject, &self.presets);
+        }
+    }
+
     async fn stop_deliverer(&mut self) {
         if let Some(deliverer) = self.deliverer.take() {
             deliverer.stop().await;
@@ -503,6 +591,10 @@ impl RunningNode {
 
 pub(crate) struct RunningScene {
     scene_id: String,
+    /// The scene's error catch nodes, and the failures reported to them.
+    catchers: Catchers,
+    /// For tunnel nodes' reports.
+    tunnels: Tunnels,
     /// The hop limit in effect: the scene's own, or the server default.
     max_hops: u32,
     /// The node queues' stores (each is told when the scene stops).
@@ -603,6 +695,7 @@ fn launch(
     routes: Arc<Routes>,
     ctx: &Context,
     swap: bool,
+    catchers: &Catchers,
 ) -> RunningNode {
     let mut spec = planned.spec.clone();
     if swap || spec.critical {
@@ -615,30 +708,92 @@ fn launch(
     let dropped_hops = Arc::new(AtomicU64::new(0));
     let mapping_errors = Arc::new(AtomicU64::new(0));
     let emitted = Arc::new(AtomicU64::new(0));
+    let injected = Arc::new(AtomicU64::new(0));
+    let (inject_tx, inject_rx) = mpsc::channel(INJECT_CAPACITY);
+    let inject = InjectTarget {
+        scene_id: spec.scene_id.clone(),
+        node_id: spec.node_id.clone(),
+        tag: spec.tag(),
+        tx: inject_tx,
+        schema: spec.out_schema.clone().map(Arc::new),
+        sends: Default::default(),
+    };
+    let repeats = if spec.plugin_type == PluginType::Sink {
+        None
+    } else {
+        start_repeats(&inject, &planned.inject)
+    };
     let (acks_tx, acks_rx) = mpsc::unbounded_channel();
+    let tunnel = planned
+        .tunnel
+        .as_ref()
+        .map(|(id, sink)| TunnelNode::new(id, *sink));
+    let (relay_tx, relay_rx) = mpsc::channel(1);
+    let relaying = tunnel.as_ref().is_some_and(|t| !t.sink) || planned.catch.is_some();
+    if !matches!(spec.launch, Launch::Builtin) {
+        watch_failures(handle.watch(), catchers.clone(), &spec.node_id, &spec.plugin_id);
+    }
     let router = tokio::spawn(route(Router {
         tag: spec.tag(),
         node_id: spec.node_id.clone(),
-        is_source: spec.plugin_type == PluginType::Source,
+        plugin_id: spec.plugin_id.clone(),
+        catchers: catchers.clone(),
+        // A tunnel source's or catch node's events carry on their trace.
+        is_source: spec.plugin_type == PluginType::Source && !relaying,
+        relays: relaying.then_some(relay_rx),
         routes: routes_rx,
         dropped_hops: dropped_hops.clone(),
         mapping_errors: mapping_errors.clone(),
         emitted: emitted.clone(),
         outputs: rx,
+        injects: inject_rx,
+        injected: injected.clone(),
         producer: handle.sender(),
         acks: queue.is_some().then_some(acks_tx),
     }));
     let deliverer = queue.as_ref().map(|queue| {
         let stop = CancellationToken::new();
-        let task = tokio::spawn(deliver(Deliverer {
+        let task = match &tunnel {
+            _ if planned.catch.is_some() => {
+                let settings = planned.catch.clone().unwrap_or_else(|| {
+                    crate::modules::catch::Settings::of(&serde_json::Value::Null)
+                });
+                let guard = catchers.subscribe(&spec.node_id, settings, None, queue.clone());
+                tokio::spawn(relay(Relay {
+                    guard: Box::new(guard),
+                    queue: queue.clone(),
+                    router: relay_tx.clone(),
+                    stop: stop.clone(),
+                }))
+            }
+            Some(t) if t.sink => tokio::spawn(publish(Publisher {
+                tag: spec.tag(),
+                broadcast_id: t.broadcast_id.clone(),
+                queue: queue.clone(),
+                tunnels: ctx.tunnels.clone(),
+                published: t.published.clone(),
+                unsubscribed: t.unsubscribed.clone(),
+                stop: stop.clone(),
+            })),
+            Some(t) => tokio::spawn(relay(Relay {
+                guard: Box::new(ctx.tunnels.subscribe(&t.broadcast_id, queue.clone())),
+                queue: queue.clone(),
+                router: relay_tx.clone(),
+                stop: stop.clone(),
+            })),
+            None => tokio::spawn(deliver(Deliverer {
             tag: spec.tag(),
+            node_id: spec.node_id.clone(),
+            plugin_id: spec.plugin_id.clone(),
+            catchers: catchers.clone(),
             queue: queue.clone(),
             sender: handle.sender(),
             status: handle.watch(),
             acks: acks_rx,
             delivery: spec.delivery.clone(),
             stop: stop.clone(),
-        }));
+        })),
+        };
         DelivererHandle { task, stop }
     });
     RunningNode {
@@ -652,7 +807,7 @@ fn launch(
         offline: false,
         node_dir: match &spec.launch {
             Launch::Local(local) => Some(local.workdir.dir.clone()),
-            Launch::Remote { .. } => None,
+            Launch::Remote { .. } | Launch::Builtin => None,
         },
         handle,
         queue,
@@ -662,7 +817,44 @@ fn launch(
         dropped_hops,
         mapping_errors,
         emitted,
+        injected,
+        inject,
+        presets: planned.inject.clone(),
+        repeats,
+        tunnel,
     }
+}
+
+/// Reports a node that reaches `Failed`, or is restarted, to the scene's
+/// catch nodes. Ends with the node's supervisor.
+fn watch_failures(
+    mut status: watch::Receiver<NodeStatus>,
+    catchers: Catchers,
+    node_id: &str,
+    plugin_id: &str,
+) {
+    let (node_id, plugin_id) = (node_id.to_string(), plugin_id.to_string());
+    tokio::spawn(async move {
+        let (mut state, mut launches) = {
+            let s = status.borrow_and_update();
+            (s.state, s.launches)
+        };
+        while status.changed().await.is_ok() {
+            let now = status.borrow_and_update().clone();
+            let why = now.last_error.clone().unwrap_or_default();
+            let message = if now.state == NodeState::Failed && state != NodeState::Failed {
+                Some(format!("failed: {why}"))
+            } else if now.launches > launches && launches > 0 {
+                Some(format!("restarted (launch {}): {why}", now.launches))
+            } else {
+                None
+            };
+            (state, launches) = (now.state, now.launches);
+            if let Some(message) = message {
+                catchers.report(Failure::new(FailureKind::NodeFailed, &node_id, &plugin_id, message));
+            }
+        }
+    });
 }
 
 /// Deletes a removed node's folder (its plugin has stopped).
@@ -839,6 +1031,8 @@ impl RunningScene {
         let plan = Plan::new(snapshot, ctx)?;
         let scene_id = snapshot.scene.id.clone();
         let mut scene = Self {
+            catchers: Catchers::new(&snapshot.scene.id),
+            tunnels: ctx.tunnels.clone(),
             stores: ctx.spill.stores.clone(),
             max_hops: plan.max_hops,
             scene_id,
@@ -887,6 +1081,7 @@ impl RunningScene {
                     let entry = old.remove_entry(id);
                     kept.extend(entry.map(|(id, mut node)| {
                         node.critical = planned.spec.critical;
+                        node.set_presets(&planned.inject);
                         (id, node)
                     }));
                 }
@@ -938,6 +1133,7 @@ impl RunningScene {
         // or changed; then start the rest (a changed local node only after
         // its old process stopped).
         let mut started: HashMap<String, RunningNode> = HashMap::new();
+        let catchers = self.catchers.clone();
         let start = |planned: &PlannedNode, started: &mut HashMap<String, RunningNode>| {
             let id = planned.spec.node_id.clone();
             let node = launch(
@@ -946,6 +1142,7 @@ impl RunningScene {
                 plan.routes(&id, &queues),
                 ctx,
                 !fresh && matches!(planned.spec.launch, Launch::Local(_)),
+                &catchers,
             );
             started.insert(id, node);
         };
@@ -996,6 +1193,8 @@ impl RunningScene {
                 (p.spec.node_id.clone(), swap)
             })
             .collect();
+        // Whom the catch nodes watch, as this load has it.
+        self.catchers.configure(plan.catch_watched);
         summary
     }
 
@@ -1081,6 +1280,37 @@ impl RunningScene {
         self.max_hops
     }
 
+    /// Where an inject as `node_id`'s goes, and what it sends (a preset as
+    /// the running scene has it). Sending is the caller's: it may wait for a
+    /// script and for room in the router.
+    pub(super) fn inject_target(
+        &self,
+        node_id: &str,
+        what: InjectWhat,
+    ) -> Result<(InjectTarget, Make, Option<String>), InjectError> {
+        let node = self
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .ok_or_else(|| InjectError::UnknownNode(node_id.to_string()))?;
+        if node.plugin_type == PluginType::Sink {
+            return Err(InjectError::NoOutput(node_id.to_string()));
+        }
+        let (make, preset) = match what {
+            InjectWhat::Make(make) => (make, None),
+            InjectWhat::Preset(name) => {
+                let make = node
+                    .presets
+                    .iter()
+                    .find(|p| p.name == name)
+                    .and_then(Preset::make)
+                    .ok_or_else(|| InjectError::UnknownPreset(node_id.to_string(), name.clone()))?;
+                (make, Some(name))
+            }
+        };
+        Ok((node.inject.clone(), make, preset))
+    }
+
     pub(crate) fn reports(&self) -> Vec<NodeReport> {
         self.nodes
             .iter()
@@ -1104,6 +1334,7 @@ impl RunningScene {
                         }),
                     mapping_errors,
                     restarts: status.launches.saturating_sub(1),
+                    injected: n.injected.load(Ordering::Relaxed),
                 };
                 NodeReport {
                     node_id: n.id.clone(),
@@ -1115,6 +1346,8 @@ impl RunningScene {
                     dropped_hops,
                     mapping_errors,
                     link: n.handle.sender().link_report(),
+                    tunnel: n.tunnel.as_ref().map(|t| t.report(&self.tunnels)),
+                    event_log: n.handle.sender().event_log(),
                 }
             })
             .collect()
@@ -1173,12 +1406,20 @@ impl RunningScene {
 struct Router {
     tag: String,
     node_id: String,
+    plugin_id: String,
+    /// The scene's catch nodes: mapping errors, drops, plugin errors.
+    catchers: Catchers,
     is_source: bool,
     routes: watch::Receiver<Arc<Routes>>,
     dropped_hops: Arc<AtomicU64>,
     mapping_errors: Arc<AtomicU64>,
     emitted: Arc<AtomicU64>,
     outputs: mpsc::Receiver<NodeOutput>,
+    /// Events injected as this node's.
+    injects: mpsc::Receiver<Injected>,
+    /// A tunnel source's events, from its relay.
+    relays: Option<mpsc::Receiver<Relayed>>,
+    injected: Arc<AtomicU64>,
     /// The node's own connection: ACK / NACK and credit for its events.
     producer: LinkSender,
     /// The node's own deliverer (sinks, transforms): its acks go there, after
@@ -1224,7 +1465,40 @@ async fn route(mut r: Router) {
         mapping: RateLimit::new(DROP_LOG_INTERVAL),
     };
     let mut commits: Commits = vec![];
-    while let Some(output) = r.outputs.recv().await {
+    loop {
+        // Ends with the plugin's output (the node stopped); injects come in
+        // between its events.
+        let output = tokio::select! {
+            output = r.outputs.recv() => match output {
+                Some(output) => output,
+                None => break,
+            },
+            Some(relayed) = recv_relayed(&mut r.relays) => {
+                commits.retain(|c| !c.is_finished());
+                r.emitted.fetch_add(1, Ordering::Relaxed);
+                let (outcome, tickets, _) =
+                    route_event(&r, &logs, relayed.event, relayed.size).await;
+                commits.push(tokio::spawn(async move {
+                    let mut stored = true;
+                    for (queue, ticket) in tickets {
+                        stored &= queue.committed(ticket).await;
+                    }
+                    // Dropped by a target's policy or over the hop limit is
+                    // still done with; only a failed store is tried again.
+                    let _ = outcome;
+                    let _ = relayed.done.send(stored);
+                }));
+                continue;
+            }
+            Some(injected) = r.injects.recv() => {
+                commits.retain(|c| !c.is_finished());
+                r.injected.fetch_add(1, Ordering::Relaxed);
+                let (_, tickets, counts) =
+                    route_event(&r, &logs, injected.event, injected.size).await;
+                commits.push(tokio::spawn(report_injected(counts, tickets, injected.report)));
+                continue;
+            }
+        };
         commits.retain(|c| !c.is_finished());
         let ack = match output.item {
             Output::Event {
@@ -1234,7 +1508,7 @@ async fn route(mut r: Router) {
                 size,
             } => {
                 r.emitted.fetch_add(1, Ordering::Relaxed);
-                let (outcome, tickets) = route_event(&r, &logs, event, size).await;
+                let (outcome, tickets, _) = route_event(&r, &logs, event, size).await;
                 if tickets.is_empty() {
                     r.producer.routed(conn_id, seq, outcome).await;
                 } else {
@@ -1255,6 +1529,15 @@ async fn route(mut r: Router) {
                         };
                         producer.routed(conn_id, seq, outcome).await;
                     }));
+                }
+                continue;
+            }
+            Output::PluginError { message, details } => {
+                if r.catchers.wants(FailureKind::PluginError, &r.node_id) {
+                    let mut failure =
+                        Failure::new(FailureKind::PluginError, &r.node_id, &r.plugin_id, message);
+                    failure.details = crate::modules::catch::details_json(&details);
+                    r.catchers.report(failure);
                 }
                 continue;
             }
@@ -1290,6 +1573,14 @@ async fn route(mut r: Router) {
     }
 }
 
+/// The next event from a tunnel source's relay; never, for other nodes.
+async fn recv_relayed(relays: &mut Option<mpsc::Receiver<Relayed>>) -> Option<Relayed> {
+    match relays {
+        Some(relays) => relays.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Routes one event; returns what to tell the producer, and the commits of
 /// durable targets to wait for first.
 async fn route_event(
@@ -1297,7 +1588,7 @@ async fn route_event(
     logs: &RouteLogs,
     event: DataEvent,
     size: usize,
-) -> (Routed, Vec<(Arc<NodeQueue>, u64)>) {
+) -> (Routed, Vec<(Arc<NodeQueue>, u64)>, RouteCounts) {
     // One table per event: the one in effect now (a reload swaps it).
     let routes = r.routes.borrow().clone();
     // A transform's output carries its input's metadata (attached by the hub).
@@ -1325,15 +1616,29 @@ async fn route_event(
                 routes.max_hops
             );
         }
+        if r.catchers.wants(FailureKind::Dropped, &r.node_id) {
+            let mut failure = Failure::new(
+                FailureKind::Dropped,
+                &r.node_id,
+                &r.plugin_id,
+                format!("over the hop limit ({})", routes.max_hops),
+            );
+            failure.event = Some(DataEvent {
+                metadata: Some(meta.clone()),
+                ..event.clone()
+            });
+            failure.continue_trace = false; // it would be over the limit too
+            r.catchers.report(failure);
+        }
         let outcome = Routed::Rejected {
             reason: format!("over the hop limit ({})", routes.max_hops),
             retry: false,
         };
-        return (outcome, vec![]);
+        return (outcome, vec![], RouteCounts::default());
     }
     // Decoded only if an edge maps it.
     let mut decoded: Option<Result<PluginPayload, String>> = None;
-    let (mut accepted, mut dropped, mut failed) = (0usize, 0usize, 0usize);
+    let (mut accepted, mut dropped, mut failed, mut filtered) = (0usize, 0usize, 0usize, 0usize);
     let mut tickets = vec![];
     for target in &routes.targets {
         let (body, size) = match &target.mapping {
@@ -1354,11 +1659,27 @@ async fn route_event(
                     }
                     Ok(None) => {
                         accepted += 1; // filtered out on this edge
+                        filtered += 1;
                         continue;
                     }
                     Err(err) => {
                         failed += 1;
                         r.mapping_errors.fetch_add(1, Ordering::Relaxed);
+                        if r.catchers.wants(FailureKind::MappingError, &r.node_id) {
+                            let mut failure = Failure::new(
+                                FailureKind::MappingError,
+                                &r.node_id,
+                                &r.plugin_id,
+                                err.clone(),
+                            );
+                            failure.edge_id = Some(target.edge_id.clone());
+                            failure.target_node_id = Some(target.node_id.clone());
+                            failure.event = Some(DataEvent {
+                                metadata: Some(meta.clone()),
+                                ..event.clone()
+                            });
+                            r.catchers.report(failure);
+                        }
                         if logs.mapping.allow() {
                             log::warn!(
                                 "{} edge {}: couldn't map an event for node {}, skipped: {err}",
@@ -1380,6 +1701,11 @@ async fn route_event(
             }),
             attempt: 1,
         };
+        // Kept for a catch node, if one would take the drop.
+        let kept = r
+            .catchers
+            .wants(FailureKind::Dropped, &r.node_id)
+            .then(|| event.clone());
         let (pushed, ticket) = target.queue.push_tracked(event, size).await;
         if let Some(ticket) = ticket {
             tickets.push((target.queue.clone(), ticket));
@@ -1388,6 +1714,20 @@ async fn route_event(
             Pushed::Queued => accepted += 1,
             Pushed::Dropped(reason) => {
                 dropped += 1;
+                if reason != DropReason::Closed
+                    && let Some(event) = kept
+                {
+                    let mut failure = Failure::new(
+                        FailureKind::Dropped,
+                        &r.node_id,
+                        &r.plugin_id,
+                        format!("dropped for node {}: {reason:?}", target.node_id),
+                    );
+                    failure.edge_id = Some(target.edge_id.clone());
+                    failure.target_node_id = Some(target.node_id.clone());
+                    failure.event = Some(event);
+                    r.catchers.report(failure);
+                }
                 if reason == DropReason::Oversized {
                     if logs.oversized.allow() {
                         log::warn!(
@@ -1420,11 +1760,46 @@ async fn route_event(
     } else {
         Routed::Accepted
     };
-    (outcome, tickets)
+    let counts = RouteCounts {
+        targets: routes.targets.len(),
+        queued: accepted - filtered,
+        filtered,
+        dropped,
+        mapping_errors: failed,
+    };
+    (outcome, tickets, counts)
+}
+
+/// Tells an inject's sender how routing went, once durable targets have
+/// stored it.
+async fn report_injected(
+    counts: RouteCounts,
+    tickets: Vec<(Arc<NodeQueue>, u64)>,
+    report: Option<oneshot::Sender<InjectReport>>,
+) {
+    let mut stored = true;
+    for (queue, ticket) in tickets {
+        stored &= queue.committed(ticket).await;
+    }
+    if let Some(report) = report {
+        let _ = report.send(InjectReport {
+            payload: serde_json::Value::Null,
+            targets: counts.targets,
+            queued: counts.queued,
+            filtered: counts.filtered,
+            dropped: counts.dropped,
+            mapping_errors: counts.mapping_errors,
+            stored,
+        });
+    }
 }
 
 struct Deliverer {
     tag: String,
+    node_id: String,
+    plugin_id: String,
+    /// The scene's catch nodes: dead letters.
+    catchers: Catchers,
     queue: Arc<NodeQueue>,
     sender: LinkSender,
     status: watch::Receiver<NodeStatus>,
@@ -1567,6 +1942,7 @@ fn handle_ack(
                         item.event.attempt
                     );
                 }
+                report_dead_letter(d, &item, format!("refused: {reason}"));
                 d.queue.dead_letter(item);
             }
         }
@@ -1587,6 +1963,11 @@ fn requeue_all(d: &Deliverer, flight: &mut InFlight, dead_log: &RateLimit) {
                     item.event.attempt
                 );
             }
+            report_dead_letter(
+                d,
+                &item,
+                format!("connection lost on each of {} attempts", item.event.attempt),
+            );
             d.queue.dead_letter(item);
             continue;
         }
@@ -1595,6 +1976,15 @@ fn requeue_all(d: &Deliverer, flight: &mut InFlight, dead_log: &RateLimit) {
         d.queue.requeue(item);
     }
     d.queue.set_in_flight(0);
+}
+
+/// A dead letter, to the scene's catch nodes.
+fn report_dead_letter(d: &Deliverer, item: &Queued, message: String) {
+    if d.catchers.wants(FailureKind::DeadLetter, &d.node_id) {
+        let mut failure = Failure::new(FailureKind::DeadLetter, &d.node_id, &d.plugin_id, message);
+        failure.event = Some(item.event.clone());
+        d.catchers.report(failure);
+    }
 }
 
 pub(crate) fn now() -> pbjson_types::Timestamp {

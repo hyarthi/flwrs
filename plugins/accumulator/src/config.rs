@@ -2,7 +2,7 @@
 //! objects as files in the node's `config/` folder; see
 //! `schema/launch_args.json`), and their checks.
 
-use crate::engine::LateClose;
+use crate::engine::{Grouping, LateClose};
 use crate::window::Window;
 use clap::{Parser, ValueEnum};
 use flwrs_plugin::cli::{Bootstrap, read_json, read_text};
@@ -25,7 +25,8 @@ pub struct Args {
     pub schemas: PathBuf,
 
     /// Dot path of the grouping key in the input (e.g. device or tags["site"]);
-    /// without it, everything is one group
+    /// `.`: the whole payload (equal payloads are one group); without it,
+    /// everything is one group
     #[arg(long)]
     pub key: Option<String>,
 
@@ -42,6 +43,12 @@ pub struct Args {
     /// that closes (or nil)
     #[arg(long)]
     pub finish: Option<PathBuf>,
+
+    /// Lua file: function(state, key, name, time) for a timer set_timer set,
+    /// returning the new state (nil forgets it) and an optional output (only
+    /// without windows)
+    #[arg(long)]
+    pub on_timer: Option<PathBuf>,
 
     /// JSON file: the windows: {"type": "none" | "tumbling" | "hopping" |
     /// "session", "size", "hop", "gap", "idle_ttl"}
@@ -77,10 +84,11 @@ pub enum LateCloseArg {
 pub struct Settings {
     pub input: SchemaDefinition,
     pub output: SchemaDefinition,
-    pub key: Option<Path>,
+    pub key: Grouping,
     pub init: Option<String>,
     pub step: String,
     pub finish: Option<String>,
+    pub on_timer: Option<String>,
     pub window: Window,
     pub late_close: LateClose,
     pub on_error: OnError,
@@ -93,11 +101,17 @@ impl Args {
     pub fn settings(&self) -> Result<Settings, Vec<String>> {
         let mut problems = vec![];
         let (input, output) = read_schemas(&self.schemas, &mut problems);
-        let key = self.key.as_deref().filter(|k| !k.is_empty()).and_then(|k| {
-            Path::parse(k)
-                .map_err(|e| problems.push(format!("--key {e}")))
-                .ok()
-        });
+        let key = match self.key.as_deref().map(str::trim) {
+            None | Some("") => Grouping::All,
+            Some(".") => Grouping::Payload,
+            Some(k) => match Path::parse(k) {
+                Ok(path) => Grouping::Field(path),
+                Err(e) => {
+                    problems.push(format!("--key {e}"));
+                    Grouping::All
+                }
+            },
+        };
         let mut code = |flag: &str, path: Option<&std::path::Path>| {
             path.and_then(|p| {
                 read_text(p)
@@ -107,6 +121,7 @@ impl Args {
         };
         let init = code("init", self.init.as_deref());
         let finish = code("finish", self.finish.as_deref());
+        let on_timer = code("on-timer", self.on_timer.as_deref());
         let step = code("step", Some(&self.step));
         let window_json: Option<serde_json::Value> = self.window.as_deref().and_then(|p| {
             read_json(p)
@@ -122,6 +137,12 @@ impl Args {
         {
             problems.push("windows need a finish (what a closing window outputs)".into());
         }
+        if let Some(window) = window
+            && !matches!(window, Window::None { .. })
+            && self.on_timer.is_some()
+        {
+            problems.push("timers (on_timer) are only for running aggregates (no windows)".into());
+        }
         let limits = read_limits(self.limits.as_deref(), &mut problems);
         let state = read_state(self.state.as_deref(), &mut problems);
         match (input, output, step, window) {
@@ -133,6 +154,7 @@ impl Args {
                     init,
                     step,
                     finish,
+                    on_timer,
                     window,
                     late_close: match self.late_close {
                         LateCloseArg::Run => LateClose::Run,
@@ -191,7 +213,7 @@ mod tests {
         let (_d, a) = args(Some(r#"{"type": "tumbling", "size": "1m"}"#), true);
         let s = a.settings().unwrap();
         assert_eq!(s.window, Window::Tumbling { size: 60_000 });
-        assert_eq!(s.key.unwrap().to_string(), "d");
+        assert!(matches!(&s.key, Grouping::Field(p) if p.to_string() == "d"));
         let (_d, a) = args(None, false);
         assert_eq!(
             a.settings().unwrap().window,

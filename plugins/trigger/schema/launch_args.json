@@ -1,0 +1,251 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Trigger settings",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "mode": {
+      "title": "Mode",
+      "description": "watchdog: an alarm when a group's events stop for the timeout (and a recovery when they come back). trigger: an event goes on now and/or again after the duration.",
+      "enum": [
+        "watchdog",
+        "trigger"
+      ],
+      "default": "watchdog",
+      "x-flwrs-order": 1,
+      "x-flwrs-launch": {
+        "via": "none"
+      }
+    },
+    "group_by": {
+      "title": "Group by",
+      "description": "Dot path of a field: each value is watched or triggered on its own (e.g. device). Empty: one for all.",
+      "type": "string",
+      "x-flwrs-order": 2,
+      "x-flwrs-launch": {
+        "via": "none"
+      }
+    },
+    "timeout": {
+      "title": "Timeout",
+      "description": "watchdog: silence longer than this raises an alarm.",
+      "type": "string",
+      "default": "1m",
+      "x-flwrs-widget": "duration",
+      "x-flwrs-order": 3,
+      "x-flwrs-launch": {
+        "via": "none"
+      }
+    },
+    "repeat": {
+      "title": "Repeat alarm",
+      "description": "watchdog: raise the alarm again every timeout while the silence lasts.",
+      "type": "boolean",
+      "default": false,
+      "x-flwrs-order": 4,
+      "x-flwrs-launch": {
+        "via": "none"
+      }
+    },
+    "recovery": {
+      "title": "Report recovery",
+      "description": "watchdog: send a recovered event when events come again after an alarm.",
+      "type": "boolean",
+      "default": true,
+      "x-flwrs-order": 5,
+      "x-flwrs-launch": {
+        "via": "none"
+      }
+    },
+    "duration": {
+      "title": "Duration",
+      "description": "trigger: when the second output goes.",
+      "type": "string",
+      "default": "1s",
+      "x-flwrs-widget": "duration",
+      "x-flwrs-order": 6,
+      "x-flwrs-launch": {
+        "via": "none"
+      }
+    },
+    "first": {
+      "title": "First output",
+      "description": "trigger: event: the event goes on at once; none: nothing at once.",
+      "enum": [
+        "event",
+        "none"
+      ],
+      "default": "event",
+      "x-flwrs-order": 7,
+      "x-flwrs-launch": {
+        "via": "none"
+      }
+    },
+    "second": {
+      "title": "Second output",
+      "description": "trigger: after the duration, send the event that started it (first_event), the latest one meanwhile (last_event), or nothing (none).",
+      "enum": [
+        "first_event",
+        "last_event",
+        "none"
+      ],
+      "default": "first_event",
+      "x-flwrs-order": 8,
+      "x-flwrs-launch": {
+        "via": "none"
+      }
+    },
+    "while_waiting": {
+      "title": "While waiting",
+      "description": "trigger: events during the duration are ignored (ignore), or start the duration over (extend).",
+      "enum": [
+        "ignore",
+        "extend"
+      ],
+      "default": "ignore",
+      "x-flwrs-order": 9,
+      "x-flwrs-launch": {
+        "via": "none"
+      }
+    },
+    "schema": {
+      "title": "Payload schema",
+      "description": "The events' payload schema. Optional for watchdog (its outputs have their own schema); for trigger, set it so a mapping after this node can name fields.",
+      "type": "object",
+      "x-flwrs-order": 50,
+      "x-flwrs-advanced": true,
+      "x-flwrs-launch": {
+        "via": "none"
+      }
+    },
+    "schemas": {
+      "title": "Payload schemas",
+      "description": "Written by the preset from its settings. The schema of the events the accumulator takes (in) and emits (out).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "in",
+        "out"
+      ],
+      "properties": {
+        "in": {
+          "type": "object"
+        },
+        "out": {
+          "type": "object"
+        }
+      },
+      "x-flwrs-group": "Generated",
+      "x-flwrs-advanced": true,
+      "x-flwrs-order": 100
+    },
+    "key": {
+      "title": "Group by",
+      "description": "Written by the preset from its settings. Dot path of the grouping key in the input (e.g. device, or tags[\"site\"]); . groups by the whole payload (equal payloads are one group). Empty: everything is one group.",
+      "type": "string",
+      "x-flwrs-group": "Generated",
+      "x-flwrs-advanced": true,
+      "x-flwrs-order": 101
+    },
+    "init": {
+      "title": "Init",
+      "description": "Written by the preset from its settings. A group's initial state (runs when a group or window starts). Without it, the state starts as nil.",
+      "type": "string",
+      "minLength": 1,
+      "contentMediaType": "text/x-lua",
+      "x-flwrs-launch": {
+        "via": "file",
+        "file_name": "init.lua"
+      },
+      "x-flwrs-widget": "code",
+      "x-flwrs-group": "Generated",
+      "x-flwrs-advanced": true,
+      "x-flwrs-order": 102
+    },
+    "step": {
+      "title": "Step",
+      "description": "Written by the preset from its settings. For each event (in each window it belongs to): return the new state (nil forgets it) and, optionally, an output for this event.",
+      "type": "string",
+      "minLength": 1,
+      "contentMediaType": "text/x-lua",
+      "x-flwrs-launch": {
+        "via": "file",
+        "file_name": "step.lua"
+      },
+      "x-flwrs-widget": "code",
+      "x-flwrs-group": "Generated",
+      "x-flwrs-advanced": true,
+      "x-flwrs-order": 103
+    },
+    "finish": {
+      "title": "Finish",
+      "description": "Written by the preset from its settings. When a window closes: return its output (or nil). Required with windows.",
+      "type": "string",
+      "minLength": 1,
+      "contentMediaType": "text/x-lua",
+      "x-flwrs-launch": {
+        "via": "file",
+        "file_name": "finish.lua"
+      },
+      "x-flwrs-widget": "code",
+      "x-flwrs-group": "Generated",
+      "x-flwrs-advanced": true,
+      "x-flwrs-order": 104
+    },
+    "on_timer": {
+      "title": "On timer",
+      "description": "Written by the preset from its settings. When a timer set_timer set is due: return the group's new state (nil forgets it) and, optionally, an output. Only without windows.",
+      "type": "string",
+      "minLength": 1,
+      "contentMediaType": "text/x-lua",
+      "x-flwrs-launch": {
+        "via": "file",
+        "file_name": "on_timer.lua"
+      },
+      "x-flwrs-widget": "code",
+      "x-flwrs-group": "Generated",
+      "x-flwrs-advanced": true,
+      "x-flwrs-order": 105
+    },
+    "window": {
+      "title": "Windows",
+      "description": "Written by the preset from its settings. On processing time. none: one running aggregate per key (idle_ttl forgets idle keys); tumbling: back-to-back windows of size; hopping: windows of size every hop; session: open while events come within gap.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "enum": [
+            "none",
+            "tumbling",
+            "hopping",
+            "session"
+          ],
+          "default": "none"
+        },
+        "size": {
+          "type": "string",
+          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
+          "x-flwrs-widget": "duration"
+        },
+        "hop": {
+          "type": "string",
+          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
+          "x-flwrs-widget": "duration"
+        },
+        "gap": {
+          "type": "string",
+          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
+          "x-flwrs-widget": "duration"
+        },
+        "idle_ttl": {
+          "type": "string",
+          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
+          "x-flwrs-widget": "duration"
+        }
+      },
+      "x-flwrs-group": "Generated",
+      "x-flwrs-advanced": true,
+      "x-flwrs-order": 106
+    }
+  }
+}

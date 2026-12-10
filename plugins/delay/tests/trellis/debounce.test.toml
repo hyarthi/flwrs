@@ -1,0 +1,18 @@
+name = "a burst comes out as its last event, once it's quiet"
+launch_args = "debounce.json"
+
+[[steps]]
+send = "payloads/d1.json"
+expect_outputs = [{ count = 0 }]
+
+[[steps]]
+send = "payloads/d2.json"
+expect_outputs = [{ count = 0 }]
+
+[[steps]]
+send = "payloads/d3.json"
+expect_outputs = [{ count = 0 }]
+
+[[steps]]
+wait_ms = 1000
+expect_outputs = [{ path = "n", eq = 3 }, { count = 1 }]

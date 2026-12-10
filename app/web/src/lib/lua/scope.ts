@@ -3,7 +3,7 @@
 import type { SchemaField } from '../sceneView';
 import { META, sandboxScope } from './builtins';
 import { addDefinitions, signatureParams } from './luacats';
-import { plain, schemaType, type LuaType, type Scope } from './types';
+import { plain, schemaType, table, type LuaType, type Scope } from './types';
 
 /** An edge mapping's Lua (filter, rules, script): `payload` (the source's schema) and `meta`. */
 export function mappingScope(source: SchemaField[] | null): Scope {
@@ -48,5 +48,23 @@ export function codeFieldScope(
         : plain(text);
     scope.globals.set(name, { name, type, doc: `Parameter of the code: ${name}: ${text}` });
   }
+  return scope;
+}
+
+/** An inject script (`function(ctx)`, returning the payload): `ctx`, and `Out` (the node's out schema). */
+export function injectScope(out: SchemaField[] | null): Scope {
+  const scope = sandboxScope();
+  if (out) scope.classes.set('Out', schemaType(out, 'Out'));
+  const ctx = table(
+    [
+      { name: 'scene_id', type: plain('string'), doc: 'The scene’s id.' },
+      { name: 'node_id', type: plain('string'), doc: 'The node the event is sent as.' },
+      { name: 'preset', type: plain('string'), doc: 'The preset sent, or nil for a one-off inject.' },
+      { name: 'count', type: plain('integer'), doc: 'Sends of this preset (or of one-off injects) before this one, since the node started.' },
+      { name: 'time', type: plain('integer'), doc: 'Now, in Unix milliseconds.' },
+    ],
+    'InjectContext',
+  );
+  scope.globals.set('ctx', { name: 'ctx', type: ctx, doc: 'What the inject knows (read-only). Return the payload as a table.' });
   return scope;
 }

@@ -71,6 +71,7 @@ impl registry::Service for Service {
                     Default::default()
                 }
             },
+            tunnels: Default::default(),
         };
         Engine::new(ctx, crate::modules::scene::service())
             .run(commands, shutdown_token)

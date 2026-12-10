@@ -1,0 +1,11 @@
+name = "an order's lines become one event each, with the order and their position"
+launch_args = "order.json"
+
+[[steps]]
+send = "payloads/order.json"
+expect_ack = "ack"
+expect_outputs = [
+    { path = "item.sku", eq = "a" },
+    { path = "item.sku", eq = "b" },
+    { count = 2 },
+]

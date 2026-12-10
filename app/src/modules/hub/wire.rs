@@ -30,6 +30,8 @@ pub(crate) struct InitInfo {
     pub max_protocol_version: u32,
     pub capabilities: Vec<Capability>,
     pub max_unacked: u32,
+    /// With EVENT_LOG: what the plugin's event log can do.
+    pub event_log_text_search: bool,
 }
 
 impl From<Initialize> for InitInfo {
@@ -56,6 +58,7 @@ impl From<Initialize> for InitInfo {
                 .filter_map(|c| Capability::try_from(*c).ok())
                 .collect(),
             max_unacked: i.max_unacked,
+            event_log_text_search: i.event_log.is_some_and(|f| f.text_search),
         }
     }
 }
@@ -118,6 +121,8 @@ pub(crate) struct Negotiated {
     pub max_unacked: u32,
     /// Live observation data (stats, preview frames).
     pub live_feed: bool,
+    /// The plugin's event log, readable by the hub.
+    pub event_log: bool,
 }
 
 impl Negotiated {
@@ -132,6 +137,9 @@ impl Negotiated {
         if self.live_feed {
             caps.push(Capability::LiveFeed as i32);
         }
+        if self.event_log {
+            caps.push(Capability::EventLog as i32);
+        }
         caps
     }
 }
@@ -145,7 +153,8 @@ pub(crate) fn plugin_may_send(plugin_type: PluginType, code: MsgCode) -> bool {
         | MsgCode::Exit
         | MsgCode::Ping
         | MsgCode::Pong
-        | MsgCode::LiveFeed => true,
+        | MsgCode::LiveFeed
+        | MsgCode::EventLogResult => true,
         MsgCode::Event => plugin_type != PluginType::Sink,
         MsgCode::Ack | MsgCode::Nack => plugin_type != PluginType::Source,
         _ => false,
@@ -172,6 +181,8 @@ mod tests {
                 MsgCode::Shutdown,
                 MsgCode::Credit,
                 MsgCode::LiveFeedControl,
+                MsgCode::EventLogQuery,
+                MsgCode::EventLogCancel,
             ] {
                 assert!(!plugin_may_send(t, code), "{t:?} {code:?}");
             }

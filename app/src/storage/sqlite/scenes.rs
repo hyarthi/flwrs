@@ -519,3 +519,43 @@ pub(super) async fn plugin_usage(
     .fetch_all(conn)
     .await
 }
+
+/// `TunnelNodeRow` as this backend reads it.
+#[derive(sqlx::FromRow)]
+struct TunnelRow {
+    scene_id: String,
+    scene_name: String,
+    scene_enabled: bool,
+    node_id: String,
+    node_name: Option<String>,
+    plugin_id: String,
+    config: String,
+}
+
+pub(super) async fn tunnel_nodes(
+    conn: &mut SqliteConnection,
+) -> Result<Vec<crate::storage::TunnelNodeRow>, sqlx::Error> {
+    let rows = sqlx::query_as::<Sqlite, TunnelRow>(
+        "SELECT n.scene_id, s.\"name\" AS scene_name, s.enabled AS scene_enabled, n.id AS node_id, \
+             n.\"name\" AS node_name, n.plugin_id, n.config \
+         FROM scene_nodes n JOIN scenes s ON s.id = n.scene_id \
+         WHERE n.plugin_id IN (?, ?) \
+         ORDER BY s.\"name\", s.id, n.\"name\", n.id",
+    )
+    .bind(crate::modules::tunnel::SINK)
+    .bind(crate::modules::tunnel::SOURCE)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| crate::storage::TunnelNodeRow {
+            scene_id: r.scene_id,
+            scene_name: r.scene_name,
+            scene_enabled: r.scene_enabled,
+            node_id: r.node_id,
+            node_name: r.node_name,
+            plugin_id: r.plugin_id,
+            config: r.config,
+        })
+        .collect())
+}

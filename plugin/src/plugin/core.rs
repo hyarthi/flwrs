@@ -1,3 +1,4 @@
+use crate::plugin::event_log::EventLog;
 use crate::plugin::frame::PROTOCOL_VERSION;
 use crate::plugin::live::LiveFeedPublisher;
 use crate::plugin::msg_client::{Connector, HubClient};
@@ -71,6 +72,7 @@ pub struct InitializeRequest {
     in_schema: SchemaDefinition,
     out_schema: SchemaDefinition,
     live_feed: Option<LiveFeedPublisher>,
+    event_log: Option<EventLog>,
 }
 
 impl InitializeRequest {
@@ -81,6 +83,7 @@ impl InitializeRequest {
             in_schema: SchemaDefinition::new(),
             out_schema: SchemaDefinition::new(),
             live_feed: None,
+            event_log: None,
         }
     }
 
@@ -125,6 +128,17 @@ impl InitializeRequest {
     pub(crate) fn live_feed(&self) -> Option<LiveFeedPublisher> {
         self.live_feed.clone()
     }
+
+    /// Offers the `EVENT_LOG` capability: the hub may read `log`.
+    pub fn with_event_log(mut self, log: EventLog) -> Self {
+        self.event_log = Some(log);
+        self
+    }
+
+    /// The event log the runner connects to the hub client.
+    pub(crate) fn event_log(&self) -> Option<EventLog> {
+        self.event_log.clone()
+    }
 }
 
 impl Default for InitializeRequest {
@@ -147,6 +161,10 @@ impl InitializeRequest {
         if self.live_feed.is_some() {
             capabilities.push(Capability::LiveFeed as i32);
         }
+        let event_log = self.event_log.as_ref().map(|log| {
+            capabilities.push(Capability::EventLog as i32);
+            log.features()
+        });
         Initialize {
             instance_id: self.id,
             plugin_version: self.version,
@@ -158,6 +176,7 @@ impl InitializeRequest {
             max_protocol_version: PROTOCOL_VERSION,
             capabilities,
             max_unacked: 0,
+            event_log,
         }
     }
 }

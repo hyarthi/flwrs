@@ -1,0 +1,16 @@
+{
+  "key_field": "id",
+  "within": "1h",
+  "schema": {
+    "fields": [
+      {
+        "key": "id",
+        "type": "STRING"
+      },
+      {
+        "key": "n",
+        "type": "I64"
+      }
+    ]
+  }
+}

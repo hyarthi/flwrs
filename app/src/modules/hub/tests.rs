@@ -129,6 +129,7 @@ pub(super) fn init(plugin_type: PbPluginType, id: &str, token: &str) -> Initiali
         max_protocol_version: PROTOCOL_VERSION,
         capabilities: vec![],
         max_unacked: 0,
+        event_log: None,
     }
 }
 
@@ -283,13 +284,27 @@ async fn accepts_a_valid_plugin_and_relays_both_directions() {
     assert_eq!(seq, 2, "seqs count up per connection");
     plugin.recv().await.unwrap();
 
-    // Logs and errors are only written to the server log.
+    // Logs are only written to the server log; errors are passed on too
+    // (for the scene's error catch nodes).
     plugin
         .send(&LogEvent {
             message: "hello from the plugin".into(),
             ..Default::default()
         })
         .await;
+    plugin
+        .send(&flwrs_plugin::schema::protocol::ErrorEvent {
+            message: "disk full".into(),
+            details: vec![],
+        })
+        .await;
+    assert_eq!(
+        next(&mut link).await,
+        HubEvent::PluginError {
+            message: "disk full".into(),
+            details: vec![]
+        }
+    );
 
     link.shutdown("done").await.unwrap();
     let shutdown: Shutdown = plugin.recv_msg().await;
@@ -1579,4 +1594,145 @@ async fn a_real_sdk_plugin_feeds_a_viewer() {
         .expect("plugin process didn't exit")
         .unwrap();
     assert!(status.success(), "plugin process failed: {status}");
+}
+
+mod event_log {
+    use super::*;
+    use crate::modules::hub::event_log::{EventLogError, EventLogInfo};
+    use flwrs_plugin::schema::protocol::{
+        EventLogCancel, EventLogEntry, EventLogFeatures, EventLogQuery, EventLogResult,
+    };
+
+    fn log_sink() -> Initialize {
+        let mut init = with_caps(
+            init(PbPluginType::Sink, "dbg", TOKEN),
+            &[Capability::EventLog],
+        );
+        init.event_log = Some(EventLogFeatures { text_search: true });
+        init
+    }
+
+    fn entries(seqs: &[u64]) -> Vec<EventLogEntry> {
+        seqs.iter()
+            .map(|s| EventLogEntry {
+                log_seq: *s,
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    fn query(follow: bool) -> EventLogQuery {
+        EventLogQuery {
+            limit: 10,
+            newest_first: true,
+            follow,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn queries_go_to_the_plugin_and_results_come_back() {
+        let hub = start_hub(config()).await;
+        let mut link = hub.hub.expect(expected("dbg", PluginType::Sink));
+        let logs = hub.hub.event_logs();
+        assert_eq!(
+            logs.query("dbg", query(false)).err(),
+            Some(EventLogError::NoLog)
+        );
+        let (mut plugin, _, response) = connected(&hub.hub, &mut link, log_sink()).await;
+        assert_eq!(response.capabilities, [Capability::EventLog as i32]);
+        assert_eq!(logs.info("dbg"), Some(EventLogInfo { text_search: true }));
+        assert_eq!(link.sender().event_log(), logs.info("dbg"));
+
+        // A page.
+        let mut open = logs.query("dbg", query(false)).unwrap();
+        let asked: EventLogQuery = plugin.recv_msg().await;
+        assert!(asked.query_id > 0 && asked.limit == 10 && !asked.follow);
+        plugin
+            .send(&EventLogResult {
+                query_id: asked.query_id,
+                log_id: "L".into(),
+                entries: entries(&[3, 2]),
+                more: true,
+                done: true,
+                ..Default::default()
+            })
+            .await;
+        let page = open.page().await.unwrap();
+        assert_eq!((page.entries.len(), page.more, page.done), (2, true, true));
+        assert_eq!(open.next().await, Ok(None));
+        drop(open); // done: nothing to cancel
+
+        // A follow: updates until it's dropped, which cancels it.
+        let mut open = logs.query("dbg", query(true)).unwrap();
+        let asked: EventLogQuery = plugin.recv_msg().await;
+        assert!(asked.follow);
+        for (seqs, done) in [(vec![3], false), (vec![4], false)] {
+            plugin
+                .send(&EventLogResult {
+                    query_id: asked.query_id,
+                    log_id: "L".into(),
+                    entries: entries(&seqs),
+                    done,
+                    ..Default::default()
+                })
+                .await;
+        }
+        assert_eq!(open.page().await.unwrap().entries[0].log_seq, 3);
+        let update = open.next().await.unwrap().unwrap();
+        assert_eq!(update.entries[0].log_seq, 4);
+        drop(open);
+        let cancel: EventLogCancel = plugin.recv_msg().await;
+        assert_eq!(cancel.query_id, asked.query_id);
+        // A late result for it is ignored.
+        plugin
+            .send(&EventLogResult {
+                query_id: asked.query_id,
+                done: true,
+                ..Default::default()
+            })
+            .await;
+
+        // Errors end a query; a lost connection ends the rest.
+        let mut failing = logs.query("dbg", query(false)).unwrap();
+        let asked: EventLogQuery = plugin.recv_msg().await;
+        plugin
+            .send(&EventLogResult {
+                query_id: asked.query_id,
+                error: "no text search".into(),
+                done: true,
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(
+            failing.page().await.err(),
+            Some(EventLogError::Failed("no text search".into()))
+        );
+        let mut open = logs.query("dbg", query(true)).unwrap();
+        let _: EventLogQuery = plugin.recv_msg().await;
+        drop(plugin);
+        assert!(matches!(next(&mut link).await, HubEvent::Disconnected { .. }));
+        assert_eq!(open.next().await, Err(EventLogError::Ended));
+        assert_eq!(logs.info("dbg"), None);
+    }
+
+    #[tokio::test]
+    async fn a_result_without_the_capability_is_a_violation() {
+        let hub = start_hub(config()).await;
+        let mut link = hub.hub.expect(expected("dbg", PluginType::Sink));
+        let (mut plugin, _, _) = connected(
+            &hub.hub,
+            &mut link,
+            init(PbPluginType::Sink, "dbg", TOKEN),
+        )
+        .await;
+        plugin
+            .send(&EventLogResult {
+                query_id: 1,
+                done: true,
+                ..Default::default()
+            })
+            .await;
+        plugin.expect_closed().await;
+    }
 }

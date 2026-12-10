@@ -63,6 +63,9 @@ impl<T: Source> SourceRunner<T> {
         if let Some(publisher) = request.live_feed() {
             self.client.attach_live_feed(publisher);
         }
+        if let Some(log) = request.event_log() {
+            self.client.attach_event_log(log);
+        }
         let mut init = request.into_initialize(PluginType::Source);
         init.token = self.connection.resolved_token();
 

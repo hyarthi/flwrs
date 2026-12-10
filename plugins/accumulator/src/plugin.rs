@@ -103,7 +103,7 @@ async fn run_timers(engine: Shared, sink: LocalSink) {
             if let Err(e) = engine.close_due(now_ms()) {
                 log::warn!("closing windows failed (retried): {e}");
             }
-            engine.pending(SEND_BATCH)
+            engine.pending(now_ms(), SEND_BATCH)
         };
         let batch = match batch {
             Ok(batch) => batch,

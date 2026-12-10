@@ -1,80 +1,7 @@
-use clap::Parser;
-use flwrs_accumulator::config::Args;
-use flwrs_accumulator::engine::{Accumulator, Code};
-use flwrs_accumulator::plugin::AccumulatorTransform;
-use flwrs_plugin::transform::runner::{TransformRunner, TransformRunnerConfig};
-use flwrs_script_transform::store::Store;
-use std::path::Path;
 use std::process::ExitCode;
 
-/// The state file, in the working directory: the node's own folder.
-const STATE_FILE: &str = "state.db";
-
 fn main() -> ExitCode {
-    let args = Args::parse();
-    // `--threads` (optional, from the server) sizes the runtime.
-    match flwrs_plugin::rt::runtime(args.bootstrap.threads) {
-        Ok(runtime) => runtime.block_on(run(args)),
-        Err(e) => {
-            eprintln!("Failed to start the runtime: {e}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-async fn run(args: Args) -> ExitCode {
-    let settings = match args.settings() {
-        Ok(settings) => settings,
-        Err(problems) => {
-            for problem in problems {
-                eprintln!("{problem}");
-            }
-            return ExitCode::from(2);
-        }
-    };
-    let engine = Store::open(Path::new(STATE_FILE), settings.state.clone()).and_then(|store| {
-        Accumulator::new(
-            Code {
-                init: settings.init.as_deref(),
-                step: &settings.step,
-                finish: settings.finish.as_deref(),
-            },
-            settings.key.clone(),
-            settings.window,
-            settings.output.clone(),
-            settings.late_close,
-            settings.limits,
-            store,
-        )
-    });
-    let engine = match engine {
-        Ok(engine) => engine,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(2);
-        }
-    };
-    let transform =
-        AccumulatorTransform::new(engine, settings.input, settings.output, settings.on_error);
-    let config = TransformRunnerConfig::new(
-        args.bootstrap.id.clone(),
-        args.bootstrap.log_level(),
-        args.bootstrap.connection(),
-    );
-    let mut runner = match TransformRunner::initialize(transform, config).await {
-        Ok(runner) => runner,
-        Err(err) => {
-            eprintln!("Failed to initialize the transform runner: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    match runner.run().await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            log::error!("Plugin stopped with an error: {err}");
-            ExitCode::FAILURE
-        }
-    }
+    flwrs_accumulator::cli::main()
 }
 
 /// Keeps the package files in sync with the code.
@@ -136,6 +63,7 @@ mod package_tests {
                 init: Some(&init),
                 step: &step,
                 finish: None,
+                on_timer: None,
             },
             Some(Path::parse("device").unwrap()),
             Window::None { idle_ttl: None },

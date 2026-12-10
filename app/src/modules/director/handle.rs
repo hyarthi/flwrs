@@ -1,6 +1,7 @@
 //! In-process interface to the director: how the scene and plugin services
 //! ask it to (re)load or stop a scene's workflow.
 
+use super::inject::{InjectError, InjectReport, InjectWhat};
 use super::running::NodeReport;
 use crate::modules::hub::HubConnections;
 use serde::Serialize;
@@ -158,6 +159,14 @@ pub(crate) enum DirectorCommand {
         node_id: Option<String>,
         reply: oneshot::Sender<u64>,
     },
+    /// Send an event into the running scene as if `node_id` emitted it;
+    /// replies once it's routed.
+    Inject {
+        scene_id: String,
+        node_id: String,
+        what: InjectWhat,
+        reply: oneshot::Sender<Result<InjectReport, InjectError>>,
+    },
     Overview {
         reply: oneshot::Sender<Overview>,
     },
@@ -241,6 +250,27 @@ impl DirectorHandle {
             .await
             .map_err(|_| DirectorError::Unavailable)?;
         wait.await.map_err(|_| DirectorError::Unavailable)
+    }
+
+    /// Injects an event as `node_id`'s into the running scene; returns how
+    /// it was routed.
+    pub(crate) async fn inject(
+        &self,
+        scene_id: &str,
+        node_id: &str,
+        what: InjectWhat,
+    ) -> Result<InjectReport, InjectError> {
+        let (reply, wait) = oneshot::channel();
+        self.tx
+            .send(DirectorCommand::Inject {
+                scene_id: scene_id.to_string(),
+                node_id: node_id.to_string(),
+                what,
+                reply,
+            })
+            .await
+            .map_err(|_| InjectError::Unavailable)?;
+        wait.await.map_err(|_| InjectError::Unavailable)?
     }
 
     /// Every scene's state, plus hub-wide memory and disk use.

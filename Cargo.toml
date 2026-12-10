@@ -9,9 +9,15 @@ members = [
     "plugin",
     "types",
     "plugins/http_sink",
+    "plugins/debug_sink",
     "plugins/ticker",
     "plugins/script_transform",
     "plugins/accumulator",
+    "plugins/delay",
+    "plugins/dedupe",
+    "plugins/split",
+    "plugins/join",
+    "plugins/trigger",
     "plugins/mqtt_sink",
     "plugins/mqtt_source",
     "plugins/ws_sink",
@@ -42,11 +48,13 @@ repository = "https://github.com/hyarthi/flwrs"
 # internal crates
 flwrs-core = { path = "core" }
 # Without default features: crates opt into the SDK's TLS client (feature `tls`).
-flwrs-plugin = { path = "plugin", version = "0.0.12", default-features = false }
+flwrs-plugin = { path = "plugin", version = "0.0.13", default-features = false }
 # The value tree, dot paths and Lua sandbox (unpublished; server and in-repo plugins).
 flwrs-types = { path = "types" }
 # The script transform's state store and Lua host (the accumulator builds on them).
 flwrs-script-transform = { path = "plugins/script_transform" }
+# The accumulator as a library: the presets (delay, dedupe, split, join, trigger) run it.
+flwrs-accumulator = { path = "plugins/accumulator" }
 flwrs-plugin-kit = { path = "plugins/kit", default-features = false }
 # The developer toolkit, as a dev-dependency of the plugins here (their tests run it).
 flwrs-trellis = { path = "trellis" }
@@ -90,6 +98,7 @@ rusqlite = { version = "0.39.0", features = ["bundled"] }
 glob = "0.3.4" # trellis: test/bench file lists and package include/exclude patterns
 # The serial source: text lines decoded by a pattern with named groups (already in the tree).
 memchr = "2.8.3" # serial framing: SIMD searches for sync and delimiter bytes
+minijinja = { version = "3.1", default-features = false, features = ["builtins", "serde", "json", "fuel", "adjacent_loop_items"] }
 regex = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode"] }
 
 # time (ticker): jiff reads the system time zone database on Unix and bundles it

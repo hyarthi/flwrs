@@ -6,14 +6,20 @@
 //! - `acc:<start>:<key>`: a window's state (`start` 0 without windows);
 //! - `win:<end>:<start>:<key>`: open windows, by end time (the timers);
 //! - `ses:<key>`: a key's open session (`{start, end}`);
-//! - `out:<seq>`: outputs of closed windows waiting to be sent.
+//! - `out:<seq>`: outputs waiting to be sent: of closed windows (`seq` =
+//!   close time in µs), and outputs `emit_at` / `emit_after` scheduled (`seq`
+//!   = due time in µs, also their id for `cancel`); sent once `seq` is past;
+//! - `tim:<time>:<key>:<name>`: timers `set_timer` set (`on_timer` runs then),
+//!   and `tmi:<name>:<key>`: each one's time, to replace or clear it.
 //!
 //! Times are zero-padded so key order is time order.
 
 use crate::window::Window;
 use flwrs_plugin::schema::payload::{PluginPayload, SchemaDefinition};
 use flwrs_plugin::schema::protocol::EventMetadata;
-use flwrs_script_transform::engine::{install_emit_all, outputs};
+use flwrs_script_transform::engine::{
+    install_emit_all, install_pass_through, is_many, outputs_with,
+};
 use flwrs_script_transform::host::{self, SharedState, State};
 use flwrs_script_transform::store::{Store, Writes, now_ms};
 use flwrs_types::lua::mlua;
@@ -27,9 +33,48 @@ use std::sync::Arc;
 /// Timers closed per round.
 const CLOSE_BATCH: usize = 500;
 
+/// Most outputs one call may schedule (`emit_at` / `emit_after`).
+pub const MAX_SCHEDULED_PER_CALL: usize = 10_000;
+
+/// How far ahead an output may be scheduled: a year.
+pub const MAX_SCHEDULE_AHEAD_MS: i64 = 366 * 24 * 3600 * 1000;
+
+/// What groups events (`key`).
+#[derive(Debug, Clone)]
+pub enum Grouping {
+    /// One group.
+    All,
+    /// A field's value (a dot path).
+    Field(Path),
+    /// The whole payload (`key` = `.`): equal payloads are one group.
+    Payload,
+}
+
+impl From<Option<Path>> for Grouping {
+    fn from(path: Option<Path>) -> Self {
+        path.map_or(Grouping::All, Grouping::Field)
+    }
+}
+
+/// What the scheduling functions share with the engine: the event being
+/// processed (for `pass_through()`) and how many outputs the call scheduled.
+#[derive(Default)]
+struct Call {
+    input: Option<PluginPayload>,
+    /// The group the call is about (for timers).
+    key: Option<String>,
+    scheduled: usize,
+}
+
+type SharedCall = Arc<Mutex<Call>>;
+
 pub const INIT_PARAMS: [&str; 1] = ["key"];
 pub const STEP_PARAMS: [&str; 4] = ["state", "payload", "meta", "key"];
 pub const FINISH_PARAMS: [&str; 3] = ["state", "key", "window"];
+pub const ON_TIMER_PARAMS: [&str; 4] = ["state", "key", "name", "time"];
+
+/// Longest timer name (`[A-Za-z0-9_-]`).
+pub const MAX_TIMER_NAME: usize = 64;
 
 /// What happens to windows that ended while the plugin wasn't running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +90,8 @@ pub struct Code<'a> {
     pub init: Option<&'a str>,
     pub step: &'a str,
     pub finish: Option<&'a str>,
+    /// Runs when a timer `set_timer` set is due (only without windows).
+    pub on_timer: Option<&'a str>,
 }
 
 pub struct Accumulator {
@@ -52,7 +99,8 @@ pub struct Accumulator {
     init: Option<Chunk>,
     step: Chunk,
     finish: Option<Chunk>,
-    key: Option<Path>,
+    on_timer: Option<Chunk>,
+    key: Grouping,
     window: Window,
     output: SchemaDefinition,
     late_close: LateClose,
@@ -60,8 +108,8 @@ pub struct Accumulator {
     undeclared: HashSet<String>,
     /// When this run started: windows that ended before are "late".
     started: i64,
-    /// The last `out:` sequence number used.
-    last_out: u64,
+    /// The current call, as the scheduling functions see it.
+    call: SharedCall,
 }
 
 fn pad(n: i64) -> String {
@@ -74,6 +122,241 @@ fn state_key(start: i64, key: &str) -> String {
 
 fn timer_key(end: i64, start: i64, key: &str) -> String {
     format!("win:{}:{}:{key}", pad(end), pad(start))
+}
+
+fn out_key(seq: u64) -> String {
+    format!("out:{seq:020}")
+}
+
+/// Puts `value` under the first free `out:` key from `due`'s µs; returns its seq.
+fn queue(store: &Store, writes: &mut Writes, due: i64, value: Value) -> Result<u64, String> {
+    let mut seq = u64::try_from(due).unwrap_or(0).saturating_mul(1000);
+    while store.get(writes, &out_key(seq))?.is_some() {
+        seq += 1;
+    }
+    store.put(writes, &out_key(seq), value, None)?;
+    Ok(seq)
+}
+
+/// `emit_at(time, output)` and `emit_after(ms, output)`: an output (or
+/// `emit_all({…})`) sent at that time, with a new trace; at least once. They
+/// return its id (a list of ids for `emit_all`); `cancel(id)` takes back one
+/// not sent yet (one already due may still go), `reschedule(id, time)` moves
+/// one (its new id, or nil when it's gone).
+fn install_schedule(
+    lua: &mlua::Lua,
+    globals: &mlua::Table,
+    state: SharedState,
+    call: SharedCall,
+    output: SchemaDefinition,
+) -> mlua::Result<()> {
+    let output = Arc::new(output);
+    let schedule_state = state.clone();
+    let add = move |lua: &mlua::Lua, due: i64, item: mlua::Value| -> mlua::Result<mlua::Value> {
+        let now = now_ms();
+        if due > now.saturating_add(MAX_SCHEDULE_AHEAD_MS) {
+            return Err(mlua::Error::runtime(
+                "an output can be scheduled at most a year ahead",
+            ));
+        }
+        let many = matches!(&item, mlua::Value::Table(t) if is_many(t));
+        let mut undeclared = HashSet::new();
+        let items = {
+            let mut call = call.lock();
+            let items = outputs_with(item, &output, &mut undeclared, call.input.as_ref())
+                .map_err(mlua::Error::runtime)?;
+            if call.scheduled + items.len() > MAX_SCHEDULED_PER_CALL {
+                return Err(mlua::Error::runtime(format!(
+                    "at most {MAX_SCHEDULED_PER_CALL} outputs can be scheduled per call"
+                )));
+            }
+            call.scheduled += items.len();
+            items
+        };
+        let mut guard = schedule_state.lock();
+        let State { store, writes } = &mut *guard;
+        let mut ids = vec![];
+        for item in items {
+            let seq = queue(store, writes, due.max(now), Value::from_payload(&item))
+                .map_err(mlua::Error::runtime)?;
+            ids.push(seq.to_string());
+        }
+        if many {
+            Ok(mlua::Value::Table(lua.create_sequence_from(ids)?))
+        } else {
+            match ids.pop() {
+                Some(id) => Ok(mlua::Value::String(lua.create_string(id)?)),
+                None => Ok(mlua::Value::Nil),
+            }
+        }
+    };
+    let at = add.clone();
+    globals.raw_set(
+        "emit_at",
+        lua.create_function(move |lua, (time, item): (i64, mlua::Value)| at(lua, time, item))?,
+    )?;
+    globals.raw_set(
+        "emit_after",
+        lua.create_function(move |lua, (ms, item): (i64, mlua::Value)| {
+            if ms < 0 {
+                return Err(mlua::Error::runtime(
+                    "emit_after: the delay can't be negative",
+                ));
+            }
+            add(lua, now_ms().saturating_add(ms), item)
+        })?,
+    )?;
+    let move_state = state.clone();
+    globals.raw_set(
+        "reschedule",
+        lua.create_function(move |lua, (id, time): (String, i64)| {
+            let now = now_ms();
+            if time > now.saturating_add(MAX_SCHEDULE_AHEAD_MS) {
+                return Err(mlua::Error::runtime(
+                    "an output can be scheduled at most a year ahead",
+                ));
+            }
+            let seq: u64 = id
+                .parse()
+                .map_err(|_| mlua::Error::runtime(format!("reschedule: {id:?} isn't an id")))?;
+            let mut guard = move_state.lock();
+            let State { store, writes } = &mut *guard;
+            let key = out_key(seq);
+            let Some(value) = store.get(writes, &key).map_err(mlua::Error::runtime)? else {
+                return Ok(mlua::Value::Nil);
+            };
+            store.remove(writes, &key).map_err(mlua::Error::runtime)?;
+            let seq = queue(store, writes, time.max(now), value).map_err(mlua::Error::runtime)?;
+            Ok(mlua::Value::String(lua.create_string(seq.to_string())?))
+        })?,
+    )?;
+    globals.raw_set(
+        "cancel",
+        lua.create_function(move |_, id: mlua::Value| {
+            let ids: Vec<String> = match id {
+                mlua::Value::Nil => vec![],
+                mlua::Value::String(s) => vec![s.to_str()?.to_string()],
+                mlua::Value::Table(t) => {
+                    t.sequence_values::<String>().collect::<mlua::Result<_>>()?
+                }
+                other => {
+                    return Err(mlua::Error::runtime(format!(
+                        "cancel: an id from emit_at / emit_after, not a {}",
+                        other.type_name()
+                    )));
+                }
+            };
+            let mut guard = state.lock();
+            let State { store, writes } = &mut *guard;
+            let mut any = false;
+            for id in ids {
+                let seq: u64 = id
+                    .parse()
+                    .map_err(|_| mlua::Error::runtime(format!("cancel: {id:?} isn't an id")))?;
+                let key = out_key(seq);
+                if store
+                    .get(writes, &key)
+                    .map_err(mlua::Error::runtime)?
+                    .is_some()
+                {
+                    store.remove(writes, &key).map_err(mlua::Error::runtime)?;
+                    any = true;
+                }
+            }
+            Ok(any)
+        })?,
+    )
+}
+
+fn user_timer_key(time: i64, key: &str, name: &str) -> String {
+    format!("tim:{}:{key}:{name}", pad(time))
+}
+
+fn timer_index(name: &str, key: &str) -> String {
+    format!("tmi:{name}:{key}")
+}
+
+/// `set_timer(name, time)`: the current group's timer `name` runs
+/// `on_timer` at `time` (epoch ms; replaces one of that name);
+/// `clear_timer(name)` removes it. Returns whether one was replaced / removed.
+fn install_timers(
+    lua: &mlua::Lua,
+    globals: &mlua::Table,
+    state: SharedState,
+    call: SharedCall,
+    enabled: bool,
+) -> mlua::Result<()> {
+    let target = move |name: &str| -> mlua::Result<String> {
+        if !enabled {
+            return Err(mlua::Error::runtime(
+                "timers need an on_timer script (what runs when one is due)",
+            ));
+        }
+        if name.is_empty()
+            || name.len() > MAX_TIMER_NAME
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(mlua::Error::runtime(format!(
+                "a timer's name is 1 to {MAX_TIMER_NAME} letters, digits, _ or -, not {name:?}"
+            )));
+        }
+        call.lock()
+            .key
+            .clone()
+            .ok_or_else(|| mlua::Error::runtime("timers are set per group: in step or on_timer"))
+    };
+    // Removes `name`'s timer of `key`, if any, within the changes.
+    fn clear(store: &Store, writes: &mut Writes, name: &str, key: &str) -> mlua::Result<bool> {
+        let index = timer_index(name, key);
+        let old = store.get(writes, &index).map_err(mlua::Error::runtime)?;
+        let Some(Value::I64(time)) = old else {
+            return Ok(false);
+        };
+        store
+            .remove(writes, &user_timer_key(time, key, name))
+            .map_err(mlua::Error::runtime)?;
+        store.remove(writes, &index).map_err(mlua::Error::runtime)?;
+        Ok(true)
+    }
+    let set_target = target.clone();
+    let set_state = state.clone();
+    globals.raw_set(
+        "set_timer",
+        lua.create_function(move |_, (name, time): (String, i64)| {
+            let key = set_target(&name)?;
+            if time > now_ms().saturating_add(MAX_SCHEDULE_AHEAD_MS) {
+                return Err(mlua::Error::runtime(
+                    "a timer can be set at most a year ahead",
+                ));
+            }
+            let mut guard = set_state.lock();
+            let State { store, writes } = &mut *guard;
+            let replaced = clear(store, writes, &name, &key)?;
+            let value = Value::Object(vec![
+                ("key".into(), Value::String(key.clone())),
+                ("name".into(), Value::String(name.clone())),
+                ("time".into(), Value::I64(time)),
+            ]);
+            store
+                .put(writes, &user_timer_key(time, &key, &name), value, None)
+                .map_err(mlua::Error::runtime)?;
+            store
+                .put(writes, &timer_index(&name, &key), Value::I64(time), None)
+                .map_err(mlua::Error::runtime)?;
+            Ok(replaced)
+        })?,
+    )?;
+    globals.raw_set(
+        "clear_timer",
+        lua.create_function(move |_, name: String| {
+            let key = target(&name)?;
+            let mut guard = state.lock();
+            let State { store, writes } = &mut *guard;
+            clear(store, writes, &name, &key)
+        })?,
+    )
 }
 
 fn session_key(key: &str) -> String {
@@ -111,7 +394,7 @@ fn int(v: &Value, name: &str) -> Option<i64> {
 impl Accumulator {
     pub fn new(
         code: Code,
-        key: Option<Path>,
+        key: impl Into<Grouping>,
         window: Window,
         output: SchemaDefinition,
         late_close: LateClose,
@@ -123,10 +406,25 @@ impl Accumulator {
             writes: Writes::default(),
         }));
         let host_state = state.clone();
+        let call = SharedCall::default();
+        let timers = code.on_timer.is_some();
+        if timers && !matches!(window, Window::None { .. }) {
+            return Err("timers (on_timer) are only for running aggregates (no windows)".into());
+        }
+        let (host_call, host_output) = (call.clone(), output.clone());
         let runtime = Runtime::with_host(limits, &move |lua, globals| {
             host::install_state(lua, globals, host_state.clone())?;
             host::install_helpers(lua, globals)?;
-            install_emit_all(lua, globals)
+            install_emit_all(lua, globals)?;
+            install_pass_through(lua, globals)?;
+            install_schedule(
+                lua,
+                globals,
+                host_state.clone(),
+                host_call.clone(),
+                host_output.clone(),
+            )?;
+            install_timers(lua, globals, host_state.clone(), host_call.clone(), timers)
         })?;
         let chunk = |label: &str, code: &str, params: &[&str]| {
             runtime
@@ -142,26 +440,24 @@ impl Accumulator {
             .finish
             .map(|c| chunk("finish", c, &FINISH_PARAMS))
             .transpose()?;
-        let last_out = state
-            .lock()
-            .store
-            .scan("out:", "out;", usize::MAX)?
-            .last()
-            .and_then(|(k, _)| k.strip_prefix("out:")?.parse().ok())
-            .unwrap_or(0);
+        let on_timer = code
+            .on_timer
+            .map(|c| chunk("on_timer", c, &ON_TIMER_PARAMS))
+            .transpose()?;
         Ok(Self {
             runtime,
             init,
             step,
             finish,
-            key,
+            on_timer,
+            key: key.into(),
             window,
             output,
             late_close,
             state,
             undeclared: HashSet::new(),
             started: now_ms(),
-            last_out,
+            call,
         })
     }
 
@@ -178,7 +474,22 @@ impl Accumulator {
             .map(|m| m.event_id.as_str())
             .filter(|id| !id.is_empty());
         let state = self.state.clone();
-        host::process_once(&state, event_id, || self.apply(payload, meta, now))
+        host::process_once(&state, event_id, || {
+            *self.call.lock() = Call {
+                input: Some(payload.clone()),
+                ..Call::default()
+            };
+            let outputs = self.apply(payload, meta, now);
+            *self.call.lock() = Call::default();
+            outputs
+        })
+    }
+
+    /// An output to send at `due` (ms), within the current changes.
+    fn queue_output(&mut self, due: i64, output: PluginPayload) -> Result<(), String> {
+        let mut guard = self.state.lock();
+        let State { store, writes } = &mut *guard;
+        queue(store, writes, due, Value::from_payload(&output)).map(|_| ())
     }
 
     fn apply(
@@ -189,6 +500,7 @@ impl Accumulator {
     ) -> Result<Vec<PluginPayload>, String> {
         let input = Value::from_payload(payload);
         let key = self.key_of(&input);
+        self.call.lock().key = Some(key.clone());
         // (start, end) of each window to step; end None = no timer.
         let slots: Vec<(i64, Option<i64>)> = match self.window {
             Window::None { .. } => vec![(0, None)],
@@ -264,7 +576,12 @@ impl Accumulator {
                     lua::from_lua_lossless(new_state).map_err(|e| format!("step's state: {e}"))?;
                 self.put(&skey, value, idle_ttl)?;
             }
-            emitted.extend(outputs(emit, &self.output, &mut self.undeclared)?);
+            emitted.extend(outputs_with(
+                emit,
+                &self.output,
+                &mut self.undeclared,
+                Some(payload),
+            )?);
         }
         Ok(emitted)
     }
@@ -273,15 +590,17 @@ impl Accumulator {
     /// runs (unless a late window is dropped), its outputs are queued, and
     /// the window's state goes, in one commit. Returns how many closed.
     pub fn close_due(&mut self, now: i64) -> Result<usize, String> {
+        let fired = self.fire_timers(now)?;
         let due =
             self.state
                 .lock()
                 .store
                 .scan("win:", &format!("win:{}", pad(now + 1)), CLOSE_BATCH)?;
         if due.is_empty() {
-            return Ok(0);
+            return Ok(fired);
         }
         self.state.lock().writes.clear();
+        *self.call.lock() = Call::default();
         let result = (|| {
             for (timer, window) in &due {
                 let (Some(Value::String(key)), Some(start), Some(end)) = (
@@ -298,6 +617,91 @@ impl Accumulator {
             }
             Ok::<(), String>(())
         })();
+        let mut guard = self.state.lock();
+        let committed = result.and_then(|()| {
+            let State { store, writes } = &mut *guard;
+            store.commit(writes, None, &[]).map_err(String::from)
+        });
+        guard.writes.clear();
+        committed.map(|()| fired + due.len())
+    }
+
+    /// Runs `on_timer` for the timers due by `now` (at most a batch), one
+    /// commit for all: the new states, queued outputs, the timers removed. A
+    /// timer that was due before this run started is dropped without a run
+    /// when late windows are (`late_close`). Returns how many ran.
+    fn fire_timers(&mut self, now: i64) -> Result<usize, String> {
+        let Some(on_timer) = self.on_timer.clone() else {
+            return Ok(0);
+        };
+        let due =
+            self.state
+                .lock()
+                .store
+                .scan("tim:", &format!("tim:{}", pad(now + 1)), CLOSE_BATCH)?;
+        if due.is_empty() {
+            return Ok(0);
+        }
+        self.state.lock().writes.clear();
+        let result = (|| {
+            for (timer, value) in &due {
+                self.remove(timer)?;
+                let (Some(Value::String(key)), Some(Value::String(name)), Some(time)) = (
+                    field(value, "key"),
+                    field(value, "name"),
+                    int(value, "time"),
+                ) else {
+                    log::warn!("dropping a malformed timer {timer:?}");
+                    continue;
+                };
+                // only if it's still this timer (not replaced since)
+                let index = timer_index(&name, &key);
+                if self.get(&index)?.and_then(|v| match v {
+                    Value::I64(t) => Some(t),
+                    _ => None,
+                }) == Some(time)
+                {
+                    self.remove(&index)?;
+                }
+                if time < self.started && self.late_close == LateClose::Drop {
+                    continue;
+                }
+                *self.call.lock() = Call {
+                    key: Some(key.clone()),
+                    ..Call::default()
+                };
+                let skey = state_key(0, &key);
+                let state = self.get(&skey)?.unwrap_or(Value::Null);
+                let results = self.runtime.call_with(
+                    &on_timer,
+                    vec![
+                        Arg::Plain(&state),
+                        Arg::Lua(mlua::Value::String(self.runtime_string(&key)?)),
+                        Arg::Lua(mlua::Value::String(self.runtime_string(&name)?)),
+                        Arg::Lua(mlua::Value::Integer(time)),
+                    ],
+                )?;
+                let mut results = results.into_iter();
+                let new_state = results.next().unwrap_or(mlua::Value::Nil);
+                let emit = results.next().unwrap_or(mlua::Value::Nil);
+                if new_state.is_nil() {
+                    self.remove(&skey)?;
+                } else {
+                    let value = lua::from_lua_lossless(new_state)
+                        .map_err(|e| format!("on_timer's state: {e}"))?;
+                    let ttl = match self.window {
+                        Window::None { idle_ttl } => idle_ttl,
+                        _ => None,
+                    };
+                    self.put(&skey, value, ttl)?;
+                }
+                for output in outputs_with(emit, &self.output, &mut self.undeclared, None)? {
+                    self.queue_output(now_ms(), output)?;
+                }
+            }
+            Ok::<(), String>(())
+        })();
+        *self.call.lock() = Call::default();
         let mut guard = self.state.lock();
         let committed = result.and_then(|()| {
             let State { store, writes } = &mut *guard;
@@ -327,10 +731,8 @@ impl Accumulator {
             }
             _ => mlua::Value::Nil,
         };
-        for output in outputs(finished, &self.output, &mut self.undeclared)? {
-            self.last_out = self.last_out.max(now_ms() as u64 * 1000) + 1;
-            let out = Value::from_payload(&output);
-            self.put(&format!("out:{:020}", self.last_out), out, None)?;
+        for output in outputs_with(finished, &self.output, &mut self.undeclared, None)? {
+            self.queue_output(now_ms(), output)?;
         }
         self.remove(&skey)?;
         self.remove(&timer_key(end, start, key))?;
@@ -342,12 +744,14 @@ impl Accumulator {
         Ok(())
     }
 
-    /// Queued outputs of closed windows, oldest first.
-    pub fn pending(&self, limit: usize) -> Result<Vec<(String, PluginPayload)>, String> {
+    /// Queued outputs due by `now` (closed windows', scheduled ones),
+    /// oldest first.
+    pub fn pending(&self, now: i64, limit: usize) -> Result<Vec<(String, PluginPayload)>, String> {
+        let until = out_key(u64::try_from(now + 1).unwrap_or(0).saturating_mul(1000));
         self.state
             .lock()
             .store
-            .scan("out:", "out;", limit)?
+            .scan("out:", &until, limit)?
             .into_iter()
             .map(|(k, v)| Ok((k, v.into_payload()?)))
             .collect()
@@ -367,7 +771,12 @@ impl Accumulator {
     }
 
     fn key_of(&self, input: &Value) -> String {
-        match self.key.as_ref().and_then(|p| p.get(input)) {
+        let value = match &self.key {
+            Grouping::All => None,
+            Grouping::Field(path) => path.get(input),
+            Grouping::Payload => Some(input),
+        };
+        match value {
             None | Some(Value::Null) => String::new(),
             Some(Value::String(s)) => s.clone(),
             Some(Value::Bool(b)) => b.to_string(),
@@ -438,6 +847,7 @@ mod tests {
                 init: Some("return { n = 0, sum = 0 }"),
                 step: STEP,
                 finish: Some(FINISH),
+                on_timer: None,
             },
             Some(Path::parse("device").unwrap()),
             window,
@@ -470,7 +880,7 @@ mod tests {
     }
 
     fn pending(a: &mut Accumulator) -> Vec<Value> {
-        let items = a.pending(100).unwrap();
+        let items = a.pending(i64::MAX / 2000, 100).unwrap();
         let keys: Vec<String> = items.iter().map(|(k, _)| k.clone()).collect();
         a.sent(&keys).unwrap();
         items.iter().map(|(_, p)| Value::from_payload(p)).collect()
@@ -513,7 +923,10 @@ mod tests {
         assert_eq!(field(&out[0], "sum"), Some(Value::F64(3.0)));
         assert_eq!(field(&out[0], "start"), Some(Value::I64(0)));
         assert_eq!(field(&out[1], "key"), Some(Value::String("y".into())));
-        assert!(a.pending(10).unwrap().is_empty(), "sent ones are gone");
+        assert!(
+            a.pending(i64::MAX / 2000, 10).unwrap().is_empty(),
+            "sent ones are gone"
+        );
         // the next window starts over
         let out = a.process_at(&input("x", 1.0), None, 1_500).unwrap();
         assert_eq!(n_of(&out[0]), Value::I64(1));
@@ -559,6 +972,236 @@ mod tests {
         assert!(pending(&mut a).is_empty());
     }
 
+    fn plain(step: &str, key: Grouping) -> Accumulator {
+        let output = parse_json(r#"{"fields": [{"key": "n", "type": "I64"}]}"#).unwrap();
+        Accumulator::new(
+            Code {
+                init: None,
+                step,
+                finish: None,
+                on_timer: None,
+            },
+            key,
+            Window::None { idle_ttl: None },
+            output,
+            LateClose::Run,
+            Limits::default(),
+            Store::memory(StateSettings::default()).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn n_payload(n: i64) -> PluginPayload {
+        Value::Object(vec![("n".into(), Value::I64(n))])
+            .into_payload()
+            .unwrap()
+    }
+
+    #[test]
+    fn scheduled_outputs_wait_for_their_time_exactly_once() {
+        let mut a = plain(
+            "emit_at(payload.n * 1000, { n = payload.n })
+             emit_after(-0, emit_all({ { n = -1 } }))
+             return nil",
+            Grouping::All,
+        );
+        let now = now_ms();
+        let due = now + 60_000;
+        let input = n_payload(due / 1000);
+        assert!(
+            a.process_at(&input, Some(&meta("e1")), now)
+                .unwrap()
+                .is_empty()
+        );
+        // a redelivery schedules nothing more
+        a.process_at(&input, Some(&meta("e1")), now).unwrap();
+        let ready = a.pending(now_ms(), 10).unwrap();
+        assert_eq!(ready.len(), 1, "only the one due now");
+        assert_eq!(n_of(&ready[0].1), Value::I64(-1));
+        a.sent(&[ready[0].0.clone()]).unwrap();
+        assert!(a.pending(due - 1000, 10).unwrap().is_empty());
+        let later = a.pending(due, 10).unwrap();
+        assert_eq!(later.len(), 1);
+        assert_eq!(n_of(&later[0].1), Value::I64(due / 1000));
+    }
+
+    #[test]
+    fn scheduling_is_checked() {
+        for (step, error) in [
+            ("emit_after(-5, { n = 1 })", "negative"),
+            ("emit_after(400 * 24 * 3600 * 1000, { n = 1 })", "a year"),
+            ("emit_after(1, { n = 'x' })", "output 1"),
+        ] {
+            let mut a = plain(step, Grouping::All);
+            let e = a.process_at(&n_payload(1), None, 0).unwrap_err();
+            assert!(e.contains(error), "{step}: {e}");
+            assert!(a.pending(i64::MAX / 2000, 10).unwrap().is_empty(), "{step}");
+        }
+    }
+
+    #[test]
+    fn scheduled_outputs_can_be_cancelled_and_pass_events_through() {
+        // a debounce: each event replaces the one waiting
+        let mut a = plain(
+            "cancel(state)
+             return emit_after(60000, pass_through())",
+            Grouping::All,
+        );
+        let input = |n: i64, extra: &str| {
+            Value::Object(vec![
+                ("n".into(), Value::I64(n)),
+                ("extra".into(), Value::Bytes(extra.as_bytes().to_vec())),
+            ])
+            .into_payload()
+            .unwrap()
+        };
+        a.process_at(&input(1, "a"), None, 0).unwrap();
+        a.process_at(&input(2, "b"), None, 0).unwrap();
+        let waiting = a.pending(now_ms() + 120_000, 10).unwrap();
+        assert_eq!(waiting.len(), 1, "the first was cancelled");
+        let sorted = |p: &PluginPayload| {
+            let mut f = p.fields.clone();
+            f.sort_by(|a, b| a.key.cmp(&b.key));
+            f
+        };
+        assert_eq!(
+            sorted(&waiting[0].1),
+            sorted(&input(2, "b")),
+            "passed through unchanged, undeclared field and type kept"
+        );
+        // reschedule moves one; a gone one gives nil
+        let mut a = plain(
+            "if state then return reschedule(state, payload.n) or 'gone' end
+             return emit_at(payload.n, { n = 1 })",
+            Grouping::All,
+        );
+        let far = now_ms() + 600_000;
+        a.process_at(&n_payload(far), None, 0).unwrap();
+        a.process_at(&n_payload(far + 60_000), None, 0).unwrap();
+        assert!(a.pending(far, 10).unwrap().is_empty(), "moved later");
+        assert_eq!(a.pending(far + 60_000, 10).unwrap().len(), 1);
+        // ids from emit_all are a list; cancel takes it
+        let mut a = plain(
+            "if state then cancel(state); return nil end
+             return emit_after(60000, emit_all({ { n = 1 }, { n = 2 } }))",
+            Grouping::All,
+        );
+        a.process_at(&n_payload(1), None, 0).unwrap();
+        assert_eq!(a.pending(now_ms() + 120_000, 10).unwrap().len(), 2);
+        a.process_at(&n_payload(1), None, 0).unwrap();
+        assert!(a.pending(now_ms() + 120_000, 10).unwrap().is_empty());
+        // a failed call schedules and cancels nothing
+        let mut a = plain(
+            "emit_after(60000, { n = 1 }); if payload.n == 2 then error('no') end",
+            Grouping::All,
+        );
+        a.process_at(&n_payload(1), None, 0).unwrap();
+        a.process_at(&n_payload(2), None, 0).unwrap_err();
+        assert_eq!(a.pending(now_ms() + 120_000, 10).unwrap().len(), 1);
+    }
+
+    fn with_timer(step: &str, on_timer: &str) -> Accumulator {
+        let output = parse_json(
+            r#"{"fields": [{"key": "n", "type": "I64"}, {"key": "key", "type": "STRING"}]}"#,
+        )
+        .unwrap();
+        Accumulator::new(
+            Code {
+                init: None,
+                step,
+                finish: None,
+                on_timer: Some(on_timer),
+            },
+            Some(Path::parse("k").unwrap()),
+            Window::None { idle_ttl: None },
+            output,
+            LateClose::Run,
+            Limits::default(),
+            Store::memory(StateSettings::default()).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn keyed(k: &str, n: i64) -> PluginPayload {
+        Value::Object(vec![
+            ("k".into(), Value::String(k.into())),
+            ("n".into(), Value::I64(n)),
+        ])
+        .into_payload()
+        .unwrap()
+    }
+
+    #[test]
+    fn timers_run_on_timer_per_group() {
+        // counts per group; a timer from the first event outputs the count
+        let mut a = with_timer(
+            "if not state then set_timer('flush', payload.n) end
+             return (state or 0) + 1",
+            "return nil, { key = key, n = state }",
+        );
+        a.process_at(&keyed("a", 1_000), Some(&meta("1")), 0)
+            .unwrap();
+        a.process_at(&keyed("a", 9_999), Some(&meta("2")), 0)
+            .unwrap();
+        a.process_at(&keyed("b", 2_000), Some(&meta("3")), 0)
+            .unwrap();
+        assert_eq!(a.close_due(999).unwrap(), 0);
+        assert_eq!(a.close_due(1_500).unwrap(), 1);
+        let out = pending(&mut a);
+        assert_eq!(field(&out[0], "key"), Some(Value::String("a".into())));
+        assert_eq!(field(&out[0], "n"), Some(Value::I64(2)));
+        // the state went with nil; a new event starts over and sets a new timer
+        a.process_at(&keyed("a", 3_000), Some(&meta("4")), 0)
+            .unwrap();
+        assert_eq!(a.close_due(5_000).unwrap(), 2);
+        let mut out: Vec<_> = pending(&mut a).iter().map(|v| field(v, "n")).collect();
+        out.sort_by_key(|v| format!("{v:?}"));
+        assert_eq!(out, [Some(Value::I64(1)), Some(Value::I64(1))]);
+    }
+
+    #[test]
+    fn timers_can_be_replaced_and_cleared() {
+        let mut a = with_timer(
+            "if payload.n < 0 then clear_timer('t') else set_timer('t', payload.n) end
+             return 1",
+            "return 1, { key = key, n = time }",
+        );
+        a.process_at(&keyed("a", 1_000), None, 0).unwrap();
+        a.process_at(&keyed("a", 5_000), None, 0).unwrap(); // replaces it
+        assert_eq!(a.close_due(2_000).unwrap(), 0);
+        assert_eq!(a.close_due(5_000).unwrap(), 1);
+        assert_eq!(field(&pending(&mut a)[0], "n"), Some(Value::I64(5_000)));
+        a.process_at(&keyed("a", 6_000), None, 0).unwrap();
+        a.process_at(&keyed("a", -1), None, 0).unwrap();
+        assert_eq!(a.close_due(10_000).unwrap(), 0);
+        // checks
+        for (step, error) in [
+            ("set_timer('a:b', 1)", "name"),
+            ("set_timer('', 1)", "name"),
+        ] {
+            let mut a = with_timer(step, "return nil");
+            let e = a.process_at(&keyed("a", 1), None, 0).unwrap_err();
+            assert!(e.contains(error), "{step}: {e}");
+        }
+        let mut a = plain("set_timer('t', 1)", Grouping::All);
+        let e = a.process_at(&n_payload(1), None, 0).unwrap_err();
+        assert!(e.contains("need an on_timer"), "{e}");
+    }
+
+    #[test]
+    fn whole_payloads_can_be_the_key() {
+        let mut a = plain(
+            "local n = (state or 0) + 1
+             return n, { n = n }",
+            Grouping::Payload,
+        );
+        let n =
+            |a: &mut Accumulator, v: i64| n_of(&a.process_at(&n_payload(v), None, 0).unwrap()[0]);
+        assert_eq!(n(&mut a, 7), Value::I64(1));
+        assert_eq!(n(&mut a, 7), Value::I64(2));
+        assert_eq!(n(&mut a, 8), Value::I64(1));
+    }
+
     #[test]
     fn nil_state_forgets_the_key() {
         let output = parse_json(r#"{"fields": [{"key": "n", "type": "I64"}]}"#).unwrap();
@@ -569,6 +1212,7 @@ mod tests {
                        if n == 3 then return nil, { n = n } end
                        return n",
                 finish: None,
+                on_timer: None,
             },
             None,
             Window::None { idle_ttl: None },
@@ -596,6 +1240,7 @@ mod tests {
                 init: None,
                 step: "if payload.v > 10 then error('too big') end return (state or 0) + 1",
                 finish: None,
+                on_timer: None,
             },
             None,
             Window::Tumbling { size: 1_000 },

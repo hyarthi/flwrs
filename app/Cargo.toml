@@ -15,6 +15,8 @@ flwrs-core.workspace = true
 flwrs-types.workspace = true # value tree, dot paths, Lua sandbox (feature lua via mapping-lua)
 flwrs-plugin = { workspace = true, features = ["package"] } # payload schema rules, wire framing and messages (shared with the hub); manifest + package checks
 chrono.workspace = true
+jiff.workspace = true # inject repeats: cron patterns in a time zone
+croner.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 tokio.workspace = true
@@ -29,6 +31,8 @@ sqlx.workspace = true
 async-trait.workspace = true
 ulid.workspace = true
 serde_json.workspace = true
+regex.workspace = true
+minijinja = { workspace = true, optional = true }
 toml.workspace = true # the server page: checking config sections
 toml_edit.workspace = true # the server page: editing the config file, comments kept
 jsonschema.workspace = true
@@ -66,7 +70,7 @@ junction.workspace = true # node folders: links to the package's folders
 # optional feature).
 default = ["full"]
 full = ["edge", "swagger-ui"]
-edge = ["mapping-lua", "otel", "telemetry-file", "remote", "web-ui"]
+edge = ["mapping-lua", "mapping-template", "otel", "telemetry-file", "remote", "web-ui"]
 # Swagger UI for the management API (its assets are embedded). The OpenAPI
 # document is served either way; the UI is opt-in at run time too
 # (`[http] swagger_ui = true`).
@@ -80,6 +84,9 @@ web-ui = []
 # --no-default-features for targets without a working C toolchain or with very
 # little flash. Without it, scenes with Lua mappings can be imported but not run.
 mapping-lua = ["flwrs-types/lua"]
+# Template rules in edge mappings (Jinja syntax, MiniJinja). In `edge`;
+# without it, scenes with template rules can be imported but not run.
+mapping-template = ["dep:minijinja"]
 # Export telemetry to an OpenTelemetry collector (OTLP/HTTP, protobuf). On by
 # default; uses the vendored OTLP protos in schema/otlp and reqwest (rustls).
 otel = ["dep:reqwest", "dep:pbjson"]
@@ -103,4 +110,4 @@ tempfile.workspace = true
 tower.workspace = true
 http-body-util.workspace = true
 rcgen.workspace = true # test certificates (TLS / mTLS tests)
-flwrs-plugin-kit.workspace = true # an HTTPS server with client certificates (remote configurator tests)
+flwrs-plugin-kit = { workspace = true, features = ["http"] } # an HTTPS server with client certificates (remote configurator tests)

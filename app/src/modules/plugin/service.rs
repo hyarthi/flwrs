@@ -86,6 +86,8 @@ pub(crate) enum ServiceError {
     Store(StoreError),
     #[error("internal error: {0}")]
     Internal(String),
+    #[error("plugin {0:?} is built into the server")]
+    BuiltIn(String),
 }
 
 impl From<StoreError> for ServiceError {
@@ -279,18 +281,26 @@ impl Service {
     }
 
     pub(crate) async fn get(&self, id: &str) -> Result<Plugin, ServiceError> {
+        if let Some(builtin) = crate::modules::builtin::builtin(id) {
+            return Ok(builtin);
+        }
         let mut conn = self.conn().await?;
         Ok(conn.get_plugin(id).await?)
     }
 
     pub(crate) async fn list(&self) -> Result<Vec<Plugin>, ServiceError> {
         let mut conn = self.conn().await?;
-        Ok(conn.list_plugins().await?)
+        let mut plugins = conn.list_plugins().await?;
+        plugins.extend(crate::modules::builtin::builtins());
+        Ok(plugins)
     }
 
     /// Whether the plugin's folder and executable (a remote plugin
     /// definition: its manifest) are present on disk.
     pub(crate) fn is_installed(&self, plugin: &Plugin) -> bool {
+        if crate::modules::builtin::is_builtin(&plugin.id) {
+            return true;
+        }
         plugin.parsed_manifest().is_some_and(|m| {
             let file = if m.is_remote_only() {
                 flwrs_plugin::package::MANIFEST_FILE.to_string()
@@ -481,6 +491,9 @@ impl Service {
     pub(crate) async fn upgrade(&self, id: &str, upload: &Path) -> Result<Plugin, ServiceError> {
         let _upload_cleanup = Cleanup(Some(upload.to_path_buf()));
         let _guard = self.lock.lock().await;
+        if crate::modules::builtin::is_builtin(id) {
+            return Err(ServiceError::BuiltIn(id.into()));
+        }
         let existing = self.get(id).await?;
         let (package, staged, sha) = self.unpack(upload).await?;
         let _staged_cleanup = Cleanup(Some(staged.clone()));
@@ -579,6 +592,9 @@ impl Service {
     /// node uses it.
     pub(crate) async fn delete(&self, id: &str) -> Result<(), ServiceError> {
         let _guard = self.lock.lock().await;
+        if crate::modules::builtin::is_builtin(id) {
+            return Err(ServiceError::BuiltIn(id.into()));
+        }
         self.get(id).await?; // NotFound for an unknown id
         let mut conn = self.conn().await?;
         // Nodes don't reference plugins with a foreign key (imported scenes
@@ -922,7 +938,8 @@ pub(crate) mod tests {
                 .is_file()
         );
         assert!(!upload.exists(), "upload file removed");
-        assert_eq!(f.service.list().await.unwrap().len(), 1);
+        // The upload, and the node types built into the server.
+        assert_eq!(f.service.list().await.unwrap().len(), 1 + crate::modules::builtin::builtins().len());
         assert!(f.service.check_installations().await.unwrap().is_empty());
         // staging is left clean
         assert_eq!(
@@ -962,7 +979,15 @@ pub(crate) mod tests {
         std::fs::write(&path, b"not a zip").unwrap();
         let err = f.service.install(&path).await.unwrap_err();
         assert!(matches!(err, ServiceError::InvalidPackage(e) if e[0].contains("not a valid ZIP")));
-        assert!(f.service.list().await.unwrap().is_empty());
+        assert!(
+            f.service
+                .list()
+                .await
+                .unwrap()
+                .iter()
+                .all(|p| crate::modules::builtin::is_builtin(&p.id)),
+            "nothing installed"
+        );
     }
 
     #[tokio::test]

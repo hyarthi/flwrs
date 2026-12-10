@@ -6,6 +6,8 @@
 //! `flwrs-types`'s.
 
 pub(crate) mod compile;
+pub(crate) mod template;
+pub(crate) mod when;
 // The value tree, paths and the Lua sandbox live in `flwrs-types` (shared
 // with plugins that run user code).
 #[cfg(feature = "mapping-lua")]
@@ -21,6 +23,7 @@ use serde_json::Value;
 
 pub(crate) const MAX_RULES: usize = 1_000;
 pub(crate) const MAX_LUA_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_TEMPLATE_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -60,6 +63,10 @@ pub(crate) struct Rule {
     pub lua: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete: Option<bool>,
+    /// A template (Jinja syntax) rendered into a STRING or BYTES target; its
+    /// variables are the input's fields, `payload` and `meta`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
     /// With `source`: the source (BYTES or STRING) is text in this format,
     /// decoded into a value shaped by the target. Target `"."` replaces the
     /// whole output (needs `mode: replace`).
@@ -74,6 +81,10 @@ pub(crate) struct Rule {
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MappingSpec {
+    /// A condition on the input: the event goes along the edge only when it
+    /// holds (no Lua needed; checked before `filter`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<Condition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<MappingMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,6 +97,156 @@ pub(crate) struct MappingSpec {
     /// 50 ms, 16 MiB per call / state).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lua: Option<LuaLimits>,
+}
+
+/// A condition: exactly one of `all`, `any`, `not`, or a comparison
+/// (`field` + `op`, and `value` for the operators that take one).
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Condition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all: Option<Vec<Condition>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub any: Option<Vec<Condition>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not: Option<Box<Condition>>,
+    /// A dot path into the input payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<Op>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
+}
+
+/// A comparison's operator.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Op {
+    Eq,
+    Ne,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    /// One of `value` (an array).
+    In,
+    NotIn,
+    /// A string containing `value`, or an array with an element equal to it.
+    Contains,
+    StartsWith,
+    EndsWith,
+    /// A string matching the regular expression `value`.
+    Matches,
+    /// Set and not null.
+    Exists,
+    /// Not set, or null.
+    Missing,
+}
+
+impl Op {
+    /// Whether it takes a `value`.
+    pub(crate) fn takes_value(self) -> bool {
+        !matches!(self, Op::Exists | Op::Missing)
+    }
+
+    pub(crate) fn ordered(self) -> bool {
+        matches!(self, Op::Gt | Op::Gte | Op::Lt | Op::Lte)
+    }
+}
+
+/// Conditions in one `when`, all levels counted.
+pub(crate) const MAX_CONDITIONS: usize = 1_000;
+/// How deep `all` / `any` / `not` nest.
+pub(crate) const MAX_CONDITION_DEPTH: usize = 32;
+pub(crate) const MAX_PATTERN_BYTES: usize = 4 * 1024;
+
+impl Condition {
+    fn validate(&self, label: &str, depth: usize, count: &mut usize, errors: &mut Vec<String>) {
+        *count += 1;
+        if depth > MAX_CONDITION_DEPTH {
+            errors.push(format!("{label}: nested more than {MAX_CONDITION_DEPTH} levels"));
+            return;
+        }
+        let kinds = [
+            self.all.is_some(),
+            self.any.is_some(),
+            self.not.is_some(),
+            self.field.is_some() || self.op.is_some() || self.value.is_some(),
+        ]
+        .iter()
+        .filter(|k| **k)
+        .count();
+        if kinds != 1 {
+            errors.push(format!(
+                "{label}: needs exactly one of all, any, not, or a comparison (field, op, value)"
+            ));
+            return;
+        }
+        for (name, list) in [("all", &self.all), ("any", &self.any)] {
+            if let Some(list) = list {
+                if list.is_empty() {
+                    errors.push(format!("{label}.{name} is empty"));
+                }
+                for (i, c) in list.iter().enumerate() {
+                    c.validate(&format!("{label}.{name}[{i}]"), depth + 1, count, errors);
+                }
+            }
+        }
+        if let Some(c) = &self.not {
+            c.validate(&format!("{label}.not"), depth + 1, count, errors);
+        }
+        if self.all.is_some() || self.any.is_some() || self.not.is_some() {
+            return;
+        }
+        match self.field.as_deref() {
+            None => errors.push(format!("{label}: a comparison needs a field")),
+            Some(f) if f.trim().is_empty() => errors.push(format!("{label}.field is empty")),
+            Some(f) => {
+                if let Err(e) = path::Path::parse(f) {
+                    errors.push(format!("{label}.field: {e}"));
+                }
+            }
+        }
+        let Some(op) = self.op else {
+            errors.push(format!("{label}: a comparison needs an op"));
+            return;
+        };
+        match (&self.value, op.takes_value()) {
+            (None | Some(Value::Null), true) => {
+                errors.push(format!(
+                    "{label}: {} needs a value (for null, use op missing)",
+                    op_name(op)
+                ))
+            }
+            (Some(_), false) => errors.push(format!("{label}: {} takes no value", op_name(op))),
+            _ => {}
+        }
+        match (op, &self.value) {
+            (Op::In | Op::NotIn, Some(v)) if !v.is_array() => {
+                errors.push(format!("{label}.value: {} needs an array", op_name(op)))
+            }
+            (Op::StartsWith | Op::EndsWith | Op::Matches, Some(v)) if !v.is_string() => {
+                errors.push(format!("{label}.value: {} needs a string", op_name(op)))
+            }
+            (Op::Matches, Some(Value::String(p))) => {
+                if p.len() > MAX_PATTERN_BYTES {
+                    errors.push(format!("{label}.value: longer than {MAX_PATTERN_BYTES} bytes"));
+                } else if let Err(e) = when::pattern(p) {
+                    errors.push(format!("{label}.value: {e}"));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// An operator's name as written in a mapping.
+pub(crate) fn op_name(op: Op) -> String {
+    serde_json::to_value(op)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
@@ -132,6 +293,13 @@ impl MappingSpec {
 
     fn validate(&self) -> Vec<String> {
         let mut errors = vec![];
+        if let Some(when) = &self.when {
+            let mut count = 0;
+            when.validate("mapping.when", 0, &mut count, &mut errors);
+            if count > MAX_CONDITIONS {
+                errors.push(format!("mapping.when has more than {MAX_CONDITIONS} conditions"));
+            }
+        }
         let mut lua = |label: &str, code: &str| {
             if code.trim().is_empty() {
                 errors.push(format!("{label}.lua is empty"));
@@ -224,13 +392,14 @@ impl MappingSpec {
                     rule.value.is_some(),
                     rule.lua.is_some(),
                     rule.delete.is_some(),
+                    rule.template.is_some(),
                 ]
                 .iter()
                 .filter(|set| **set)
                 .count();
                 if ops != 1 {
                     errors.push(format!(
-                        "{label}: needs exactly one of source, value, lua or delete (a null value counts as unset; use delete to remove a field)"
+                        "{label}: needs exactly one of source, value, lua, template or delete (a null value counts as unset; use delete to remove a field)"
                     ));
                 }
                 if rule.source.as_deref().is_some_and(|s| s.trim().is_empty()) {
@@ -240,6 +409,16 @@ impl MappingSpec {
                     errors.push(format!(
                         "{label}.delete must be true (omit the rule to keep the field)"
                     ));
+                }
+                if let Some(text) = &rule.template {
+                    if text.len() > MAX_TEMPLATE_BYTES {
+                        errors.push(format!(
+                            "{label}.template is longer than {MAX_TEMPLATE_BYTES} bytes"
+                        ));
+                    }
+                    if root_target {
+                        errors.push(format!("{label}.target: a template renders into a field"));
+                    }
                 }
                 if let Some(code) = &rule.lua {
                     if code.trim().is_empty() {

@@ -24,6 +24,11 @@ fn api(auth: &'static auth::Auth, stopping: CancellationToken) -> Router {
         feeds: hub::get().live(),
         stopping: stopping.clone(),
     };
+    let events = scene::api_events::EventsState {
+        scenes: scene::service(),
+        logs: hub::get().event_logs(),
+        stopping: stopping.clone(),
+    };
     let stream = scene::api_stream::StreamState {
         scenes: scene::service(),
         stopping,
@@ -35,6 +40,7 @@ fn api(auth: &'static auth::Auth, stopping: CancellationToken) -> Router {
         .merge(scene::api_stream::router(stream.clone()))
         .merge(scene::api_scene_stream::router(stream))
         .merge(scene::api_live::router(live))
+        .merge(scene::api_events::router(events))
         .merge(plugin::api::Api::build_router(plugin::service()))
         .merge(status_api::Api::build_router(director::handle()))
         .merge(lua_api::router())
@@ -101,8 +107,10 @@ pub fn server() -> &'static HttpServer {
         (path = "/api/scenes", api = scene::api_draft::Api),
         (path = "/api/scenes", api = scene::api_mapping::Api),
         (path = "/api/scenes", api = scene::api_live::Api),
+        (path = "/api/scenes", api = scene::api_events::Api),
         (path = "/api/plugins", api = plugin::api::Api),
         (path = "/api/plugins", api = scene::api_usage::Api),
+        (path = "/api/tunnels", api = scene::api_tunnels::Api),
         (path = "/api/status", api = status_api::Api),
         (path = "/api/status", api = scene::api_stream::StatusApi),
         (path = "/api/lua", api = lua_api::Api),

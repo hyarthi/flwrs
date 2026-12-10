@@ -19,15 +19,16 @@
 
 use crate::plugin::core::{InboundEvent, InputRef};
 use crate::plugin::credits::{Acquire, Credits, Grant};
+use crate::plugin::event_log::EventLog;
 use crate::plugin::frame::{
     Frame, FrameError, SeqCounter, WireMessage, encode_frame, encode_message, read_frame,
 };
 use crate::plugin::live::LiveFeedPublisher;
 use crate::schema::payload::PluginPayload;
 use crate::schema::protocol::{
-    Ack, Credit, Event, FrameHeader, InitializeResponse, LiveFeedControl, Nack, Ping, Pong,
-    Shutdown, capability::Enum as Capability, msg_code::Enum as MsgCode,
-    plugin_type::Enum as PluginType,
+    Ack, Credit, Event, EventLogCancel, EventLogQuery, FrameHeader, InitializeResponse,
+    LiveFeedControl, Nack, Ping, Pong, Shutdown, capability::Enum as Capability,
+    msg_code::Enum as MsgCode, plugin_type::Enum as PluginType,
 };
 use prost::Message;
 use std::collections::HashMap;
@@ -73,6 +74,8 @@ struct Conn {
     acks: bool,
     /// The hub enabled LIVE_FEED on this connection.
     live_feed: bool,
+    /// The hub enabled EVENT_LOG on this connection.
+    event_log: bool,
     /// Emitted events waiting for the hub's ACK / NACK.
     confirms: HashMap<u64, oneshot::Sender<Confirmation>>,
 }
@@ -101,6 +104,8 @@ pub(crate) struct HubClient {
     live_feed: OnceLock<LiveFeedPublisher>,
     /// The connection the live feed may use now.
     live_conn: watch::Sender<Option<u64>>,
+    /// The plugin's event log, if it offers the capability.
+    event_log: OnceLock<EventLog>,
 }
 
 /// How to open the byte stream to the hub.
@@ -124,6 +129,7 @@ impl HubClient {
             next_nonce: AtomicU64::new(1),
             live_feed: OnceLock::new(),
             live_conn: watch::Sender::new(None),
+            event_log: OnceLock::new(),
         })
     }
 
@@ -164,6 +170,7 @@ impl HubClient {
             seqs: SeqCounter::new(),
             acks: false,
             live_feed: false,
+            event_log: false,
             confirms: HashMap::new(),
         });
         self.stage.send_replace(Stage::Down);
@@ -385,6 +392,12 @@ impl HubClient {
             if conn.live_feed {
                 self.live_conn.send_replace(Some(id));
             }
+            conn.event_log = has(Capability::EventLog) && self.event_log.get().is_some();
+            if conn.event_log
+                && let Some(log) = self.event_log.get()
+            {
+                log.connected(id);
+            }
         }
     }
 
@@ -398,6 +411,31 @@ impl HubClient {
                 publisher,
             ));
         }
+    }
+
+    /// Connects the plugin's event log: the hub's queries are answered from it.
+    pub(crate) fn attach_event_log(&self, log: EventLog) {
+        let _ = self.event_log.set(log);
+    }
+
+    /// Sends an event log result on connection `id`, if it's still current.
+    pub(crate) async fn send_event_log(&self, id: u64, frame: &[u8]) -> io::Result<()> {
+        self.send_frame_if(frame, Stage::Ready, Some(id), |c| c.event_log)
+            .await
+    }
+
+    /// The event log, if connection `id` negotiated it. `Err`: it didn't.
+    async fn event_log_for(&self, id: u64, what: &str) -> Result<Option<EventLog>, String> {
+        let guard = self.conn.lock().await;
+        let Some(conn) = guard.as_ref().filter(|c| c.id == id) else {
+            return Ok(None);
+        };
+        if !conn.event_log {
+            return Err(format!(
+                "protocol violation by the hub: {what} without EVENT_LOG"
+            ));
+        }
+        Ok(self.event_log.get().cloned())
     }
 
     /// Sends a live feed frame on connection `id`, if it's still current.
@@ -427,6 +465,9 @@ impl HubClient {
             .send_if_modified(|conn| conn.take().is_some());
         if let Some(publisher) = self.live_feed.get() {
             publisher.set_watched(Default::default());
+        }
+        if let Some(log) = self.event_log.get() {
+            log.ended();
         }
     }
 
@@ -555,7 +596,7 @@ fn allowed(plugin_type: PluginType, code: MsgCode) -> bool {
         MsgCode::InitializeResponse | MsgCode::Shutdown | MsgCode::Ping | MsgCode::Pong => true,
         MsgCode::Event => plugin_type != PluginType::Source,
         MsgCode::Credit | MsgCode::Ack | MsgCode::Nack => plugin_type != PluginType::Sink,
-        MsgCode::LiveFeedControl => true,
+        MsgCode::LiveFeedControl | MsgCode::EventLogQuery | MsgCode::EventLogCancel => true,
         _ => false,
     }
 }
@@ -656,6 +697,20 @@ async fn read_loop(
             }
             MsgCode::LiveFeedControl => {
                 client.live_feed_control(conn_id, decode(&frame)?).await?;
+                None
+            }
+            MsgCode::EventLogQuery => {
+                let query: EventLogQuery = decode(&frame)?;
+                if let Some(log) = client.event_log_for(conn_id, "EventLogQuery").await? {
+                    log.start(client.clone(), conn_id, query);
+                }
+                None
+            }
+            MsgCode::EventLogCancel => {
+                let cancel: EventLogCancel = decode(&frame)?;
+                if let Some(log) = client.event_log_for(conn_id, "EventLogCancel").await? {
+                    log.cancel(conn_id, &cancel);
+                }
                 None
             }
             MsgCode::Event => {

@@ -1,0 +1,28 @@
+{
+  "schema": {
+    "fields": [
+      {
+        "key": "order",
+        "type": "STRING"
+      },
+      {
+        "key": "lines",
+        "type": "ARRAY",
+        "nested_type_definition": {
+          "type": "OBJECT",
+          "object_fields": [
+            {
+              "key": "sku",
+              "type": "STRING"
+            },
+            {
+              "key": "qty",
+              "type": "U32"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "field": "lines"
+}

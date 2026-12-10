@@ -1,0 +1,41 @@
+[package]
+name = "flwrs-join"
+description = "flwrs transform plugin that joins events into one with a list (a preset on the accumulator)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+# The plugin: the accumulator's program, run with the settings the
+# configurator writes.
+[[bin]]
+name = "flwrs-join"
+path = "src/main.rs"
+
+# The configurator (manifest `configurator`): the form → the accumulator's settings.
+[[bin]]
+name = "flwrs-join-config"
+path = "src/bin/config.rs"
+
+[dependencies]
+flwrs-accumulator.workspace = true
+flwrs-plugin = { workspace = true, features = ["cli", "tls"] }
+flwrs-plugin-kit.workspace = true # the configurator's main
+serde_json.workspace = true
+flwrs-types.workspace = true # dot paths
+
+[dev-dependencies]
+flwrs-plugin = { workspace = true, features = ["package"] }
+flwrs-script-transform.workspace = true # the clock, in tests
+flwrs-trellis.workspace = true # tests/trellis.rs: audit and behaviour tests
+jsonschema.workspace = true # the settings schema against the forms
+clap.workspace = true # the accumulator's flags
+tempfile.workspace = true
+tokio.workspace = true

@@ -7,10 +7,11 @@ A transform that aggregates events per key, over windows: averages per device pe
 | Key | Default | Meaning |
 |---|---|---|
 | `schemas` | (required) | `{"in": …, "out": …}`: the payload schemas of the events it takes and emits. |
-| `key` | | Dot path of the grouping key in the input (`device`, `tags["site"]`). Strings are used as they are, numbers and booleans as text. Empty: everything is one group. |
+| `key` | | Dot path of the grouping key in the input (`device`, `tags["site"]`). Strings are used as they are, numbers and booleans as text, other values as JSON. `.`: the whole payload (equal payloads are one group). Empty: everything is one group. |
 | `init` | | Lua, `function(key)`: a group's (or window's) initial state. Without it, the state starts as `nil`. |
 | `step` | (required) | Lua, `function(state, payload, meta, key)`: returns the new state (`nil` forgets it) and, optionally, an output for this event (one table, or `emit_all({…})`). |
 | `finish` | | Lua, `function(state, key, window)`: returns the output of a window that closes (or `nil`). Required with windows. `window` has `start_time` and `end_time` (epoch ms). |
+| `on_timer` | | Lua, `function(state, key, name, time)`: runs when a group's timer is due (see *Timers and scheduled outputs*); returns the new state (`nil` forgets it) and, optionally, an output. Only without windows. |
 | `window` | none | See below. |
 | `late_close` | `"run"` | Windows that ended while the plugin wasn't running: `run` (`finish` runs for them when it starts, late) or `drop`. |
 | `on_error` | `"nack"` | When `step` fails: `nack`, `nack_retry` or `drop`, as for the script transform. The state is left as it was. |
@@ -40,6 +41,15 @@ Windows run on **processing time**: when the event arrives.
 ```
 
 A closing window's state is deleted. Windows are checked every 100 ms, so an output comes at most that late (later under load).
+
+## Timers and scheduled outputs
+
+Without windows, `step` can act later:
+
+- **Scheduled outputs:** `emit_at(time, output)` / `emit_after(ms, output)` send an output (or `emit_all({…})`) at that time (epoch ms) and return its id (a list for `emit_all`); `cancel(id)` takes it back while it isn't sent, `reschedule(id, time)` moves it (its new id, or `nil` when it's gone). `pass_through()` stands for the event being processed, unchanged (every field, with its type, whatever the out schema says), as an output of `step` or to schedule. A delay: `return nil, nil` after `emit_after(5000, pass_through())`; a debounce: `cancel(state); return emit_after(2000, pass_through())`.
+- **Timers:** `set_timer(name, time)` sets the group's timer `name` (replacing one of that name), `clear_timer(name)` removes it; when it's due, `on_timer(state, key, name, time)` runs for that group and returns its new state and an output, like `step`. E.g. a batch per group sent 10 s after its first event, however many come.
+
+Both are kept in the state file with the event that set them (exactly once) and checked every 100 ms; scheduled outputs and `on_timer`'s outputs are sent at least once, with a new trace. At most 10 000 outputs per call, at most a year ahead. Timers that were due while the plugin wasn't running run at start (`late_close: drop` drops them).
 
 ## Delivery
 

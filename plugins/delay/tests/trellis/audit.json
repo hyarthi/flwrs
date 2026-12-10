@@ -1,0 +1,16 @@
+{
+  "mode": "delay",
+  "delay": "10ms",
+  "schema": {
+    "fields": [
+      {
+        "key": "device",
+        "type": "STRING"
+      },
+      {
+        "key": "n",
+        "type": "I64"
+      }
+    ]
+  }
+}

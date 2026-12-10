@@ -22,7 +22,7 @@
       <h3>Nodes</h3>
       <dl>
         <dt>Add</dt>
-        <dd>Drag a plugin from the palette onto the canvas, or click it to place it in the middle.</dd>
+        <dd>Drag a plugin from the palette onto the canvas, or click it to place it in the middle. <kbd>/</kbd> searches the palette (name, id or category); <kbd>Esc</kbd> clears the search.</dd>
         <dt>Move</dt>
         <dd>Drag it (it snaps to the grid).</dd>
         <dt>Settings, uploads, stats, logs</dt>

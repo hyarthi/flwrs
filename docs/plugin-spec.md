@@ -103,16 +103,17 @@ A node's settings (`config.launch_args` in the scene API) are a JSON object chec
 
 ### 3.1 Delivery: `x-flwrs-launch`
 
-On a top-level property only: `{"via": "arg" | "env" | "file", "alias"?, "file_name"?, "source"?: "upload"}`.
+On a top-level property only: `{"via": "arg" | "env" | "file" | "none", "alias"?, "file_name"?, "source"?: "upload"}`.
 
 | `via` | The plugin gets | Default for |
 |---|---|---|
 | `arg` | `--<name> <value>`; `true` → `--<name>`; `false` and `null` → nothing. | strings, numbers, booleans |
 | `env` | An environment variable. | (never a default) |
 | `file` | `--<name> <absolute path>` of a file in the node's `config/` folder ([section 5.3](#53-the-node-folder)). | objects and arrays |
+| `none` | Nothing: a setting only the plugin's configurator (and editors) read, e.g. a form the configurator turns into the settings the plugin does take. Any type; no `alias`, `file_name` or `source`. | (never a default) |
 
 - **Names.** `alias` replaces the default name: `--<property with _ as ->` for arguments and files, `<PROPERTY_IN_UPPER_SNAKE>` for environment variables. Flags may use letters, digits and `-`, and can't be a bootstrap argument (`id`, `host`, `port`, `log-level`, `token`). Environment variable names must match `^[A-Z_][A-Z0-9_]*$` and can't start with `FLWRS_`, `LD_` or `DYLD_` or be one that changes how programs run (`PATH`, `HOME`, `PYTHONPATH`, `NODE_OPTIONS`, `JAVA_TOOL_OPTIONS`, …). No two settings may use the same flag, variable or file name.
-- **Values.** Strings are passed as they are, numbers and booleans as their JSON text. Objects and arrays MUST be delivered as files (`"via": "file"`), as JSON.
+- **Values.** Strings are passed as they are, numbers and booleans as their JSON text. Objects and arrays MUST be delivered as files (`"via": "file"`), as JSON, or not at all (`"none"`).
 - **Files.** A string is written as its UTF-8 bytes, anything else as JSON. The file is named `file_name`, else the property name plus an extension from `contentMediaType` (`text/x-lua` → `.lua`, `application/json` → `.json`, `application/yaml` → `.yaml`, `application/x-pem-file` → `.pem`, `text/plain` → `.txt`, …), else `.json` for objects and arrays, else no extension. File names: letters, digits, `.`, `_` and `-`, 1 to 100 characters, not starting with `.`.
 - **Uploads.** With `"source": "upload"` (a string property, `"via": "file"`), the value is the name of a file uploaded to the node through the scene API; the plugin gets the path of that file in `config/`. On an array of strings (`"type": "array", "items": {"type": "string"}`), the value is a list of such names: each file is linked into `config/` under its name, and the plugin gets the flag once per file, in the list's order (`--model config/a.onnx --model config/b.onnx`; nothing for an empty list). Names are unique within `config/`: the same name twice, in one list or in two fields, is refused.
 - Properties the schema doesn't declare (if it allows them) are delivered by the defaults.

@@ -210,6 +210,7 @@ impl Service {
         target: &TargetGraph,
     ) -> Result<Applied, ServiceError> {
         let id = &scene.id;
+        let duplicates = tunnels::duplicate_ids(&mut *tx).await?;
         if scene.name != target.name
             || scene.max_hops != target.max_hops
             || scene.defaults != target.defaults
@@ -322,6 +323,7 @@ impl Service {
             }
         }
         check_graph(tx, Store::Live, id).await?;
+        tunnels::refuse_new_duplicates(&mut *tx, &duplicates).await?;
         tx.bump_revision(id).await?;
         applied.revision = scene.revision + 1;
         Ok(applied)
@@ -500,7 +502,7 @@ impl Service {
                 add_key(keys, key, &id)?;
                 let ui = layout(&input)?.map(Position::to_json);
                 let prepared = self
-                    .prepare_node(Store::Live, &id, input, None, &target.defaults)
+                    .prepare_node(Store::Live, scene_id, &id, input, None, &target.defaults)
                     .await?;
                 let mut node = target_node(&id, prepared, vec![]);
                 node.ui = ui;
@@ -526,7 +528,14 @@ impl Service {
                     None => old_ui,
                 };
                 let prepared = self
-                    .prepare_node(Store::Live, &id, input, Some(&existing), &target.defaults)
+                    .prepare_node(
+                        Store::Live,
+                        scene_id,
+                        &id,
+                        input,
+                        Some(&existing),
+                        &target.defaults,
+                    )
                     .await?;
                 let files = std::mem::take(&mut target.nodes[index].uploads);
                 target.nodes[index] = target_node(&id, prepared, files);

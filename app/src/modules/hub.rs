@@ -3,6 +3,7 @@
 //! uses it through [`Hub::expect`] and [`NodeLink`].
 
 pub(crate) mod config;
+pub(crate) mod event_log;
 mod link_stats;
 pub(crate) mod live;
 mod pending;

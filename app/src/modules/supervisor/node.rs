@@ -75,6 +75,11 @@ pub(crate) enum Output {
         reason: String,
         retry: bool,
     },
+    /// The plugin reported an error (`ErrorEvent`).
+    PluginError {
+        message: String,
+        details: Vec<flwrs_plugin::schema::payload::Field>,
+    },
 }
 
 /// Controls one supervised node. Dropping it stops the node (in the
@@ -121,7 +126,9 @@ impl Drop for NodeHandle {
 /// Starts supervising `spec`. Data events and acks from the plugin go to `output`.
 pub(crate) fn supervise(spec: NodeSpec, hub: &Hub, output: mpsc::Sender<NodeOutput>) -> NodeHandle {
     let auth = match &spec.launch {
-        Launch::Local(_) => crate::modules::hub::NodeAuth::local(new_token()),
+        // A built-in node never connects: its expectation only gives the
+        // node the usual handle (a token nobody is given).
+        Launch::Local(_) | Launch::Builtin => crate::modules::hub::NodeAuth::local(new_token()),
         Launch::Remote { auth } => auth.clone(),
     };
     let link = hub.expect(spec.expected(auth));
@@ -130,6 +137,7 @@ pub(crate) fn supervise(spec: NodeSpec, hub: &Hub, output: mpsc::Sender<NodeOutp
         state: match spec.launch {
             Launch::Local(_) => NodeState::Launching,
             Launch::Remote { .. } => NodeState::Waiting,
+            Launch::Builtin => NodeState::Running,
         },
         launches: 0,
         failed_launches: 0,
@@ -203,6 +211,11 @@ impl Supervisor {
         match self.spec.launch.clone() {
             Launch::Local(launch) => self.run_local(&launch).await,
             Launch::Remote { .. } => self.run_remote().await,
+            Launch::Builtin => {
+                // Runs until stopped; dropping `output` then ends its router.
+                self.stop.cancelled().await;
+                self.set_state(NodeState::Stopped);
+            }
         }
         self.status.borrow().clone()
     }
@@ -268,6 +281,9 @@ impl Supervisor {
                     reason,
                     retry,
                 }),
+                Some(HubEvent::PluginError { message, details }) => {
+                    self.forward(Output::PluginError { message, details })
+                }
                 Some(HubEvent::Connected { .. }) => return Signal::Connected,
                 Some(HubEvent::Rejected { reasons }) => return Signal::Rejected(reasons),
                 Some(HubEvent::Exit { exit, .. }) => return Signal::Exit(exit),

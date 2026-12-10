@@ -3,7 +3,7 @@ use crate::modules::node_config::SceneDefaults;
 use crate::modules::scene::groups::SceneGroup;
 use crate::modules::scene::service::{self, ListFilters, Service, ServiceError};
 use crate::modules::scene::{
-    api_draft, api_graph, api_mapping, api_preflight, api_status, api_transfer, api_uploads,
+    api_draft, api_graph, api_inject, api_mapping, api_preflight, api_status, api_transfer, api_uploads,
 };
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -305,6 +305,7 @@ async fn undo_group(
         api_status::scene_status,
         api_status::purge_scene_spool,
         api_status::purge_node_spool,
+        api_inject::inject_node_event,
         api_preflight::preflight_scene,
         api_preflight::preflight_node,
         api_preflight::describe_node,
@@ -344,6 +345,8 @@ async fn undo_group(
         api_transfer::ExportFormat,
         api_status::SceneStatusResponse,
         api_status::PurgeResponse,
+        api_inject::InjectRequest,
+        crate::modules::director::inject::InjectReport,
         crate::modules::director::handle::PreflightIssue,
         crate::modules::director::handle::FailedUpdate,
         service::draft::submit::DraftSubmit,
@@ -371,11 +374,13 @@ impl Api {
             .merge(api_graph::routes())
             .merge(api_transfer::routes())
             .merge(api_status::routes())
+            .merge(api_inject::routes())
             .merge(api_preflight::routes())
             .merge(api_uploads::routes())
             .merge(api_draft::routes())
             .merge(api_mapping::routes())
             .merge(super::api_usage::routes())
+            .merge(super::api_tunnels::routes())
             .with_state(service)
             .layer(axum::middleware::from_fn(undo_group))
     }

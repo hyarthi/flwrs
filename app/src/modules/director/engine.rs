@@ -5,6 +5,7 @@ use super::handle::{
     DirectorCommand, DirectorError, FailedUpdate, Overview, PreflightIssue, PreflightRetryStatus,
     SceneState, SceneStatus, SceneSummary, StatsSnapshot, Usage,
 };
+use super::inject::InjectError;
 use super::preflight::{WaitEnd, WaitProgress, gave_up_line, preflight_loop};
 use super::running::{Context, NodeFailure, RunningScene, nodes_to_start};
 use crate::modules::configurator::{self, PreflightTarget};
@@ -207,6 +208,7 @@ fn dispatch(
         DirectorCommand::Reload { scene_id, .. }
         | DirectorCommand::Stop { scene_id, .. }
         | DirectorCommand::Status { scene_id, .. }
+        | DirectorCommand::Inject { scene_id, .. }
         | DirectorCommand::Purge { scene_id, .. } => scene_id.clone(),
         DirectorCommand::Overview { .. } | DirectorCommand::Snapshot { .. } => {
             // Asks every scene worker on a task of its own, so the command
@@ -232,9 +234,16 @@ fn dispatch(
         }
     };
     if !workers.contains_key(&scene_id) {
-        if let DirectorCommand::Status { reply, .. } = command {
-            let _ = reply.send(None); // never loaded
-            return;
+        match command {
+            DirectorCommand::Status { reply, .. } => {
+                let _ = reply.send(None); // never loaded
+                return;
+            }
+            DirectorCommand::Inject { reply, .. } => {
+                let _ = reply.send(Err(InjectError::NotRunning));
+                return;
+            }
+            _ => {}
         }
         let (tx, rx) = mpsc::unbounded_channel();
         tasks.spawn(scene_worker(engine.clone(), scene_id.clone(), rx));
@@ -365,6 +374,29 @@ async fn scene_worker(
                 }
             }
             DirectorCommand::Overview { .. } | DirectorCommand::Snapshot { .. } => {} // answered by the engine
+            DirectorCommand::Inject {
+                node_id,
+                what,
+                reply,
+                ..
+            } => {
+                // Sent on a task of its own: a script, or a full router, mustn't
+                // hold up the scene's commands.
+                match running.as_ref().map(|scene| scene.inject_target(&node_id, what)) {
+                    None => {
+                        let _ = reply.send(Err(InjectError::NotRunning));
+                    }
+                    Some(Err(e)) => {
+                        let _ = reply.send(Err(e));
+                    }
+                    Some(Ok((target, make, preset))) => {
+                        tokio::spawn(async move {
+                            let sent = target.send(make, preset, true).await;
+                            let _ = reply.send(sent.map(Option::unwrap_or_default));
+                        });
+                    }
+                }
+            }
             DirectorCommand::Purge { node_id, reply, .. } => {
                 let purged = match running.as_ref() {
                     Some(scene) => scene.purge(node_id.as_deref()).await,

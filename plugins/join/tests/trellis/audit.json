@@ -1,0 +1,19 @@
+{
+  "schema": {
+    "fields": [
+      {
+        "key": "order",
+        "type": "STRING"
+      },
+      {
+        "key": "sku",
+        "type": "STRING"
+      },
+      {
+        "key": "count",
+        "type": "U32"
+      }
+    ]
+  },
+  "count": 2
+}

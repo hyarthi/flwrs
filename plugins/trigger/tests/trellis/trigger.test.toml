@@ -1,0 +1,14 @@
+name = "an event goes on now and again after the duration; one meanwhile is ignored"
+launch_args = "trigger.json"
+
+[[steps]]
+send = "payloads/d1.json"
+expect_outputs = [{ path = "n", eq = 1 }]
+
+[[steps]]
+send = "payloads/d2.json"
+expect_outputs = [{ count = 0 }]
+
+[[steps]]
+wait_ms = 1000
+expect_outputs = [{ path = "n", eq = 1 }, { count = 1 }]

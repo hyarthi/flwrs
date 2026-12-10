@@ -11,6 +11,8 @@
   import Copy from '@lucide/svelte/icons/copy';
   import X from '@lucide/svelte/icons/x';
   import SchemaField from '../form/SchemaField.svelte';
+  import TunnelSettings from './TunnelSettings.svelte';
+  import { isBuiltin, isTunnel } from '../../lib/tunnels';
   import { ApiError } from '../../lib/api';
   import { getPluginSettings } from '../../lib/plugins';
   import {
@@ -32,6 +34,7 @@
     getTemplate,
     putUpload,
     updateDraftNode,
+    type InjectPreset,
     type GraphNode,
     type Plugin,
     type SceneDefaults,
@@ -61,6 +64,7 @@
     graphField = null,
     onopengraph,
     justSaved = false,
+    inject = [],
     onsaved,
   }: {
     sceneId: string;
@@ -88,6 +92,8 @@
     onopengraph?: () => void;
     /** The form was just re-created after a save. */
     justSaved?: boolean;
+    /** The node's inject presets as last saved (kept as they are). */
+    inject?: InjectPreset[];
     onsaved: (saved: GraphNode, token: string | null) => void;
   } = $props();
 
@@ -133,6 +139,8 @@
     touch();
   }
 
+  /** A node type built into the server: it runs here, never remote. */
+  const builtin = $derived(isBuiltin(node.plugin_id));
   const secrets = $derived(untrack(() => node.launch_args_secrets));
   const configured = $derived(launch === 'local' ? (plugin?.configured_fields ?? []) : []);
   // The server's platform: a remote node runs elsewhere, so nothing's hidden.
@@ -325,6 +333,9 @@
 
   function buildConfig(): Config {
     let config: Config = withGroups({ ...original, launch }, memberOf);
+    // The presets as last saved (the Inject tab may have changed them since).
+    if (inject.length) config.inject = inject;
+    else delete config.inject;
     const launchArgs: Record<string, unknown> = { ...args };
     for (const [key, value] of Object.entries(secretEdits)) launchArgs[key] = value;
     config = setPath(config, ['launch_args'], Object.keys(launchArgs).length ? launchArgs : undefined);
@@ -445,7 +456,7 @@
         Name
         <input class="input" bind:value={name} maxlength="200" placeholder={plugin?.name ?? node.plugin_id} oninput={touch} />
       </label>
-      <label class="field">
+      {#if !builtin}<label class="field">
         Runs
         <select
           class="input"
@@ -456,7 +467,7 @@
           <option value="local" disabled={plugin?.remote_only}>Here (local)</option>
           <option value="remote">Elsewhere (remote)</option>
         </select>
-      </label>
+      </label>{/if}
     </div>
 
     {#if errors.other.length}
@@ -589,7 +600,12 @@
       </section>
     {/if}
 
-    {#if schema}
+    {#if isTunnel(node.plugin_id)}
+      <details class="section" open>
+        <summary><ChevronRight size={14} strokeWidth={2} />Tunnel</summary>
+        <TunnelSettings pluginId={node.plugin_id} nodeId={node.id} {args} errors={fieldErrors} onchange={setArg} />
+      </details>
+    {:else if schema}
       {#each groups as group (`${group.advanced}:${group.group}`)}
         {@const body = group.fields}
         <details class="section" open={!group.advanced || body.some((f) => fieldErrors(f.key).length)}>

@@ -11,8 +11,9 @@
 //! [`FrameHeader`]; its `code` says which message type the body holds.
 
 use crate::schema::protocol::{
-    Ack, Credit, ErrorEvent, Event, Exit, FrameHeader, Initialize, InitializeResponse, LiveFeed,
-    LiveFeedControl, LogEvent, Nack, Ping, Pong, Shutdown, msg_code::Enum as MsgCode,
+    Ack, Credit, ErrorEvent, Event, EventLogCancel, EventLogQuery, EventLogResult, Exit,
+    FrameHeader, Initialize, InitializeResponse, LiveFeed, LiveFeedControl, LogEvent, Nack, Ping,
+    Pong, Shutdown, msg_code::Enum as MsgCode,
 };
 use bytes::Bytes;
 use prost::Message;
@@ -154,6 +155,9 @@ wire_message! {
     Pong => Pong,
     LiveFeed => LiveFeed,
     LiveFeedControl => LiveFeedControl,
+    EventLogQuery => EventLogQuery,
+    EventLogResult => EventLogResult,
+    EventLogCancel => EventLogCancel,
 }
 
 /// A header with only a code (every frame except data events).

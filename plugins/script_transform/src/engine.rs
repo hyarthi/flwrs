@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 /// Marks the table `emit_all` returns.
 const MANY: &str = "__flwrs_emit_all";
+const PASS: &str = "__flwrs_pass_through";
 /// The script's parameters.
 pub const PARAMS: [&str; 2] = ["payload", "meta"];
 
@@ -42,7 +43,8 @@ impl Engine {
         let runtime = Runtime::with_host(limits, &move |lua, globals| {
             host::install_state(lua, globals, host_state.clone())?;
             host::install_helpers(lua, globals)?;
-            install_emit_all(lua, globals)
+            install_emit_all(lua, globals)?;
+            install_pass_through(lua, globals)
         })?;
         let script = runtime
             .chunk_with("script", script, &PARAMS)
@@ -76,7 +78,7 @@ impl Engine {
     ) -> Result<Vec<PluginPayload>, String> {
         let input = Value::from_payload(payload);
         let result = self.runtime.call(&self.script, &input, meta)?;
-        outputs(result, &self.output, &mut self.undeclared)
+        outputs_with(result, &self.output, &mut self.undeclared, Some(payload))
     }
 }
 
@@ -87,6 +89,17 @@ pub fn outputs(
     result: mlua::Value,
     schema: &SchemaDefinition,
     undeclared: &mut HashSet<String>,
+) -> Result<Vec<PluginPayload>, String> {
+    outputs_with(result, schema, undeclared, None)
+}
+
+/// [`outputs`], where `pass_through()` stands for `input`: the event being
+/// processed, unchanged (not shaped: every field, with its type).
+pub fn outputs_with(
+    result: mlua::Value,
+    schema: &SchemaDefinition,
+    undeclared: &mut HashSet<String>,
+    input: Option<&PluginPayload>,
 ) -> Result<Vec<PluginPayload>, String> {
     let items = match result {
         mlua::Value::Nil => vec![],
@@ -102,6 +115,13 @@ pub fn outputs(
         .into_iter()
         .enumerate()
         .map(|(i, item)| {
+            if let mlua::Value::Table(t) = &item
+                && has_marker(t, PASS)
+            {
+                return input.cloned().ok_or_else(|| {
+                    format!("output {}: pass_through() is only for the event being processed", i + 1)
+                });
+            }
             if let mlua::Value::Table(t) = &item {
                 for (key, _) in t.pairs::<String, mlua::Value>().flatten() {
                     if !schema.fields.iter().any(|f| f.key == key) && undeclared.insert(key.clone()) {
@@ -134,9 +154,26 @@ pub fn install_emit_all(lua: &mlua::Lua, globals: &Table) -> mlua::Result<()> {
     )
 }
 
-fn is_many(t: &Table) -> bool {
+/// `pass_through()`: the event being processed, as an output, unchanged.
+pub fn install_pass_through(lua: &mlua::Lua, globals: &Table) -> mlua::Result<()> {
+    let marker = lua.create_table()?;
+    marker.raw_set(PASS, true)?;
+    let pass = lua.create_table()?;
+    pass.set_metatable(Some(marker))?;
+    globals.raw_set(
+        "pass_through",
+        lua.create_function(move |_, ()| Ok(pass.clone()))?,
+    )
+}
+
+/// Whether `t` is an `emit_all({…})` result.
+pub fn is_many(t: &Table) -> bool {
+    has_marker(t, MANY)
+}
+
+fn has_marker(t: &Table, marker: &str) -> bool {
     t.metatable()
-        .and_then(|m| m.raw_get::<bool>(MANY).ok())
+        .and_then(|m| m.raw_get::<bool>(marker).ok())
         .unwrap_or(false)
 }
 

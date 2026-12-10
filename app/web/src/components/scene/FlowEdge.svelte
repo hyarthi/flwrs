@@ -214,7 +214,7 @@
       {#if data.problems.length}
         <span class="icon danger" title={data.problems.join('\n')}><CircleAlert size={12} strokeWidth={2} /></span>
       {/if}
-      <span class="config" class:on={configured} title={configured ? [data.filtered && 'Filters events', data.mapped && 'Maps events'].filter(Boolean).join(' · ') : 'Passes events through unchanged'}>
+      <span class="config" class:on={configured} title={configured ? [data.filtered && 'Filters events (a condition or a Lua filter)', data.mapped && 'Maps events'].filter(Boolean).join(' · ') : 'Passes events through unchanged'}>
         {#if configured}
           {#if data.filtered}<Funnel size={12} strokeWidth={2} />{/if}
           {#if data.mapped}<ArrowRightLeft size={12} strokeWidth={2} />{/if}

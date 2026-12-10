@@ -1,0 +1,21 @@
+name = "a repeated id is dropped, a new one passes"
+launch_args = "ids.json"
+
+[[steps]]
+send = "payloads/a1.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "n", eq = 1 }]
+
+[[steps]]
+send = "payloads/a2.json"
+expect_ack = "ack"
+expect_outputs = [{ count = 0 }]
+
+[[steps]]
+send = "payloads/b1.json"
+expect_outputs = [{ path = "id", eq = "b" }]
+
+# a redelivery gets the same answer (exactly once)
+[[steps]]
+redeliver = 1
+expect_outputs = [{ path = "n", eq = 1 }]

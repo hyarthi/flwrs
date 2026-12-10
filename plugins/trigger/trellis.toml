@@ -1,0 +1,8 @@
+# flwrs-trellis settings for the trigger preset (its configurator writes the
+# accumulator's settings from the forms in tests/trellis/).
+
+[audit]
+launch_args = "tests/trellis/audit.json"
+
+[test]
+files = ["tests/trellis/*.test.toml"]

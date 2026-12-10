@@ -39,6 +39,12 @@ pub(crate) struct NodeConfig {
     /// restart the node (a change to the threads it then gets does).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
+    /// Saved injects: events sent into the running scene as if this node
+    /// emitted them, one-off or on a schedule (`crate::modules::inject`).
+    /// Sources and transforms only. Changing them alone doesn't restart the
+    /// node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inject: Vec<crate::modules::inject::Preset>,
     /// Pre-shared token (remote nodes only). Write-only in the API.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
@@ -707,6 +713,7 @@ impl NodeConfig {
     /// Validates the config against the hub's rules and the plugin's manifest.
     pub(crate) fn validate(&self, plugin: &PluginRules, defaults: &SceneDefaults) -> Vec<String> {
         let mut errors = self.validate_own();
+        errors.extend(crate::modules::inject::lua_problems(&self.inject));
         if let Some(missing) = self.missing_token(defaults) {
             errors.push(missing);
         }
@@ -760,6 +767,7 @@ impl NodeConfig {
     /// installed, and exports leave tokens out by default).
     pub(crate) fn validate_own(&self) -> Vec<String> {
         let mut errors = self.runtime.validate("config.runtime");
+        errors.extend(crate::modules::inject::validate(&self.inject));
         match self.launch {
             LaunchMode::Local => {
                 if self.token.is_some() {

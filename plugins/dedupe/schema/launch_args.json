@@ -1,0 +1,180 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Dedupe settings",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "key_field": {
+      "title": "Key",
+      "description": "Dot path of the field that identifies an event (e.g. id). Empty: the whole payload (equal events are repeats).",
+      "type": "string",
+      "x-flwrs-order": 1,
+      "x-flwrs-launch": {
+        "via": "none"
+      }
+    },
+    "within": {
+      "title": "Within",
+      "description": "How long a key counts as seen.",
+      "type": "string",
+      "default": "10m",
+      "x-flwrs-widget": "duration",
+      "x-flwrs-order": 2,
+      "x-flwrs-launch": {
+        "via": "none"
+      }
+    },
+    "from": {
+      "title": "Counted from",
+      "description": "first: the time starts when a key is first seen, and its next event after that passes again. last: every repeat starts it over, so a steady stream of repeats never passes.",
+      "enum": [
+        "first",
+        "last"
+      ],
+      "default": "first",
+      "x-flwrs-order": 3,
+      "x-flwrs-launch": {
+        "via": "none"
+      }
+    },
+    "schema": {
+      "title": "Payload schema",
+      "description": "The events' payload schema: they pass as they are. Optional: set it so a mapping after this node can name fields, and so Key is checked.",
+      "type": "object",
+      "x-flwrs-order": 50,
+      "x-flwrs-advanced": true,
+      "x-flwrs-launch": {
+        "via": "none"
+      }
+    },
+    "schemas": {
+      "title": "Payload schemas",
+      "description": "Written by the preset from its settings. The schema of the events the accumulator takes (in) and emits (out).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "in",
+        "out"
+      ],
+      "properties": {
+        "in": {
+          "type": "object"
+        },
+        "out": {
+          "type": "object"
+        }
+      },
+      "x-flwrs-group": "Generated",
+      "x-flwrs-advanced": true,
+      "x-flwrs-order": 100
+    },
+    "key": {
+      "title": "Group by",
+      "description": "Written by the preset from its settings. Dot path of the grouping key in the input (e.g. device, or tags[\"site\"]); . groups by the whole payload (equal payloads are one group). Empty: everything is one group.",
+      "type": "string",
+      "x-flwrs-group": "Generated",
+      "x-flwrs-advanced": true,
+      "x-flwrs-order": 101
+    },
+    "init": {
+      "title": "Init",
+      "description": "Written by the preset from its settings. A group's initial state (runs when a group or window starts). Without it, the state starts as nil.",
+      "type": "string",
+      "minLength": 1,
+      "contentMediaType": "text/x-lua",
+      "x-flwrs-launch": {
+        "via": "file",
+        "file_name": "init.lua"
+      },
+      "x-flwrs-widget": "code",
+      "x-flwrs-group": "Generated",
+      "x-flwrs-advanced": true,
+      "x-flwrs-order": 102
+    },
+    "step": {
+      "title": "Step",
+      "description": "Written by the preset from its settings. For each event (in each window it belongs to): return the new state (nil forgets it) and, optionally, an output for this event.",
+      "type": "string",
+      "minLength": 1,
+      "contentMediaType": "text/x-lua",
+      "x-flwrs-launch": {
+        "via": "file",
+        "file_name": "step.lua"
+      },
+      "x-flwrs-widget": "code",
+      "x-flwrs-group": "Generated",
+      "x-flwrs-advanced": true,
+      "x-flwrs-order": 103
+    },
+    "finish": {
+      "title": "Finish",
+      "description": "Written by the preset from its settings. When a window closes: return its output (or nil). Required with windows.",
+      "type": "string",
+      "minLength": 1,
+      "contentMediaType": "text/x-lua",
+      "x-flwrs-launch": {
+        "via": "file",
+        "file_name": "finish.lua"
+      },
+      "x-flwrs-widget": "code",
+      "x-flwrs-group": "Generated",
+      "x-flwrs-advanced": true,
+      "x-flwrs-order": 104
+    },
+    "on_timer": {
+      "title": "On timer",
+      "description": "Written by the preset from its settings. When a timer set_timer set is due: return the group's new state (nil forgets it) and, optionally, an output. Only without windows.",
+      "type": "string",
+      "minLength": 1,
+      "contentMediaType": "text/x-lua",
+      "x-flwrs-launch": {
+        "via": "file",
+        "file_name": "on_timer.lua"
+      },
+      "x-flwrs-widget": "code",
+      "x-flwrs-group": "Generated",
+      "x-flwrs-advanced": true,
+      "x-flwrs-order": 105
+    },
+    "window": {
+      "title": "Windows",
+      "description": "Written by the preset from its settings. On processing time. none: one running aggregate per key (idle_ttl forgets idle keys); tumbling: back-to-back windows of size; hopping: windows of size every hop; session: open while events come within gap.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "enum": [
+            "none",
+            "tumbling",
+            "hopping",
+            "session"
+          ],
+          "default": "none"
+        },
+        "size": {
+          "type": "string",
+          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
+          "x-flwrs-widget": "duration"
+        },
+        "hop": {
+          "type": "string",
+          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
+          "x-flwrs-widget": "duration"
+        },
+        "gap": {
+          "type": "string",
+          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
+          "x-flwrs-widget": "duration"
+        },
+        "idle_ttl": {
+          "type": "string",
+          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
+          "x-flwrs-widget": "duration"
+        }
+      },
+      "x-flwrs-group": "Generated",
+      "x-flwrs-advanced": true,
+      "x-flwrs-order": 106
+    }
+  }
+}
