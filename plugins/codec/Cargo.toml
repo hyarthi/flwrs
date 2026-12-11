@@ -1,0 +1,66 @@
+[package]
+name = "flwrs-codec"
+description = "flwrs transform plugin that decodes and encodes data formats: JSON, YAML, MessagePack, CSV, XML, spreadsheets, Parquet, Avro and Protobuf (with a schema registry)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+name = "flwrs_codec"
+path = "src/lib.rs"
+
+[[bin]]
+name = "flwrs-codec"
+path = "src/main.rs"
+
+# The configurator (manifest `configurator`): the settings → the payload schemas.
+[[bin]]
+name = "flwrs-codec-config"
+path = "src/bin/config.rs"
+
+[features]
+# All on in the packages; off, the format answers that the build lacks it.
+default = ["spreadsheet", "parquet", "avro", "protobuf", "registry"]
+spreadsheet = ["dep:calamine", "dep:rust_xlsxwriter"]
+parquet = ["dep:parquet", "dep:bytes"]
+avro = ["dep:apache-avro"]
+protobuf = ["dep:prost-reflect", "dep:protox", "dep:prost"]
+# A Confluent-compatible schema registry (the avro and protobuf `confluent` framings).
+registry = ["dep:reqwest", "dep:rustls", "dep:webpki-roots", "dep:tokio"]
+
+[dependencies]
+flwrs-plugin = { workspace = true, features = ["cli", "tls"] } # TLS for remote use
+flwrs-plugin-kit = { workspace = true, features = ["json-schema"] } # the configurator's main, JSON Schema → fields
+flwrs-types = { workspace = true, features = ["formats"] }
+jsonschema.workspace = true # the validate step
+clap.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+pbjson-types.workspace = true # DATETIME values
+calamine = { workspace = true, optional = true }
+rust_xlsxwriter = { workspace = true, optional = true }
+parquet = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+parking_lot.workspace = true
+apache-avro = { workspace = true, optional = true }
+prost-reflect = { workspace = true, optional = true }
+protox = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+axum.workspace = true # a mock schema registry
+flwrs-plugin = { workspace = true, features = ["package"] }
+flwrs-trellis.workspace = true # tests/trellis.rs: audit and behaviour tests
+tempfile.workspace = true
+tokio.workspace = true

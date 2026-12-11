@@ -136,7 +136,10 @@ async fn presets_repeat_and_change_without_a_restart() {
         .update_node(
             &scene,
             &source,
-            node_input("t-source", json!({"inject": [{"name": "new", "payload": {"text": "new"}}]})),
+            node_input(
+                "t-source",
+                json!({"inject": [{"name": "new", "payload": {"text": "new"}}]}),
+            ),
         )
         .await
         .unwrap();
@@ -178,10 +181,20 @@ async fn scripts_make_each_send() {
             .unwrap();
     }
     s.wait_text(&sink, |t| t == "n2").await;
-    assert_eq!(texts(&s.lines(), &sink).iter().filter(|t| t.starts_with('n')).count(), 3);
+    assert_eq!(
+        texts(&s.lines(), &sink)
+            .iter()
+            .filter(|t| t.starts_with('n'))
+            .count(),
+        3
+    );
     let err = s
         .director
-        .inject(&scene, &source, InjectWhat::Make(Make::Lua("error('boom')".into())))
+        .inject(
+            &scene,
+            &source,
+            InjectWhat::Make(Make::Lua("error('boom')".into())),
+        )
         .await
         .unwrap_err();
     assert!(err.to_string().contains("boom"), "{err}");

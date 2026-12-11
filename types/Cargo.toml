@@ -20,13 +20,26 @@ pbjson-types.workspace = true # Timestamp
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true # RFC 3339 datetimes
-base64.workspace = true # bytes in JSON
+base64.workspace = true # bytes in JSON, the base64 encodings
+ring.workspace = true # SHA-2 (digest)
+crc32fast.workspace = true # digest's checksums
+twox-hash.workspace = true
 mlua = { workspace = true, optional = true }
+yaml_serde = { workspace = true, optional = true }
+csv = { workspace = true, optional = true }
+quick-xml = { workspace = true, optional = true }
+rmpv = { workspace = true, optional = true }
 
 [features]
 default = []
 # The Lua 5.4 sandbox (vendored Lua: needs a C compiler for the target).
 lua = ["dep:mlua"]
+# Data formats beside JSON (the `codec` module): each its own crate.
+yaml = ["dep:yaml_serde"]
+msgpack = ["dep:rmpv"]
+csv = ["dep:csv"]
+xml = ["dep:quick-xml"]
+formats = ["yaml", "msgpack", "csv", "xml"]
 
 [lib]
 # No doc examples to run: rustdoc would still take seconds per crate.

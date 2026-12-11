@@ -1470,7 +1470,10 @@ mod tests {
         let (status, json) = call(&f, REMOTE, get("/plugins")).await;
         assert_eq!(
             (status, json.as_array().unwrap().len()),
-            (StatusCode::OK, 1 + crate::modules::builtin::builtins().len())
+            (
+                StatusCode::OK,
+                1 + crate::modules::builtin::builtins().len()
+            )
         );
         let (status, json) = call(
             &f,

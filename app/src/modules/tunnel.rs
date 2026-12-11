@@ -143,10 +143,17 @@ mod tests {
         let args = json!({"broadcast_id": "temps", "schema": fields});
         assert!(sink.validate_launch_args(&args).is_empty());
         assert_eq!(
-            sink.node_schema(Side::In, &args).unwrap().unwrap().fields.len(),
+            sink.node_schema(Side::In, &args)
+                .unwrap()
+                .unwrap()
+                .fields
+                .len(),
             1
         );
-        assert!(sink.node_schema(Side::In, &json!({"broadcast_id": "x"})).is_err());
+        assert!(
+            sink.node_schema(Side::In, &json!({"broadcast_id": "x"}))
+                .is_err()
+        );
 
         let source = NodeRules::of(&builtin(SOURCE).unwrap()).unwrap();
         let bare = json!({"broadcast_id": "temps"});
@@ -154,7 +161,12 @@ mod tests {
         let none = source.node_schema(Side::Out, &bare).unwrap().unwrap();
         assert!(none.fields.is_empty(), "no sink: nothing typed");
         assert_eq!(
-            source.node_schema(Side::Out, &args).unwrap().unwrap().fields.len(),
+            source
+                .node_schema(Side::Out, &args)
+                .unwrap()
+                .unwrap()
+                .fields
+                .len(),
             1
         );
     }

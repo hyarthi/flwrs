@@ -10,7 +10,9 @@ fn kind_as_text() -> serde_json::Value {
 }
 
 async fn catch_into_sink(s: &Setup, scene: &str, settings: serde_json::Value) -> (String, String) {
-    let catch = s.node_with(scene, CATCH, json!({"launch_args": settings})).await;
+    let catch = s
+        .node_with(scene, CATCH, json!({"launch_args": settings}))
+        .await;
     let sink = s.node(scene, "t-sink").await;
     s.f.service
         .create_edge(scene, edge_input(&catch, &sink, kind_as_text()))
@@ -43,8 +45,14 @@ async fn dead_letters_are_caught_with_their_trace() {
     let lines = s.wait_lines(3).await;
     assert_eq!(texts(&lines, &caught), ["dead_letter"; 3]);
     for line in &lines {
-        assert_eq!(line[4], source, "the failed event's trace goes on: {line:?}");
-        assert_eq!(line[2], "2", "source → failing sink, then the catch: {line:?}");
+        assert_eq!(
+            line[4], source,
+            "the failed event's trace goes on: {line:?}"
+        );
+        assert_eq!(
+            line[2], "2",
+            "source → failing sink, then the catch: {line:?}"
+        );
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(texts(&s.lines(), &idle).is_empty());
@@ -70,8 +78,12 @@ async fn mapping_errors_are_caught_by_kind_and_node() {
         )
         .await
         .unwrap();
-    let (_, caught) =
-        catch_into_sink(&s, &scene, json!({"kinds": ["mapping_error"], "nodes": [source]})).await;
+    let (_, caught) = catch_into_sink(
+        &s,
+        &scene,
+        json!({"kinds": ["mapping_error"], "nodes": [source]}),
+    )
+    .await;
     let (_, other) = catch_into_sink(&s, &scene, json!({"kinds": ["dead_letter"]})).await;
     s.f.service.set_enabled(&scene, true).await.unwrap();
     s.director.reload(&scene).await.unwrap();

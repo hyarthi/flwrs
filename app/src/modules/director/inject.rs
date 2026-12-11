@@ -178,7 +178,10 @@ pub(super) fn start_repeats(target: &InjectTarget, presets: &[Preset]) -> Option
             let errors = RateLimit::new(REPEAT_LOG_INTERVAL);
             loop {
                 let Some(wait) = schedule.wait(jiff::Timestamp::now()) else {
-                    log::info!("{} inject preset {name:?}: its schedule has ended", target.tag);
+                    log::info!(
+                        "{} inject preset {name:?}: its schedule has ended",
+                        target.tag
+                    );
                     return;
                 };
                 tokio::select! {

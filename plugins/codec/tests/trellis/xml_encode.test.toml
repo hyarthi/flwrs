@@ -1,0 +1,7 @@
+name = "a value becomes an XML document"
+launch_args = "xml_encode.json"
+
+[[steps]]
+send = "payloads/reading.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "data", eq = "<reading id=\"7\"><temp>21.5</temp></reading>" }, { count = 1 }]

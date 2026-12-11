@@ -1,7 +1,7 @@
 // What every flwrs Lua sandbox has (flwrs-types `lua.rs`): Lua 5.4's base
 // functions without `load`, `loadfile`, `dofile`, `collectgarbage`,
 // `require` and `print`; the `string`, `table`, `math` and `utf8`
-// libraries; and flwrs's `json`. Globals can be read, not assigned.
+// libraries; and flwrs's `json`, `hash`, `base64` and `hex`. Globals can be read, not assigned.
 
 import { fn, param as p, plain, table, type Member, type Scope } from './types';
 
@@ -94,6 +94,36 @@ const JSON: Member[] = [
   f('decode', 'JSON text as a value (tables are plain and writable).', [p('text', 'string')], ['any']),
 ];
 
+const ENC = "encoding: 'hex' (default), 'base64', 'base64url' or 'bytes'";
+const hashFn = (name: string, what: string, checksum: boolean) =>
+  f(
+    name,
+    `${what} of \`data\` (a string: bytes as they are). ${ENC}${checksum ? ", or 'number' (a 64-bit one as a signed integer with the same bits)" : ''}.`,
+    [p('data', 'string'), p('encoding?', 'string')],
+    [checksum ? 'string|integer' : 'string'],
+  );
+
+const HASH: Member[] = [
+  hashFn('sha256', 'SHA-256', false),
+  hashFn('sha384', 'SHA-384', false),
+  hashFn('sha512', 'SHA-512', false),
+  hashFn('crc32', 'CRC-32 (a checksum, not a secure hash)', true),
+  hashFn('xxh64', 'xxHash64 (fast, not a secure hash)', true),
+  hashFn('xxh3_64', 'XXH3-64 (fast, not a secure hash)', true),
+];
+
+const BASE64: Member[] = [
+  f('encode', 'Bytes as base64 text, with padding.', [p('data', 'string')], ['string']),
+  f('decode', 'Base64 text (with or without padding) as bytes; bad text is an error.', [p('text', 'string')], ['string']),
+  f('encode_url', 'Bytes as URL-safe base64 text, without padding.', [p('data', 'string')], ['string']),
+  f('decode_url', 'URL-safe base64 text as bytes.', [p('text', 'string')], ['string']),
+];
+
+const HEX: Member[] = [
+  f('encode', 'Bytes as lowercase hex.', [p('data', 'string')], ['string']),
+  f('decode', 'Hex text (either case) as bytes; bad text is an error.', [p('text', 'string')], ['string']),
+];
+
 /** The event metadata every code field's `meta` has. */
 export const META = table(
   [
@@ -121,6 +151,9 @@ export function sandboxScope(): Scope {
   lib('math', MATH, 'Mathematical functions.');
   lib('utf8', UTF8, 'UTF-8 functions.');
   lib('json', JSON, 'JSON (flwrs): bytes as base64, datetimes as RFC 3339, integers exact.');
+  lib('hash', HASH, 'Hashes and checksums (flwrs).');
+  lib('base64', BASE64, 'Base64 (flwrs).');
+  lib('hex', HEX, 'Hex (flwrs).');
   const classes = new Map([['Meta', META]]);
   return { globals, classes };
 }

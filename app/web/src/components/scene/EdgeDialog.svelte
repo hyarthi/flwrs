@@ -19,6 +19,8 @@
   import { mappingScope } from '../../lib/lua/scope';
   import { ApiError } from '../../lib/api';
   import {
+    CODECS,
+    HASHES,
     FIELD_DRAG_TYPE,
     fromMapping,
     newGroup,
@@ -205,7 +207,7 @@
 
   /** The path field last focused: a schema click fills it. */
   let focus = $state<{ row: number; field: 'source' | 'target' } | null>(null);
-  const hasSource = (kind: RuleKind) => kind === 'copy' || kind === 'decode' || kind === 'encode';
+  const hasSource = (kind: RuleKind) => kind === 'copy' || kind === 'decode' || kind === 'encode' || kind === 'hash';
 
   function addRule(kind: RuleKind, target = '', source = '') {
     const row = newRow(kind, target, source);
@@ -276,8 +278,9 @@
     { kind: 'lua', label: 'Lua', hint: 'function(payload, meta) returning the value; nil removes the field' },
     { kind: 'template', label: 'Template', hint: 'text from a template (Jinja syntax) into a STRING / BYTES target' },
     { kind: 'delete', label: 'Delete', hint: 'removes the field' },
-    { kind: 'decode', label: 'Decode JSON', hint: 'parses a BYTES / STRING source as JSON into the target (`.` = the whole output, mode replace)' },
-    { kind: 'encode', label: 'Encode JSON', hint: 'writes the source (`.` = the whole input) as JSON into a BYTES / STRING target' },
+    { kind: 'decode', label: 'Decode', hint: 'parses a BYTES / STRING source (JSON, YAML, CSV, XML, MessagePack) into the target (`.` = the whole output, mode replace; CSV: a list of rows into an ARRAY); or base64 / hex text into BYTES' },
+    { kind: 'encode', label: 'Encode', hint: 'writes the source (`.` = the whole input) as JSON, YAML, CSV, XML or MessagePack into a BYTES / STRING target (MessagePack: BYTES); or a BYTES / STRING source as base64 or hex text' },
+    { kind: 'hash', label: 'Hash', hint: 'a digest of the source (BYTES as they are, STRING as UTF-8, anything else as JSON; `.` = the whole input): hex into a STRING (or base64), the digest into BYTES, a checksum (CRC-32, xxHash) into an integer' },
   ];
 
   // ---- save ----
@@ -395,6 +398,21 @@
                     <select class="input kind" bind:value={row.kind} onchange={() => { if (row.kind === 'set' && !row.value) row.value = '""'; change(); }} title={KINDS.find((k) => k.kind === row.kind)?.hint}>
                       {#each KINDS as k (k.kind)}<option value={k.kind}>{k.label}</option>{/each}
                     </select>
+                    {#if row.kind === 'decode' || row.kind === 'encode'}
+                      <select class="input codec" aria-label="Format" bind:value={row.codec} onchange={change}>
+                        {#each CODECS as c (c.codec)}<option value={c.codec}>{c.label}</option>{/each}
+                      </select>
+                    {:else if row.kind === 'hash'}
+                      <select class="input codec" aria-label="Hash" bind:value={row.hash} onchange={change}>
+                        {#each HASHES as h (h.hash)}<option value={h.hash}>{h.label}</option>{/each}
+                      </select>
+                      <select class="input codec" aria-label="Written as" title="How the digest is written" bind:value={row.hashText} onchange={change}>
+                        <option value="">By target type</option>
+                        <option value="hex">Hex</option>
+                        <option value="base64">Base64</option>
+                        <option value="base64url">Base64 (URL-safe)</option>
+                      </select>
+                    {/if}
                     {#if hasSource(row.kind)}
                       <input class="input mono path" placeholder="source.path" bind:value={row.source} class:focused={focus?.row === row.id && focus.field === 'source'} onfocus={() => (focus = { row: row.id, field: 'source' })} oninput={change} ondragover={accepts} ondrop={(e) => dropOnPath(e, row, 'source')} />
                       <span class="arrow">→</span>
@@ -622,6 +640,11 @@
 
   .kind {
     width: 140px;
+    flex: none;
+  }
+
+  .codec {
+    width: 120px;
     flex: none;
   }
 

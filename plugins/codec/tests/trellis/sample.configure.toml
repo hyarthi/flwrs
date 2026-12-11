@@ -1,0 +1,4 @@
+name = "the record's fields are inferred from an uploaded sample"
+launch_args = "sample.json"
+uploads = { "feed.xml" = "feed.xml" }
+values = "expected/sample.values.json"

@@ -94,6 +94,12 @@ export interface Condition {
   value?: unknown;
 }
 
+/** A data format of a decode / encode rule (JSON and the text encodings of bytes always; the rest need the server's `mapping-formats` feature). */
+export type Codec = 'json' | 'yaml' | 'msgpack' | 'csv' | 'xml' | 'base64' | 'base64url' | 'hex';
+
+/** A copy rule's hash. */
+export type HashAlgorithm = 'sha256' | 'sha384' | 'sha512' | 'crc32' | 'xxh64' | 'xxh3_64';
+
 /** One rule: a `target` path and exactly one of source / value / lua / template / delete (copies may decode or encode). */
 export interface MappingRule {
   template?: string;
@@ -102,8 +108,10 @@ export interface MappingRule {
   value?: unknown;
   lua?: string;
   delete?: boolean;
-  decode?: 'json';
-  encode?: 'json';
+  decode?: Codec;
+  encode?: Codec;
+  /** With a source: its digest (STRING target: hex unless `encode` is base64 / base64url / hex; BYTES: the digest; an integer: a checksum). */
+  hash?: HashAlgorithm;
 }
 
 /** A payload schema field, as the mapping test returns it. */

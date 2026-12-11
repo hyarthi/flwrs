@@ -1,0 +1,9 @@
+{
+  "format": "protobuf",
+  "records": "split",
+  "protobuf": {
+    "proto": "syntax = \"proto3\";\npackage lab;\nmessage Reading {\n  int64 id = 1;\n  double temp = 2;\n  string unit = 3;\n}\n",
+    "framing": "delimited"
+  },
+  "on_error": "nack"
+}

@@ -1,9 +1,9 @@
 // The mapping editor's model: a mapping as editable rows (and back), dot
 // paths for schema fields, and sample payloads from a schema.
 
-import type { Condition, ConditionOp, Mapping, MappingRule, SchemaField } from './sceneView';
+import type { Codec, HashAlgorithm, Condition, ConditionOp, Mapping, MappingRule, SchemaField } from './sceneView';
 
-export type RuleKind = 'copy' | 'set' | 'lua' | 'template' | 'delete' | 'decode' | 'encode';
+export type RuleKind = 'copy' | 'set' | 'lua' | 'template' | 'delete' | 'decode' | 'encode' | 'hash';
 
 /** A rule as the editor holds it (a `set` value as JSON text). */
 export interface RuleRow {
@@ -14,7 +14,34 @@ export interface RuleRow {
   value: string;
   lua: string;
   template: string;
+  /** A decode / encode rule's format. */
+  codec: Codec;
+  /** A hash rule's algorithm, and its text ('': by the target's type). */
+  hash: HashAlgorithm;
+  hashText: '' | 'base64' | 'base64url' | 'hex';
 }
+
+/** The formats decode / encode rules offer, with their labels. */
+export const CODECS: { codec: Codec; label: string }[] = [
+  { codec: 'json', label: 'JSON' },
+  { codec: 'yaml', label: 'YAML' },
+  { codec: 'csv', label: 'CSV' },
+  { codec: 'xml', label: 'XML' },
+  { codec: 'msgpack', label: 'MessagePack' },
+  { codec: 'base64', label: 'Base64' },
+  { codec: 'base64url', label: 'Base64 (URL-safe)' },
+  { codec: 'hex', label: 'Hex' },
+];
+
+/** The hashes hash rules offer (the last three are checksums: also numbers). */
+export const HASHES: { hash: HashAlgorithm; label: string }[] = [
+  { hash: 'sha256', label: 'SHA-256' },
+  { hash: 'sha384', label: 'SHA-384' },
+  { hash: 'sha512', label: 'SHA-512' },
+  { hash: 'crc32', label: 'CRC-32' },
+  { hash: 'xxh64', label: 'xxHash64' },
+  { hash: 'xxh3_64', label: 'XXH3-64' },
+];
 
 let nextId = 1;
 export const newRow = (kind: RuleKind, target = '', source = ''): RuleRow => ({
@@ -25,10 +52,15 @@ export const newRow = (kind: RuleKind, target = '', source = ''): RuleRow => ({
   value: kind === 'set' ? '""' : '',
   lua: kind === 'lua' ? 'return payload.' : '',
   template: '',
+  codec: 'json',
+  hash: 'sha256',
+  hashText: '',
 });
 
 export function toRow(rule: MappingRule): RuleRow {
-  const kind: RuleKind = rule.decode
+  const kind: RuleKind = rule.hash
+    ? 'hash'
+    : rule.decode
     ? 'decode'
     : rule.encode
       ? 'encode'
@@ -49,6 +81,9 @@ export function toRow(rule: MappingRule): RuleRow {
     value: rule.value !== undefined ? JSON.stringify(rule.value) : '',
     lua: rule.lua ?? '',
     template: rule.template ?? '',
+    codec: rule.hash ? 'json' : (rule.decode ?? rule.encode ?? 'json'),
+    hash: rule.hash ?? 'sha256',
+    hashText: rule.hash && (rule.encode === 'base64' || rule.encode === 'base64url' || rule.encode === 'hex') ? rule.encode : '',
   };
 }
 
@@ -71,9 +106,11 @@ export function toRule(row: RuleRow): MappingRule | { error: string } {
     case 'delete':
       return { target, delete: true };
     case 'decode':
-      return { target, source: row.source.trim(), decode: 'json' };
+      return { target, source: row.source.trim(), decode: row.codec };
     case 'encode':
-      return { target, source: row.source.trim(), encode: 'json' };
+      return { target, source: row.source.trim(), encode: row.codec };
+    case 'hash':
+      return { target, source: row.source.trim(), hash: row.hash, ...(row.hashText ? { encode: row.hashText } : {}) };
   }
 }
 

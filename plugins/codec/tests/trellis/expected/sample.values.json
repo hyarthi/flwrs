@@ -1,0 +1,32 @@
+{
+  "schemas": {
+    "in": {
+      "fields": [
+        {
+          "key": "data",
+          "type": "BYTES"
+        }
+      ]
+    },
+    "out": {
+      "fields": [
+        {
+          "key": "@id",
+          "type": "I64"
+        },
+        {
+          "key": "name",
+          "type": "STRING"
+        },
+        {
+          "key": "price",
+          "type": "F64"
+        },
+        {
+          "key": "tag",
+          "type": "STRING"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "schema": {
+    "type": "object",
+    "required": [
+      "device",
+      "temp"
+    ],
+    "properties": {
+      "device": {
+        "type": "string",
+        "pattern": "^[a-z0-9-]+$"
+      },
+      "temp": {
+        "type": "number",
+        "minimum": -40,
+        "maximum": 125
+      }
+    }
+  }
+}

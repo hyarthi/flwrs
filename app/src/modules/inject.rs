@@ -126,7 +126,11 @@ pub(crate) fn validate(presets: &[Preset]) -> Vec<String> {
         } else if !names.insert(name) {
             errors.push(format!("{at}.name {name:?} is used by another preset"));
         }
-        errors.extend(check_make(&at, preset.payload.as_ref(), preset.lua.as_deref()));
+        errors.extend(check_make(
+            &at,
+            preset.payload.as_ref(),
+            preset.lua.as_deref(),
+        ));
         if let Some(repeat) = &preset.repeat
             && let Err(e) = repeat.schedule()
         {
@@ -142,7 +146,9 @@ pub(crate) fn check_make(at: &str, payload: Option<&Value>, lua: Option<&str>) -
     let mut errors = vec![];
     match (payload, lua) {
         (Some(_), Some(_)) | (None, None) => {
-            errors.push(format!("{at}: give either payload (set values) or lua (a script)"));
+            errors.push(format!(
+                "{at}: give either payload (set values) or lua (a script)"
+            ));
         }
         (Some(payload), None) => {
             if !payload.is_object() {
@@ -387,13 +393,28 @@ mod tests {
         let has = |s: &str| errors.iter().any(|e| e.contains(s));
         assert!(has("config.inject[0]: give either payload"), "{errors:?}");
         assert!(has("config.inject[1].name \"a\" is used"), "{errors:?}");
-        assert!(has("config.inject[1].payload must be a JSON object"), "{errors:?}");
+        assert!(
+            has("config.inject[1].payload must be a JSON object"),
+            "{errors:?}"
+        );
         assert!(has("config.inject[2].name must be"), "{errors:?}");
-        assert!(has("config.inject[3].repeat: every_ms must be at least"), "{errors:?}");
-        assert!(has("config.inject[4].repeat: give either every_ms or cron"), "{errors:?}");
+        assert!(
+            has("config.inject[3].repeat: every_ms must be at least"),
+            "{errors:?}"
+        );
+        assert!(
+            has("config.inject[4].repeat: give either every_ms or cron"),
+            "{errors:?}"
+        );
         assert!(has("config.inject[5].repeat: cron \"nope\""), "{errors:?}");
-        assert!(has("config.inject[6].repeat: timezone \"Mars/Base\""), "{errors:?}");
-        assert!(has("config.inject[7].repeat: timezone only applies"), "{errors:?}");
+        assert!(
+            has("config.inject[6].repeat: timezone \"Mars/Base\""),
+            "{errors:?}"
+        );
+        assert!(
+            has("config.inject[7].repeat: timezone only applies"),
+            "{errors:?}"
+        );
         assert!(has("config.inject[8]: give either payload"), "{errors:?}");
 
         let many: Vec<Preset> = (0..=MAX_PRESETS)
@@ -409,7 +430,10 @@ mod tests {
 
     #[test]
     fn unknown_keys_are_refused() {
-        assert!(serde_json::from_value::<Vec<Preset>>(json!([{"name": "a", "payload": {}, "x": 1}])).is_err());
+        assert!(
+            serde_json::from_value::<Vec<Preset>>(json!([{"name": "a", "payload": {}, "x": 1}]))
+                .is_err()
+        );
         assert!(serde_json::from_value::<Repeat>(json!({"every": "1s"})).is_err());
     }
 
@@ -424,7 +448,14 @@ mod tests {
 
         // A field the schema doesn't have, a value of the wrong type.
         assert!(build(&Make::Values(json!({"nope": 1})), &ctx(), Some(&schema())).is_err());
-        assert!(build(&Make::Values(json!({"n": "seven"})), &ctx(), Some(&schema())).is_err());
+        assert!(
+            build(
+                &Make::Values(json!({"n": "seven"})),
+                &ctx(),
+                Some(&schema())
+            )
+            .is_err()
+        );
         assert!(build(&Make::Values(json!([1])), &ctx(), None).is_err());
         // Without a schema, inferred.
         let (_, json) = build(&Make::Values(json!({"x": 1.5})), &ctx(), None).unwrap();
@@ -465,14 +496,18 @@ mod tests {
             }),
         };
         assert!(preset.schedule().is_none());
-        assert_eq!(serde_json::to_value(&preset).unwrap()["repeat"]["enabled"], false);
+        assert_eq!(
+            serde_json::to_value(&preset).unwrap()["repeat"]["enabled"],
+            false
+        );
     }
 
     #[cfg(feature = "mapping-lua")]
     #[test]
     fn scripts_make_payloads() {
         let make = Make::Lua(
-            "return { label = ctx.preset .. '#' .. ctx.count, n = ctx.count + 1, at = ctx.time }".into(),
+            "return { label = ctx.preset .. '#' .. ctx.count, n = ctx.count + 1, at = ctx.time }"
+                .into(),
         );
         let (payload, json) = build(&make, &ctx(), Some(&schema())).unwrap();
         assert_eq!(payload.fields.len(), 3);

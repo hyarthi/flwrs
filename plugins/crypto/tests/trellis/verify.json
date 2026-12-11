@@ -1,0 +1,35 @@
+{
+  "in_schema": {
+    "fields": [
+      {
+        "key": "data",
+        "type": "BYTES"
+      },
+      {
+        "key": "headers",
+        "type": "MAP",
+        "nested_type_definition": {
+          "type": "STRING"
+        }
+      }
+    ]
+  },
+  "steps": [
+    {
+      "op": "verify",
+      "input": "data",
+      "signature": "headers[\"x-hub-signature-256\"]",
+      "prefix": "sha256=",
+      "on_invalid": "nack"
+    },
+    {
+      "op": "hash",
+      "input": "data",
+      "output": "id",
+      "algorithm": "xxh3_64"
+    }
+  ],
+  "keys": {
+    "github": "It's a Secret to Everybody"
+  }
+}

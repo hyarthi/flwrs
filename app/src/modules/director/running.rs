@@ -7,20 +7,20 @@
 //! mappings and the hop limit are swapped in each producer's routing table,
 //! with no restart: every event is routed with one table, the old or the new.
 
-use super::queue::{
-    Budget, DropReason, DurableSettings, NodeQueue, Pushed, QueueId, QueueKind, QueueSettings,
-    QueueStats, QueueStores, Queued, SpillSettings, SpillShared,
-};
 use super::catch::Catchers;
-use super::tunnel::{Publisher, Relay, Relayed, TunnelNode, TunnelReport, Tunnels, publish, relay};
-use crate::modules::catch::{Failure, Kind as FailureKind};
 use super::inject::{
     INJECT_CAPACITY, InjectError, InjectReport, InjectTarget, InjectWhat, Injected, RouteCounts,
     start_repeats,
 };
+use super::queue::{
+    Budget, DropReason, DurableSettings, NodeQueue, Pushed, QueueId, QueueKind, QueueSettings,
+    QueueStats, QueueStores, Queued, SpillSettings, SpillShared,
+};
+use super::tunnel::{Publisher, Relay, Relayed, TunnelNode, TunnelReport, Tunnels, publish, relay};
+use crate::modules::catch::{Failure, Kind as FailureKind};
 use crate::modules::hub::wire::{DataEvent, Negotiated};
-use crate::modules::inject::{Make, Preset};
 use crate::modules::hub::{Hub, HubError, LinkReport, LinkSender, Routed};
+use crate::modules::inject::{Make, Preset};
 use crate::modules::mapping::{self, Mapping, MappingSpec, Schemas};
 use crate::modules::node_config::NodeConfig;
 use crate::modules::node_config::WhenFull;
@@ -390,14 +390,13 @@ impl Plan {
                     when_full
                 };
                 let has_queue = spec.plugin_type != PluginType::Source || subscription;
-                let store = (has_queue && kind != QueueKind::Memory)
-                    .then(|| {
-                        effective_store(
-                            &spec.queue,
-                            snapshot.scene.defaults.queue_store.as_deref(),
-                            ctx.spill.stores.default_store(),
-                        )
-                    });
+                let store = (has_queue && kind != QueueKind::Memory).then(|| {
+                    effective_store(
+                        &spec.queue,
+                        snapshot.scene.defaults.queue_store.as_deref(),
+                        ctx.spill.stores.default_store(),
+                    )
+                });
                 let queue = has_queue.then_some(QueueSettings {
                     capacity: spec.queue.capacity,
                     max_bytes: spec.queue.max_bytes,
@@ -459,17 +458,18 @@ impl Plan {
             .iter()
             .filter_map(|n| {
                 let settings = n.catch.as_ref()?;
-                let watched = (!settings.nodes.is_empty() || !settings.groups.is_empty()).then(|| {
-                    snapshot
-                        .nodes
-                        .iter()
-                        .filter(|m| {
-                            settings.nodes.contains(&m.id)
-                                || m.config.groups.iter().any(|g| settings.groups.contains(g))
-                        })
-                        .map(|m| m.id.clone())
-                        .collect::<HashSet<String>>()
-                });
+                let watched =
+                    (!settings.nodes.is_empty() || !settings.groups.is_empty()).then(|| {
+                        snapshot
+                            .nodes
+                            .iter()
+                            .filter(|m| {
+                                settings.nodes.contains(&m.id)
+                                    || m.config.groups.iter().any(|g| settings.groups.contains(g))
+                            })
+                            .map(|m| m.id.clone())
+                            .collect::<HashSet<String>>()
+                    });
                 Some((n.spec.node_id.clone(), watched))
             })
             .collect();
@@ -731,7 +731,12 @@ fn launch(
     let (relay_tx, relay_rx) = mpsc::channel(1);
     let relaying = tunnel.as_ref().is_some_and(|t| !t.sink) || planned.catch.is_some();
     if !matches!(spec.launch, Launch::Builtin) {
-        watch_failures(handle.watch(), catchers.clone(), &spec.node_id, &spec.plugin_id);
+        watch_failures(
+            handle.watch(),
+            catchers.clone(),
+            &spec.node_id,
+            &spec.plugin_id,
+        );
     }
     let router = tokio::spawn(route(Router {
         tag: spec.tag(),
@@ -782,17 +787,17 @@ fn launch(
                 stop: stop.clone(),
             })),
             None => tokio::spawn(deliver(Deliverer {
-            tag: spec.tag(),
-            node_id: spec.node_id.clone(),
-            plugin_id: spec.plugin_id.clone(),
-            catchers: catchers.clone(),
-            queue: queue.clone(),
-            sender: handle.sender(),
-            status: handle.watch(),
-            acks: acks_rx,
-            delivery: spec.delivery.clone(),
-            stop: stop.clone(),
-        })),
+                tag: spec.tag(),
+                node_id: spec.node_id.clone(),
+                plugin_id: spec.plugin_id.clone(),
+                catchers: catchers.clone(),
+                queue: queue.clone(),
+                sender: handle.sender(),
+                status: handle.watch(),
+                acks: acks_rx,
+                delivery: spec.delivery.clone(),
+                stop: stop.clone(),
+            })),
         };
         DelivererHandle { task, stop }
     });
@@ -851,7 +856,12 @@ fn watch_failures(
             };
             (state, launches) = (now.state, now.launches);
             if let Some(message) = message {
-                catchers.report(Failure::new(FailureKind::NodeFailed, &node_id, &plugin_id, message));
+                catchers.report(Failure::new(
+                    FailureKind::NodeFailed,
+                    &node_id,
+                    &plugin_id,
+                    message,
+                ));
             }
         }
     });

@@ -1,0 +1,12 @@
+{
+  "format": "xml",
+  "mode": "encode",
+  "as_text": true,
+  "xml": { "root": "reading", "declaration": false },
+  "record_schema": {
+    "fields": [
+      { "key": "@id", "type": "U32" },
+      { "key": "temp", "type": "F64" }
+    ]
+  }
+}

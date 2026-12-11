@@ -1,5 +1,7 @@
 pub(crate) mod api_error;
 pub(crate) mod auth;
+pub(crate) mod builtin;
+pub(crate) mod catch;
 pub(crate) mod changes;
 pub(crate) mod configurator;
 pub(crate) mod director;
@@ -17,8 +19,6 @@ pub(crate) mod server_config;
 pub(crate) mod status_api;
 pub(crate) mod supervisor;
 pub(crate) mod telemetry;
-pub(crate) mod builtin;
-pub(crate) mod catch;
 pub(crate) mod tunnel;
 #[cfg(feature = "web-ui")]
 pub(crate) mod web_ui;

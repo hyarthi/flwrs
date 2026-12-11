@@ -1,0 +1,26 @@
+{
+  "manifest_version": 2,
+  "id": "codec",
+  "name": "Codec",
+  "version": "0.0.1",
+  "type": "TRANSFORM",
+  "description": "Decodes documents (JSON, YAML, MessagePack, CSV, XML) into typed records, or encodes values into documents.",
+  "executable": "bin/flwrs-codec",
+  "launch_args_schema": "schema/launch_args.json",
+  "launch_args_style": "flags",
+  "threads": { "via": "arg", "name": "threads" },
+  "payload_schemas": {
+    "in": { "from_launch_args": "/schemas/in" },
+    "out": { "from_launch_args": "/schemas/out" }
+  },
+  "configurator": {
+    "executable": "bin/flwrs-codec-config",
+    "fields": ["schemas"]
+  },
+  "runtime_defaults": { "is_critical_path": false },
+  "ui": {
+    "icon": "ui/codec.svg",
+    "categories": ["Transform", "Data formats"],
+    "docs": "README.md"
+  }
+}

@@ -18,6 +18,7 @@ pub(crate) use flwrs_types::{path, value};
 
 pub(crate) use compile::{Mapping, Schemas, compile};
 
+use flwrs_types::digest::{Algorithm, TextEncoding};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -41,11 +42,79 @@ pub(crate) struct LuaChunk {
     pub lua: String,
 }
 
-/// A text format a copy rule can decode from or encode to.
+/// A data format a copy rule can decode from or encode to. JSON and the text
+/// encodings of bytes (`base64`, `base64url`, `hex`) are always there; the
+/// others come with the `mapping-formats` feature, each with its default
+/// options (CSV: a header row, `,`; XML: attributes `@name`, text `#text`,
+/// namespaces dropped, root `root` when encoding).
 #[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Codec {
     Json,
+    Yaml,
+    Msgpack,
+    Csv,
+    Xml,
+    /// Bytes as base64 text (decoded with or without padding).
+    Base64,
+    /// Bytes as URL-safe base64 text, written without padding.
+    Base64url,
+    /// Bytes as lowercase hex text (decoded in either case).
+    Hex,
+}
+
+impl Codec {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Codec::Json => "json",
+            Codec::Yaml => "yaml",
+            Codec::Msgpack => "msgpack",
+            Codec::Csv => "csv",
+            Codec::Xml => "xml",
+            Codec::Base64 => "base64",
+            Codec::Base64url => "base64url",
+            Codec::Hex => "hex",
+        }
+    }
+
+    /// The text encodings of bytes, which aren't data formats.
+    pub(crate) fn text_encoding(self) -> Option<TextEncoding> {
+        match self {
+            Codec::Base64 => Some(TextEncoding::Base64),
+            Codec::Base64url => Some(TextEncoding::Base64url),
+            Codec::Hex => Some(TextEncoding::Hex),
+            _ => None,
+        }
+    }
+
+    /// Binary (MessagePack): decoded from BYTES, encoded into BYTES only.
+    pub(crate) fn is_binary(self) -> bool {
+        matches!(self, Codec::Msgpack)
+    }
+
+    /// The format with its options, or why this server can't use it.
+    pub(crate) fn format(self) -> Result<flwrs_types::codec::Format, String> {
+        use flwrs_types::codec::Format;
+        match self {
+            Codec::Json => Ok(Format::Json),
+            Codec::Base64 | Codec::Base64url | Codec::Hex => {
+                Err(format!("{} isn't a data format", self.name()))
+            }
+            #[cfg(feature = "mapping-formats")]
+            Codec::Yaml => Ok(Format::Yaml),
+            #[cfg(feature = "mapping-formats")]
+            Codec::Msgpack => Ok(Format::Msgpack),
+            #[cfg(feature = "mapping-formats")]
+            Codec::Csv => Ok(Format::Csv(Default::default())),
+            #[cfg(feature = "mapping-formats")]
+            Codec::Xml => Ok(Format::Xml(Default::default())),
+            #[cfg(not(feature = "mapping-formats"))]
+            other => Err(format!(
+                "mapping uses {}, but this server was built without data format support (the mapping-formats feature)",
+                other.name()
+            )),
+        }
+    }
 }
 
 /// The whole payload, as a rule's target (decode) or source (encode).
@@ -76,6 +145,13 @@ pub(crate) struct Rule {
     /// into a BYTES or STRING target. Source `"."` is the whole input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encode: Option<Codec>,
+    /// With `source`: a digest of the source (BYTES as they are, STRING as
+    /// UTF-8, anything else as its JSON text; source `"."` is the whole
+    /// input), written by the target's type: STRING as hex, BYTES as the
+    /// digest, an integer for a checksum. With `encode` (`base64`,
+    /// `base64url` or `hex`): as that text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<Algorithm>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
@@ -165,7 +241,9 @@ impl Condition {
     fn validate(&self, label: &str, depth: usize, count: &mut usize, errors: &mut Vec<String>) {
         *count += 1;
         if depth > MAX_CONDITION_DEPTH {
-            errors.push(format!("{label}: nested more than {MAX_CONDITION_DEPTH} levels"));
+            errors.push(format!(
+                "{label}: nested more than {MAX_CONDITION_DEPTH} levels"
+            ));
             return;
         }
         let kinds = [
@@ -213,12 +291,10 @@ impl Condition {
             return;
         };
         match (&self.value, op.takes_value()) {
-            (None | Some(Value::Null), true) => {
-                errors.push(format!(
-                    "{label}: {} needs a value (for null, use op missing)",
-                    op_name(op)
-                ))
-            }
+            (None | Some(Value::Null), true) => errors.push(format!(
+                "{label}: {} needs a value (for null, use op missing)",
+                op_name(op)
+            )),
             (Some(_), false) => errors.push(format!("{label}: {} takes no value", op_name(op))),
             _ => {}
         }
@@ -231,7 +307,9 @@ impl Condition {
             }
             (Op::Matches, Some(Value::String(p))) => {
                 if p.len() > MAX_PATTERN_BYTES {
-                    errors.push(format!("{label}.value: longer than {MAX_PATTERN_BYTES} bytes"));
+                    errors.push(format!(
+                        "{label}.value: longer than {MAX_PATTERN_BYTES} bytes"
+                    ));
                 } else if let Err(e) = when::pattern(p) {
                     errors.push(format!("{label}.value: {e}"));
                 }
@@ -297,7 +375,9 @@ impl MappingSpec {
             let mut count = 0;
             when.validate("mapping.when", 0, &mut count, &mut errors);
             if count > MAX_CONDITIONS {
-                errors.push(format!("mapping.when has more than {MAX_CONDITIONS} conditions"));
+                errors.push(format!(
+                    "mapping.when has more than {MAX_CONDITIONS} conditions"
+                ));
             }
         }
         let mut lua = |label: &str, code: &str| {
@@ -370,9 +450,9 @@ impl MappingSpec {
                 } else if let Err(e) = path::Path::parse(&rule.target) {
                     errors.push(format!("{label}.target: {e}"));
                 }
-                if root_source && rule.encode.is_none() {
+                if root_source && rule.encode.is_none() && rule.hash.is_none() {
                     errors.push(format!(
-                        "{label}.source \".\" (the whole input) is only for an encode rule"
+                        "{label}.source \".\" (the whole input) is only for an encode or hash rule"
                     ));
                 } else if let Some(source) = &rule.source
                     && !root_source
@@ -381,8 +461,23 @@ impl MappingSpec {
                 {
                     errors.push(format!("{label}.source: {e}"));
                 }
-                if (rule.decode.is_some() || rule.encode.is_some()) && rule.source.is_none() {
-                    errors.push(format!("{label}: decode and encode go with a source"));
+                if (rule.decode.is_some() || rule.encode.is_some() || rule.hash.is_some())
+                    && rule.source.is_none()
+                {
+                    errors.push(format!("{label}: decode, encode and hash go with a source"));
+                }
+                if rule.hash.is_some() {
+                    if rule.decode.is_some() {
+                        errors.push(format!("{label}: hash can't go with decode"));
+                    }
+                    if let Some(codec) = rule.encode
+                        && codec.text_encoding().is_none()
+                    {
+                        errors.push(format!(
+                            "{label}: a hash is encoded as base64, base64url or hex, not {}",
+                            codec.name()
+                        ));
+                    }
                 }
                 if rule.decode.is_some() && rule.encode.is_some() {
                     errors.push(format!("{label}: use decode or encode, not both"));

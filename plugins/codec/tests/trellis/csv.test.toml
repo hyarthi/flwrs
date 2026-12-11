@@ -1,0 +1,17 @@
+name = "CSV rows become typed events; bad rows become error events"
+launch_args = "csv.json"
+
+[[steps]]
+send = "payloads/readings.json"
+expect_ack = "ack"
+expect_outputs = [
+    { path = "temp", eq = 20.5 },
+    { path = "error", eq = "invalid: /temp: 150.0 is greater than the maximum of 100" },
+    { path = "error", eq = "id: \"x\" isn't a number" },
+    { count = 3 },
+]
+
+[[steps]]
+send = "payloads/broken.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "topic", eq = "site/2" }, { count = 1 }]

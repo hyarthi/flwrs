@@ -70,7 +70,7 @@ junction.workspace = true # node folders: links to the package's folders
 # optional feature).
 default = ["full"]
 full = ["edge", "swagger-ui"]
-edge = ["mapping-lua", "mapping-template", "otel", "telemetry-file", "remote", "web-ui"]
+edge = ["mapping-lua", "mapping-template", "mapping-formats", "otel", "telemetry-file", "remote", "web-ui"]
 # Swagger UI for the management API (its assets are embedded). The OpenAPI
 # document is served either way; the UI is opt-in at run time too
 # (`[http] swagger_ui = true`).
@@ -87,6 +87,10 @@ mapping-lua = ["flwrs-types/lua"]
 # Template rules in edge mappings (Jinja syntax, MiniJinja). In `edge`;
 # without it, scenes with template rules can be imported but not run.
 mapping-template = ["dep:minijinja"]
+# Data formats beside JSON in edge mappings' decode / encode rules: YAML,
+# MessagePack, CSV, XML (flwrs-types' codecs). In `edge`; without it, scenes
+# that use them can be imported but not run.
+mapping-formats = ["flwrs-types/formats"]
 # Export telemetry to an OpenTelemetry collector (OTLP/HTTP, protobuf). On by
 # default; uses the vendored OTLP protos in schema/otlp and reqwest (rustls).
 otel = ["dep:reqwest", "dep:pbjson"]

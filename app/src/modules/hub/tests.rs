@@ -1711,7 +1711,10 @@ mod event_log {
         let mut open = logs.query("dbg", query(true)).unwrap();
         let _: EventLogQuery = plugin.recv_msg().await;
         drop(plugin);
-        assert!(matches!(next(&mut link).await, HubEvent::Disconnected { .. }));
+        assert!(matches!(
+            next(&mut link).await,
+            HubEvent::Disconnected { .. }
+        ));
         assert_eq!(open.next().await, Err(EventLogError::Ended));
         assert_eq!(logs.info("dbg"), None);
     }
@@ -1720,12 +1723,8 @@ mod event_log {
     async fn a_result_without_the_capability_is_a_violation() {
         let hub = start_hub(config()).await;
         let mut link = hub.hub.expect(expected("dbg", PluginType::Sink));
-        let (mut plugin, _, _) = connected(
-            &hub.hub,
-            &mut link,
-            init(PbPluginType::Sink, "dbg", TOKEN),
-        )
-        .await;
+        let (mut plugin, _, _) =
+            connected(&hub.hub, &mut link, init(PbPluginType::Sink, "dbg", TOKEN)).await;
         plugin
             .send(&EventLogResult {
                 query_id: 1,

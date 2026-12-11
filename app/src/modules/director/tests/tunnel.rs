@@ -16,9 +16,15 @@ async fn a_tunnel_carries_events_to_another_scene() {
     // have nobody to go to.
     let to = s.enabled_scene().await;
     let tunnel_sink_scene = s.f.scene().await.id;
-    let tunnel_sink = s.node_with(&tunnel_sink_scene, SINK, tunnel("letters")).await;
+    let tunnel_sink = s
+        .node_with(&tunnel_sink_scene, SINK, tunnel("letters"))
+        .await;
     let exit = s
-        .node_with(&to, SOURCE, json!({"launch_args": {"broadcast_id": "letters"}}))
+        .node_with(
+            &to,
+            SOURCE,
+            json!({"launch_args": {"broadcast_id": "letters"}}),
+        )
         .await;
     let sink = s.node(&to, "t-sink").await;
     s.edge(&to, &exit, &sink).await;

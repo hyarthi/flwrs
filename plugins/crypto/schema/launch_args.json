@@ -1,0 +1,682 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Crypto settings",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "steps"
+  ],
+  "$defs": {
+    "part": {
+      "type": "object",
+      "additionalProperties": false,
+      "title": "Part",
+      "description": "A field's value (a dot path; . for the whole payload) or fixed text.",
+      "oneOf": [
+        {
+          "required": [
+            "field"
+          ]
+        },
+        {
+          "required": [
+            "text"
+          ]
+        }
+      ],
+      "properties": {
+        "field": {
+          "type": "string",
+          "title": "Field"
+        },
+        "text": {
+          "type": "string",
+          "title": "Text"
+        }
+      }
+    }
+  },
+  "properties": {
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "title": "Steps",
+      "description": "The operations, in order; each sees the payload as the ones before it left it.",
+      "items": {
+        "oneOf": [
+          {
+            "title": "Hash",
+            "description": "A digest or checksum of the input.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "op",
+              "input"
+            ],
+            "properties": {
+              "op": {
+                "const": "hash",
+                "title": "Operation"
+              },
+              "input": {
+                "type": "string",
+                "title": "Input",
+                "description": "A field (a dot path, e.g. body or headers[\"x-sig\"]), or . for the whole payload as JSON text. BYTES are read as they are, STRING as UTF-8, other values as their JSON text."
+              },
+              "output": {
+                "type": "string",
+                "title": "Output",
+                "description": "The top-level field written (added, or replaced in place). Default: the input field.",
+                "pattern": "^[A-Za-z0-9_-]+$"
+              },
+              "algorithm": {
+                "enum": [
+                  "sha256",
+                  "sha384",
+                  "sha512",
+                  "sha512_256",
+                  "crc32",
+                  "xxh64",
+                  "xxh3_64"
+                ],
+                "default": "sha256",
+                "title": "Algorithm",
+                "description": "SHA-2; crc32, xxh64 and xxh3_64 are checksums, not secure hashes."
+              },
+              "encoding": {
+                "enum": [
+                  "bytes",
+                  "hex",
+                  "base64",
+                  "base64url",
+                  "number"
+                ],
+                "default": "hex",
+                "title": "Encoding",
+                "description": "How the digest is written; number (U32 / U64) for the checksums."
+              }
+            }
+          },
+          {
+            "title": "HMAC sign",
+            "description": "Signs the input (or a message built from parts) with a key.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "op",
+              "key"
+            ],
+            "properties": {
+              "op": {
+                "const": "hmac",
+                "title": "Operation"
+              },
+              "input": {
+                "type": "string",
+                "title": "Input",
+                "description": "A field (a dot path, e.g. body or headers[\"x-sig\"]), or . for the whole payload as JSON text. BYTES are read as they are, STRING as UTF-8, other values as their JSON text."
+              },
+              "message": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "$ref": "#/$defs/part"
+                },
+                "title": "Message",
+                "description": "Instead of input: parts joined into the signed message, e.g. Slack's v0:<timestamp>:<body>."
+              },
+              "output": {
+                "type": "string",
+                "title": "Output",
+                "description": "The field the signature goes to. Default: signature.",
+                "pattern": "^[A-Za-z0-9_-]+$"
+              },
+              "algorithm": {
+                "enum": [
+                  "sha256",
+                  "sha384",
+                  "sha512"
+                ],
+                "default": "sha256",
+                "title": "Algorithm"
+              },
+              "key": {
+                "type": "string",
+                "title": "Key",
+                "description": "The id of a key in keys."
+              },
+              "encoding": {
+                "enum": [
+                  "bytes",
+                  "hex",
+                  "base64",
+                  "base64url"
+                ],
+                "default": "hex",
+                "title": "Encoding"
+              },
+              "prefix": {
+                "type": "string",
+                "title": "Prefix",
+                "description": "Text written before the signature, e.g. sha256=."
+              }
+            }
+          },
+          {
+            "title": "HMAC verify",
+            "description": "Checks a signature over the input (or a message), in constant time, against the keys.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "op",
+              "signature"
+            ],
+            "properties": {
+              "op": {
+                "const": "verify",
+                "title": "Operation"
+              },
+              "input": {
+                "type": "string",
+                "title": "Input",
+                "description": "A field (a dot path, e.g. body or headers[\"x-sig\"]), or . for the whole payload as JSON text. BYTES are read as they are, STRING as UTF-8, other values as their JSON text."
+              },
+              "message": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "$ref": "#/$defs/part"
+                },
+                "title": "Message",
+                "description": "Instead of input: parts joined into the signed message."
+              },
+              "signature": {
+                "type": "string",
+                "title": "Signature",
+                "description": "The field holding the signature (a dot path, e.g. headers[\"x-hub-signature-256\"])."
+              },
+              "output": {
+                "type": "string",
+                "title": "Output",
+                "description": "A BOOL field set to whether it matched (default: valid with on_invalid flag; else not written).",
+                "pattern": "^[A-Za-z0-9_-]+$"
+              },
+              "algorithm": {
+                "enum": [
+                  "sha256",
+                  "sha384",
+                  "sha512"
+                ],
+                "default": "sha256",
+                "title": "Algorithm"
+              },
+              "keys": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string"
+                },
+                "title": "Keys",
+                "description": "The ids of the keys tried, in order. Default: every key."
+              },
+              "encoding": {
+                "enum": [
+                  "bytes",
+                  "hex",
+                  "base64",
+                  "base64url"
+                ],
+                "default": "hex",
+                "title": "Encoding",
+                "description": "How the signature is written."
+              },
+              "prefix": {
+                "type": "string",
+                "title": "Prefix",
+                "description": "Text before the signature, e.g. sha256= (GitHub) or v0= (Slack); a signature without it doesn't match."
+              },
+              "on_invalid": {
+                "enum": [
+                  "drop",
+                  "nack",
+                  "flag"
+                ],
+                "default": "drop",
+                "title": "When it doesn't match",
+                "description": "drop: leave the event out (a WARN); nack: refuse it; flag: let it go on with false in output."
+              }
+            }
+          },
+          {
+            "title": "Encrypt",
+            "description": "Authenticated encryption with a 32-byte key: nonce (12 bytes), ciphertext, tag (16 bytes).",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "op",
+              "input",
+              "key"
+            ],
+            "properties": {
+              "op": {
+                "const": "encrypt",
+                "title": "Operation"
+              },
+              "input": {
+                "type": "string",
+                "title": "Input",
+                "description": "A field (a dot path, e.g. body or headers[\"x-sig\"]), or . for the whole payload as JSON text. BYTES are read as they are, STRING as UTF-8, other values as their JSON text."
+              },
+              "output": {
+                "type": "string",
+                "title": "Output",
+                "description": "The top-level field written (added, or replaced in place). Default: the input field.",
+                "pattern": "^[A-Za-z0-9_-]+$"
+              },
+              "algorithm": {
+                "enum": [
+                  "aes_256_gcm",
+                  "chacha20_poly1305"
+                ],
+                "default": "aes_256_gcm",
+                "title": "Algorithm"
+              },
+              "key": {
+                "type": "string",
+                "title": "Key",
+                "description": "The id of a key in keys."
+              },
+              "aad": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "$ref": "#/$defs/part"
+                },
+                "title": "Associated data",
+                "description": "Parts authenticated with the data but not encrypted (e.g. an id): decrypting needs the same."
+              },
+              "encoding": {
+                "enum": [
+                  "bytes",
+                  "hex",
+                  "base64",
+                  "base64url"
+                ],
+                "default": "bytes",
+                "title": "Encoding"
+              }
+            }
+          },
+          {
+            "title": "Decrypt",
+            "description": "Opens what encrypt wrote; the keys are tried in order.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "op",
+              "input"
+            ],
+            "properties": {
+              "op": {
+                "const": "decrypt",
+                "title": "Operation"
+              },
+              "input": {
+                "type": "string",
+                "title": "Input",
+                "description": "A BYTES or STRING field (a dot path)."
+              },
+              "output": {
+                "type": "string",
+                "title": "Output",
+                "description": "The top-level field written (added, or replaced in place). Default: the input field.",
+                "pattern": "^[A-Za-z0-9_-]+$"
+              },
+              "algorithm": {
+                "enum": [
+                  "aes_256_gcm",
+                  "chacha20_poly1305"
+                ],
+                "default": "aes_256_gcm",
+                "title": "Algorithm"
+              },
+              "keys": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string"
+                },
+                "title": "Keys",
+                "description": "The ids of the keys tried, in order. Default: every key."
+              },
+              "aad": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "$ref": "#/$defs/part"
+                },
+                "title": "Associated data"
+              },
+              "encoding": {
+                "enum": [
+                  "bytes",
+                  "hex",
+                  "base64",
+                  "base64url"
+                ],
+                "default": "bytes",
+                "title": "Encoding",
+                "description": "How the input is written."
+              },
+              "as_text": {
+                "type": "boolean",
+                "default": false,
+                "title": "As text",
+                "description": "The result is UTF-8 text (STRING), not BYTES."
+              }
+            }
+          },
+          {
+            "title": "Compress",
+            "description": "Compresses the input.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "op",
+              "input"
+            ],
+            "properties": {
+              "op": {
+                "const": "compress",
+                "title": "Operation"
+              },
+              "input": {
+                "type": "string",
+                "title": "Input",
+                "description": "A field (a dot path, e.g. body or headers[\"x-sig\"]), or . for the whole payload as JSON text. BYTES are read as they are, STRING as UTF-8, other values as their JSON text."
+              },
+              "output": {
+                "type": "string",
+                "title": "Output",
+                "description": "The top-level field written (added, or replaced in place). Default: the input field.",
+                "pattern": "^[A-Za-z0-9_-]+$"
+              },
+              "algorithm": {
+                "enum": [
+                  "gzip",
+                  "deflate",
+                  "zlib",
+                  "zstd",
+                  "brotli",
+                  "lz4",
+                  "snappy"
+                ],
+                "default": "gzip",
+                "title": "Algorithm",
+                "description": "deflate is raw DEFLATE, zlib its zlib wrapper, lz4 the LZ4 frame format, snappy Snappy's raw block format."
+              },
+              "level": {
+                "type": "integer",
+                "title": "Level",
+                "description": "gzip, deflate, zlib: 0–9 (6); zstd: 1–22 (3); brotli: 0–11 (5)."
+              },
+              "encoding": {
+                "enum": [
+                  "bytes",
+                  "hex",
+                  "base64",
+                  "base64url"
+                ],
+                "default": "bytes",
+                "title": "Encoding"
+              }
+            }
+          },
+          {
+            "title": "Decompress",
+            "description": "Decompresses the input, up to max_output_bytes.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "op",
+              "input"
+            ],
+            "properties": {
+              "op": {
+                "const": "decompress",
+                "title": "Operation"
+              },
+              "input": {
+                "type": "string",
+                "title": "Input",
+                "description": "A BYTES or STRING field (a dot path)."
+              },
+              "output": {
+                "type": "string",
+                "title": "Output",
+                "description": "The top-level field written (added, or replaced in place). Default: the input field.",
+                "pattern": "^[A-Za-z0-9_-]+$"
+              },
+              "algorithm": {
+                "enum": [
+                  "gzip",
+                  "deflate",
+                  "zlib",
+                  "zstd",
+                  "brotli",
+                  "lz4",
+                  "snappy"
+                ],
+                "default": "gzip",
+                "title": "Algorithm"
+              },
+              "encoding": {
+                "enum": [
+                  "bytes",
+                  "hex",
+                  "base64",
+                  "base64url"
+                ],
+                "default": "bytes",
+                "title": "Encoding",
+                "description": "How the input is written."
+              },
+              "as_text": {
+                "type": "boolean",
+                "default": false,
+                "title": "As text"
+              }
+            }
+          },
+          {
+            "title": "Encode",
+            "description": "Writes the input's bytes as text.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "op",
+              "input"
+            ],
+            "properties": {
+              "op": {
+                "const": "encode",
+                "title": "Operation"
+              },
+              "input": {
+                "type": "string",
+                "title": "Input",
+                "description": "A field (a dot path, e.g. body or headers[\"x-sig\"]), or . for the whole payload as JSON text. BYTES are read as they are, STRING as UTF-8, other values as their JSON text."
+              },
+              "output": {
+                "type": "string",
+                "title": "Output",
+                "description": "The top-level field written (added, or replaced in place). Default: the input field.",
+                "pattern": "^[A-Za-z0-9_-]+$"
+              },
+              "encoding": {
+                "enum": [
+                  "hex",
+                  "base64",
+                  "base64url"
+                ],
+                "default": "base64",
+                "title": "Encoding"
+              }
+            }
+          },
+          {
+            "title": "Decode",
+            "description": "Reads text (hex, base64) back into bytes.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "op",
+              "input"
+            ],
+            "properties": {
+              "op": {
+                "const": "decode",
+                "title": "Operation"
+              },
+              "input": {
+                "type": "string",
+                "title": "Input",
+                "description": "A BYTES or STRING field (a dot path)."
+              },
+              "output": {
+                "type": "string",
+                "title": "Output",
+                "description": "The top-level field written (added, or replaced in place). Default: the input field.",
+                "pattern": "^[A-Za-z0-9_-]+$"
+              },
+              "encoding": {
+                "enum": [
+                  "hex",
+                  "base64",
+                  "base64url"
+                ],
+                "default": "base64",
+                "title": "Encoding"
+              },
+              "as_text": {
+                "type": "boolean",
+                "default": false,
+                "title": "As text"
+              }
+            }
+          }
+        ]
+      },
+      "x-flwrs-order": 1
+    },
+    "in_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fields"
+      ],
+      "properties": {
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      },
+      "title": "Input schema",
+      "description": "The input payload's fields. Default: a BYTES field data.",
+      "x-flwrs-order": 2
+    },
+    "keys": {
+      "type": "object",
+      "writeOnly": true,
+      "title": "Keys",
+      "description": "Keys by id: text (its UTF-8 bytes, e.g. a webhook secret), {\"base64\": …} or {\"hex\": …}. encrypt and decrypt take 32-byte keys.",
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "string",
+            "minLength": 1
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "base64"
+            ],
+            "properties": {
+              "base64": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "hex"
+            ],
+            "properties": {
+              "hex": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "x-flwrs-launch": {
+        "via": "file",
+        "file_name": "keys.json"
+      },
+      "x-flwrs-order": 3
+    },
+    "on_error": {
+      "enum": [
+        "nack",
+        "drop",
+        "emit"
+      ],
+      "default": "nack",
+      "title": "When a step fails",
+      "description": "Bad input (not base64, not compressed, can't be decrypted, …). nack: refuse the event; drop: leave it out (a WARN); emit: the input without the fields the steps write, with the message in error_field.",
+      "x-flwrs-order": 4
+    },
+    "error_field": {
+      "type": "string",
+      "default": "error",
+      "minLength": 1,
+      "title": "Error field",
+      "x-flwrs-order": 5
+    },
+    "max_output_bytes": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 16777216,
+      "title": "Largest output",
+      "description": "Most bytes a decompressed or decrypted value may have (a guard against compression bombs).",
+      "x-flwrs-order": 6,
+      "x-flwrs-advanced": true
+    },
+    "schemas": {
+      "title": "Payload schemas",
+      "description": "Set by the configurator from the other settings.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "in",
+        "out"
+      ],
+      "properties": {
+        "in": {
+          "type": "object"
+        },
+        "out": {
+          "type": "object"
+        }
+      },
+      "x-flwrs-order": 30,
+      "x-flwrs-advanced": true
+    }
+  }
+}

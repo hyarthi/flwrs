@@ -122,7 +122,10 @@ pub(super) fn check(world: &[End], node: &Node) -> (Vec<String>, Vec<String>) {
 fn duplicates(rows: &[TunnelNodeRow]) -> BTreeMap<String, Vec<String>> {
     let mut by_id: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for end in rows.iter().filter_map(End::of_row).filter(|e| e.sink) {
-        by_id.entry(end.broadcast_id.clone()).or_default().push(end.label());
+        by_id
+            .entry(end.broadcast_id.clone())
+            .or_default()
+            .push(end.label());
     }
     by_id.retain(|_, sinks| sinks.len() > 1);
     by_id
@@ -133,7 +136,9 @@ fn duplicates(rows: &[TunnelNodeRow]) -> BTreeMap<String, Vec<String>> {
 pub(super) async fn duplicate_ids(
     conn: &mut (impl Ops + ?Sized),
 ) -> Result<BTreeSet<String>, ServiceError> {
-    Ok(duplicates(&conn.tunnel_nodes().await?).into_keys().collect())
+    Ok(duplicates(&conn.tunnel_nodes().await?)
+        .into_keys()
+        .collect())
 }
 
 /// Refuses a live change (in its transaction) that gives a broadcast id a

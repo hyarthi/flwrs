@@ -14,8 +14,8 @@
 //! to the director in the order they arrived.
 
 use super::config::HubConfig;
-use super::link_stats::{HubConnections, LinkReport, LinkStats, Lost, Pings};
 use super::event_log::{EventLogInfo, EventLogs};
+use super::link_stats::{HubConnections, LinkReport, LinkStats, Lost, Pings};
 use super::live::{self, LiveFeeds};
 use super::pending::{PendingLimits, PendingSlot};
 use super::wire::{self, DataEvent, InitInfo, Negotiated};
@@ -27,8 +27,8 @@ use flwrs_plugin::plugin::frame::{
 };
 use flwrs_plugin::schema::payload::{Field, SchemaDefinition, field_value::Value};
 use flwrs_plugin::schema::protocol::{
-    Ack, Credit, ErrorEvent, EventMetadata, Exit, FrameHeader, Initialize, InitializeResponse,
-    EventLogResult, LiveFeed, LiveFeedControl, LogEvent, Nack, Ping, Pong, Shutdown,
+    Ack, Credit, ErrorEvent, EventLogResult, EventMetadata, Exit, FrameHeader, Initialize,
+    InitializeResponse, LiveFeed, LiveFeedControl, LogEvent, Nack, Ping, Pong, Shutdown,
     capability::Enum as Capability, log_level::Enum as LogLevel, msg_code::Enum as MsgCode,
 };
 use flwrs_plugin::schema::rules;
@@ -1339,8 +1339,7 @@ impl Running {
             MsgCode::EventLogResult => {
                 self.require_event_log()?;
                 let result: EventLogResult = decode(&frame)?;
-                self.event_logs
-                    .receive(&self.node_id, self.conn.id, result);
+                self.event_logs.receive(&self.node_id, self.conn.id, result);
                 return Ok(true);
             }
             MsgCode::Ping => {

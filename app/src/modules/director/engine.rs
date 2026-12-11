@@ -382,7 +382,10 @@ async fn scene_worker(
             } => {
                 // Sent on a task of its own: a script, or a full router, mustn't
                 // hold up the scene's commands.
-                match running.as_ref().map(|scene| scene.inject_target(&node_id, what)) {
+                match running
+                    .as_ref()
+                    .map(|scene| scene.inject_target(&node_id, what))
+                {
                     None => {
                         let _ = reply.send(Err(InjectError::NotRunning));
                     }

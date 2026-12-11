@@ -1,0 +1,5 @@
+<?xml version="1.0"?>
+<feed>
+  <item id="1"><name>Tea</name><price>3.5</price></item>
+  <item id="2"><name>Cake</name><price>4</price><tag>new</tag></item>
+</feed>

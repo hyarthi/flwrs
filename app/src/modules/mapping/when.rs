@@ -119,14 +119,21 @@ fn is_ordered(t: FieldType) -> bool {
     ) && value::element_type(t).is_none()
 }
 
-fn test(op: Op, json: Option<&serde_json::Value>, def: Option<&FieldDefinition>) -> Result<Test, String> {
+fn test(
+    op: Op,
+    json: Option<&serde_json::Value>,
+    def: Option<&FieldDefinition>,
+) -> Result<Test, String> {
     let ty = def.map(|d| d.r#type());
     let name = op_name(op);
     let needs_text = |what: &str| -> Result<String, String> {
         if let Some(t) = ty
             && t != FieldType::String
         {
-            return Err(format!("{name} works on STRING fields; this one is {}", t.as_str_name()));
+            return Err(format!(
+                "{name} works on STRING fields; this one is {}",
+                t.as_str_name()
+            ));
         }
         json.and_then(|v| v.as_str())
             .map(str::to_string)
@@ -232,9 +239,10 @@ impl Test {
             (Test::Contains(c), Some(Value::Array(items))) => {
                 items.iter().any(|i| compare(i, c) == Some(Ordering::Equal))
             }
-            (Test::Contains(c), Some(Value::Packed(p))) => {
-                p.to_values().iter().any(|i| compare(i, c) == Some(Ordering::Equal))
-            }
+            (Test::Contains(c), Some(Value::Packed(p))) => p
+                .to_values()
+                .iter()
+                .any(|i| compare(i, c) == Some(Ordering::Equal)),
             (Test::StartsWith(p), Some(Value::String(s))) => s.starts_with(p.as_str()),
             (Test::EndsWith(p), Some(Value::String(s))) => s.ends_with(p.as_str()),
             (Test::Matches(re), Some(Value::String(s))) => re.is_match(s),
@@ -274,7 +282,9 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Option<Ordering> {
         (Value::String(x), Value::String(y)) => Some(x.cmp(y)),
         (Value::Bool(x), Value::Bool(y)) => (x == y).then_some(Ordering::Equal),
         (Value::Bytes(x), Value::Bytes(y)) => (x == y).then_some(Ordering::Equal),
-        (Value::DateTime(x), Value::DateTime(y)) => Some((x.seconds, x.nanos).cmp(&(y.seconds, y.nanos))),
+        (Value::DateTime(x), Value::DateTime(y)) => {
+            Some((x.seconds, x.nanos).cmp(&(y.seconds, y.nanos)))
+        }
         _ => None,
     }
 }
@@ -297,7 +307,10 @@ mod tests {
         .unwrap()
     }
 
-    fn when(condition: serde_json::Value, schema: Option<&SchemaDefinition>) -> Result<When, Vec<String>> {
+    fn when(
+        condition: serde_json::Value,
+        schema: Option<&SchemaDefinition>,
+    ) -> Result<When, Vec<String>> {
         let spec = MappingSpec::parse(&json!({"when": condition}))?.unwrap();
         compile(spec.when.as_ref().unwrap(), schema)
     }
@@ -310,30 +323,69 @@ mod tests {
     fn comparisons_hold_as_written() {
         let s = schema();
         let cases = [
-            (json!({"field": "status", "op": "eq", "value": "error"}), true),
-            (json!({"field": "status", "op": "ne", "value": "error"}), false),
+            (
+                json!({"field": "status", "op": "eq", "value": "error"}),
+                true,
+            ),
+            (
+                json!({"field": "status", "op": "ne", "value": "error"}),
+                false,
+            ),
             (json!({"field": "temp", "op": "gt", "value": 30}), true),
             (json!({"field": "temp", "op": "lte", "value": 30.5}), false),
             (json!({"field": "count", "op": "gte", "value": 3}), true),
-            (json!({"field": "count", "op": "in", "value": [1, 2, 3]}), true),
-            (json!({"field": "status", "op": "not_in", "value": ["ok"]}), true),
-            (json!({"field": "status", "op": "starts_with", "value": "err"}), true),
-            (json!({"field": "status", "op": "matches", "value": "^e.+r$"}), true),
-            (json!({"field": "tags", "op": "contains", "value": "hot"}), true),
-            (json!({"field": "status", "op": "contains", "value": "rro"}), true),
-            (json!({"field": "seen", "op": "gt", "value": "2026-01-01T00:00:00+02:00"}), true),
+            (
+                json!({"field": "count", "op": "in", "value": [1, 2, 3]}),
+                true,
+            ),
+            (
+                json!({"field": "status", "op": "not_in", "value": ["ok"]}),
+                true,
+            ),
+            (
+                json!({"field": "status", "op": "starts_with", "value": "err"}),
+                true,
+            ),
+            (
+                json!({"field": "status", "op": "matches", "value": "^e.+r$"}),
+                true,
+            ),
+            (
+                json!({"field": "tags", "op": "contains", "value": "hot"}),
+                true,
+            ),
+            (
+                json!({"field": "status", "op": "contains", "value": "rro"}),
+                true,
+            ),
+            (
+                json!({"field": "seen", "op": "gt", "value": "2026-01-01T00:00:00+02:00"}),
+                true,
+            ),
             (json!({"field": "ok", "op": "eq", "value": false}), false),
             (json!({"field": "missing_one", "op": "missing"}), true),
             (json!({"field": "status", "op": "exists"}), true),
-            (json!({"all": [{"field": "temp", "op": "gt", "value": 30}, {"not": {"field": "ok", "op": "eq", "value": false}}]}), true),
-            (json!({"any": [{"field": "count", "op": "lt", "value": 1}, {"field": "status", "op": "eq", "value": "x"}]}), false),
+            (
+                json!({"all": [{"field": "temp", "op": "gt", "value": 30}, {"not": {"field": "ok", "op": "eq", "value": false}}]}),
+                true,
+            ),
+            (
+                json!({"any": [{"field": "count", "op": "lt", "value": 1}, {"field": "status", "op": "eq", "value": "x"}]}),
+                false,
+            ),
         ];
         let mut lax = s.clone();
-        lax.fields.push(serde_json::from_value(json!({"key": "missing_one", "type": "STRING"})).unwrap());
-        let payload = input(json!({"status": "error", "temp": 31.5, "count": 3, "ok": true, "tags": ["hot", "new"]}));
+        lax.fields
+            .push(serde_json::from_value(json!({"key": "missing_one", "type": "STRING"})).unwrap());
+        let payload = input(
+            json!({"status": "error", "temp": 31.5, "count": 3, "ok": true, "tags": ["hot", "new"]}),
+        );
         let mut payload = payload;
         if let Value::Object(fields) = &mut payload {
-            fields.push(("seen".into(), value::from_json(&json!("2026-01-01T00:00:00Z"), Some(&s.fields[3])).unwrap()));
+            fields.push((
+                "seen".into(),
+                value::from_json(&json!("2026-01-01T00:00:00Z"), Some(&s.fields[3])).unwrap(),
+            ));
         }
         for (condition, expected) in cases {
             let w = when(condition.clone(), Some(&lax)).unwrap();
@@ -366,17 +418,37 @@ mod tests {
         let s = schema();
         let problems = |c: serde_json::Value| match MappingSpec::parse(&json!({"when": c})) {
             Err(e) => e,
-            Ok(spec) => compile(spec.unwrap().when.as_ref().unwrap(), Some(&s)).err().unwrap_or_default(),
+            Ok(spec) => compile(spec.unwrap().when.as_ref().unwrap(), Some(&s))
+                .err()
+                .unwrap_or_default(),
         };
         assert!(problems(json!({"field": "nope", "op": "eq", "value": 1}))[0].contains("nope"));
-        assert!(problems(json!({"field": "temp", "op": "eq", "value": "hot"}))[0].contains("value"));
-        assert!(problems(json!({"field": "ok", "op": "gt", "value": true}))[0].contains("no order"));
-        assert!(problems(json!({"field": "temp", "op": "starts_with", "value": "1"}))[0].contains("STRING"));
-        assert!(problems(json!({"field": "status", "op": "matches", "value": "("}))[0].contains("regular expression"));
-        assert!(problems(json!({"field": "status", "op": "in", "value": "x"}))[0].contains("array"));
-        assert!(problems(json!({"field": "status", "op": "exists", "value": 1}))[0].contains("no value"));
+        assert!(
+            problems(json!({"field": "temp", "op": "eq", "value": "hot"}))[0].contains("value")
+        );
+        assert!(
+            problems(json!({"field": "ok", "op": "gt", "value": true}))[0].contains("no order")
+        );
+        assert!(
+            problems(json!({"field": "temp", "op": "starts_with", "value": "1"}))[0]
+                .contains("STRING")
+        );
+        assert!(
+            problems(json!({"field": "status", "op": "matches", "value": "("}))[0]
+                .contains("regular expression")
+        );
+        assert!(
+            problems(json!({"field": "status", "op": "in", "value": "x"}))[0].contains("array")
+        );
+        assert!(
+            problems(json!({"field": "status", "op": "exists", "value": 1}))[0]
+                .contains("no value")
+        );
         assert!(problems(json!({"field": "status", "op": "eq"}))[0].contains("needs a value"));
         assert!(problems(json!({"all": []}))[0].contains("empty"));
-        assert!(problems(json!({"all": [{"field": "a", "op": "exists"}], "field": "b"}))[0].contains("exactly one"));
+        assert!(
+            problems(json!({"all": [{"field": "a", "op": "exists"}], "field": "b"}))[0]
+                .contains("exactly one")
+        );
     }
 }

@@ -1,0 +1,16 @@
+# What every event must satisfy (JSON Schema, draft 2020-12). Without a
+# payload schema, the node's fields come from these properties.
+type: object
+required: [device, temp]
+properties:
+  device:
+    type: string
+    description: The sensor's id.
+    pattern: "^[a-z0-9-]+$"
+  temp:
+    type: number
+    description: Temperature in °C.
+    minimum: -40
+    maximum: 125
+  unit:
+    enum: [C, F]

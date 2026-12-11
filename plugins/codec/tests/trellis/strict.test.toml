@@ -1,0 +1,11 @@
+name = "YAML: a quoted number fits; a broken document is NACKed"
+launch_args = "strict.json"
+
+[[steps]]
+send = "payloads/yaml_good.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "n", eq = 12 }, { count = 1 }]
+
+[[steps]]
+send = "payloads/yaml_bad.json"
+expect_ack = { nack = { retryable = false } }

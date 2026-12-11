@@ -8,8 +8,25 @@ use flwrs_plugin::schema::payload::{
     FieldDefinition, PluginPayload, SchemaDefinition, field_type::Enum as FieldType,
 };
 use flwrs_plugin::schema::protocol::EventMetadata;
+use flwrs_types::codec::Format;
+use flwrs_types::digest::{Algorithm, TextEncoding};
 use flwrs_types::json;
 use std::sync::Arc;
+
+/// A document decoded and fitted to `def` (JSON as constants are; the other
+/// formats with their own shaping: CSV cells read as numbers, …).
+fn decode(format: &Format, text: &[u8], def: Option<&FieldDefinition>) -> Result<Value, String> {
+    match format {
+        Format::Json => json::decode(text, def),
+        _ => {
+            let value = format.decode(text)?;
+            match def {
+                Some(def) => flwrs_types::codec::shape::shape(value, def, &format.shaping()),
+                None => Ok(value),
+            }
+        }
+    }
+}
 
 /// A compiled mapping: dot-notation rules, plus Lua rules,
 /// `script` and `filter` with the `mapping-lua` feature.
@@ -40,7 +57,11 @@ pub(crate) fn compile(
     schemas: Schemas,
 ) -> Result<Arc<dyn Mapping>, Vec<String>> {
     let mut errors = vec![];
-    let when = match spec.when.as_ref().map(|w| super::when::compile(w, schemas.source)) {
+    let when = match spec
+        .when
+        .as_ref()
+        .map(|w| super::when::compile(w, schemas.source))
+    {
         None => None,
         Some(Ok(w)) => Some(w),
         Some(Err(e)) => {
@@ -72,6 +93,24 @@ pub(crate) fn compile(
     let mut rules = vec![];
     for (i, rule) in spec.rules.iter().flatten().enumerate() {
         let label = format!("mapping.rules[{i}]");
+        let text_codec = |c: Option<Codec>| c.and_then(Codec::text_encoding);
+        if let Some(source) = &rule.source
+            && (rule.hash.is_some()
+                || text_codec(rule.encode).is_some()
+                || text_codec(rule.decode).is_some())
+        {
+            let op = match (rule.hash, text_codec(rule.encode), text_codec(rule.decode)) {
+                (Some(algorithm), encoding, _) => BytesOp::Hash(algorithm, encoding),
+                (None, Some(encoding), _) => BytesOp::Encode(encoding),
+                (None, None, Some(encoding)) => BytesOp::Decode(encoding),
+                (None, None, None) => unreachable!(),
+            };
+            match compile_bytes(op, source, &rule.target, schemas) {
+                Ok(rule) => rules.push(rule),
+                Err(e) => errors.push(format!("{label}: {e}")),
+            }
+            continue;
+        }
         if let (Some(codec), Some(source)) = (rule.decode, &rule.source) {
             match compile_decode(codec, source, &rule.target, schemas) {
                 Ok(rule) => rules.push(rule),
@@ -195,19 +234,35 @@ fn compile_decode(
     target: &str,
     schemas: Schemas,
 ) -> Result<Rule, String> {
-    let Codec::Json = codec;
+    let format = codec.format()?;
     let source = Path::parse(source).map_err(|e| format!("source: {e}"))?;
     if let Some(def) = schemas
         .source
         .map(|s| source.resolve(s))
         .transpose()
         .map_err(|e| format!("source: {e} (source's output schema)"))?
-        && !matches!(def.r#type(), FieldType::String | FieldType::Bytes)
     {
-        return Err(format!(
-            "{source} is a {}; only BYTES or STRING can be decoded",
-            def.r#type().as_str_name()
-        ));
+        match def.r#type() {
+            FieldType::Bytes => {}
+            FieldType::String if !codec.is_binary() => {}
+            FieldType::String => {
+                return Err(format!(
+                    "{source} is a STRING; {} is binary, decoded from BYTES",
+                    codec.name()
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "{source} is a {}; only BYTES or STRING can be decoded",
+                    other.as_str_name()
+                ));
+            }
+        }
+    }
+    if codec == Codec::Csv && target == ROOT {
+        return Err(
+            "csv decodes to a list of rows: decode it into an ARRAY field, not \".\"".into(),
+        );
     }
     let (target, def) = if target == ROOT {
         let def = schemas.target.map(|s| FieldDefinition {
@@ -226,10 +281,20 @@ fn compile_decode(
             .cloned();
         (Output::Path(path), def)
     };
+    if codec == Codec::Csv
+        && let Some(def) = &def
+        && def.r#type() != FieldType::Array
+    {
+        return Err(format!(
+            "target: a {}; csv decodes to a list of rows (an ARRAY)",
+            def.r#type().as_str_name()
+        ));
+    }
     Ok(Rule::Decode {
         source,
         target,
         def,
+        format,
     })
 }
 
@@ -240,7 +305,7 @@ fn compile_encode(
     target: &str,
     schemas: Schemas,
 ) -> Result<Rule, String> {
-    let Codec::Json = codec;
+    let format = codec.format()?;
     let source = if source == ROOT {
         Input::Root
     } else {
@@ -259,7 +324,13 @@ fn compile_encode(
         .map_err(|e| format!("target: {e} (target's input schema)"))?;
     let as_string = match def.map(|d| d.r#type()) {
         None | Some(FieldType::Bytes) => false,
-        Some(FieldType::String) => true,
+        Some(FieldType::String) if !codec.is_binary() => true,
+        Some(FieldType::String) => {
+            return Err(format!(
+                "{path} is a STRING; {} is binary, encoded into BYTES",
+                codec.name()
+            ));
+        }
         Some(other) => {
             return Err(format!(
                 "{path} is a {}; encoded text goes into BYTES or STRING",
@@ -271,26 +342,196 @@ fn compile_encode(
         source,
         target: path,
         as_string,
+        format,
     })
+}
+
+/// A rule on the source's bytes: hashed, or written as text, or read
+/// back from text.
+#[derive(Debug, Clone, Copy)]
+enum BytesOp {
+    /// A digest, written as the text encoding if given.
+    Hash(Algorithm, Option<TextEncoding>),
+    Encode(TextEncoding),
+    Decode(TextEncoding),
+}
+
+/// What a bytes rule writes.
+#[derive(Debug, Clone, Copy)]
+enum BytesOut {
+    /// A STRING of this text encoding.
+    Text(TextEncoding),
+    /// The same text, as BYTES.
+    TextBytes(TextEncoding),
+    /// The bytes themselves.
+    Raw,
+    /// The bytes as a STRING (they must be UTF-8).
+    Utf8,
+    /// A checksum as an integer of this type.
+    Number(FieldType),
+}
+
+fn compile_bytes(
+    op: BytesOp,
+    source: &str,
+    target: &str,
+    schemas: Schemas,
+) -> Result<Rule, String> {
+    let source = if source == ROOT {
+        if !matches!(op, BytesOp::Hash(..)) {
+            return Err("source \".\" (the whole input) can be hashed, not written as text".into());
+        }
+        Input::Root
+    } else {
+        let path = Path::parse(source).map_err(|e| format!("source: {e}"))?;
+        if let Some(def) = schemas
+            .source
+            .map(|s| path.resolve(s))
+            .transpose()
+            .map_err(|e| format!("source: {e} (source's output schema)"))?
+            && !matches!(op, BytesOp::Hash(..))
+            && !matches!(def.r#type(), FieldType::Bytes | FieldType::String)
+        {
+            return Err(format!(
+                "{path} is a {}; only BYTES or STRING can be {}",
+                def.r#type().as_str_name(),
+                match op {
+                    BytesOp::Decode(_) => "decoded",
+                    _ => "encoded",
+                }
+            ));
+        }
+        Input::Path(path)
+    };
+    if target == ROOT {
+        return Err("target \".\": this rule writes a field".into());
+    }
+    let path = Path::parse(target).map_err(|e| format!("target: {e}"))?;
+    let def = schemas
+        .target
+        .map(|s| path.resolve(s))
+        .transpose()
+        .map_err(|e| format!("target: {e} (target's input schema)"))?;
+    let target_type = def.map(|d| d.r#type());
+    let refuse = |what: &str| {
+        Err(format!(
+            "{path} is a {}; {what}",
+            target_type.map_or("?", |t| t.as_str_name())
+        ))
+    };
+    let out = match (op, target_type) {
+        (BytesOp::Hash(_, Some(e)) | BytesOp::Encode(e), None | Some(FieldType::String)) => {
+            BytesOut::Text(e)
+        }
+        (BytesOp::Hash(_, Some(e)) | BytesOp::Encode(e), Some(FieldType::Bytes)) => {
+            BytesOut::TextBytes(e)
+        }
+        (BytesOp::Hash(_, Some(_)) | BytesOp::Encode(_), _) => {
+            return refuse("text goes into STRING or BYTES");
+        }
+        (BytesOp::Hash(_, None), None | Some(FieldType::String)) => {
+            BytesOut::Text(TextEncoding::Hex)
+        }
+        (BytesOp::Hash(_, None), Some(FieldType::Bytes)) => BytesOut::Raw,
+        (BytesOp::Hash(a, None), Some(t @ (FieldType::U32 | FieldType::U64 | FieldType::I64))) => {
+            match (a.number_bits(), t) {
+                (None, _) => {
+                    return refuse(&format!(
+                        "{} is a hash, not a checksum: it goes into STRING or BYTES",
+                        a.name()
+                    ));
+                }
+                (Some(64), FieldType::U32 | FieldType::I64) => {
+                    return refuse(&format!("{} is 64 bits: use a U64", a.name()));
+                }
+                _ => BytesOut::Number(t),
+            }
+        }
+        (BytesOp::Hash(..), _) => return refuse("a digest goes into STRING, BYTES or an integer"),
+        (BytesOp::Decode(_), None | Some(FieldType::Bytes)) => BytesOut::Raw,
+        (BytesOp::Decode(_), Some(FieldType::String)) => BytesOut::Utf8,
+        (BytesOp::Decode(_), _) => return refuse("decoded bytes go into BYTES or STRING"),
+    };
+    Ok(Rule::Bytes {
+        source,
+        target: path,
+        op,
+        out,
+    })
+}
+
+/// A value's bytes for a hash: BYTES as they are, STRING as UTF-8,
+/// anything else its JSON text.
+fn bytes_of(value: &Value) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+    use std::borrow::Cow;
+    Ok(match value {
+        Value::Bytes(b) => Cow::Borrowed(b),
+        Value::String(s) => Cow::Borrowed(s.as_bytes()),
+        other => Cow::Owned(json::encode(other)?.into_bytes()),
+    })
+}
+
+impl BytesOp {
+    fn apply(self, value: &Value, out: BytesOut) -> Result<Value, String> {
+        let bytes = match (self, value) {
+            (BytesOp::Hash(a, _), v) => {
+                let data = bytes_of(v)?;
+                if let BytesOut::Number(t) = out {
+                    let n = a.number(&data).unwrap_or_default();
+                    return Ok(match t {
+                        FieldType::U32 => Value::U32(n as u32),
+                        FieldType::I64 => Value::I64(n as i64),
+                        _ => Value::U64(n),
+                    });
+                }
+                a.digest(&data)
+            }
+            (BytesOp::Encode(_), Value::Bytes(b)) => b.clone(),
+            (BytesOp::Encode(_), Value::String(s)) => s.as_bytes().to_vec(),
+            (BytesOp::Decode(e), Value::String(s)) => e.decode(s.as_bytes())?,
+            (BytesOp::Decode(e), Value::Bytes(b)) => e.decode(b)?,
+            (_, other) => {
+                return Err(format!("a {} isn't BYTES or STRING", other.type_name()));
+            }
+        };
+        Ok(match out {
+            BytesOut::Text(e) => Value::String(e.encode(&bytes)),
+            BytesOut::TextBytes(e) => Value::Bytes(e.encode(&bytes).into_bytes()),
+            BytesOut::Raw => Value::Bytes(bytes),
+            BytesOut::Utf8 => Value::String(
+                String::from_utf8(bytes).map_err(|_| "the decoded bytes aren't UTF-8 text")?,
+            ),
+            BytesOut::Number(_) => unreachable!("numbers are hashes"),
+        })
+    }
 }
 
 #[derive(Debug)]
 enum Rule {
+    /// The source's bytes hashed, encoded as text or decoded from it.
+    Bytes {
+        source: Input,
+        target: Path,
+        op: BytesOp,
+        out: BytesOut,
+    },
     Copy {
         source: Path,
         target: Path,
     },
-    /// JSON text at `source` → a value (shaped by `def`) at `target`.
+    /// A document at `source` → a value (shaped by `def`) at `target`.
     Decode {
         source: Path,
         target: Output,
         def: Option<FieldDefinition>,
+        format: Format,
     },
-    /// The value at `source` → JSON text at `target` (STRING, else BYTES).
+    /// The value at `source` → a document at `target` (STRING, else BYTES).
     Encode {
         source: Input,
         target: Path,
         as_string: bool,
+        format: Format,
     },
     Set {
         target: Path,
@@ -359,6 +600,25 @@ impl Mapping for DotMapping {
             match rule {
                 // Sources read the input, not the output so far. A source
                 // that isn't there leaves the target alone.
+                Rule::Bytes {
+                    source,
+                    target,
+                    op,
+                    out: kind,
+                } => {
+                    let found = match source {
+                        Input::Root => &input,
+                        Input::Path(path) => match path.get(&input) {
+                            None | Some(Value::Null) => continue,
+                            Some(found) => found,
+                        },
+                    };
+                    let value = op.apply(found, *kind).map_err(|e| match source {
+                        Input::Root => format!("{target}: {e}"),
+                        Input::Path(path) => format!("{path}: {e}"),
+                    })?;
+                    target.set(&mut out, value)?;
+                }
                 Rule::Copy { source, target } => {
                     if let Some(found) = source.get(&input) {
                         target.set(&mut out, found.clone())?;
@@ -368,6 +628,7 @@ impl Mapping for DotMapping {
                     source,
                     target,
                     def,
+                    format,
                 } => {
                     let text = match source.get(&input) {
                         None | Some(Value::Null) => continue,
@@ -375,19 +636,21 @@ impl Mapping for DotMapping {
                         Some(Value::Bytes(b)) => b.as_slice(),
                         Some(other) => {
                             return Err(format!(
-                                "{source}: a {} isn't JSON text",
-                                other.type_name()
+                                "{source}: a {} isn't a {} document",
+                                other.type_name(),
+                                format.name()
                             ));
                         }
                     };
                     let decoded =
-                        json::decode(text, def.as_ref()).map_err(|e| format!("{source}: {e}"))?;
+                        decode(format, text, def.as_ref()).map_err(|e| format!("{source}: {e}"))?;
                     match target {
                         Output::Root => match decoded {
                             Value::Object(_) => out = decoded,
                             other => {
                                 return Err(format!(
-                                    "{source}: the JSON is a {}, but the whole output must be an object",
+                                    "{source}: the {} document is a {}, but the whole output must be an object",
+                                    format.name(),
                                     other.type_name()
                                 ));
                             }
@@ -399,6 +662,7 @@ impl Mapping for DotMapping {
                     source,
                     target,
                     as_string,
+                    format,
                 } => {
                     let found = match source {
                         Input::Root => &input,
@@ -407,11 +671,13 @@ impl Mapping for DotMapping {
                             None => continue,
                         },
                     };
-                    let text = json::encode(found).map_err(|e| format!("{target}: {e}"))?;
+                    let bytes = format.encode(found).map_err(|e| format!("{target}: {e}"))?;
                     let text = if *as_string {
-                        Value::String(text)
+                        Value::String(String::from_utf8(bytes).map_err(|_| {
+                            format!("{target}: the {} document isn't UTF-8 text", format.name())
+                        })?)
                     } else {
-                        Value::Bytes(text.into_bytes())
+                        Value::Bytes(bytes)
                     };
                     target.set(&mut out, text)?;
                 }
@@ -958,6 +1224,116 @@ mod tests {
     }
 
     #[test]
+    fn hashes_and_text_encodings() {
+        let from = body_schema();
+        let to = parse_json(
+            r#"{"fields": [
+                {"key": "hex", "type": "STRING"}, {"key": "b64", "type": "STRING"},
+                {"key": "raw", "type": "BYTES"}, {"key": "crc", "type": "U32"},
+                {"key": "xx", "type": "U64"}, {"key": "whole", "type": "STRING"},
+                {"key": "text", "type": "STRING"}, {"key": "back", "type": "BYTES"}
+            ]}"#,
+        )
+        .unwrap();
+        let schemas = Schemas {
+            source: Some(&from),
+            target: Some(&to),
+        };
+        let m = compile(
+            &spec(json!({"mode": "replace", "rules": [
+                {"target": "hex", "source": "body", "hash": "sha256"},
+                {"target": "b64", "source": "body", "hash": "sha256", "encode": "base64"},
+                {"target": "raw", "source": "body", "hash": "sha256"},
+                {"target": "crc", "source": "body", "hash": "crc32"},
+                {"target": "xx", "source": "body", "hash": "xxh64"},
+                {"target": "whole", "source": ".", "hash": "sha256"},
+                {"target": "text", "source": "body", "encode": "base64url"},
+                {"target": "back", "source": "topic", "decode": "hex"}
+            ]})),
+            schemas,
+        )
+        .unwrap();
+        let input = Value::Object(vec![
+            ("body".into(), Value::Bytes(b"abc".to_vec())),
+            ("topic".into(), Value::String("FBff".into())),
+        ]);
+        let out = apply(&m, &input.clone().into_payload().unwrap()).unwrap();
+        let get = |k: &str| Path::parse(k).unwrap().get(&out).cloned().unwrap();
+        let sha = flwrs_types::digest::Algorithm::Sha256.digest(b"abc");
+        assert_eq!(
+            get("hex"),
+            Value::String(
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into()
+            )
+        );
+        assert_eq!(get("b64"), Value::String(TextEncoding::Base64.encode(&sha)));
+        assert_eq!(get("raw"), Value::Bytes(sha));
+        assert_eq!(
+            get("crc"),
+            Value::U32(Algorithm::Crc32.number(b"abc").unwrap() as u32)
+        );
+        assert_eq!(
+            get("xx"),
+            Value::U64(Algorithm::Xxh64.number(b"abc").unwrap())
+        );
+        // The whole input is hashed as its JSON text.
+        let text = json::encode(&input).unwrap();
+        assert_eq!(
+            get("whole"),
+            Value::String(TextEncoding::Hex.encode(&Algorithm::Sha256.digest(text.as_bytes())))
+        );
+        assert_eq!(get("text"), Value::String("YWJj".into()));
+        assert_eq!(get("back"), Value::Bytes(vec![0xfb, 0xff]));
+        // Bad text is a mapping error; a missing source a no-op.
+        let bad = Value::Object(vec![("topic".into(), Value::String("xyz".into()))]);
+        assert!(
+            apply(&m, &bad.into_payload().unwrap())
+                .unwrap_err()
+                .contains("topic: not hex")
+        );
+
+        let problems = |rule: serde_json::Value| {
+            compile(&spec(json!({"rules": [rule]})), schemas)
+                .err()
+                .map(|e| e.join("; "))
+                .unwrap_or_default()
+        };
+        assert!(
+            problems(json!({"target": "xx", "source": "body", "hash": "sha256"}))
+                .contains("not a checksum")
+        );
+        assert!(
+            problems(json!({"target": "crc", "source": "body", "hash": "xxh64"}))
+                .contains("64 bits")
+        );
+        assert!(
+            problems(json!({"target": "crc", "source": "body", "encode": "hex"}))
+                .contains("STRING or BYTES")
+        );
+        assert!(
+            problems(json!({"target": "text", "source": ".", "encode": "hex"}))
+                .contains("can be hashed")
+        );
+        let e = MappingSpec::parse(&json!({"rules": [
+            {"target": "a", "source": "b", "hash": "sha256", "encode": "json"},
+            {"target": "a", "source": "b", "hash": "sha256", "decode": "hex"},
+            {"target": "a", "value": 1, "hash": "sha256"}
+        ]}))
+        .unwrap_err()
+        .join("; ");
+        assert!(
+            e.contains("encoded as base64, base64url or hex, not json"),
+            "{e}"
+        );
+        assert!(e.contains("hash can't go with decode"), "{e}");
+        assert!(e.contains("go with a source"), "{e}");
+        assert!(
+            MappingSpec::parse(&json!({"rules": [{"target": "a", "source": "b", "hash": "md5"}]}))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn codec_rules_are_checked() {
         let (bodies, readings) = (body_schema(), reading_schema());
         let check = |rules: serde_json::Value, mode: Option<&str>| {
@@ -981,7 +1357,7 @@ mod tests {
             (
                 json!([{"target": "x", "source": ".", "decode": "json"}]),
                 None,
-                "only for an encode rule",
+                "only for an encode or hash rule",
             ),
             (
                 json!([{"target": "x", "value": 1, "decode": "json"}]),
@@ -994,7 +1370,7 @@ mod tests {
                 "not both",
             ),
             (
-                json!([{"target": "x", "source": "a", "decode": "yaml"}]),
+                json!([{"target": "x", "source": "a", "decode": "toml"}]),
                 None,
                 "unknown variant",
             ),
@@ -1041,5 +1417,132 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[cfg(feature = "mapping-formats")]
+    #[test]
+    fn decodes_and_encodes_other_formats() {
+        let (from, to) = (body_schema(), reading_schema());
+        let schemas = Schemas {
+            source: Some(&from),
+            target: Some(&to),
+        };
+        let whole = |codec: &str| {
+            compile(
+                &spec(json!({"mode": "replace", "rules": [{"target": ".", "source": "body", "decode": codec}]})),
+                schemas,
+            )
+            .unwrap()
+        };
+        let expected = Value::Object(vec![
+            ("device".into(), Value::String("d1".into())),
+            ("temp".into(), Value::F64(21.5)),
+            ("count".into(), Value::U64(3)),
+        ]);
+        // YAML and XML: text where numbers are declared is read as numbers.
+        let yaml = apply(
+            &whole("yaml"),
+            &body("device: d1\ntemp: '21.5'\ncount: 3\n"),
+        );
+        assert_eq!(yaml, Ok(expected.clone()));
+        let xml = apply(
+            &whole("xml"),
+            &body("<r><device>d1</device><temp>21.5</temp><count>3</count></r>"),
+        );
+        assert_eq!(xml, Ok(expected.clone()));
+        // MessagePack round trip: encoded from a reading, decoded back.
+        let (r, b) = (reading_schema(), body_schema());
+        let encode = compile(
+            &spec(json!({"mode": "replace", "rules": [{"target": "body", "source": ".", "encode": "msgpack"}]})),
+            Schemas {
+                source: Some(&r),
+                target: Some(&b),
+            },
+        )
+        .unwrap();
+        let reading = expected.clone().into_payload().unwrap();
+        let packed = apply(&encode, &reading).unwrap();
+        let back = apply(&whole("msgpack"), &packed.into_payload().unwrap());
+        assert_eq!(back, Ok(expected));
+        // CSV: rows into an ARRAY field, typed by its element.
+        let rows: SchemaDefinition = parse_json(
+            r#"{"fields": [{"key": "rows", "type": "ARRAY", "nested_type_definition": {"type": "OBJECT",
+                "object_fields": [{"key": "id", "type": "I32"}, {"key": "name", "type": "STRING"}]}}]}"#,
+        )
+        .unwrap();
+        let csv = compile(
+            &spec(json!({"mode": "replace", "rules": [{"target": "rows", "source": "body", "decode": "csv"}]})),
+            Schemas {
+                source: Some(&from),
+                target: Some(&rows),
+            },
+        )
+        .unwrap();
+        let out = apply(&csv, &body("id,name\n1,a\n2,b\n")).unwrap();
+        let json = flwrs_types::json::to_json(&out).unwrap();
+        assert_eq!(
+            json,
+            json!({"rows": [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]})
+        );
+        // Refused when saved: CSV into the whole output or a non-array,
+        // MessagePack from or into STRING.
+        let refused =
+            |rules: serde_json::Value, source: &SchemaDefinition, target: &SchemaDefinition| {
+                compile(
+                    &spec(json!({"mode": "replace", "rules": rules})),
+                    Schemas {
+                        source: Some(source),
+                        target: Some(target),
+                    },
+                )
+                .unwrap_err()
+                .join("; ")
+            };
+        let e = refused(
+            json!([{"target": ".", "source": "body", "decode": "csv"}]),
+            &from,
+            &to,
+        );
+        assert!(e.contains("decode it into an ARRAY field"), "{e}");
+        let e = refused(
+            json!([{"target": "temp", "source": "body", "decode": "csv"}]),
+            &from,
+            &to,
+        );
+        assert!(e.contains("a F64; csv decodes to a list of rows"), "{e}");
+        let e = refused(
+            json!([{"target": "temp", "source": "topic", "decode": "msgpack"}]),
+            &from,
+            &to,
+        );
+        assert!(e.contains("msgpack is binary, decoded from BYTES"), "{e}");
+        let e = refused(
+            json!([{"target": "topic", "source": ".", "encode": "msgpack"}]),
+            &r,
+            &b,
+        );
+        assert!(e.contains("msgpack is binary, encoded into BYTES"), "{e}");
+    }
+
+    #[cfg(not(feature = "mapping-formats"))]
+    #[test]
+    fn a_build_without_formats_refuses_them() {
+        for codec in ["yaml", "msgpack", "csv", "xml"] {
+            let errors = compile(
+                &spec(json!({"rules": [{"target": "x", "source": "body", "decode": codec}]})),
+                Schemas::default(),
+            )
+            .unwrap_err();
+            assert!(
+                errors[0].contains("the mapping-formats feature"),
+                "{errors:?}"
+            );
+        }
+        // JSON needs no feature.
+        compile(
+            &spec(json!({"rules": [{"target": "x", "source": "body", "decode": "json"}]})),
+            Schemas::default(),
+        )
+        .unwrap();
     }
 }

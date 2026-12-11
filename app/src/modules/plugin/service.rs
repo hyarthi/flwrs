@@ -939,7 +939,10 @@ pub(crate) mod tests {
         );
         assert!(!upload.exists(), "upload file removed");
         // The upload, and the node types built into the server.
-        assert_eq!(f.service.list().await.unwrap().len(), 1 + crate::modules::builtin::builtins().len());
+        assert_eq!(
+            f.service.list().await.unwrap().len(),
+            1 + crate::modules::builtin::builtins().len()
+        );
         assert!(f.service.check_installations().await.unwrap().is_empty());
         // staging is left clean
         assert_eq!(

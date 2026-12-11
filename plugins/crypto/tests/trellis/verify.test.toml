@@ -1,0 +1,11 @@
+name = "verify: a GitHub webhook's signature checked; a tampered body refused"
+launch_args = "verify.json"
+
+[[steps]]
+send = "payloads/signed.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "id", eq = "60415d5f616602aa" }]
+
+[[steps]]
+send = "payloads/tampered.json"
+expect_ack = { nack = { retryable = false } }

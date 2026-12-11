@@ -1,0 +1,5 @@
+{
+  "format": "yaml",
+  "as_text": true,
+  "record_schema": { "fields": [{ "key": "n", "type": "I32" }] }
+}

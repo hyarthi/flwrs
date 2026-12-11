@@ -31,7 +31,13 @@ pub(crate) fn builtins() -> Vec<Plugin> {
     all
 }
 
-pub(crate) fn manifest(id: &str, name: &str, plugin_type: &str, description: &str, schemas: Value) -> String {
+pub(crate) fn manifest(
+    id: &str,
+    name: &str,
+    plugin_type: &str,
+    description: &str,
+    schemas: Value,
+) -> String {
     json!({
         "manifest_version": 2,
         "id": id,

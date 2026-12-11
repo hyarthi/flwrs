@@ -953,21 +953,24 @@ impl Service {
             if plugin.id == crate::modules::catch::CATCH {
                 let settings = crate::modules::catch::Settings::of(&node.config.launch_args);
                 for id in settings.nodes.iter().filter(|id| !node_ids.contains(*id)) {
-                    check
-                        .warnings
-                        .push(format!("{label}: config.launch_args.nodes: no node {id} in this scene"));
+                    check.warnings.push(format!(
+                        "{label}: config.launch_args.nodes: no node {id} in this scene"
+                    ));
                 }
-                for id in settings.groups.iter().filter(|id| !groups.iter().any(|g| g.id == **id)) {
-                    check
-                        .warnings
-                        .push(format!("{label}: config.launch_args.groups: no group {id} in this scene"));
+                for id in settings
+                    .groups
+                    .iter()
+                    .filter(|id| !groups.iter().any(|g| g.id == **id))
+                {
+                    check.warnings.push(format!(
+                        "{label}: config.launch_args.groups: no group {id} in this scene"
+                    ));
                 }
             }
             if crate::modules::tunnel::is_tunnel(&plugin.id) {
                 if tunnel_world.is_none() {
                     let name = conn.get_scene(scene_id).await?.name;
-                    tunnel_world =
-                        Some(tunnels::world(&mut *conn, store, scene_id, &name).await?);
+                    tunnel_world = Some(tunnels::world(&mut *conn, store, scene_id, &name).await?);
                 }
                 let (problems, warnings) =
                     tunnels::check(tunnel_world.as_deref().unwrap_or_default(), &node);
@@ -2858,7 +2861,10 @@ pub(crate) mod tests {
                 .await
                 .unwrap_err(),
         );
-        assert!(errors.iter().any(|e| e.contains("config.inject: a sink")), "{errors:?}");
+        assert!(
+            errors.iter().any(|e| e.contains("config.inject: a sink")),
+            "{errors:?}"
+        );
         // Their own rules, on save.
         let errors = invalid(
             f.service
@@ -2869,7 +2875,10 @@ pub(crate) mod tests {
                 .await
                 .unwrap_err(),
         );
-        assert!(errors[0].contains("config.inject[0]: give either"), "{errors:?}");
+        assert!(
+            errors[0].contains("config.inject[0]: give either"),
+            "{errors:?}"
+        );
         // Values that don't fit the out schema: saved, with a warning.
         // (test-script's out schema: `text`, a string.)
         let text = json!({"fields": [{"key": "text", "type": "STRING"}]});
@@ -2888,7 +2897,10 @@ pub(crate) mod tests {
         let check = f.service.check(&s.id).await.unwrap();
         // (test-script is registered without files.)
         assert!(
-            check.problems.iter().all(|p| p.contains("files are missing")),
+            check
+                .problems
+                .iter()
+                .all(|p| p.contains("files are missing")),
             "{:?}",
             check.problems
         );

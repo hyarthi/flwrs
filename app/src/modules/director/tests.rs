@@ -5,9 +5,9 @@
 mod catch;
 mod groups;
 mod inject;
-mod tunnel;
 mod preflight;
 mod stores;
+mod tunnel;
 
 use super::engine::Engine;
 use super::handle::{DirectorCommand, DirectorHandle, SceneState, SceneStatus};

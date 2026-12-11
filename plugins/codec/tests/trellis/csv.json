@@ -1,0 +1,15 @@
+{
+  "format": "csv",
+  "records": "split",
+  "as_text": true,
+  "keep": { "fields": [{ "key": "topic", "type": "STRING" }] },
+  "record_schema": {
+    "fields": [
+      { "key": "id", "type": "U32" },
+      { "key": "temp", "type": "F64" },
+      { "key": "seen", "type": "DATETIME" }
+    ]
+  },
+  "validate": { "type": "object", "properties": { "temp": { "maximum": 100 } } },
+  "on_error": "emit"
+}

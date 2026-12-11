@@ -1,0 +1,8 @@
+# flwrs-trellis settings for the crypto transform (its configurator writes the payload
+# schemas from the settings in tests/trellis/).
+
+[audit]
+launch_args = "tests/trellis/verify.json"
+
+[test]
+files = ["tests/trellis/*.test.toml"]

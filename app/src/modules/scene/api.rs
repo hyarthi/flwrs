@@ -3,7 +3,8 @@ use crate::modules::node_config::SceneDefaults;
 use crate::modules::scene::groups::SceneGroup;
 use crate::modules::scene::service::{self, ListFilters, Service, ServiceError};
 use crate::modules::scene::{
-    api_draft, api_graph, api_inject, api_mapping, api_preflight, api_status, api_transfer, api_uploads,
+    api_draft, api_graph, api_inject, api_mapping, api_preflight, api_status, api_transfer,
+    api_uploads,
 };
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;

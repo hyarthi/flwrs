@@ -280,7 +280,10 @@ async fn node_events(
 ) -> Result<Json<EventsPage>, ApiError> {
     scene_node(state.scenes, &id, &node_id).await?;
     let limit = params.limit()?;
-    let info = state.logs.info(&node_id).ok_or_else(|| log_error(EventLogError::NoLog))?;
+    let info = state
+        .logs
+        .info(&node_id)
+        .ok_or_else(|| log_error(EventLogError::NoLog))?;
     check_text(&params, info)?;
     let query = EventLogQuery {
         query_id: 0,
@@ -571,8 +574,11 @@ async fn follow_node(
         let newest = page.entries.iter().map(|e| e.log_seq).max();
         if resume {
             let last = newest.or(after);
-            let entries: Vec<EventEntry> =
-                page.entries.into_iter().map(|e| entry_view(&node_id, e)).collect();
+            let entries: Vec<EventEntry> = page
+                .entries
+                .into_iter()
+                .map(|e| entry_view(&node_id, e))
+                .collect();
             if !entries.is_empty() {
                 let _ = tx
                     .send(Item::Entries(StreamEntries {

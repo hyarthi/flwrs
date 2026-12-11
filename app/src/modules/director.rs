@@ -9,8 +9,8 @@ pub(crate) mod inject;
 pub(crate) mod preflight;
 pub(crate) mod queue;
 pub(crate) mod running;
-pub(crate) mod tunnel;
 mod service;
+pub(crate) mod tunnel;
 // The tests run real plugin processes through shell scripts.
 #[cfg(all(test, unix))]
 mod tests;

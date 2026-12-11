@@ -1,0 +1,15 @@
+name = "valid readings pass unchanged; invalid ones are refused"
+launch_args = "readings.json"
+
+[[steps]]
+send = "payloads/good.json"
+expect_ack = "ack"
+expect_outputs = [{ payload = "payloads/good.json" }]
+
+[[steps]]
+send = "payloads/hot.json"
+expect_ack = { nack = { retryable = false } }
+
+[[steps]]
+send = "payloads/no_temp.json"
+expect_ack = { nack = { retryable = false } }

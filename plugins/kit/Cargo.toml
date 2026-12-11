@@ -19,9 +19,12 @@ default = ["http", "serial-lua"]
 # (the HTTP and WebSocket sources and push sinks).
 http = [
     "dep:axum", "dep:hyper", "dep:hyper-util", "dep:tower", "dep:tokio", "dep:rustls",
-    "dep:tokio-rustls", "dep:x509-parser", "dep:sha256", "dep:log", "dep:jsonschema",
+    "dep:tokio-rustls", "dep:x509-parser", "dep:sha256", "dep:log", "json-schema",
     "dep:base64",
 ]
+# JSON Schema → payload schemas, and validators (the HTTP and WebSocket
+# sources' documents; the codec plugin's record schemas and validate step).
+json-schema = ["dep:jsonschema"]
 # The serial plugins' core: ports, the packet schema, framing, decoding,
 # encoding and the link (reader and writer threads, exchanges).
 serial = ["dep:memchr", "dep:regex", "dep:rustix", "dep:serialport", "dep:pbjson-types", "dep:tokio", "dep:log"]

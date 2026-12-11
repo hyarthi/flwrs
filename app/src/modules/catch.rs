@@ -53,7 +53,8 @@ impl Kind {
 
 /// Caught unless the node lists its own kinds (`dropped` and `node_failed`
 /// are noisy: asked for by name).
-pub(crate) const DEFAULT_KINDS: [Kind; 3] = [Kind::DeadLetter, Kind::MappingError, Kind::PluginError];
+pub(crate) const DEFAULT_KINDS: [Kind; 3] =
+    [Kind::DeadLetter, Kind::MappingError, Kind::PluginError];
 
 /// A catch node's settings.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -143,7 +144,10 @@ impl Failure {
     pub(crate) fn to_event(&self, scene_id: &str, settings: &Settings) -> DataEvent {
         let mut fields: Vec<(String, V)> = vec![
             ("kind".into(), V::String(self.kind.as_str().into())),
-            ("error_time".into(), V::DateTime(crate::modules::director::running::now())),
+            (
+                "error_time".into(),
+                V::DateTime(crate::modules::director::running::now()),
+            ),
             ("scene_id".into(), V::String(scene_id.into())),
             ("node_id".into(), V::String(self.node_id.clone())),
             ("plugin_id".into(), V::String(self.plugin_id.clone())),
@@ -326,7 +330,11 @@ mod tests {
                 .validate_launch_args(&json!({"kinds": ["dropped"], "nodes": ["a"]}))
                 .is_empty()
         );
-        assert!(!rules.validate_launch_args(&json!({"kinds": ["nope"]})).is_empty());
+        assert!(
+            !rules
+                .validate_launch_args(&json!({"kinds": ["nope"]}))
+                .is_empty()
+        );
         let schema = rules.node_schema(Side::Out, &json!({})).unwrap().unwrap();
 
         let settings = Settings::of(&json!({"max_payload_bytes": 8}));

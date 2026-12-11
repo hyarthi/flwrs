@@ -5,7 +5,8 @@
 //! compiled, so scenes without Lua never create one). Only `string`, `table`,
 //! `math` and `utf8` are loaded; `load`, `loadfile`, `dofile`,
 //! `collectgarbage`, `require` and `print` are removed, `json` (encode and
-//! decode, see [`crate::json`]) is added, and `io`, `os`,
+//! decode, see [`crate::json`]), `hash`, `base64` and `hex` (see
+//! [`crate::digest`]) are added, and `io`, `os`,
 //! `debug`, `package` and `coroutine` are never loaded. Chunks run in an
 //! environment where globals can be read but not assigned (so nothing carries
 //! over between events), and the library tables are read-only. `payload` and
@@ -21,6 +22,7 @@
 //! null is `nil`. Results are converted back guided by the target schema, so
 //! an empty `{}` becomes an array or a map as the target field says.
 
+use crate::digest::{Algorithm, TextEncoding};
 use crate::json;
 use crate::value::{self, Value};
 use flwrs_plugin::schema::payload::{
@@ -141,6 +143,20 @@ impl Runtime {
                 ))
             })?;
             globals.raw_set("json", json_library(&lua)?)?;
+            globals.raw_set("hash", hash_library(&lua)?)?;
+            globals.raw_set(
+                "base64",
+                encoding_library(
+                    &lua,
+                    "base64",
+                    TextEncoding::Base64,
+                    Some(TextEncoding::Base64url),
+                )?,
+            )?;
+            globals.raw_set(
+                "hex",
+                encoding_library(&lua, "hex", TextEncoding::Hex, None)?,
+            )?;
             install(&lua, &globals)?;
             // Library tables become read-only views.
             let safe = lua.create_table()?;
@@ -354,6 +370,82 @@ fn json_library(lua: &Lua) -> mlua::Result<Table> {
             plain_lua(lua, &value)
         })?,
     )?;
+    Ok(library)
+}
+
+/// `hash.<algorithm>(data [, encoding]) -> string | integer`: a digest of a
+/// string (bytes as they are), as `"hex"` (the default), `"base64"`,
+/// `"base64url"` or `"bytes"`; the checksums (`crc32`, `xxh64`, `xxh3_64`)
+/// also as `"number"` (a 64-bit one as Lua's signed integer with the same
+/// bits: `string.format("%016x", n)` writes its hex).
+fn hash_library(lua: &Lua) -> mlua::Result<Table> {
+    let library = lua.create_table()?;
+    for algorithm in Algorithm::ALL {
+        let name = algorithm.name();
+        library.raw_set(
+            name,
+            lua.create_function(
+                move |lua, (data, encoding): (mlua::LuaString, Option<String>)| {
+                    let data = data.as_bytes();
+                    let text = |e: TextEncoding| {
+                        lua.create_string(e.encode(&algorithm.digest(&data)))
+                            .map(mlua::Value::String)
+                    };
+                    match encoding.as_deref().unwrap_or("hex") {
+                        "hex" => text(TextEncoding::Hex),
+                        "base64" => text(TextEncoding::Base64),
+                        "base64url" => text(TextEncoding::Base64url),
+                        "bytes" => lua
+                            .create_string(algorithm.digest(&data))
+                            .map(mlua::Value::String),
+                        "number" => match algorithm.number(&data) {
+                            // Same bits; Lua integers are signed.
+                            Some(n) => Ok(mlua::Value::Integer(n as i64)),
+                            None => Err(mlua::Error::runtime(format!(
+                                "hash.{name}: only checksums come as numbers"
+                            ))),
+                        },
+                        other => Err(mlua::Error::runtime(format!(
+                            "hash.{name}: unknown encoding {other:?} (hex, base64, base64url, bytes{})",
+                            if algorithm.number_bits().is_some() { ", number" } else { "" }
+                        ))),
+                    }
+                },
+            )?,
+        )?;
+    }
+    Ok(library)
+}
+
+/// `<name>.encode(bytes) -> text` and `<name>.decode(text) -> bytes` (plus
+/// `encode_url` / `decode_url` with a URL-safe variant); bad text is a Lua
+/// error.
+fn encoding_library(
+    lua: &Lua,
+    name: &'static str,
+    encoding: TextEncoding,
+    url: Option<TextEncoding>,
+) -> mlua::Result<Table> {
+    let library = lua.create_table()?;
+    let mut variants = vec![("encode", "decode", encoding)];
+    if let Some(url) = url {
+        variants.push(("encode_url", "decode_url", url));
+    }
+    for (encode, decode, e) in variants {
+        library.raw_set(
+            encode,
+            lua.create_function(move |_, data: mlua::LuaString| Ok(e.encode(&data.as_bytes())))?,
+        )?;
+        library.raw_set(
+            decode,
+            lua.create_function(move |lua, text: mlua::LuaString| {
+                let bytes = e
+                    .decode(&text.as_bytes())
+                    .map_err(|err| mlua::Error::runtime(format!("{name}.{decode}: {err}")))?;
+                lua.create_string(bytes)
+            })?,
+        )?;
+    }
     Ok(library)
 }
 
@@ -834,6 +926,75 @@ mod tests {
         assert!(e.contains("deeper than"), "{e}");
         // the library is read-only like the others
         assert!(run("json.encode = nil; return 1", Value::Null).is_err());
+    }
+
+    #[test]
+    fn hashes_and_encodings() {
+        let s = |v: &str| Ok(Value::String(v.into()));
+        assert_eq!(
+            run("return hash.sha256('abc')", Value::Null),
+            s("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        assert_eq!(
+            run("return #hash.sha512('abc', 'bytes')", Value::Null),
+            Ok(Value::I64(64))
+        );
+        assert_eq!(
+            run("return hash.crc32('123456789', 'number')", Value::Null),
+            Ok(Value::I64(0xcbf43926))
+        );
+        // A 64-bit checksum keeps its bits; %x writes it unsigned.
+        assert_eq!(
+            run(
+                "return string.format('%016x', hash.xxh64('', 'number'))",
+                Value::Null
+            ),
+            s("ef46db3751d8e999")
+        );
+        assert_eq!(
+            run("return hash.xxh3_64('', 'base64url')", Value::Null),
+            s("LQaABTjTlMI")
+        );
+        assert!(
+            run("return hash.sha256('a', 'number')", Value::Null)
+                .unwrap_err()
+                .contains("only checksums")
+        );
+        assert!(
+            run("return hash.sha256('a', 'octal')", Value::Null)
+                .unwrap_err()
+                .contains("unknown encoding")
+        );
+        // Bytes fields are Lua strings: hashed and encoded as they are.
+        let payload = Value::Object(vec![(
+            "data".into(),
+            Value::Bytes(vec![0xfb, 0xff, 0, 0x10]),
+        )]);
+        assert_eq!(
+            run("return base64.encode(payload.data)", payload.clone()),
+            s("+/8AEA==")
+        );
+        assert_eq!(
+            run("return base64.encode_url(payload.data)", payload.clone()),
+            s("-_8AEA")
+        );
+        assert_eq!(
+            run("return hex.encode(payload.data)", payload.clone()),
+            s("fbff0010")
+        );
+        assert_eq!(
+            run(
+                "return hex.decode('FBFF0010') == payload.data and base64.decode('+/8AEA') == payload.data and base64.decode_url('-_8AEA==') == payload.data",
+                payload
+            ),
+            Ok(Value::Bool(true))
+        );
+        assert!(
+            run("return hex.decode('xyz')", Value::Null)
+                .unwrap_err()
+                .contains("hex.decode: not hex")
+        );
+        assert!(run("hash.sha256 = nil; return 1", Value::Null).is_err());
     }
 
     #[test]

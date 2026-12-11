@@ -1,0 +1,51 @@
+[package]
+name = "flwrs-crypto"
+description = "flwrs transform plugin for hashes, HMAC signatures, authenticated encryption, compression and byte encodings."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+name = "flwrs_crypto"
+path = "src/lib.rs"
+
+[[bin]]
+name = "flwrs-crypto"
+path = "src/main.rs"
+
+# The configurator (manifest `configurator`): the settings → the payload schemas.
+[[bin]]
+name = "flwrs-crypto-config"
+path = "src/bin/config.rs"
+
+[dependencies]
+flwrs-plugin = { workspace = true, features = ["cli", "tls"] } # TLS for remote use
+flwrs-plugin-kit.workspace = true # the configurator's main
+flwrs-types.workspace = true # values, dot paths, the JSON codec
+clap.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ring.workspace = true # SHA-2, HMAC, AES-256-GCM, ChaCha20-Poly1305, nonces
+base64.workspace = true
+hex.workspace = true
+crc32fast.workspace = true
+twox-hash.workspace = true
+flate2.workspace = true
+zstd.workspace = true
+brotli.workspace = true
+lz4_flex.workspace = true
+snap.workspace = true
+
+[dev-dependencies]
+flwrs-plugin = { workspace = true, features = ["package"] }
+flwrs-trellis.workspace = true # tests/trellis.rs: audit and behaviour tests
+jsonschema.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

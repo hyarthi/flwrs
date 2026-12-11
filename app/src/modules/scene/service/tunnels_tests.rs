@@ -61,7 +61,11 @@ async fn a_source_without_a_sink_is_a_problem() {
     let f = fixture().await;
     let s = f.scene().await;
     let source = f
-        .node(&s.id, SOURCE, json!({"launch_args": {"broadcast_id": "nobody"}}))
+        .node(
+            &s.id,
+            SOURCE,
+            json!({"launch_args": {"broadcast_id": "nobody"}}),
+        )
         .await;
     assert!(source.config.launch_args.get("schema").is_none());
     let check = f.service.check(&s.id).await.unwrap();

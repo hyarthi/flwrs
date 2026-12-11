@@ -1,0 +1,502 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Codec settings",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format"
+  ],
+  "properties": {
+    "mode": {
+      "title": "Mode",
+      "description": "decode: a document in the input becomes typed records; encode: a value becomes a document.",
+      "enum": [
+        "decode",
+        "encode"
+      ],
+      "default": "decode",
+      "x-flwrs-order": 1
+    },
+    "format": {
+      "title": "Format",
+      "enum": [
+        "json",
+        "yaml",
+        "msgpack",
+        "csv",
+        "xml",
+        "spreadsheet",
+        "parquet",
+        "avro",
+        "protobuf"
+      ],
+      "x-flwrs-order": 2,
+      "description": "spreadsheet: decodes XLSX, XLSM, XLSB, XLS and ODS, encodes XLSX. parquet: Apache Parquet files. avro: Apache Avro (container files, datums, single-object, or through a schema registry). protobuf: Protocol Buffers messages (schema from .proto files, or a schema registry)."
+    },
+    "input": {
+      "title": "Input field",
+      "description": "Decode: the field holding the document (BYTES, or STRING with as_text; default data). Encode: the field holding the value, or `.` for the whole payload (the default).",
+      "type": "string",
+      "minLength": 1,
+      "x-flwrs-order": 3
+    },
+    "output": {
+      "title": "Output field",
+      "description": "Decode: the field the record goes to, or `.` for the whole output (the default). Encode: the field the document goes to (default data).",
+      "type": "string",
+      "minLength": 1,
+      "x-flwrs-order": 4
+    },
+    "records": {
+      "title": "Records",
+      "description": "one: one output per event; split: one output per record (a CSV document's, sheet's, Parquet or Avro container file's rows, delimited Protobuf messages, a YAML or MessagePack stream's documents, a top-level array's items, the list at records_path). Decoding only.",
+      "enum": [
+        "one",
+        "split"
+      ],
+      "default": "one",
+      "x-flwrs-order": 5
+    },
+    "records_path": {
+      "title": "Records path",
+      "description": "Decoding: a dot path inside the document to the record, or with split to the list of records (e.g. items.item for XML).",
+      "type": "string",
+      "x-flwrs-order": 6
+    },
+    "as_text": {
+      "title": "Document as text",
+      "description": "The document is a STRING field instead of BYTES (not for the binary formats: MessagePack, spreadsheets, Parquet, Avro, Protobuf).",
+      "type": "boolean",
+      "default": false,
+      "x-flwrs-order": 7
+    },
+    "record_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fields"
+      ],
+      "properties": {
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      },
+      "title": "Record schema",
+      "description": "The fields of one record (a CSV row, an XML or JSON document, …). Left out: inferred from the sample, else from the validate JSON Schema.",
+      "x-flwrs-order": 8
+    },
+    "sample": {
+      "title": "Sample",
+      "description": "An uploaded sample document: the record's fields are inferred from it when record_schema is left out.",
+      "type": "string",
+      "x-flwrs-launch": {
+        "via": "file",
+        "source": "upload"
+      },
+      "x-flwrs-order": 9
+    },
+    "on_error": {
+      "title": "When a record fails",
+      "description": "A document that doesn't parse, a record that doesn't fit the schema or fails validate. nack: reject the event; drop: leave that record (or event) out; emit: an output with the message in error_field (and the kept fields).",
+      "enum": [
+        "nack",
+        "drop",
+        "emit"
+      ],
+      "default": "nack",
+      "x-flwrs-order": 10
+    },
+    "error_field": {
+      "title": "Error field",
+      "description": "on_error emit: the output field holding the message.",
+      "type": "string",
+      "minLength": 1,
+      "default": "error",
+      "x-flwrs-order": 11
+    },
+    "keep": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fields"
+      ],
+      "properties": {
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      },
+      "title": "Kept fields",
+      "description": "Input fields copied to every output unchanged (e.g. a topic or an id).",
+      "x-flwrs-order": 12
+    },
+    "validate": {
+      "title": "Validate",
+      "description": "A JSON Schema each record (each row of a list of rows; encoding: the value) must pass; failures go by on_error.",
+      "type": "object",
+      "x-flwrs-order": 13,
+      "x-flwrs-group": "Validation"
+    },
+    "csv": {
+      "title": "CSV options",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "delimiter": {
+          "description": "One ASCII character, e.g. , ; | or a tab.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1,
+          "default": ","
+        },
+        "quote": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1,
+          "default": "\""
+        },
+        "header": {
+          "description": "The first row names the columns (decode); a header row is written (encode).",
+          "type": "boolean",
+          "default": true
+        },
+        "columns": {
+          "description": "Column names: instead of the header's (decode), the columns written in order (encode).",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "comment": {
+          "description": "Lines starting with this character are skipped.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 1
+        },
+        "trim": {
+          "description": "Spaces around cells are removed.",
+          "type": "boolean",
+          "default": false
+        },
+        "empty_is_null": {
+          "description": "An empty cell is null (else empty text).",
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "x-flwrs-order": 20,
+      "x-flwrs-group": "CSV",
+      "x-flwrs-advanced": true
+    },
+    "xml": {
+      "title": "XML options",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "attribute_prefix": {
+          "description": "Attributes' keys: this prefix + the name.",
+          "type": "string",
+          "default": "@"
+        },
+        "text_key": {
+          "description": "The key of an element's text when it also has attributes or children.",
+          "type": "string",
+          "minLength": 1,
+          "default": "#text"
+        },
+        "keep_namespaces": {
+          "description": "Namespace prefixes stay in names (g:price) and xmlns attributes are kept.",
+          "type": "boolean",
+          "default": false
+        },
+        "root": {
+          "description": "Encoding: the root element's name (default root).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "declaration": {
+          "description": "Encoding: an XML declaration is written first.",
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "x-flwrs-order": 21,
+      "x-flwrs-group": "XML",
+      "x-flwrs-advanced": true
+    },
+    "max_records": {
+      "title": "Most records per event",
+      "type": "integer",
+      "minimum": 1,
+      "default": 100000,
+      "x-flwrs-order": 30,
+      "x-flwrs-group": "Limits",
+      "x-flwrs-advanced": true
+    },
+    "schemas": {
+      "title": "Payload schemas",
+      "description": "Set by the configurator from the other settings.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "in",
+        "out"
+      ],
+      "properties": {
+        "in": {
+          "type": "object"
+        },
+        "out": {
+          "type": "object"
+        }
+      },
+      "x-flwrs-order": 30,
+      "x-flwrs-advanced": true
+    },
+    "spreadsheet": {
+      "title": "Spreadsheet options",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sheet": {
+          "description": "The sheet read (default: the first) or written (default Sheet1).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "header": {
+          "description": "The first row (after skip_rows) names the columns (decode); a header row is written (encode).",
+          "type": "boolean",
+          "default": true
+        },
+        "columns": {
+          "description": "Column names instead of the header's (decode); the columns written, in order (encode; default: the record's fields).",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "skip_rows": {
+          "description": "Rows skipped at the top of the sheet's used area, before the header.",
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "x-flwrs-order": 22,
+      "x-flwrs-group": "Spreadsheet",
+      "x-flwrs-advanced": true
+    },
+    "parquet": {
+      "title": "Parquet options",
+      "description": "Encoding: one column per record field.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "compression": {
+          "enum": [
+            "none",
+            "snappy",
+            "gzip",
+            "zstd",
+            "lz4",
+            "brotli"
+          ],
+          "default": "snappy"
+        },
+        "row_group_rows": {
+          "description": "Rows per row group.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 100000
+        }
+      },
+      "x-flwrs-order": 23,
+      "x-flwrs-group": "Parquet",
+      "x-flwrs-advanced": true
+    },
+    "avro": {
+      "title": "Avro options",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema": {
+          "description": "The Avro schema (JSON, or its text). Needed for the datum and single_object framings; with container and confluent, what values are read as (schema resolution: defaults, promotions). Types the node's payloads when the record_schema is left out.",
+          "type": [
+            "object",
+            "array",
+            "string",
+            "null"
+          ]
+        },
+        "framing": {
+          "description": "container: an object container file (its rows; its schema inside); datum: one bare datum; single_object: one datum after C3 01 and the schema's fingerprint; confluent: one datum after a 0 byte and the registry's schema id (needs registry).",
+          "enum": [
+            "container",
+            "datum",
+            "single_object",
+            "confluent"
+          ],
+          "default": "container"
+        },
+        "compression": {
+          "description": "Writing container files.",
+          "enum": [
+            "null",
+            "deflate",
+            "snappy",
+            "zstandard"
+          ],
+          "default": "snappy"
+        }
+      },
+      "x-flwrs-order": 24,
+      "x-flwrs-group": "Avro"
+    },
+    "protobuf": {
+      "title": "Protobuf options",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "proto": {
+          "description": "A .proto file's text (it may import the uploaded proto_files and Google's well-known types).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "description": "The message's full name (package.Message). Default: the first message of the main file (proto, else the first of proto_files; with a registry, its schema's first).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "framing": {
+          "description": "plain: one message; delimited: messages each after its varint length; confluent: one message after a 0 byte, the registry's schema id and the message indexes (needs registry).",
+          "enum": [
+            "plain",
+            "delimited",
+            "confluent"
+          ],
+          "default": "plain"
+        }
+      },
+      "x-flwrs-order": 25,
+      "x-flwrs-group": "Protobuf"
+    },
+    "proto_files": {
+      "title": "Proto files",
+      "description": "Uploaded .proto files (imported by name) and compiled descriptor sets (.desc, .pb, .binpb).",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "uniqueItems": true,
+      "x-flwrs-launch": {
+        "via": "file",
+        "source": "upload"
+      },
+      "x-flwrs-order": 26,
+      "x-flwrs-group": "Protobuf"
+    },
+    "registry": {
+      "title": "Schema registry",
+      "description": "A registry with the Confluent REST API (Confluent Schema Registry, Redpanda, Karapace, Apicurio's ccompat API), for the confluent framings.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "url"
+      ],
+      "properties": {
+        "url": {
+          "description": "The registry's base URL, e.g. https://registry:8081.",
+          "type": "string",
+          "minLength": 1
+        },
+        "subject": {
+          "description": "The subject written under, e.g. orders-value; without a schema of the node's own, its schema types the node.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "version": {
+          "description": "The subject's version used without a schema of the node's own: latest, or a number.",
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "default": "latest"
+        },
+        "auto_register": {
+          "description": "Encoding: register the node's schema under the subject when it isn't.",
+          "type": "boolean",
+          "default": false
+        },
+        "auth": {
+          "enum": [
+            "none",
+            "basic",
+            "bearer"
+          ],
+          "default": "none",
+          "description": "basic: username and registry_secret as its password; bearer: registry_secret as the token."
+        },
+        "username": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 10000
+        }
+      },
+      "x-flwrs-order": 27,
+      "x-flwrs-group": "Schema registry"
+    },
+    "registry_secret": {
+      "title": "Registry password or token",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-launch": {
+        "via": "env",
+        "alias": "CODEC_REGISTRY_SECRET"
+      },
+      "x-flwrs-order": 28,
+      "x-flwrs-group": "Schema registry"
+    },
+    "registry_ca": {
+      "title": "Registry CA certificate",
+      "description": "Uploaded PEM file with the CA(s) of the registry's certificate. Default: the bundled Mozilla roots.",
+      "type": "string",
+      "x-flwrs-launch": {
+        "via": "file",
+        "source": "upload"
+      },
+      "x-flwrs-order": 29,
+      "x-flwrs-group": "Schema registry"
+    }
+  }
+}

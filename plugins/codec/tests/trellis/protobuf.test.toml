@@ -1,0 +1,11 @@
+name = "Protobuf: a stream of delimited messages split into records; a cut stream is NACKed"
+launch_args = "protobuf.json"
+
+[[steps]]
+send = "payloads/readings_pb.json"
+expect_ack = "ack"
+expect_outputs = [{ payload = "expected/reading_pb.json" }, { path = "id", eq = 8 }]
+
+[[steps]]
+send = "payloads/cut_pb.json"
+expect_ack = { nack = { retryable = false } }

@@ -149,11 +149,17 @@ mod tests {
             answer(Ok(report), InjectWhat::Make(Make::Values(json!({"x": 1}))))
         );
         assert_eq!(code, StatusCode::OK, "{body}");
-        assert_eq!((body["targets"].clone(), body["filtered"].clone()), (json!(2), json!(1)));
+        assert_eq!(
+            (body["targets"].clone(), body["filtered"].clone()),
+            (json!(2), json!(1))
+        );
 
         let ((code, body), ()) = tokio::join!(
             post(f.service, &uri, json!({"preset": "hot"})),
-            answer(Err(InjectError::NotRunning), InjectWhat::Preset("hot".into()))
+            answer(
+                Err(InjectError::NotRunning),
+                InjectWhat::Preset("hot".into())
+            )
         );
         assert_eq!(code, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["error"], "the scene isn't running");

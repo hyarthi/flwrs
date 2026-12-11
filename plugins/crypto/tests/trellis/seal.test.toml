@@ -1,0 +1,12 @@
+name = "compress, encrypt, decrypt and decompress; a step that fails emits an error"
+launch_args = "seal.json"
+
+[[steps]]
+send = "payloads/text.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "opened", eq = "a text worth keeping, a text worth keeping, a text worth keeping, a text worth keeping, a text worth keeping, a text worth keeping, a text worth keeping, a text worth keeping, a text worth keeping, a text worth keeping, a text worth keeping, a text worth keeping, a text worth keeping, a text worth keeping, a text worth keeping, a text worth keeping, a text worth keeping, a text worth keeping, a text worth keeping, a text worth keeping, " }]
+
+[[steps]]
+send = "payloads/no_id.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "error", eq = "steps[1] (encrypt): id: missing" }]

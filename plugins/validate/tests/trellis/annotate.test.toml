@@ -1,0 +1,17 @@
+name = "annotate: every event goes on, with valid and its errors"
+launch_args = "annotate.json"
+
+[[steps]]
+send = "payloads/good.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "valid", eq = true }]
+
+[[steps]]
+send = "payloads/hot.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "errors[0].message", eq = "300.0 is greater than the maximum of 125" }]
+
+[[steps]]
+send = "payloads/no_temp.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "errors[0].message", eq = "\"temp\" is a required property" }]

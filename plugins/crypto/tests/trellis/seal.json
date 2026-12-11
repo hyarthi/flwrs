@@ -1,0 +1,56 @@
+{
+  "in_schema": {
+    "fields": [
+      {
+        "key": "data",
+        "type": "STRING"
+      },
+      {
+        "key": "id",
+        "type": "STRING"
+      }
+    ]
+  },
+  "steps": [
+    {
+      "op": "compress",
+      "input": "data",
+      "output": "packed",
+      "algorithm": "zstd"
+    },
+    {
+      "op": "encrypt",
+      "input": "packed",
+      "key": "k",
+      "aad": [
+        {
+          "field": "id"
+        }
+      ],
+      "encoding": "base64"
+    },
+    {
+      "op": "decrypt",
+      "input": "packed",
+      "output": "opened",
+      "aad": [
+        {
+          "field": "id"
+        }
+      ],
+      "encoding": "base64"
+    },
+    {
+      "op": "decompress",
+      "input": "opened",
+      "algorithm": "zstd",
+      "as_text": true
+    }
+  ],
+  "keys": {
+    "k": {
+      "base64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+    }
+  },
+  "on_error": "emit"
+}

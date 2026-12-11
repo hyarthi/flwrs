@@ -1,0 +1,7 @@
+name = "Avro: a value becomes a datum of the node's schema"
+launch_args = "avro_encode.json"
+
+[[steps]]
+send = "payloads/reading_avro.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "data", eq = [14, 0, 0, 0, 0, 0, 128, 53, 64] }]

@@ -20,6 +20,9 @@ In the web UI's scene editor, the palette lists every installed plugin by its fi
 | Plugin | Id | What it does |
 |---|---|---|
 | [Script transform](../plugins/script_transform) | `script-transform` | Runs a Lua script per event; keyed state, changed exactly once. |
+| [Codec](../plugins/codec) | `codec` | Decodes JSON, YAML, MessagePack, CSV, XML, spreadsheet (XLSX, XLS, ODS), Parquet, Avro or Protobuf documents (also through a schema registry) into typed records (one event each, if asked), or encodes values into documents; schemas from a sample, a declaration or a JSON Schema, with an optional validate step. |
+| [Validate](../plugins/validate) | `validate` | Checks events against a JSON Schema (ranges, patterns, enums, required fields, formats) and refuses, drops or annotates the ones that fail; the schema can also type the node. |
+| [Crypto](../plugins/crypto) | `crypto` | Steps on payload fields: SHA-2 hashes and checksums, HMAC signing and webhook signature checks (GitHub, Slack style), AES-256-GCM / ChaCha20-Poly1305 encryption, gzip / zstd / brotli / LZ4 / Snappy compression, hex and base64. |
 | [Accumulator](../plugins/accumulator) | `accumulator` | Per-key aggregates over tumbling, hopping or session windows (Lua `init` / `step` / `finish`), timers and scheduled outputs. |
 | [Serial transform](../plugins/serial_transform) | `serial-transform` | Commands in, the device's replies out, its unsolicited messages as events. Local and remote (`serial-transform-remote`) flavours. |
 

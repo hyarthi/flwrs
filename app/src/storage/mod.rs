@@ -194,9 +194,7 @@ pub(crate) trait SceneOps: Send {
     async fn plugin_usage(&mut self) -> Result<Vec<PluginUse>, StoreError>;
 
     /// Every live tunnel node (`modules/tunnel.rs`), in every scene.
-    async fn tunnel_nodes(
-        &mut self,
-    ) -> Result<Vec<TunnelNodeRow>, StoreError>;
+    async fn tunnel_nodes(&mut self) -> Result<Vec<TunnelNodeRow>, StoreError>;
 }
 
 #[async_trait]

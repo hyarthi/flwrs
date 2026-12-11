@@ -1,0 +1,21 @@
+{
+  "format": "avro",
+  "mode": "encode",
+  "avro": {
+    "framing": "datum",
+    "schema": {
+      "type": "record",
+      "name": "Reading",
+      "fields": [
+        {
+          "name": "id",
+          "type": "long"
+        },
+        {
+          "name": "temp",
+          "type": "double"
+        }
+      ]
+    }
+  }
+}

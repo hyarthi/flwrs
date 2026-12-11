@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Validate settings",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema"
+  ],
+  "properties": {
+    "schema": {
+      "title": "JSON Schema",
+      "type": [
+        "object",
+        "string"
+      ],
+      "description": "What every event must satisfy: a JSON Schema (draft 2020-12 unless its $schema says otherwise), as JSON or YAML text, or as an object. Events are checked in their JSON form: bytes as base64, datetimes as RFC 3339, fields without a value left out. Only references inside it (#/…).",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-template": "templates/schema.yaml",
+      "x-flwrs-order": 1
+    },
+    "payload_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fields"
+      ],
+      "properties": {
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      },
+      "title": "Payload schema",
+      "description": "The node's payload fields. Left out: taken from the JSON Schema (an object with properties; it can't use oneOf, anyOf or recursion).",
+      "x-flwrs-order": 2
+    },
+    "on_invalid": {
+      "enum": [
+        "nack",
+        "drop",
+        "annotate"
+      ],
+      "default": "nack",
+      "title": "When an event fails",
+      "description": "nack: refuse it (the error catch reports it); drop: leave it out (a WARN); annotate: send every event on with valid_field and errors_field (route the invalid ones with an edge's when).",
+      "x-flwrs-order": 3
+    },
+    "valid_field": {
+      "type": "string",
+      "minLength": 1,
+      "default": "valid",
+      "title": "Valid field",
+      "description": "annotate: a BOOL field.",
+      "x-flwrs-order": 4
+    },
+    "errors_field": {
+      "type": "string",
+      "minLength": 1,
+      "default": "errors",
+      "title": "Errors field",
+      "description": "annotate: a list of {path, message}; path is a JSON pointer into the event.",
+      "x-flwrs-order": 5
+    },
+    "max_errors": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 10,
+      "title": "Most errors",
+      "description": "Errors reported per event.",
+      "x-flwrs-order": 6
+    },
+    "ignore_formats": {
+      "type": "boolean",
+      "default": false,
+      "title": "Ignore formats",
+      "description": "Don't check the format keyword (date-time, email, uuid, ipv4, …).",
+      "x-flwrs-order": 7,
+      "x-flwrs-advanced": true
+    },
+    "schemas": {
+      "title": "Payload schemas",
+      "description": "Set by the configurator from the other settings.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "in",
+        "out"
+      ],
+      "properties": {
+        "in": {
+          "type": "object"
+        },
+        "out": {
+          "type": "object"
+        }
+      },
+      "x-flwrs-order": 30,
+      "x-flwrs-advanced": true
+    }
+  }
+}
