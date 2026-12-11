@@ -255,6 +255,7 @@ mod tests {
                 },
             },
             event_log: None,
+            reservations: Default::default(),
             tunnel: None,
         };
         let snapshot = StatsSnapshot {

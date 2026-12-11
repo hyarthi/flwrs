@@ -1,0 +1,6 @@
+{
+  "fields": [
+    {"key": "device", "type": "STRING", "description": "The device the reading is from"},
+    {"key": "temp", "type": "F64", "description": "The reading"}
+  ]
+}

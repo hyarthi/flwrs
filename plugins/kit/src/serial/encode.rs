@@ -7,8 +7,8 @@
 
 use super::decode::Values;
 use super::packet::{
-    Command, Commands, Const, Field, Format, Framing, WireType, MessageSize, Packet, Piece, Reply,
-    Size, Spec,
+    Command, Commands, Const, Field, Format, Framing, MessageSize, Packet, Piece, Reply, Size,
+    Spec, WireType,
 };
 use flwrs_plugin::schema::payload::field_value::Value;
 use flwrs_plugin::schema::payload::{FieldValue, PluginPayload};
@@ -210,7 +210,13 @@ fn put(body: &mut Vec<u8>, at: usize, bytes: &[u8]) {
     }
 }
 
-fn int_bytes(f: &Field, n: i128, bytes: usize, signed: bool, little: bool) -> Result<Vec<u8>, String> {
+fn int_bytes(
+    f: &Field,
+    n: i128,
+    bytes: usize,
+    signed: bool,
+    little: bool,
+) -> Result<Vec<u8>, String> {
     let per = if f.septets { 7 } else { 8 };
     let bits = (bytes * per) as u32;
     let raw: u64 = if f.mask.is_some() || f.shift > 0 {
@@ -265,11 +271,19 @@ fn binary_body<'a>(
             }
             WireType::Float { bytes: 4, little } => {
                 let x = float_of(f, v.ok_or_else(|| format!("{}: missing", f.name))?)? as f32;
-                if little { x.to_le_bytes().to_vec() } else { x.to_be_bytes().to_vec() }
+                if little {
+                    x.to_le_bytes().to_vec()
+                } else {
+                    x.to_be_bytes().to_vec()
+                }
             }
             WireType::Float { little, .. } => {
                 let x = float_of(f, v.ok_or_else(|| format!("{}: missing", f.name))?)?;
-                if little { x.to_le_bytes().to_vec() } else { x.to_be_bytes().to_vec() }
+                if little {
+                    x.to_le_bytes().to_vec()
+                } else {
+                    x.to_be_bytes().to_vec()
+                }
             }
             WireType::Skip => match f.size {
                 Size::Fixed(n) => vec![0; n],
@@ -291,9 +305,9 @@ fn binary_body<'a>(
                     }
                     Size::From(i) => {
                         // The size field holds this length, unless the event set it.
-                        let (place, sf) = places[*i]
-                            .clone()
-                            .ok_or_else(|| format!("{}: its size field isn't an integer", f.name))?;
+                        let (place, sf) = places[*i].clone().ok_or_else(|| {
+                            format!("{}: its size field isn't an integer", f.name)
+                        })?;
                         match value(&sf.name) {
                             Some(given) => {
                                 if int_of(&sf, given)? != data.len() as i128 {
@@ -307,8 +321,16 @@ fn binary_body<'a>(
                                 }
                             }
                             None => {
-                                let WireType::Int(t) = sf.wire_type else { unreachable!() };
-                                let n = int_bytes(&sf, data.len() as i128, t.bytes, t.signed, t.little)?;
+                                let WireType::Int(t) = sf.wire_type else {
+                                    unreachable!()
+                                };
+                                let n = int_bytes(
+                                    &sf,
+                                    data.len() as i128,
+                                    t.bytes,
+                                    t.signed,
+                                    t.little,
+                                )?;
                                 body[place..place + n.len()].copy_from_slice(&n);
                             }
                         }
@@ -395,7 +417,9 @@ fn text_value(f: &Field, v: &Value, spec: &Spec) -> Result<String, String> {
         WireType::TextBool => {
             let b = match v {
                 Value::Bool(b) => *b,
-                other => as_int(other).map(|n| n != 0).ok_or_else(|| format!("{}: true or false", f.name))?,
+                other => as_int(other)
+                    .map(|n| n != 0)
+                    .ok_or_else(|| format!("{}: true or false", f.name))?,
             };
             (int_text(i128::from(b))?, true)
         }
@@ -433,13 +457,23 @@ pub fn frame(framing: &Framing, body: &[u8]) -> Result<Vec<u8>, String> {
     match framing {
         Framing::Idle { max_size, .. } => {
             if body.len() > *max_size {
-                return Err(format!("{} bytes, more than max_size {max_size}", body.len()));
+                return Err(format!(
+                    "{} bytes, more than max_size {max_size}",
+                    body.len()
+                ));
             }
             Ok(body.to_vec())
         }
-        Framing::Lines { delimiter, max_size, .. } => {
+        Framing::Lines {
+            delimiter,
+            max_size,
+            ..
+        } => {
             if body.len() > *max_size {
-                return Err(format!("{} bytes, more than max_size {max_size}", body.len()));
+                return Err(format!(
+                    "{} bytes, more than max_size {max_size}",
+                    body.len()
+                ));
             }
             if contains(body, delimiter) {
                 return Err("the text has the line's delimiter in it".into());
@@ -460,7 +494,12 @@ pub fn frame(framing: &Framing, body: &[u8]) -> Result<Vec<u8>, String> {
                     ));
                 }
                 MessageSize::Fixed(_) => {}
-                MessageSize::Length { offset, int, counts, extra } => {
+                MessageSize::Length {
+                    offset,
+                    int,
+                    counts,
+                    extra,
+                } => {
                     let end = offset + int.bytes;
                     if m.len() < end {
                         return Err("the command is too short for the framing's length".into());
@@ -505,7 +544,11 @@ pub fn frame(framing: &Framing, body: &[u8]) -> Result<Vec<u8>, String> {
             }
             m.extend_from_slice(&d.end);
             if m.len() > d.max_size {
-                return Err(format!("{} bytes, more than max_size {}", m.len(), d.max_size));
+                return Err(format!(
+                    "{} bytes, more than max_size {}",
+                    m.len(),
+                    d.max_size
+                ));
             }
             Ok(m)
         }
@@ -574,7 +617,9 @@ mod tests {
             fields: vec![
                 PayloadField {
                     key: "command".into(),
-                    value: Some(FieldValue { value: Some(Value::String(name.into())) }),
+                    value: Some(FieldValue {
+                        value: Some(Value::String(name.into())),
+                    }),
                 },
                 PayloadField {
                     key: name.into(),
@@ -582,7 +627,14 @@ mod tests {
                         value: Some(Value::Object(MapValue {
                             value: fields
                                 .iter()
-                                .map(|(k, v)| (k.to_string(), FieldValue { value: Some(v.clone()) }))
+                                .map(|(k, v)| {
+                                    (
+                                        k.to_string(),
+                                        FieldValue {
+                                            value: Some(v.clone()),
+                                        },
+                                    )
+                                })
                                 .collect(),
                         })),
                     }),
@@ -631,16 +683,22 @@ mod tests {
         let p = Packet::parse(&schema).unwrap();
         let e = encode(
             &p,
-            &command("set", &[
-                ("mode", Value::String("cool".into())),
-                ("fan", Value::U32(3)),
-                ("temp_c", Value::F64(-4.5)),
-                ("label", Value::String("hall".into())),
-            ]),
+            &command(
+                "set",
+                &[
+                    ("mode", Value::String("cool".into())),
+                    ("fan", Value::U32(3)),
+                    ("temp_c", Value::F64(-4.5)),
+                    ("label", Value::String("hall".into())),
+                ],
+            ),
         )
         .unwrap();
         // AA len (11 after it) op mode|fan temp(le) n "hall" crc
-        assert_eq!(&e.bytes[..9], &[0xAA, 11, 6, 0x23, 0xF7, 0xFF, 4, b'h', b'a']);
+        assert_eq!(
+            &e.bytes[..9],
+            &[0xAA, 11, 6, 0x23, 0xF7, 0xFF, 4, b'h', b'a']
+        );
         let d = decode(&p, &e.bytes).unwrap().unwrap();
         assert_eq!(d.message.as_deref(), Some("set"));
         assert_eq!(d.values[0].1, Some(Value::String("cool".into())));
@@ -648,16 +706,32 @@ mod tests {
         assert_eq!(d.values[2].1, Some(Value::F64(-4.5)));
         assert_eq!(d.values[3].1, Some(Value::String("hall".into())));
         // Out of range and unknown names are refused.
-        let err = encode(&p, &command("set", &[
-            ("mode", Value::String("dry".into())), ("fan", Value::U32(3)),
-            ("temp_c", Value::F64(1.0)), ("label", Value::String("x".into())),
-        ]))
+        let err = encode(
+            &p,
+            &command(
+                "set",
+                &[
+                    ("mode", Value::String("dry".into())),
+                    ("fan", Value::U32(3)),
+                    ("temp_c", Value::F64(1.0)),
+                    ("label", Value::String("x".into())),
+                ],
+            ),
+        )
         .unwrap_err();
         assert!(err.contains("set.mode: one of"), "{err}");
-        let err = encode(&p, &command("set", &[
-            ("mode", Value::U32(1)), ("fan", Value::U32(16)),
-            ("temp_c", Value::F64(1.0)), ("label", Value::String("x".into())),
-        ]))
+        let err = encode(
+            &p,
+            &command(
+                "set",
+                &[
+                    ("mode", Value::U32(1)),
+                    ("fan", Value::U32(16)),
+                    ("temp_c", Value::F64(1.0)),
+                    ("label", Value::String("x".into())),
+                ],
+            ),
+        )
         .unwrap_err();
         assert!(err.contains("fan: 16 doesn't fit its bits"), "{err}");
         let err = encode(&p, &command("set", &[("mode", Value::U32(1))])).unwrap_err();
@@ -675,7 +749,14 @@ mod tests {
             ]}]
         }))
         .unwrap();
-        let e = encode(&p, &command("target", &[("channel", Value::U32(0)), ("target", Value::U32(6000))])).unwrap();
+        let e = encode(
+            &p,
+            &command(
+                "target",
+                &[("channel", Value::U32(0)), ("target", Value::U32(6000))],
+            ),
+        )
+        .unwrap();
         assert_eq!(e.bytes, [0x84, 0x00, 0x70, 0x2E]);
         let p = Packet::parse(&json!({
             "framing": {"type": "delimited", "end": "FF FF FF"},
@@ -699,18 +780,41 @@ mod tests {
             ]
         }))
         .unwrap();
-        let e = encode(&p, &command("power", &[("set", Value::U32(26)), ("on", Value::Bool(true))])).unwrap();
+        let e = encode(
+            &p,
+            &command(
+                "power",
+                &[("set", Value::U32(26)), ("on", Value::Bool(true))],
+            ),
+        )
+        .unwrap();
         assert_eq!(e.bytes, b"ka 1A 01\r");
         let e = encode(&p, &command("power", &[("on", Value::Bool(false))])).unwrap();
         assert_eq!(e.bytes, b"ka 01 00\r");
-        let e = encode(&p, &command("level", &[
-            ("v", Value::F64(12.5)), ("name", Value::String("ab".into())), ("c", Value::U32(65)),
-        ]))
+        let e = encode(
+            &p,
+            &command(
+                "level",
+                &[
+                    ("v", Value::F64(12.5)),
+                    ("name", Value::String("ab".into())),
+                    ("c", Value::U32(65)),
+                ],
+            ),
+        )
         .unwrap();
         assert_eq!(e.bytes, b"LVL 125.0|ab   |A\r");
-        let err = encode(&p, &command("level", &[
-            ("v", Value::F64(1.0)), ("name", Value::String("a\rb".into())), ("c", Value::U32(65)),
-        ]))
+        let err = encode(
+            &p,
+            &command(
+                "level",
+                &[
+                    ("v", Value::F64(1.0)),
+                    ("name", Value::String("a\rb".into())),
+                    ("c", Value::U32(65)),
+                ],
+            ),
+        )
         .unwrap_err();
         assert!(err.contains("delimiter"), "{err}");
     }
@@ -721,17 +825,24 @@ mod tests {
         let text = PluginPayload {
             fields: vec![PayloadField {
                 key: "text".into(),
-                value: Some(FieldValue { value: Some(Value::String("AT".into())) }),
+                value: Some(FieldValue {
+                    value: Some(Value::String("AT".into())),
+                }),
             }],
         };
         assert_eq!(encode(&p, &text).unwrap().bytes, b"AT\r\n");
         assert!(encode(&p, &PluginPayload::default()).is_err());
-        let p = Packet::parse(&json!({"framing": {"type": "binary", "sync": "02", "size": 4,
-            "checksum": {"algorithm": "xor8", "include_sync": false}}})).unwrap();
+        let p = Packet::parse(
+            &json!({"framing": {"type": "binary", "sync": "02", "size": 4,
+            "checksum": {"algorithm": "xor8", "include_sync": false}}}),
+        )
+        .unwrap();
         let data = PluginPayload {
             fields: vec![PayloadField {
                 key: "data".into(),
-                value: Some(FieldValue { value: Some(Value::Bytes(vec![0x10, 0x01])) }),
+                value: Some(FieldValue {
+                    value: Some(Value::Bytes(vec![0x10, 0x01])),
+                }),
             }],
         };
         assert_eq!(encode(&p, &data).unwrap().bytes, [0x02, 0x10, 0x01, 0x11]);

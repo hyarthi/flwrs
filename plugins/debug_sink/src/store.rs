@@ -89,8 +89,7 @@ impl Store {
             Ok(id) if !parts.is_empty() && !id.trim().is_empty() => id.trim().to_string(),
             _ => {
                 let id = ulid::Ulid::generate().to_string();
-                std::fs::write(&id_path, &id)
-                    .map_err(|e| format!("{}: {e}", id_path.display()))?;
+                std::fs::write(&id_path, &id).map_err(|e| format!("{}: {e}", id_path.display()))?;
                 id
             }
         };
@@ -290,11 +289,10 @@ impl EventLogStore for Store {
     }
 
     fn matches_text(&self, entry: &EventLogEntry, text: &str) -> bool {
-        entry.payload.as_ref().is_some_and(|p| {
-            search_text(p)
-                .to_lowercase()
-                .contains(&text.to_lowercase())
-        })
+        entry
+            .payload
+            .as_ref()
+            .is_some_and(|p| search_text(p).to_lowercase().contains(&text.to_lowercase()))
     }
 }
 
@@ -355,7 +353,10 @@ fn read_part(
         if has_index && filter.text.chars().count() >= 3 {
             // Trigram index: any substring of three characters or more.
             sql.push_str(" AND seq IN (SELECT rowid FROM events_text WHERE events_text MATCH ?)");
-            args.push(Sql::Text(format!("\"{}\"", filter.text.replace('"', "\"\""))));
+            args.push(Sql::Text(format!(
+                "\"{}\"",
+                filter.text.replace('"', "\"\"")
+            )));
         } else {
             sql.push_str(" AND instr(lower(text), lower(?)) > 0");
             args.push(Sql::Text(filter.text.clone()));
@@ -596,7 +597,10 @@ mod tests {
         let entry = &page.entries[0];
         assert_eq!(entry.receive_time, Some(ms_timestamp(T0)));
         let meta = entry.metadata.as_ref().unwrap();
-        assert_eq!((meta.event_id.as_str(), meta.hops), (format!("e{T0}").as_str(), 1));
+        assert_eq!(
+            (meta.event_id.as_str(), meta.hops),
+            (format!("e{T0}").as_str(), 1)
+        );
         assert_eq!(meta.create_time, Some(ms_timestamp(T0 - 5)));
         assert!(entry.payload.is_some() && !entry.payload_omitted);
     }
@@ -643,7 +647,15 @@ mod tests {
         assert_eq!(text("ag"), vec![3]);
         assert_eq!(text("\"text\""), vec![1, 2, 3]);
         assert_eq!(text("nowhere"), Vec::<u64>::new());
-        assert!(store.matches_text(&store.page(&query(false, 1, Default::default())).unwrap().entries[0], "WORLD"));
+        assert!(
+            store.matches_text(
+                &store
+                    .page(&query(false, 1, Default::default()))
+                    .unwrap()
+                    .entries[0],
+                "WORLD"
+            )
+        );
     }
 
     #[test]
@@ -658,7 +670,10 @@ mod tests {
         assert!(big.payload_omitted && big.payload.is_none());
         let page = store.page(&query(false, 10, Default::default())).unwrap();
         assert_eq!(
-            page.entries.iter().map(|e| e.payload_omitted).collect::<Vec<_>>(),
+            page.entries
+                .iter()
+                .map(|e| e.payload_omitted)
+                .collect::<Vec<_>>(),
             [false, true]
         );
     }
@@ -708,7 +723,11 @@ mod tests {
         let mut s = settings(dir.path());
         s.max_age_ms = Some(HOUR);
         let store = Store::open(s.clone()).unwrap(); // swept at the start: all old
-        let left: Vec<i64> = list(dir.path()).unwrap().into_iter().map(|(_, t)| t).collect();
+        let left: Vec<i64> = list(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect();
         assert!(left.is_empty(), "{left:?}");
         // The current file stays even when it's over the size limit.
         drop(store);

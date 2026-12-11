@@ -1,0 +1,39 @@
+{
+  "manifest_version": 2,
+  "id": "file-sink",
+  "name": "File sink",
+  "version": "0.0.1",
+  "type": "SINK",
+  "description": "Writes files at paths made from each event, locally or in S3, GCS or Azure: one per event, appended to, or batches of records as CSV, JSON, Parquet, Avro and more.",
+  "executable": "bin/flwrs-file-sink",
+  "launch_args_schema": "schema/launch_args.json",
+  "launch_args_style": "flags",
+  "threads": {
+    "via": "arg",
+    "name": "threads"
+  },
+  "payload_schemas": {
+    "in": {
+      "from_launch_args": "/in_schema"
+    }
+  },
+  "configurator": {
+    "executable": "bin/flwrs-file-sink-config",
+    "fields": [
+      "in_schema",
+      "reservations"
+    ],
+    "preflight": true
+  },
+  "runtime_defaults": {
+    "is_critical_path": false
+  },
+  "ui": {
+    "icon": "ui/file-sink.svg",
+    "categories": [
+      "Outputs",
+      "Files"
+    ],
+    "docs": "README.md"
+  }
+}

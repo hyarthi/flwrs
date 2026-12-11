@@ -1,9 +1,9 @@
 //! The command line (bootstrap args + the node's launch args) and its checks.
 
-use crate::schedule::{MIN_INTERVAL, Schedule, parse_cron, parse_duration};
 use crate::ticker::{Missed, Settings};
 use clap::{Parser, ValueEnum};
 use flwrs_plugin::cli::Bootstrap;
+use flwrs_plugin_kit::schedule::{MIN_INTERVAL, Schedule, parse_cron, parse_duration};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 

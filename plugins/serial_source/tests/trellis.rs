@@ -77,23 +77,24 @@ mod pty {
         let pty = pty();
         let master = pty.master.clone();
         let mut next = 0usize;
-        let mut tester = Tester::new(target())
-            .var("pty", pty.path.clone())
-            .stimulus(move |_: StimulusCtx| {
-                let bytes = writes.get(next).cloned().unwrap_or_default();
-                let first = next == 0;
-                next += 1;
-                let master = master.clone();
-                async move {
-                    // The port is opened as the plugin starts, and what came
-                    // before that is flushed: give it a moment the first time.
-                    if first {
-                        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut tester =
+            Tester::new(target())
+                .var("pty", pty.path.clone())
+                .stimulus(move |_: StimulusCtx| {
+                    let bytes = writes.get(next).cloned().unwrap_or_default();
+                    let first = next == 0;
+                    next += 1;
+                    let master = master.clone();
+                    async move {
+                        // The port is opened as the plugin starts, and what came
+                        // before that is flushed: give it a moment the first time.
+                        if first {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                        master.lock().write_all(&bytes).map_err(|e| e.to_string())?;
+                        Ok(None)
                     }
-                    master.lock().write_all(&bytes).map_err(|e| e.to_string())?;
-                    Ok(None)
-                }
-            });
+                });
         let result = tester.run_file(&dir().join(file)).await;
         assert_eq!(
             result.outcome,

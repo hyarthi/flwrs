@@ -18,12 +18,21 @@ fn json(path: &str) -> serde_json::Value {
 
 #[test]
 fn manifest_matches_the_crate() {
-    package::manifest_matches(dir(), env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"), "TRANSFORM");
+    package::manifest_matches(
+        dir(),
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        "TRANSFORM",
+    );
 }
 
 #[test]
 fn the_remote_definition_follows_the_package() {
-    package::remote_definition_follows(dir(), "serial-transform-remote", "Serial transform (remote)");
+    package::remote_definition_follows(
+        dir(),
+        "serial-transform-remote",
+        "Serial transform (remote)",
+    );
 }
 
 #[test]
@@ -50,7 +59,13 @@ fn the_default_in_schema_is_the_raw_one() {
 #[test]
 fn the_default_out_schema_is_the_raw_one() {
     let path = dir().join("schema/out.raw.json");
-    let code = out_schema(&Packet::raw(), Shape { reply_to: true, ..Shape::default() });
+    let code = out_schema(
+        &Packet::raw(),
+        Shape {
+            reply_to: true,
+            ..Shape::default()
+        },
+    );
     if std::env::var_os("FLWRS_UPDATE").is_some() {
         std::fs::write(&path, serde_json::to_string_pretty(&code).unwrap() + "\n").unwrap();
     }

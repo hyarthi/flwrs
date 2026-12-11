@@ -1,0 +1,10 @@
+{
+  "location": { "type": "local", "root": "${dir}" },
+  "read": "records",
+  "format": "csv",
+  "min_age": "0s",
+  "include": ["*.csv"],
+  "after": "move",
+  "move_to": "done",
+  "record_schema": { "fields": [ { "key": "id", "type": "I64" }, { "key": "name", "type": "STRING" } ] }
+}

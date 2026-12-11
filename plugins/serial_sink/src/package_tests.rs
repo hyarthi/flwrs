@@ -18,7 +18,12 @@ fn json(path: &str) -> serde_json::Value {
 
 #[test]
 fn manifest_matches_the_crate() {
-    package::manifest_matches(dir(), env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"), "SINK");
+    package::manifest_matches(
+        dir(),
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        "SINK",
+    );
 }
 
 #[test]
@@ -51,7 +56,10 @@ fn the_default_in_schema_is_the_raw_one() {
 #[test]
 fn the_template_is_the_transforms() {
     let transform = dir().join("../serial_transform").join(TEMPLATE);
-    assert_eq!(std::fs::read_to_string(transform).unwrap(), std::fs::read_to_string(dir().join(TEMPLATE)).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(transform).unwrap(),
+        std::fs::read_to_string(dir().join(TEMPLATE)).unwrap()
+    );
 }
 
 #[test]

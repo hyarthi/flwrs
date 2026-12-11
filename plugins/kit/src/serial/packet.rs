@@ -305,7 +305,10 @@ pub struct Packet {
 #[derive(Debug, Clone)]
 pub enum Framing {
     /// A message ends when the line has been quiet for `gap`.
-    Idle { gap: Duration, max_size: usize },
+    Idle {
+        gap: Duration,
+        max_size: usize,
+    },
     Lines {
         delimiter: Vec<u8>,
         strip_cr: bool,
@@ -537,8 +540,10 @@ pub fn int_type(name: &str) -> Option<IntType> {
         _ => return None,
     };
     let rest = &name[1..];
-    let (digits, order) =
-        rest.split_at(rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len()));
+    let (digits, order) = rest.split_at(
+        rest.find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len()),
+    );
     let bytes: usize = digits.parse().ok()?;
     let little = match (bytes, order) {
         (1, "") => true,
@@ -1028,7 +1033,15 @@ fn check_message(
         (None, _) => None,
     };
     let reserved: &[&str] = if named { &[] } else { &RESERVED };
-    let fields = check_fields(spec.fields, path, types, false, reserved, pattern.as_ref(), errors);
+    let fields = check_fields(
+        spec.fields,
+        path,
+        types,
+        false,
+        reserved,
+        pattern.as_ref(),
+        errors,
+    );
     (errors.len() == before).then(|| Message {
         name: spec.name,
         pattern,
@@ -1175,7 +1188,12 @@ fn check_field(
         "messages' fields (a command's fields are in the event unless const or auto)",
         errors,
     );
-    only(lua && f.constant.is_some(), "const", "fields the schema reads or writes", errors);
+    only(
+        lua && f.constant.is_some(),
+        "const",
+        "fields the schema reads or writes",
+        errors,
+    );
     if f.names.is_some() && (f.scale.is_some() || f.add.is_some()) {
         errors.push(format!("{path}.enum: not with scale or add"));
     }
@@ -1212,7 +1230,9 @@ fn check_field(
     let size = match (&f.size, wire_type) {
         _ if lua => {
             if f.size.is_some() {
-                errors.push(format!("{path}.size: only for fields the schema reads or writes"));
+                errors.push(format!(
+                    "{path}.size: only for fields the schema reads or writes"
+                ));
             }
             Size::Natural
         }
@@ -1610,7 +1630,9 @@ fn parse_spec(text: &str) -> Result<Spec, String> {
         spec.zero = true;
         rest = r;
     }
-    let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
     if digits > 0 {
         spec.width = rest[..digits].parse().map_err(|_| "a bad width")?;
         if spec.width > 256 {
@@ -1630,7 +1652,11 @@ fn parse_spec(text: &str) -> Result<Spec, String> {
     match (chars.next(), chars.next()) {
         (None, _) => {}
         (Some(c), None) if "dxXobfesc".contains(c) => spec.conversion = Some(c),
-        _ => return Err(format!("{text:?} isn't [<>][0][width][.precision][dxXobfesc]")),
+        _ => {
+            return Err(format!(
+                "{text:?} isn't [<>][0][width][.precision][dxXobfesc]"
+            ));
+        }
     }
     Ok(spec)
 }
@@ -1651,7 +1677,10 @@ fn check_format_fields(format: &Format, fields: &[Field], path: &str, errors: &m
             Some('d' | 'x' | 'X' | 'o' | 'b' | 'c') => {
                 f.wire_type.is_integer() || f.wire_type == WireType::TextBool
             }
-            Some('f' | 'e') => matches!(f.wire_type, WireType::TextFloat | WireType::TextInt | WireType::TextUint),
+            Some('f' | 'e') => matches!(
+                f.wire_type,
+                WireType::TextFloat | WireType::TextInt | WireType::TextUint
+            ),
             Some(_) => true,
         };
         if !ok {
@@ -1663,10 +1692,7 @@ fn check_format_fields(format: &Format, fields: &[Field], path: &str, errors: &m
     }
     for f in fields {
         if !used.contains(f.name.as_str()) {
-            errors.push(format!(
-                "{path}.fields: {:?} isn't in the format",
-                f.name
-            ));
+            errors.push(format!("{path}.fields: {:?} isn't in the format", f.name));
         }
     }
 }

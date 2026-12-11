@@ -1,0 +1,4 @@
+name = "records without a record schema or a sample aren't typed"
+launch_args = "unknown.json"
+expect = "error"
+errors_contain = ["the records' fields aren't known"]

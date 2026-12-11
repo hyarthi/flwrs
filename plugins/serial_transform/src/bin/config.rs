@@ -18,7 +18,10 @@ fn main() -> ExitCode {
         };
         let mut values = Map::new();
         values.insert("in_schema".into(), schema_value(&in_schema(&s.packet)));
-        values.insert("out_schema".into(), schema_value(&out_schema(&s.packet, shape)));
+        values.insert(
+            "out_schema".into(),
+            schema_value(&out_schema(&s.packet, shape)),
+        );
         Ok((values, s.warnings))
     })
 }

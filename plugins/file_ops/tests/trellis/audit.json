@@ -1,0 +1,5 @@
+{
+  "location": { "type": "local", "root": "files" },
+  "in_schema": { "fields": [{ "key": "name", "type": "STRING" }] },
+  "steps": [{ "op": "stat", "path": "{name|x}", "output": "info" }]
+}

@@ -1,6 +1,5 @@
 mod config;
 mod plugin;
-mod schedule;
 mod schema;
 mod ticker;
 

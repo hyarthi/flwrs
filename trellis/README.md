@@ -63,6 +63,7 @@ The cases:
 | `reconnects` | after a dropped connection: reconnects with the same `Initialize` |
 | `closes-on-violation` | a frame with an unknown framing version closes the connection |
 | `live-feed` | a plugin offering `LIVE_FEED` sends none while the hub hasn't enabled it |
+| `reservations` | a plugin offering `RESERVATIONS` sends no `RESERVE` / `RELEASE` while the hub hasn't enabled it. In every other case, test and benchmark the fake hub enables it and grants every request |
 | `event-log` | a plugin offering `EVENT_LOG` answers pages in order with `done`, refuses bad queries with an error, and follows until cancelled (passes for plugins without it) |
 
 ### Remote plugins

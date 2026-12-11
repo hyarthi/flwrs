@@ -1,0 +1,41 @@
+{
+  "manifest_version": 2,
+  "id": "kv",
+  "name": "Key-value store",
+  "version": "0.0.1",
+  "type": "TRANSFORM",
+  "description": "Reads and writes a key-value store (SQLite or Redis) per event: lookups, counters, seen-before checks and last values, exactly once.",
+  "executable": "bin/flwrs-kv",
+  "launch_args_schema": "schema/launch_args.json",
+  "launch_args_style": "flags",
+  "threads": {
+    "via": "arg",
+    "name": "threads"
+  },
+  "payload_schemas": {
+    "in": {
+      "from_launch_args": "/schemas/in"
+    },
+    "out": {
+      "from_launch_args": "/schemas/out"
+    }
+  },
+  "configurator": {
+    "executable": "bin/flwrs-kv-config",
+    "fields": [
+      "schemas"
+    ],
+    "preflight": true
+  },
+  "runtime_defaults": {
+    "is_critical_path": false
+  },
+  "ui": {
+    "icon": "ui/kv.svg",
+    "categories": [
+      "Transform",
+      "Storage"
+    ],
+    "docs": "README.md"
+  }
+}

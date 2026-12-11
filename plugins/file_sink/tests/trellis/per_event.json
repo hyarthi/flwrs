@@ -1,0 +1,6 @@
+{
+  "location": { "type": "local", "root": "${dir}" },
+  "path": "{device}/{name}.txt",
+  "as_text": true,
+  "if_exists": "fail"
+}

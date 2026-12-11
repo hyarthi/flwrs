@@ -1,0 +1,7 @@
+{
+  "location": { "type": "local", "root": "${dir}" },
+  "read": "lines",
+  "trigger": "interval",
+  "interval": "200ms",
+  "include": ["app.log"]
+}

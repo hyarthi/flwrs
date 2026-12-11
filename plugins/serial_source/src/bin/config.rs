@@ -16,7 +16,9 @@ fn main() -> ExitCode {
             errors.push("encode: the source writes no commands".to_string());
         }
         if matches!(s.packet.commands, Commands::Types(_)) {
-            errors.push("packet.commands: the source writes no commands (init and poll write bytes)".into());
+            errors.push(
+                "packet.commands: the source writes no commands (init and poll write bytes)".into(),
+            );
         }
         if !errors.is_empty() {
             return Err(errors);
@@ -27,7 +29,10 @@ fn main() -> ExitCode {
             reply_to: false,
         };
         let mut values = Map::new();
-        values.insert("out_schema".into(), schema_value(&out_schema(&s.packet, shape)));
+        values.insert(
+            "out_schema".into(),
+            schema_value(&out_schema(&s.packet, shape)),
+        );
         Ok((values, s.warnings))
     })
 }

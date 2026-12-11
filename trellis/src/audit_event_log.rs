@@ -4,8 +4,8 @@
 use crate::audit::{CaseResultInner, Outcome};
 use crate::hub::{Conn, Fixture, decode};
 use flwrs_plugin::schema::protocol::{
-    EventLogCancel, EventLogFilter, EventLogQuery, EventLogResult,
-    capability::Enum as Capability, msg_code::Enum as MsgCode,
+    EventLogCancel, EventLogFilter, EventLogQuery, EventLogResult, capability::Enum as Capability,
+    msg_code::Enum as MsgCode,
 };
 use std::time::Duration;
 
@@ -52,7 +52,10 @@ pub(crate) async fn event_log(f: &mut Fixture) -> CaseResultInner {
     loop {
         let result = result(&mut conn).await?;
         if result.query_id != 5 {
-            return Err(format!("a result for query {} after the cancel", result.query_id));
+            return Err(format!(
+                "a result for query {} after the cancel",
+                result.query_id
+            ));
         }
         if !result.error.is_empty() {
             return Err(format!("the cancelled follow failed: {}", result.error));
@@ -93,7 +96,10 @@ async fn result(conn: &mut Conn) -> Result<EventLogResult, String> {
 
 fn expect_page(result: &EventLogResult, id: u64, done: bool) -> Result<(), String> {
     if result.query_id != id {
-        return Err(format!("a result for query {} instead of {id}", result.query_id));
+        return Err(format!(
+            "a result for query {} instead of {id}",
+            result.query_id
+        ));
     }
     if !result.error.is_empty() {
         return Err(format!("query {id} failed: {}", result.error));

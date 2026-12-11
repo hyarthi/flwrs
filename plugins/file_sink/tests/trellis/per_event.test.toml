@@ -1,0 +1,17 @@
+# One file per event under `${dir}` (made by tests/trellis.rs, which checks
+# the files afterwards).
+name = "a file per event, at a path made from it"
+launch_args = "per_event.json"
+
+[[steps]]
+send = "payloads/a.json"
+expect_ack = "ack"
+
+[[steps]]
+send = "payloads/no_content.json"
+expect_ack = { nack = { retryable = false } }
+
+# if_exists fail: the file is there, the event is refused for good.
+[[steps]]
+send = "payloads/a.json"
+expect_ack = { nack = { retryable = false } }

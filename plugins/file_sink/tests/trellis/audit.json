@@ -1,0 +1,4 @@
+{
+  "location": { "type": "local", "root": "out" },
+  "path": "{event_id}.bin"
+}

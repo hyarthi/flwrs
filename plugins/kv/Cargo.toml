@@ -1,0 +1,42 @@
+[package]
+name = "flwrs-kv"
+description = "flwrs transform plugin that reads and writes a key-value store (SQLite or Redis) per event: lookups, counters, seen-before checks and last values, exactly once."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+name = "flwrs_kv"
+path = "src/lib.rs"
+
+[[bin]]
+name = "flwrs-kv"
+path = "src/main.rs"
+
+# The configurator (manifest `configurator`): the settings → the out schema;
+# also the pre-flight check (the store can be reached).
+[[bin]]
+name = "flwrs-kv-config"
+path = "src/bin/config.rs"
+
+[dependencies]
+flwrs-plugin = { workspace = true, features = ["cli", "tls"] } # TLS for remote use
+flwrs-plugin-kit = { workspace = true, features = ["kv-sqlite", "kv-redis", "schedule"] }
+flwrs-types.workspace = true # values, dot paths, JSON
+clap.workspace = true
+log.workspace = true
+tokio.workspace = true # block_in_place
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+flwrs-plugin = { workspace = true, features = ["package"] }
+flwrs-trellis.workspace = true # tests/trellis.rs: audit and behaviour tests
+jsonschema.workspace = true # the launch-args schema against the settings
+tempfile.workspace = true

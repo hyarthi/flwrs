@@ -66,7 +66,11 @@ impl Sink for DebugSink {
             .map_err(|e| SinkError::retryable(format!("logging the event failed: {e}")))?;
         if self.settings.log_events {
             let meta = entry.metadata.clone().unwrap_or_default();
-            let mut text = entry.payload.as_ref().map(search_text).unwrap_or_else(|| "(payload not kept)".into());
+            let mut text = entry
+                .payload
+                .as_ref()
+                .map(search_text)
+                .unwrap_or_else(|| "(payload not kept)".into());
             if text.len() > MAX_LOG_LINE {
                 let mut end = MAX_LOG_LINE;
                 while !text.is_char_boundary(end) {

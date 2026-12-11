@@ -1,0 +1,51 @@
+[package]
+name = "flwrs-file-source"
+description = "flwrs source plugin that reads files: watched or scheduled, as metadata, contents, lines or records streamed from CSV, JSON, XML, Parquet and more."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+name = "flwrs_file_source"
+path = "src/lib.rs"
+
+[[bin]]
+name = "flwrs-file-source"
+path = "src/main.rs"
+
+# The configurator (manifest `configurator`): the settings → the out schema;
+# also the pre-flight check.
+[[bin]]
+name = "flwrs-file-source-config"
+path = "src/bin/config.rs"
+
+[dependencies]
+flwrs-plugin = { workspace = true, features = ["cli", "tls"] } # TLS for remote use
+flwrs-plugin-kit = { workspace = true, features = ["storage", "storage-s3", "storage-gcs", "storage-azure", "schedule"] }
+flwrs-codec = { workspace = true, features = ["spreadsheet", "parquet", "avro", "protobuf"] } # record streaming (`stream`); no schema registry
+flwrs-types.workspace = true # values, dot paths, shaping
+tokio.workspace = true
+tokio-util.workspace = true # a location's async reader on a blocking thread
+rusqlite.workspace = true # which files were read, and how far
+parking_lot.workspace = true
+jiff.workspace = true
+ulid.workspace = true # run ids
+pbjson-types.workspace = true # DATETIME values
+clap.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+object_store.workspace = true # an in-memory object store
+flwrs-plugin-kit = { workspace = true, features = ["s3-test-server"] } # an S3 server for the trellis tests
+flwrs-plugin = { workspace = true, features = ["package"] }
+flwrs-trellis.workspace = true # tests/trellis.rs: audit and behaviour tests
+jsonschema.workspace = true # the launch-args schema against the settings
+tempfile.workspace = true

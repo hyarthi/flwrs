@@ -11,54 +11,83 @@ use crate::value::Value;
 /// The rows of a CSV document.
 #[cfg(feature = "csv")]
 pub fn decode(input: &[u8], options: &CsvOptions) -> Result<Vec<Value>, String> {
-    let input = input.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(input);
-    let mut reader = ::csv::ReaderBuilder::new()
-        .delimiter(ascii(options.delimiter, "delimiter")?)
-        .quote(ascii(options.quote, "quote")?)
-        .comment(options.comment.map(|c| ascii(c, "comment")).transpose()?)
-        .trim(if options.trim {
-            ::csv::Trim::All
-        } else {
-            ::csv::Trim::None
+    Rows::new(std::io::BufReader::new(input), options)?.collect()
+}
+
+/// A CSV document's rows, read one at a time (a stream of any length).
+#[cfg(feature = "csv")]
+pub struct Rows<R: std::io::Read> {
+    records: ::csv::ByteRecordsIntoIter<R>,
+    names: Vec<String>,
+    empty_is_null: bool,
+}
+
+#[cfg(feature = "csv")]
+impl<R: std::io::BufRead> Rows<R> {
+    /// Reads the header (when `options.header`) right away.
+    pub fn new(mut input: R, options: &CsvOptions) -> Result<Rows<R>, String> {
+        // A byte order mark isn't part of the first cell.
+        if input
+            .fill_buf()
+            .map_err(|e| e.to_string())?
+            .starts_with(b"\xEF\xBB\xBF")
+        {
+            input.consume(3);
+        }
+        let mut records = ::csv::ReaderBuilder::new()
+            .delimiter(ascii(options.delimiter, "delimiter")?)
+            .quote(ascii(options.quote, "quote")?)
+            .comment(options.comment.map(|c| ascii(c, "comment")).transpose()?)
+            .trim(if options.trim {
+                ::csv::Trim::All
+            } else {
+                ::csv::Trim::None
+            })
+            .has_headers(false)
+            .flexible(true)
+            .from_reader(input)
+            .into_byte_records();
+        let mut names: Vec<String> = options.columns.clone();
+        if options.header
+            && let Some(first) = records.next()
+        {
+            let first = first.map_err(|e| e.to_string())?;
+            let line = first.position().map_or(1, |p| p.line());
+            let header: Vec<String> = first
+                .iter()
+                .map(|c| text(c, line).map(|t| t.trim().to_string()))
+                .collect::<Result<_, _>>()?;
+            if names.is_empty() {
+                names = header;
+            }
+        }
+        for (i, name) in names.iter().enumerate() {
+            if name.is_empty() {
+                return Err(format!("column {} has no name", i + 1));
+            }
+            if names[..i].contains(name) {
+                return Err(format!("two columns are named {name:?}"));
+            }
+        }
+        Ok(Rows {
+            records,
+            names,
+            empty_is_null: options.empty_is_null,
         })
-        .has_headers(false)
-        .flexible(true)
-        .from_reader(input);
-    let mut records = reader.byte_records();
-    let text = |cell: &[u8], line: u64| {
-        String::from_utf8(cell.to_vec()).map_err(|_| format!("line {line}: not UTF-8 text"))
-    };
-    let mut names: Vec<String> = options.columns.clone();
-    if options.header {
-        let Some(first) = records.next() else {
-            return Ok(vec![]);
-        };
-        let first = first.map_err(|e| e.to_string())?;
-        let line = first.position().map_or(1, |p| p.line());
-        let header: Vec<String> = first
-            .iter()
-            .map(|c| text(c, line).map(|t| t.trim().to_string()))
-            .collect::<Result<_, _>>()?;
-        if names.is_empty() {
-            names = header;
-        }
     }
-    for (i, name) in names.iter().enumerate() {
-        if name.is_empty() {
-            return Err(format!("column {} has no name", i + 1));
-        }
-        if names[..i].contains(name) {
-            return Err(format!("two columns are named {name:?}"));
-        }
+
+    /// The column names (from the header or the options).
+    pub fn names(&self) -> &[String] {
+        &self.names
     }
-    let mut rows = vec![];
-    for record in records {
-        let record = record.map_err(|e| e.to_string())?;
+
+    fn row(&self, record: ::csv::ByteRecord) -> Result<Option<Value>, String> {
         let line = record.position().map_or(0, |p| p.line());
         // A blank line isn't a row.
         if record.len() == 1 && record[0].is_empty() {
-            continue;
+            return Ok(None);
         }
+        let names = &self.names;
         if !names.is_empty() && record.len() > names.len() {
             return Err(format!(
                 "line {line}: {} cells, but {} columns",
@@ -72,16 +101,39 @@ pub fn decode(input: &[u8], options: &CsvOptions) -> Result<Vec<Value>, String> 
                 .get(i)
                 .cloned()
                 .unwrap_or_else(|| format!("column_{}", i + 1));
-            let value = if cell.is_empty() && options.empty_is_null {
+            let value = if cell.is_empty() && self.empty_is_null {
                 Value::Null
             } else {
                 Value::String(text(cell, line)?)
             };
             row.push((name, value));
         }
-        rows.push(Value::Object(row));
+        Ok(Some(Value::Object(row)))
     }
-    Ok(rows)
+}
+
+#[cfg(feature = "csv")]
+impl<R: std::io::BufRead> Iterator for Rows<R> {
+    type Item = Result<Value, String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let record = match self.records.next()? {
+                Ok(r) => r,
+                Err(e) => return Some(Err(e.to_string())),
+            };
+            match self.row(record) {
+                Ok(Some(row)) => return Some(Ok(row)),
+                Ok(None) => continue,
+                Err(e) => return Some(Err(e)),
+            }
+        }
+    }
+}
+
+#[cfg(feature = "csv")]
+fn text(cell: &[u8], line: u64) -> Result<String, String> {
+    String::from_utf8(cell.to_vec()).map_err(|_| format!("line {line}: not UTF-8 text"))
 }
 
 /// Rows (an array of objects, or one object) as a CSV document.

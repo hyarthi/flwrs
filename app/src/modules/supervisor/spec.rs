@@ -648,6 +648,18 @@ impl NodeSpec {
             out_schema: self.out_schema.clone(),
             auth,
             max_event_bytes: self.max_event_bytes,
+            scope: self.scope(),
+        }
+    }
+
+    /// Where the node runs, for what it reserves: a local node's folder, or
+    /// elsewhere (remote; built-in nodes reserve nothing).
+    pub(crate) fn scope(&self) -> crate::modules::reservations::Scope {
+        match &self.launch {
+            Launch::Local(local) => crate::modules::reservations::Scope::Local {
+                node_dir: local.workdir.dir.clone(),
+            },
+            Launch::Remote { .. } | Launch::Builtin => crate::modules::reservations::Scope::Remote,
         }
     }
 

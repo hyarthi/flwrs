@@ -25,7 +25,9 @@ use crate::modules::mapping::{self, Mapping, MappingSpec, Schemas};
 use crate::modules::node_config::NodeConfig;
 use crate::modules::node_config::WhenFull;
 use crate::modules::plugin::manifest::PluginType;
+use crate::modules::plugin::node_rules::NodeRules;
 use crate::modules::rate_limit::RateLimit;
+use crate::modules::reservations::{self, Declared, NodeDeclared, NodeReservations, Reservations};
 use crate::modules::scene::graph::nodes_in_cycles;
 use crate::modules::scene::groups::{Member, Split};
 use crate::modules::scene::service::{Edge, SceneSnapshot};
@@ -99,6 +101,8 @@ pub(crate) struct NodeReport {
     pub tunnel: Option<TunnelReport>,
     /// The node's event log, while its plugin is connected with one.
     pub event_log: Option<crate::modules::hub::event_log::EventLogInfo>,
+    /// What the node holds: from its settings, and asked for while running.
+    pub reservations: NodeReservations,
 }
 
 /// The inbound queue a node gets, as the director sets it up: durable if
@@ -219,6 +223,8 @@ struct PlannedNode {
     tunnel: Option<(String, bool)>,
     /// An error catch node: its settings.
     catch: Option<crate::modules::catch::Settings>,
+    /// What its settings reserve.
+    declared: Vec<Declared>,
 }
 
 /// A scene's graph, checked and ready to run.
@@ -251,6 +257,7 @@ impl Plan {
 
         // --- nodes ---
         let mut specs: Vec<NodeSpec> = vec![];
+        let mut declared: HashMap<String, Vec<Declared>> = HashMap::new();
         for node in &snapshot.nodes {
             let Some(plugin) = snapshot.plugins.get(&node.plugin_id) else {
                 errors.push(format!(
@@ -278,7 +285,23 @@ impl Plan {
                     plugin.id,
                     spec.plugin_type.as_str()
                 )),
-                Ok(spec) => specs.push(spec),
+                Ok(spec) => {
+                    // What its settings reserve, resolved where it runs.
+                    if let Ok(rules) = NodeRules::of(plugin) {
+                        let (found, problems) = reservations::declared(
+                            &rules.spec,
+                            &node.config.launch_args,
+                            &spec.scope(),
+                        );
+                        errors.extend(
+                            problems
+                                .into_iter()
+                                .map(|p| format!("node {}: {p}", node.id)),
+                        );
+                        declared.insert(node.id.clone(), found);
+                    }
+                    specs.push(spec)
+                }
                 Err(problems) => errors.extend(
                     problems
                         .into_iter()
@@ -425,6 +448,7 @@ impl Plan {
                         .collect(),
                 };
                 PlannedNode {
+                    declared: declared.remove(&spec.node_id).unwrap_or_default(),
                     spec,
                     key,
                     queue,
@@ -603,6 +627,18 @@ pub(crate) struct RunningScene {
     /// Nodes just started, until they're watched; `true`: a reload replaced
     /// or added this local node.
     unwatched: Vec<(String, bool)>,
+    /// What nodes hold, server-wide (the hub's).
+    reservations: Reservations,
+}
+
+/// Why a running scene didn't take a new graph.
+#[derive(Debug)]
+pub(crate) enum ReloadError {
+    /// The graph fails its checks: it can't run at all.
+    Invalid(Vec<String>),
+    /// Nodes of other scenes (or other nodes) hold what it would reserve: the
+    /// scene keeps its previous graph.
+    Reserved(Vec<String>),
 }
 
 /// One producer's out-edges and the hop limit, as one swappable table.
@@ -1031,6 +1067,37 @@ pub(crate) fn nodes_to_start(
     )
 }
 
+/// Takes what the plan's nodes declare, for the scene, all at once; refused
+/// with a line per clash, changing nothing.
+fn declare(
+    reservations: &Reservations,
+    scene_id: &str,
+    plan: &Plan,
+    fresh: impl Fn(&PlannedNode) -> bool,
+) -> Result<(), Vec<String>> {
+    let nodes: BTreeMap<String, NodeDeclared> = plan
+        .nodes
+        .iter()
+        .map(|n| {
+            (
+                n.spec.node_id.clone(),
+                NodeDeclared {
+                    declared: n.declared.clone(),
+                    fresh: fresh(n),
+                },
+            )
+        })
+        .collect();
+    reservations
+        .declare_scene(scene_id, &nodes)
+        .map_err(|conflicts| {
+            conflicts
+                .iter()
+                .map(|(node, c)| c.line(&format!("node {node}")))
+                .collect()
+        })
+}
+
 impl RunningScene {
     /// Checks the graph, then starts every node and the routing. Nothing is
     /// started if any check fails; every problem is returned.
@@ -1040,7 +1107,10 @@ impl RunningScene {
     ) -> Result<Self, Vec<String>> {
         let plan = Plan::new(snapshot, ctx)?;
         let scene_id = snapshot.scene.id.clone();
+        let reservations = ctx.hub.reservations();
+        declare(&reservations, &scene_id, &plan, |_| true)?;
         let mut scene = Self {
+            reservations,
             catchers: Catchers::new(&snapshot.scene.id),
             tunnels: ctx.tunnels.clone(),
             stores: ctx.spill.stores.clone(),
@@ -1067,8 +1137,17 @@ impl RunningScene {
         &mut self,
         snapshot: &SceneSnapshot,
         ctx: &Context,
-    ) -> Result<ReloadSummary, Vec<String>> {
-        let plan = Plan::new(snapshot, ctx)?;
+    ) -> Result<ReloadSummary, ReloadError> {
+        let plan = Plan::new(snapshot, ctx).map_err(ReloadError::Invalid)?;
+        // Nodes that keep running keep what they asked for; the rest start
+        // afresh.
+        let fresh = |planned: &PlannedNode| {
+            !self
+                .nodes
+                .iter()
+                .any(|n| n.id == planned.spec.node_id && n.stays_for(planned))
+        };
+        declare(&self.reservations, &self.scene_id, &plan, fresh).map_err(ReloadError::Reserved)?;
         let summary = self.apply(plan, ctx, false).await;
         log::info!(
             "[{}] scene reloaded: {summary} (max_hops {})",
@@ -1358,6 +1437,7 @@ impl RunningScene {
                     link: n.handle.sender().link_report(),
                     tunnel: n.tunnel.as_ref().map(|t| t.report(&self.tunnels)),
                     event_log: n.handle.sender().event_log(),
+                    reservations: self.reservations.of(&self.scene_id, &n.id),
                 }
             })
             .collect()
@@ -1368,6 +1448,7 @@ impl RunningScene {
     /// scene's spool folder goes if that leaves it empty.
     pub(crate) async fn stop(self) {
         stop_nodes(self.nodes, false).await;
+        self.reservations.release_scene(&self.scene_id);
         for store in self.stores.all() {
             store.scene_stopped(&self.scene_id).await;
         }

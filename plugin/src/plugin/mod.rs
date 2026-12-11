@@ -6,6 +6,7 @@ pub mod frame;
 pub mod live;
 pub(crate) mod logger;
 pub(crate) mod msg_client;
+pub mod reservations;
 pub(crate) mod runtime;
 #[cfg(feature = "tls")]
 pub mod tls;

@@ -36,7 +36,10 @@ pub struct Commander {
 #[derive(Debug)]
 pub enum Done {
     /// Written; its reply (if it waits for one).
-    Exchanged { command: Box<Encoded>, exchanged: Exchanged },
+    Exchanged {
+        command: Box<Encoded>,
+        exchanged: Exchanged,
+    },
     /// A redelivery that may have reached the device already: not written.
     Skipped,
 }
@@ -79,7 +82,11 @@ impl Commander {
     /// Runs one command. Blocks until its exchange ends.
     pub fn run(&self, event: &InboundEvent) -> Result<Done, Failure> {
         let _turn = self.order.lock();
-        let id = event.metadata.as_ref().map(|m| m.event_id.as_str()).filter(|s| !s.is_empty());
+        let id = event
+            .metadata
+            .as_ref()
+            .map(|m| m.event_id.as_str())
+            .filter(|s| !s.is_empty());
         let command = self.encode(event).map_err(|e| Failure {
             message: format!("the command doesn't encode: {e}"),
             retry: false,

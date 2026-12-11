@@ -23,9 +23,11 @@
 //! - `x-flwrs-listen: true` on a top-level string property: an address the
 //!   plugin listens on (`host:port`), so a server can warn when two nodes
 //!   would bind the same one.
-//! - `x-flwrs-device` on a top-level property: `{"kind", "field"?, "when"?,
-//!   "default"?}`: the setting names a device a node opens exclusively (a
-//!   camera), so a server can report two nodes claiming the same one.
+//! - `x-flwrs-resource` on a top-level property: `{"type", "class"?,
+//!   "field"?, "when"?, "default"?}`: the setting names something its node
+//!   holds exclusively (a device, a local path, a remote location), so a
+//!   server can reserve it for the node and refuse two nodes holding it.
+//!   `x-flwrs-device` (`{"kind", …}`) is the shorthand for a device.
 //!
 //! Version 1 manifests ignore them; their `launch_args` all go on the command
 //! line, as before.
@@ -194,7 +196,7 @@ pub struct LaunchSpec {
     templates: Vec<TemplateField>,
     graphs: Vec<GraphField>,
     listen: Vec<ListenField>,
-    devices: Vec<DeviceField>,
+    resources: Vec<ResourceField>,
     input_pointer: Option<String>,
     output_pointer: Option<String>,
     /// The fields the plugin's configurator sets.
@@ -210,32 +212,65 @@ pub struct ListenField {
     pub default: Option<String>,
 }
 
-/// A setting naming a device its node opens exclusively (`x-flwrs-device`).
+/// What sort of thing a node reserves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ResourceType {
+    /// A device opened exclusively (a camera, a serial port), within a
+    /// `class`; compared by name.
+    Device,
+    /// A file or folder on the machine the node runs on.
+    Path,
+    /// A remote place, as a URL (`s3://…`, `sftp://…`).
+    Location,
+}
+
+impl ResourceType {
+    pub const ALL: [ResourceType; 3] = [Self::Device, Self::Path, Self::Location];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Device => "device",
+            Self::Path => "path",
+            Self::Location => "location",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.name() == name)
+    }
+}
+
+/// A setting naming something its node holds exclusively
+/// (`x-flwrs-resource`, or `x-flwrs-device`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeviceField {
+pub struct ResourceField {
     /// The top-level property.
     pub name: String,
-    /// What sort of device (`camera`): claims compare within a kind.
-    pub kind: String,
-    /// The key holding the device's name, when the property is an object;
-    /// `None`: the property's own string value.
+    pub resource_type: ResourceType,
+    /// Devices: what sort (`camera`); claims compare within a class.
+    pub class: Option<String>,
+    /// The key holding the value, when the property is an object; `None`:
+    /// the property's own value. A value is a string, or an array of them
+    /// (one claim each).
     pub field: Option<String>,
-    /// For an object: the sibling values that make it claim a device (a
+    /// For an object: the sibling values that make it claim anything (a
     /// `type` of `camera`). Any other value claims nothing.
     pub when: Map<String, Value>,
-    /// What the node claims when it names no device (the default camera).
+    /// What the node claims when it names nothing (the default camera).
     /// `None`: it claims nothing.
     pub default: Option<String>,
 }
 
-/// A device a node's settings claim.
+/// Something a node's settings claim, as the node names it (a path may be
+/// relative: the server resolves it).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct DeviceClaim {
+pub struct ResourceClaim {
     /// The top-level property it comes from.
     pub field: String,
-    pub kind: String,
-    /// The device, as the node names it (or the annotation's `default`).
-    pub device: String,
+    pub resource_type: ResourceType,
+    /// Devices only.
+    pub class: Option<String>,
+    pub value: String,
 }
 
 /// A file the server writes to (or links into) the node's `config/` folder.
@@ -287,7 +322,7 @@ impl LaunchSpec {
             templates: vec![],
             graphs: vec![],
             listen: Vec::new(),
-            devices: Vec::new(),
+            resources: Vec::new(),
             input_pointer: pointer(&manifest.payload_schemas.input),
             output_pointer: pointer(&manifest.payload_schemas.output),
             configured: manifest
@@ -325,7 +360,12 @@ impl LaunchSpec {
                 if let Some(value) = prop.get("x-flwrs-device")
                     && let Ok(device) = device_field(name, value)
                 {
-                    spec.devices.push(device);
+                    spec.resources.push(device);
+                }
+                if let Some(value) = prop.get("x-flwrs-resource")
+                    && let Ok(resource) = resource_field(name, value)
+                {
+                    spec.resources.push(resource);
                 }
             }
         }
@@ -410,7 +450,7 @@ impl LaunchSpec {
             templates: vec![],
             graphs: vec![],
             listen: Vec::new(),
-            devices: vec![],
+            resources: vec![],
             input_pointer: None,
             output_pointer: None,
             configured: vec![],
@@ -479,43 +519,52 @@ impl LaunchSpec {
             .collect()
     }
 
-    /// The properties naming a device their node opens exclusively.
-    pub fn device_fields(&self) -> &[DeviceField] {
-        &self.devices
+    /// The properties naming something their node holds exclusively.
+    pub fn resource_fields(&self) -> &[ResourceField] {
+        &self.resources
     }
 
-    /// The devices a node's `launch_args` claim. An object setting claims
-    /// one only when its `when` values match; a setting left out claims
-    /// nothing, unless it's a plain string with a `default`.
-    pub fn device_claims(&self, args: &Value) -> Vec<DeviceClaim> {
-        self.devices
-            .iter()
-            .filter_map(|f| {
-                let value = args.get(&f.name);
-                let device = match &f.field {
-                    None => value
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .or_else(|| f.default.clone()),
-                    Some(key) => {
-                        let object = value?.as_object()?;
-                        if !f.when.iter().all(|(k, v)| object.get(k) == Some(v)) {
-                            return None;
-                        }
-                        object
-                            .get(key)
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                            .or_else(|| f.default.clone())
+    /// What a node's `launch_args` claim. An object setting claims only
+    /// when its `when` values match; a setting left out claims nothing,
+    /// unless it's a plain value with a `default`. Array values claim each
+    /// of their strings.
+    pub fn resource_claims(&self, args: &Value) -> Vec<ResourceClaim> {
+        let mut out = vec![];
+        for f in &self.resources {
+            let value = args.get(&f.name);
+            let named = match &f.field {
+                None => value,
+                Some(key) => {
+                    let Some(object) = value.and_then(Value::as_object) else {
+                        continue;
+                    };
+                    if !f.when.iter().all(|(k, v)| object.get(k) == Some(v)) {
+                        continue;
                     }
-                }?;
-                Some(DeviceClaim {
-                    field: f.name.clone(),
-                    kind: f.kind.clone(),
-                    device,
-                })
-            })
-            .collect()
+                    object.get(key)
+                }
+            };
+            let values: Vec<String> = match named {
+                Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                Some(Value::String(_)) | None | Some(Value::Null) => {
+                    f.default.iter().cloned().collect()
+                }
+                Some(_) => vec![],
+            };
+            out.extend(values.into_iter().map(|value| ResourceClaim {
+                field: f.name.clone(),
+                resource_type: f.resource_type,
+                class: f.class.clone(),
+                value,
+            }));
+        }
+        out
     }
 
     /// JSON pointers of the per-node payload schemas (`in`, `out`).
@@ -790,6 +839,18 @@ fn walk(node: &Value, pointer: &str, place: Place, found: &mut Found, report: &m
                             ));
                         }
                     }
+                    "x-flwrs-resource" if place != Place::Property(1) => report.errors.push(format!(
+                        "launch_args_schema at {}: x-flwrs-resource is only allowed on top-level properties",
+                        at(pointer)
+                    )),
+                    "x-flwrs-resource" => {
+                        if let Err(e) = resource_field("", value) {
+                            report.errors.push(format!(
+                                "launch_args_schema at {}: x-flwrs-resource: {e}",
+                                at(pointer)
+                            ));
+                        }
+                    }
                     "x-flwrs-code" if !property => report.errors.push(format!(
                         "launch_args_schema at {}: x-flwrs-code is only allowed on properties",
                         at(pointer)
@@ -877,8 +938,9 @@ fn walk(node: &Value, pointer: &str, place: Place, found: &mut Found, report: &m
     }
 }
 
-/// Reads an `x-flwrs-device` annotation of the property `name`.
-fn device_field(name: &str, value: &Value) -> Result<DeviceField, String> {
+/// Reads an `x-flwrs-device` annotation of the property `name`: a
+/// device resource whose class is its `kind`.
+fn device_field(name: &str, value: &Value) -> Result<ResourceField, String> {
     let map = value
         .as_object()
         .ok_or("must be an object: {\"kind\", \"field\"?, \"when\"?, \"default\"?}")?;
@@ -888,16 +950,52 @@ fn device_field(name: &str, value: &Value) -> Result<DeviceField, String> {
     {
         return Err(format!("unknown key {key:?}"));
     }
-    let text = |key: &str| -> Result<Option<String>, String> {
-        match map.get(key) {
-            None => Ok(None),
-            Some(Value::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
-            Some(_) => Err(format!("{key} must be a non-empty string")),
+    let kind = annotation_text(map, "kind")?.ok_or("kind is required")?;
+    claim_field(name, map, ResourceType::Device, Some(kind))
+}
+
+/// Reads an `x-flwrs-resource` annotation of the property `name`.
+fn resource_field(name: &str, value: &Value) -> Result<ResourceField, String> {
+    let map = value
+        .as_object()
+        .ok_or("must be an object: {\"type\", \"class\"?, \"field\"?, \"when\"?, \"default\"?}")?;
+    if let Some(key) = map
+        .keys()
+        .find(|k| !["type", "class", "field", "when", "default"].contains(&k.as_str()))
+    {
+        return Err(format!("unknown key {key:?}"));
+    }
+    let type_name = annotation_text(map, "type")?.ok_or("type is required")?;
+    let resource_type = ResourceType::parse(&type_name)
+        .ok_or_else(|| format!("unknown type {type_name:?} (device, path or location)"))?;
+    let class = annotation_text(map, "class")?;
+    match (resource_type, &class) {
+        (ResourceType::Device, None) => return Err("a device needs a class (e.g. camera)".into()),
+        (ResourceType::Path | ResourceType::Location, Some(_)) => {
+            return Err(format!("class is for devices, not a {type_name}"));
         }
-    };
-    let kind = text("kind")?.ok_or("kind is required")?;
-    let field = text("field")?;
-    let default = text("default")?;
+        _ => {}
+    }
+    claim_field(name, map, resource_type, class)
+}
+
+fn annotation_text(map: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(Value::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
+        Some(_) => Err(format!("{key} must be a non-empty string")),
+    }
+}
+
+/// The keys every claim annotation shares: `field`, `when`, `default`.
+fn claim_field(
+    name: &str,
+    map: &Map<String, Value>,
+    resource_type: ResourceType,
+    class: Option<String>,
+) -> Result<ResourceField, String> {
+    let field = annotation_text(map, "field")?;
+    let default = annotation_text(map, "default")?;
     let when = match map.get("when") {
         None => Map::new(),
         Some(Value::Object(when)) => {
@@ -911,9 +1009,10 @@ fn device_field(name: &str, value: &Value) -> Result<DeviceField, String> {
         }
         Some(_) => return Err("when must be an object".into()),
     };
-    Ok(DeviceField {
+    Ok(ResourceField {
         name: name.to_string(),
-        kind,
+        resource_type,
+        class,
         field,
         when,
         default,
@@ -1302,7 +1401,9 @@ fn field(name: &str, prop: &Value) -> Result<LaunchField, Vec<String>> {
         }
         Via::None => {
             if alias.is_some() {
-                errors.push(format!("{at}: x-flwrs-launch.alias doesn't apply to \"via\": \"none\""));
+                errors.push(format!(
+                    "{at}: x-flwrs-launch.alias doesn't apply to \"via\": \"none\""
+                ));
             }
             name.to_string()
         }
@@ -1746,9 +1847,9 @@ mod tests {
             "{report:?}"
         );
         let names = |args: Value| -> Vec<(String, String)> {
-            spec.device_claims(&args)
+            spec.resource_claims(&args)
                 .into_iter()
-                .map(|c| (c.kind, c.device))
+                .map(|c| (c.class.unwrap(), c.value))
                 .collect()
         };
         let camera = |d: &str| vec![("camera".to_string(), d.to_string())];
@@ -1785,7 +1886,7 @@ mod tests {
             }});
             let (spec, report) = LaunchSpec::new(&manifest(2), Some(&schema));
             assert_eq!(report.errors.len(), 1, "{bad}: {:?}", report.errors);
-            assert!(spec.device_fields().is_empty(), "{bad}");
+            assert!(spec.resource_fields().is_empty(), "{bad}");
         }
         let nested = json!({"type": "object", "properties": {
             "schemas": {"type": "object", "properties": {"in": {"type": "object"}}},
@@ -1797,6 +1898,66 @@ mod tests {
             "{:?}",
             report.errors
         );
+    }
+
+    #[test]
+    fn resource_claims_of_paths_and_locations() {
+        let schema = json!({"type": "object", "properties": {
+            "schemas": {"type": "object", "properties": {"in": {"type": "object"}}},
+            "dir": {"type": "string", "x-flwrs-resource": {"type": "path", "default": "out"}},
+            "location": {"type": "object", "x-flwrs-resource": {
+                "type": "location", "field": "url", "when": {"type": "s3"}
+            }},
+            "reserved": {"type": "array", "x-flwrs-resource": {"type": "path"}}
+        }});
+        let (spec, report) = LaunchSpec::new(&manifest(2), Some(&schema));
+        assert!(
+            report.errors.is_empty() && report.warnings.is_empty(),
+            "{report:?}"
+        );
+        let claims = |args: Value| -> Vec<(ResourceType, String)> {
+            spec.resource_claims(&args)
+                .into_iter()
+                .map(|c| (c.resource_type, c.value))
+                .collect()
+        };
+        assert_eq!(claims(json!({})), [(ResourceType::Path, "out".into())]);
+        assert_eq!(
+            claims(json!({
+                "dir": "/data/in",
+                "location": {"type": "s3", "url": "s3://bucket/a"},
+                "reserved": ["/x", "", "/y"]
+            })),
+            [
+                (ResourceType::Path, "/data/in".into()),
+                (ResourceType::Location, "s3://bucket/a".into()),
+                (ResourceType::Path, "/x".into()),
+                (ResourceType::Path, "/y".into()),
+            ]
+        );
+        assert_eq!(
+            claims(json!({"dir": "d", "location": {"type": "gcs", "url": "gcs://b"}})),
+            [(ResourceType::Path, "d".into())]
+        );
+        for (bad, expected) in [
+            (json!({"type": "disk"}), "unknown type"),
+            (json!({"type": "device"}), "needs a class"),
+            (
+                json!({"type": "path", "class": "x"}),
+                "class is for devices",
+            ),
+            (json!({"class": "x"}), "type is required"),
+            (json!({"type": "path", "extra": 1}), "unknown key"),
+        ] {
+            let schema = json!({"type": "object", "properties": {
+                "schemas": {"type": "object", "properties": {"in": {"type": "object"}}},
+                "dir": {"type": "string", "x-flwrs-resource": bad}
+            }});
+            let (spec, report) = LaunchSpec::new(&manifest(2), Some(&schema));
+            assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+            assert!(report.errors[0].contains(expected), "{:?}", report.errors);
+            assert!(spec.resource_fields().is_empty());
+        }
     }
 
     #[test]
@@ -1944,10 +2105,7 @@ mod tests {
             )
             .unwrap();
         let step = Path::new("/n/config").join("step");
-        assert_eq!(
-            plan.argv,
-            ["--mode", "y", "--step", step.to_str().unwrap()]
-        );
+        assert_eq!(plan.argv, ["--mode", "y", "--step", step.to_str().unwrap()]);
         assert_eq!(plan.files.len(), 1);
         assert!(plan.env.is_empty());
         let (_, report) = LaunchSpec::new(

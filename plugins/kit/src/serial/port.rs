@@ -137,7 +137,10 @@ mod unix {
         }
         c.set(ControlModes::CSTOPB, s.stop_bits == 2);
         #[cfg(not(any(target_os = "aix", target_os = "nto", target_os = "redox")))]
-        c.set(ControlModes::CRTSCTS, s.flow_control == FlowControl::Hardware);
+        c.set(
+            ControlModes::CRTSCTS,
+            s.flow_control == FlowControl::Hardware,
+        );
         #[cfg(any(target_os = "aix", target_os = "nto", target_os = "redox"))]
         if s.flow_control == FlowControl::Hardware {
             return Err(io::Error::new(
@@ -196,7 +199,9 @@ mod windows {
         }
 
         fn try_clone(&self) -> io::Result<Box<dyn Port>> {
-            Ok(Box::new(WinPort(self.0.try_clone().map_err(io::Error::from)?)))
+            Ok(Box::new(WinPort(
+                self.0.try_clone().map_err(io::Error::from)?,
+            )))
         }
     }
 

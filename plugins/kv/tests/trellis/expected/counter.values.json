@@ -1,0 +1,44 @@
+{
+  "schemas": {
+    "in": {
+      "fields": [
+        {
+          "key": "device",
+          "type": "STRING"
+        },
+        {
+          "key": "temp",
+          "type": "F64"
+        }
+      ]
+    },
+    "out": {
+      "fields": [
+        {
+          "key": "device",
+          "type": "STRING"
+        },
+        {
+          "key": "temp",
+          "type": "F64"
+        },
+        {
+          "key": "previous",
+          "type": "F64"
+        },
+        {
+          "key": "count",
+          "type": "I64"
+        },
+        {
+          "key": "allowed",
+          "type": "STRING"
+        },
+        {
+          "key": "kv_error",
+          "type": "STRING"
+        }
+      ]
+    }
+  }
+}

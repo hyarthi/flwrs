@@ -1,0 +1,5 @@
+{
+  "backend": {"type": "sqlite"},
+  "in_schema": {"fields": [{"key": "temp", "type": "F64"}]},
+  "steps": [{"op": "incr", "key": "count:{device}", "output": "count"}]
+}

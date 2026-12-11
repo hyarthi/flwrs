@@ -214,6 +214,26 @@ export interface Check {
   threads?: Record<string, NodeThreads>;
   /** By node id: the devices each local node claims. */
   devices?: Record<string, NodeDevice[]>;
+  /** By node id: what each node's settings reserve (resolved; left out by older servers). */
+  reservations?: Record<string, DeclaredResource[]>;
+}
+
+/** A resource a node holds exclusively: a device, a local path (absolute) or a remote location (a URL). */
+export interface Resource {
+  type: 'device' | 'path' | 'location';
+  /** Devices: what sort (`camera`). */
+  class?: string;
+  key: string;
+}
+
+/** A resource a node's settings reserve, and the setting it comes from. */
+export interface DeclaredResource extends Resource {
+  field: string;
+}
+
+/** `camera "default"`, `path /data/in`. */
+export function describeResource(r: Resource): string {
+  return r.type === 'device' ? `${r.class ?? 'device'} "${r.key}"` : r.key;
 }
 
 /** The `scene` event. */
@@ -249,6 +269,8 @@ export interface NodeReport {
   queue: QueueStats | null;
   dropped_hops: number;
   mapping_errors: number;
+  /** What the node holds: from its settings, and asked for while running (left out by older servers). */
+  reservations?: { declared: DeclaredResource[]; requested: Resource[] };
   /** The node's event log, while its plugin runs with one (a debug sink). */
   event_log?: { text_search: boolean } | null;
   /** A tunnel end's id and counters (a sink's: published, nobody listening, sources running). */

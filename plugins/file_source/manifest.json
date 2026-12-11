@@ -1,0 +1,39 @@
+{
+  "manifest_version": 2,
+  "id": "file-source",
+  "name": "File source",
+  "version": "0.0.1",
+  "type": "SOURCE",
+  "description": "Reads files as they appear, on a schedule or once, locally or from S3, GCS or Azure: their metadata, contents, lines (following files as they grow) or records streamed from CSV, JSON, XML, Parquet, Avro and more.",
+  "executable": "bin/flwrs-file-source",
+  "launch_args_schema": "schema/launch_args.json",
+  "launch_args_style": "flags",
+  "threads": {
+    "via": "arg",
+    "name": "threads"
+  },
+  "payload_schemas": {
+    "out": {
+      "from_launch_args": "/out_schema"
+    }
+  },
+  "configurator": {
+    "executable": "bin/flwrs-file-source-config",
+    "fields": [
+      "out_schema",
+      "reservations"
+    ],
+    "preflight": true
+  },
+  "runtime_defaults": {
+    "is_critical_path": false
+  },
+  "ui": {
+    "icon": "ui/file-source.svg",
+    "categories": [
+      "Inputs",
+      "Files"
+    ],
+    "docs": "README.md"
+  }
+}

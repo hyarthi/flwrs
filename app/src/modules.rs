@@ -14,6 +14,7 @@ pub(crate) mod node_config;
 pub(crate) mod node_logs;
 pub(crate) mod plugin;
 pub(crate) mod rate_limit;
+pub(crate) mod reservations;
 pub(crate) mod scene;
 pub(crate) mod server_config;
 pub(crate) mod status_api;

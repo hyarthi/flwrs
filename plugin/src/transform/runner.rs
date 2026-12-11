@@ -75,6 +75,9 @@ impl<T: Transform> TransformRunner<T> {
         if let Some(log) = request.event_log() {
             self.client.attach_event_log(log);
         }
+        if let Some(reservations) = request.reservations() {
+            self.client.attach_reservations(reservations);
+        }
         let mut init = request.into_initialize(PluginType::Transform);
         init.token = self.connection.resolved_token();
         init.max_unacked = self.max_unacked;

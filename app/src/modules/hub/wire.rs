@@ -123,6 +123,8 @@ pub(crate) struct Negotiated {
     pub live_feed: bool,
     /// The plugin's event log, readable by the hub.
     pub event_log: bool,
+    /// The plugin reserves resources while it runs.
+    pub reservations: bool,
 }
 
 impl Negotiated {
@@ -140,6 +142,9 @@ impl Negotiated {
         if self.event_log {
             caps.push(Capability::EventLog as i32);
         }
+        if self.reservations {
+            caps.push(Capability::Reservations as i32);
+        }
         caps
     }
 }
@@ -154,7 +159,9 @@ pub(crate) fn plugin_may_send(plugin_type: PluginType, code: MsgCode) -> bool {
         | MsgCode::Ping
         | MsgCode::Pong
         | MsgCode::LiveFeed
-        | MsgCode::EventLogResult => true,
+        | MsgCode::EventLogResult
+        | MsgCode::Reserve
+        | MsgCode::Release => true,
         MsgCode::Event => plugin_type != PluginType::Sink,
         MsgCode::Ack | MsgCode::Nack => plugin_type != PluginType::Source,
         _ => false,

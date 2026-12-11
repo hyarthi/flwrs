@@ -44,6 +44,7 @@ log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 pbjson-types.workspace = true # DATETIME values
+quick-xml.workspace = true # stream: XML records at a path
 calamine = { workspace = true, optional = true }
 rust_xlsxwriter = { workspace = true, optional = true }
 parquet = { workspace = true, optional = true }

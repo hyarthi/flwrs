@@ -34,6 +34,22 @@ mod imp {
     pub fn decode(input: &[u8]) -> Result<Vec<Value>, String> {
         let reader = SerializedFileReader::new(bytes::Bytes::copy_from_slice(input))
             .map_err(|e| format!("not a Parquet file: {e}"))?;
+        open(Box::new(reader))?.collect()
+    }
+
+    /// A file's rows one at a time, row group by row group (a file on disk
+    /// is read as the rows are taken, never whole).
+    pub fn read_file(
+        file: std::fs::File,
+    ) -> Result<Box<dyn Iterator<Item = Result<Value, String>> + Send>, String> {
+        let reader =
+            SerializedFileReader::new(file).map_err(|e| format!("not a Parquet file: {e}"))?;
+        open(Box::new(reader))
+    }
+
+    fn open(
+        reader: Box<dyn FileReader>,
+    ) -> Result<Box<dyn Iterator<Item = Result<Value, String>> + Send>, String> {
         // Top-level JSON columns: their text is parsed.
         let json_columns: Vec<String> = reader
             .metadata()
@@ -44,8 +60,8 @@ mod imp {
             .filter(|f| f.get_basic_info().logical_type_ref() == Some(&LogicalType::Json))
             .map(|f| f.name().to_string())
             .collect();
-        let mut out = vec![];
-        for row in reader.get_row_iter(None).map_err(|e| e.to_string())? {
+        let rows = parquet::record::reader::RowIter::from_file_into(reader);
+        Ok(Box::new(rows.map(move |row| {
             let row = row.map_err(|e| e.to_string())?;
             let mut fields = vec![];
             for (name, field) in row.get_column_iter() {
@@ -59,9 +75,8 @@ mod imp {
                 }
                 fields.push((name.clone(), value));
             }
-            out.push(Value::Object(fields));
-        }
-        Ok(out)
+            Ok(Value::Object(fields))
+        })))
     }
 
     fn timestamp(micros: i64) -> Value {
@@ -311,7 +326,14 @@ mod imp {
 }
 
 #[cfg(feature = "parquet")]
-pub use imp::{decode, encode};
+pub use imp::{decode, encode, read_file};
+
+#[cfg(not(feature = "parquet"))]
+pub fn read_file(
+    _: std::fs::File,
+) -> Result<Box<dyn Iterator<Item = Result<Value, String>> + Send>, String> {
+    Err("this build has no Parquet support".into())
+}
 
 #[cfg(not(feature = "parquet"))]
 pub fn decode(_: &[u8]) -> Result<Vec<Value>, String> {

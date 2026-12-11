@@ -1,0 +1,10 @@
+{
+  "location": {
+    "type": "s3", "provider": "minio", "endpoint": "${endpoint}",
+    "bucket": "data", "prefix": "out", "access_key_id": "flwrs-test"
+  },
+  "location_secret": "${secret}",
+  "path": "{device}/{name}.txt",
+  "as_text": true,
+  "if_exists": "fail"
+}

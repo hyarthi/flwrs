@@ -1,0 +1,10 @@
+{
+  "location": { "type": "local", "root": "${dir}" },
+  "path": "readings.csv",
+  "mode": "batch",
+  "write": "record",
+  "format": "csv",
+  "max_records": 2,
+  "if_exists": "unique",
+  "record_schema": { "fields": [ { "key": "id", "type": "I64" }, { "key": "temp", "type": "F64" } ] }
+}

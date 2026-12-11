@@ -1,0 +1,4 @@
+name = "a key reading a field the input doesn't have is refused"
+launch_args = "bad_key.json"
+expect = "error"
+errors_contain = ["steps[0].key: device"]

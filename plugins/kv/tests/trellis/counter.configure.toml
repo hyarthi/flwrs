@@ -1,0 +1,3 @@
+name = "the output is the input plus the steps' outputs and the error field"
+launch_args = "counter.json"
+values = "expected/counter.values.json"

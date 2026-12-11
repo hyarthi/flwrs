@@ -108,7 +108,9 @@ fn build(
         });
     let extras = flavor.map(|f| f.binaries.as_slice()).unwrap_or_default();
     if !extras.is_empty() && (config.build.is_some() || !dir.join("Cargo.toml").is_file()) {
-        return Err("a flavor's binaries are binaries of a Rust crate: this plugin isn't one".into());
+        return Err(
+            "a flavor's binaries are binaries of a Rust crate: this plugin isn't one".into(),
+        );
     }
     let built = if let Some(build) = &config.build {
         let (program, args) = build
@@ -250,7 +252,13 @@ pub fn package(opts: &PackageOptions) -> Result<Packaged, String> {
 
     // Build (a remote plugin definition: nothing to build or pack).
     let (executable, platform, default_out, configurator_built, extras) = if remote {
-        (None, None, remote_default_out(dir, &config, opts)?, None, vec![])
+        (
+            None,
+            None,
+            remote_default_out(dir, &config, opts)?,
+            None,
+            vec![],
+        )
     } else {
         let built = build(opts, &config, flavor, &manifest, &manifest_file)?;
         (
@@ -304,7 +312,9 @@ pub fn package(opts: &PackageOptions) -> Result<Packaged, String> {
                 format!("{beside}/{name}")
             };
             if files.contains_key(&name) {
-                return Err(format!("the binary {bin} would replace {name} in the package"));
+                return Err(format!(
+                    "the binary {bin} would replace {name} in the package"
+                ));
             }
             files.insert(name, (path.clone(), 0o755));
         }

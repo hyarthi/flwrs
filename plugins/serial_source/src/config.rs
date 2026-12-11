@@ -5,7 +5,8 @@ use clap::Parser;
 use flwrs_plugin::cli::Bootstrap;
 use flwrs_plugin::schema::payload::SchemaDefinition;
 use flwrs_plugin_kit::serial::args::{
-    EncodeArgs, FilterArgs, PacketArgs, PortArgs, Scripts, ShapeArgs, UnsolicitedArgs, check_configured,
+    EncodeArgs, FilterArgs, PacketArgs, PortArgs, Scripts, ShapeArgs, UnsolicitedArgs,
+    check_configured,
 };
 use flwrs_plugin_kit::serial::event::out_schema;
 use flwrs_plugin_kit::serial::link::Settings;
@@ -58,7 +59,9 @@ impl Args {
             }
         };
         if matches!(packet.commands, Commands::Types(_)) {
-            errors.push("packet.commands: the source writes no commands (init and poll write bytes)".into());
+            errors.push(
+                "packet.commands: the source writes no commands (init and poll write bytes)".into(),
+            );
         }
         let shape = self.shape.shape(false);
         let schema = out_schema(&packet, shape);

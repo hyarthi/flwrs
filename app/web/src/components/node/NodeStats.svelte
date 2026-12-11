@@ -1,8 +1,8 @@
 <script lang="ts">
   // A node's run-time report from the scene's `status` events: the plugin's
   // state, its counters (with rates from successive samples), its inbound
-  // queue and its link to the hub.
-  import type { NodeReport, SceneStatusEvent } from '../../lib/sceneView';
+  // queue, what it holds reserved and its link to the hub.
+  import { describeResource, type NodeReport, type SceneStatusEvent } from '../../lib/sceneView';
   import { formatRate } from '../../lib/scenes';
   import { formatBytes } from './uploads';
 
@@ -81,6 +81,20 @@
             full {n(q.dropped_full)} · timeout {n(q.dropped_timeout)} · budget {n(q.dropped_budget)} · too large {n(q.dropped_oversized)} · evicted {n(q.evicted)}{q.dropped_disk_error ? ` · disk errors ${n(q.dropped_disk_error)}` : ''}
           </dd>
           <dt>Blocked</dt><dd>{n(q.blocked_ms)} ms</dd>
+        </dl>
+      </section>
+    {/if}
+
+    {#if report.reservations && (report.reservations.declared.length || report.reservations.requested.length)}
+      <section>
+        <h3>Reserved</h3>
+        <dl>
+          {#each report.reservations.declared as r (r.type + r.key)}
+            <dt>{r.field}</dt><dd class="mono" title={r.type}>{describeResource(r)}</dd>
+          {/each}
+          {#each report.reservations.requested as r (r.type + r.key)}
+            <dt>By the plugin</dt><dd class="mono" title={r.type}>{describeResource(r)}</dd>
+          {/each}
         </dl>
       </section>
     {/if}

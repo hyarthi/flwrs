@@ -1,0 +1,29 @@
+# As records.test.toml, from a bucket of an S3 server in the test process
+# (`${endpoint}`, serving the folder the stimulus writes in<n>.csv into):
+# looked at every 200 ms (no watching), each object moved to done/ (a copy
+# and a delete) once its rows are confirmed.
+name = "CSV rows from S3 objects, moved once read"
+launch_args = "s3.json"
+
+[[steps]]
+stimulus = true
+within_ms = 5000
+expect_outputs = [
+  { payload = "expected/row1.json", match = "subset" },
+  { payload = "expected/row2.json", match = "subset" },
+]
+
+[[steps]]
+wait_ms = 500
+
+[[steps]]
+restart = true
+
+[[steps]]
+wait_ms = 800
+expect_outputs = [{ count = 0 }]
+
+[[steps]]
+stimulus = true
+within_ms = 5000
+expect_outputs = [{ path = "record.id", eq = 3 }, { path = "record.id", eq = 4 }]

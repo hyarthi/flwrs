@@ -275,10 +275,18 @@ fn same(a: &Value, b: &Value) -> bool {
 fn classify(p: &Pending, m: &Incoming) -> Option<Class> {
     for name in &p.rule.matching {
         let got = match &m.decoded {
-            Some(Ok(d)) => d.values.iter().find(|(k, _)| k == name).and_then(|(_, v)| v.as_ref()),
+            Some(Ok(d)) => d
+                .values
+                .iter()
+                .find(|(k, _)| k == name)
+                .and_then(|(_, v)| v.as_ref()),
             _ => None,
         };
-        let want = p.values.iter().find(|(k, _)| k == name).and_then(|(_, v)| v.as_ref());
+        let want = p
+            .values
+            .iter()
+            .find(|(k, _)| k == name)
+            .and_then(|(_, v)| v.as_ref());
         match (got, want) {
             (Some(g), Some(w)) if same(g, w) => {}
             _ => return None,
@@ -301,7 +309,11 @@ fn classify(p: &Pending, m: &Incoming) -> Option<Class> {
 /// The bytes the device's echo of a command arrives as, once framed.
 fn echo_of(framing: &Framing, written: &[u8]) -> Vec<u8> {
     match framing {
-        Framing::Lines { delimiter, strip_cr, .. } => {
+        Framing::Lines {
+            delimiter,
+            strip_cr,
+            ..
+        } => {
             let mut line = &written[..written.len().saturating_sub(delimiter.len())];
             if *strip_cr && line.last() == Some(&b'\r') {
                 line = &line[..line.len() - 1];
@@ -373,7 +385,9 @@ impl Link {
         let rule = match &command.reply {
             Reply::None => {
                 self.write(&command.bytes, false)?;
-                return Ok(Exchanged { replies: Vec::new() });
+                return Ok(Exchanged {
+                    replies: Vec::new(),
+                });
             }
             Reply::Wait(rule) => rule,
         };

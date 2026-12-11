@@ -7,16 +7,18 @@ use flwrs_plugin::plugin::frame::{
 };
 use flwrs_plugin::schema::payload::PluginPayload;
 use flwrs_plugin::schema::protocol::{
-    Event, EventMetadata, FrameHeader, Initialize, InitializeResponse,
-    capability::Enum as Capability, msg_code::Enum as MsgCode,
+    Event, EventMetadata, FrameHeader, Initialize, InitializeResponse, Release, Reserve,
+    ReserveResult, Resource, capability::Enum as Capability, msg_code::Enum as MsgCode,
 };
 use prost::Message;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
 
 /// The instance id the plugin is started with.
 pub const INSTANCE_ID: &str = "trellis-node";
@@ -97,8 +99,14 @@ impl Fixture {
             Ok(Ok((stream, _))) => {
                 let _ = stream.set_nodelay(true);
                 let (reader, writer) = stream.into_split();
+                let writer = Arc::new(Mutex::new(writer));
                 Ok(Conn {
-                    reader: ConnReader { stream: reader },
+                    reader: ConnReader {
+                        stream: reader,
+                        writer: writer.clone(),
+                        grants: false,
+                        reserved: vec![],
+                    },
                     writer: ConnWriter {
                         stream: writer,
                         next_seq: 1,
@@ -142,6 +150,17 @@ impl Fixture {
         &self,
         extra: &[Capability],
     ) -> Result<(Conn, Initialize, Negotiated), String> {
+        self.accepted_as(extra, true).await
+    }
+
+    /// [`Fixture::accepted_with`]; `reservations`: whether `RESERVATIONS` is
+    /// enabled when offered (then every request is granted, see
+    /// [`ConnReader`]).
+    pub async fn accepted_as(
+        &self,
+        extra: &[Capability],
+        reservations: bool,
+    ) -> Result<(Conn, Initialize, Negotiated), String> {
         let (mut conn, init) = self.handshake().await?;
         let has = |c: Capability| init.capabilities.contains(&(c as i32));
         let negotiated = Negotiated {
@@ -161,6 +180,10 @@ impl Fixture {
             caps.push(Capability::Credits as i32);
         }
         caps.extend(extra.iter().filter(|c| has(**c)).map(|c| *c as i32));
+        if reservations && has(Capability::Reservations) {
+            caps.push(Capability::Reservations as i32);
+            conn.reader.grants = true;
+        }
         conn.writer
             .send(&InitializeResponse {
                 protocol_version: PROTOCOL_VERSION,
@@ -290,12 +313,20 @@ pub(crate) struct Conn {
     pub writer: ConnWriter,
 }
 
+/// The reading half. With `RESERVATIONS` enabled it answers the plugin's
+/// reservations itself (every request granted, kept in `reserved`), so they
+/// never reach a case, test or benchmark.
 pub(crate) struct ConnReader {
     stream: OwnedReadHalf,
+    /// Shared with the writer, for the grants.
+    writer: Arc<Mutex<OwnedWriteHalf>>,
+    grants: bool,
+    /// What the plugin holds (requested, not released).
+    pub reserved: Vec<Resource>,
 }
 
 pub(crate) struct ConnWriter {
-    stream: OwnedWriteHalf,
+    stream: Arc<Mutex<OwnedWriteHalf>>,
     /// Next seq for an event the fake hub sends.
     next_seq: u64,
 }
@@ -307,6 +338,8 @@ impl ConnWriter {
 
     pub async fn raw(&mut self, bytes: &[u8]) -> Result<(), String> {
         self.stream
+            .lock()
+            .await
             .write_all(bytes)
             .await
             .map_err(|e| format!("writing to the plugin: {e}"))
@@ -314,7 +347,7 @@ impl ConnWriter {
 
     /// Closes the connection from the hub's side (the plugin sees it end).
     pub async fn close(&mut self) {
-        let _ = self.stream.shutdown().await;
+        let _ = self.stream.lock().await.shutdown().await;
     }
 
     /// The seq of the last event sent (0: none yet).
@@ -368,9 +401,53 @@ impl ConnReader {
     /// The next frame, however long it takes; `None` if the plugin closed
     /// the connection.
     pub(crate) async fn read(&mut self) -> Result<Option<Frame>, String> {
-        read_frame(&mut self.stream)
+        loop {
+            let frame = read_frame(&mut self.stream)
+                .await
+                .map_err(|e| format!("invalid frame from the plugin: {e}"))?;
+            match frame {
+                Some(frame) if self.grants && frame.code() == MsgCode::Reserve => {
+                    self.grant(decode::<Reserve>(&frame)?).await?;
+                }
+                Some(frame) if self.grants && frame.code() == MsgCode::Release => {
+                    let release = decode::<Release>(&frame)?;
+                    if release.resources.is_empty() {
+                        self.reserved.clear();
+                    } else {
+                        self.reserved.retain(|r| !release.resources.contains(r));
+                    }
+                }
+                other => return Ok(other),
+            }
+        }
+    }
+
+    async fn grant(&mut self, request: Reserve) -> Result<(), String> {
+        if let Some(bad) = request
+            .resources
+            .iter()
+            .find(|r| r.r#type == 0 || r.key.is_empty())
+        {
+            return Err(format!(
+                "RESERVE with a resource without a type or key: {bad:?}"
+            ));
+        }
+        for r in request.resources {
+            if !self.reserved.contains(&r) {
+                self.reserved.push(r);
+            }
+        }
+        let answer = encode_message(&ReserveResult {
+            request_id: request.request_id,
+            granted: true,
+            ..Default::default()
+        });
+        self.writer
+            .lock()
             .await
-            .map_err(|e| format!("invalid frame from the plugin: {e}"))
+            .write_all(&answer)
+            .await
+            .map_err(|e| format!("writing to the plugin: {e}"))
     }
 
     /// The next frame that isn't a log or error record, however long it takes.

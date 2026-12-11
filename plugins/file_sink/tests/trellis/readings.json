@@ -1,0 +1,1 @@
+[ { "device": "pump-1", "temp": 20.5, "ok": true }, { "device": "pump-2", "temp": 21, "ok": false } ]

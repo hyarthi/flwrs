@@ -62,7 +62,10 @@ fn helper_failure(status: Option<std::process::ExitStatus>, stderr: &str) -> Str
         // Windows: STATUS_DLL_NOT_FOUND.
         || status.and_then(|s| s.code()) == Some(0xC000_0135_u32 as i32);
     if not_loaded {
-        let detail = stderr.lines().next().unwrap_or("its libraries weren't found");
+        let detail = stderr
+            .lines()
+            .next()
+            .unwrap_or("its libraries weren't found");
         format!("GStreamer isn't installed on this machine ({detail}): {INSTALL_GSTREAMER}")
     } else if stderr.is_empty() {
         format!(
@@ -414,7 +417,10 @@ mod tests {
         assert!(e.contains("libgstreamer-1.0.so.0"), "{e}");
         assert!(e.contains("apt install"), "{e}");
         let e = helper_failure(None, "GStreamer: could not initialise");
-        assert_eq!(e, "the GStreamer helper failed: GStreamer: could not initialise");
+        assert_eq!(
+            e,
+            "the GStreamer helper failed: GStreamer: could not initialise"
+        );
     }
 
     #[test]

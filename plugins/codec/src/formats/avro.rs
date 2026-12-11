@@ -204,26 +204,37 @@ mod imp {
         }
 
         fn container(&self, input: &[u8]) -> Result<Vec<Value>, Failure> {
-            let reader_schema = self.schema.as_ref().map(|p| &p.schema);
-            let reader = apache_avro::Reader::builder(Cursor::new(input))
-                .maybe_reader_schema(reader_schema)
+            self.read_container(Box::new(Cursor::new(input.to_vec())))?
+                .collect()
+        }
+
+        /// A container file's records one at a time, block by block, as the
+        /// node's schema has them (resolved from the writer's), else as
+        /// written.
+        pub fn read_container(
+            &self,
+            input: Box<dyn std::io::Read + Send>,
+        ) -> Result<Box<dyn Iterator<Item = Result<Value, Failure>> + Send>, Failure> {
+            let reader = apache_avro::Reader::builder(input)
                 .build()
                 .map_err(|e| format!("not an Avro container file: {e}"))?;
-            // Values come as the node's schema has them, else as written.
-            let own;
-            let parsed = match &self.schema {
-                Some(p) => p,
-                None => {
-                    own = Parsed::new(reader.writer_schema().clone(), vec![]);
-                    &own
-                }
-            };
-            let mut out = vec![];
-            for value in reader {
+            let writer = Parsed::new(reader.writer_schema().clone(), vec![]);
+            let target = self
+                .schema
+                .as_ref()
+                .map(|p| Parsed::new(p.schema.clone(), p.references.clone()));
+            Ok(Box::new(reader.map(move |value| {
                 let value = value.map_err(|e| format!("Avro: {e}"))?;
-                out.push(to_value(&value, &parsed.schema, &parsed.names)?);
-            }
-            Ok(out)
+                match &target {
+                    Some(p) => {
+                        let resolved = value
+                            .resolve_schemata(&p.schema, p.all())
+                            .map_err(|e| format!("Avro: {e}"))?;
+                        Ok(to_value(&resolved, &p.schema, &p.names)?)
+                    }
+                    None => Ok(to_value(&value, &writer.schema, &writer.names)?),
+                }
+            })))
         }
 
         /// A registry schema by id, parsed once.
@@ -1064,6 +1075,12 @@ impl Avro {
         Err("this build has no Avro support".into())
     }
     pub fn decode_all(&self, _: &[u8]) -> Result<Vec<Value>, Failure> {
+        unreachable!("never made")
+    }
+    pub fn read_container(
+        &self,
+        _: Box<dyn std::io::Read + Send>,
+    ) -> Result<Box<dyn Iterator<Item = Result<Value, Failure>> + Send>, Failure> {
         unreachable!("never made")
     }
     pub fn encode(&self, _: &Value) -> Result<Vec<u8>, Failure> {

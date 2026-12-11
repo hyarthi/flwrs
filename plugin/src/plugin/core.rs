@@ -2,6 +2,7 @@ use crate::plugin::event_log::EventLog;
 use crate::plugin::frame::PROTOCOL_VERSION;
 use crate::plugin::live::LiveFeedPublisher;
 use crate::plugin::msg_client::{Connector, HubClient};
+use crate::plugin::reservations::Reservations;
 use crate::schema::payload::PluginPayload;
 use crate::schema::payload::{
     FieldDefinition as PbFieldDefinition, SchemaDefinition as PbSchemaDefinition,
@@ -73,6 +74,7 @@ pub struct InitializeRequest {
     out_schema: SchemaDefinition,
     live_feed: Option<LiveFeedPublisher>,
     event_log: Option<EventLog>,
+    reservations: Option<Reservations>,
 }
 
 impl InitializeRequest {
@@ -84,6 +86,7 @@ impl InitializeRequest {
             out_schema: SchemaDefinition::new(),
             live_feed: None,
             event_log: None,
+            reservations: None,
         }
     }
 
@@ -139,6 +142,18 @@ impl InitializeRequest {
     pub(crate) fn event_log(&self) -> Option<EventLog> {
         self.event_log.clone()
     }
+
+    /// Offers the `RESERVATIONS` capability: the plugin reserves resources
+    /// through `reservations` while it runs.
+    pub fn with_reservations(mut self, reservations: Reservations) -> Self {
+        self.reservations = Some(reservations);
+        self
+    }
+
+    /// The reservations handle the runner connects to the hub client.
+    pub(crate) fn reservations(&self) -> Option<Reservations> {
+        self.reservations.clone()
+    }
 }
 
 impl Default for InitializeRequest {
@@ -160,6 +175,9 @@ impl InitializeRequest {
         let mut capabilities = vec![Capability::Acks as i32, Capability::Credits as i32];
         if self.live_feed.is_some() {
             capabilities.push(Capability::LiveFeed as i32);
+        }
+        if self.reservations.is_some() {
+            capabilities.push(Capability::Reservations as i32);
         }
         let event_log = self.event_log.as_ref().map(|log| {
             capabilities.push(Capability::EventLog as i32);

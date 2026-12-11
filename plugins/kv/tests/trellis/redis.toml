@@ -1,0 +1,37 @@
+name = "the same on Redis"
+launch_args = "redis.json"
+
+[[steps]]
+send = "payloads/a1.json"
+expect_ack = "ack"
+expect_outputs = [{ payload = "expected/a1.json", match = "subset" }]
+
+[[steps]]
+send = "payloads/a2.json"
+expect_ack = "ack"
+expect_outputs = [{ payload = "expected/a2.json", match = "subset" }]
+
+# The hub delivers step 2's event again (same event id): the same answer,
+# and nothing changes.
+[[steps]]
+redeliver = 2
+expect_ack = "ack"
+expect_outputs = [{ payload = "expected/a2.json", match = "subset" }]
+
+[[steps]]
+send = "payloads/b.json"
+expect_outputs = [{ path = "count", eq = 1 }]
+
+# A key field missing: stopped before anything ran.
+[[steps]]
+send = "payloads/nodevice.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "kv_error", eq = "key: the event has no device" }]
+
+# The store outlives the plugin.
+[[steps]]
+restart = true
+
+[[steps]]
+send = "payloads/a2.json"
+expect_outputs = [{ payload = "expected/a3.json", match = "subset" }]

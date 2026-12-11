@@ -24,6 +24,7 @@ use crate::plugin::frame::{
     Frame, FrameError, SeqCounter, WireMessage, encode_frame, encode_message, read_frame,
 };
 use crate::plugin::live::LiveFeedPublisher;
+use crate::plugin::reservations::Reservations;
 use crate::schema::payload::PluginPayload;
 use crate::schema::protocol::{
     Ack, Credit, Event, EventLogCancel, EventLogQuery, FrameHeader, InitializeResponse,
@@ -76,6 +77,8 @@ struct Conn {
     live_feed: bool,
     /// The hub enabled EVENT_LOG on this connection.
     event_log: bool,
+    /// The hub enabled RESERVATIONS on this connection.
+    reservations: bool,
     /// Emitted events waiting for the hub's ACK / NACK.
     confirms: HashMap<u64, oneshot::Sender<Confirmation>>,
 }
@@ -106,6 +109,8 @@ pub(crate) struct HubClient {
     live_conn: watch::Sender<Option<u64>>,
     /// The plugin's event log, if it offers the capability.
     event_log: OnceLock<EventLog>,
+    /// The plugin's reservations, if it offers the capability.
+    reservations: OnceLock<Reservations>,
 }
 
 /// How to open the byte stream to the hub.
@@ -130,6 +135,7 @@ impl HubClient {
             live_feed: OnceLock::new(),
             live_conn: watch::Sender::new(None),
             event_log: OnceLock::new(),
+            reservations: OnceLock::new(),
         })
     }
 
@@ -171,6 +177,7 @@ impl HubClient {
             acks: false,
             live_feed: false,
             event_log: false,
+            reservations: false,
             confirms: HashMap::new(),
         });
         self.stage.send_replace(Stage::Down);
@@ -392,6 +399,7 @@ impl HubClient {
             if conn.live_feed {
                 self.live_conn.send_replace(Some(id));
             }
+            conn.reservations = has(Capability::Reservations) && self.reservations.get().is_some();
             conn.event_log = has(Capability::EventLog) && self.event_log.get().is_some();
             if conn.event_log
                 && let Some(log) = self.event_log.get()
@@ -416,6 +424,49 @@ impl HubClient {
     /// Connects the plugin's event log: the hub's queries are answered from it.
     pub(crate) fn attach_event_log(&self, log: EventLog) {
         let _ = self.event_log.set(log);
+    }
+
+    /// Connects the plugin's reservations: its requests go through this client.
+    pub(crate) fn attach_reservations(self: &Arc<Self>, reservations: Reservations) {
+        reservations.attach(self);
+        let _ = self.reservations.set(reservations);
+    }
+
+    /// Sends a reservation request on the current connection once it's
+    /// ready. `Ok(false)`: the hub didn't enable `RESERVATIONS` on it.
+    pub(crate) async fn send_reservation<M: WireMessage>(&self, msg: &M) -> io::Result<bool> {
+        let mut guard = self.conn.lock().await;
+        if self.stage() < Stage::Ready {
+            return Err(not_connected());
+        }
+        let conn = guard.as_mut().ok_or_else(not_connected)?;
+        if !conn.reservations {
+            return Ok(false);
+        }
+        let result = conn.write(&encode_message(msg)).await;
+        if result.is_err() {
+            self.drop_conn(&mut guard);
+        }
+        result.map(|()| true)
+    }
+
+    /// The hub's answer to a reservation. `Err`: it wasn't negotiated.
+    async fn reserve_result(
+        &self,
+        id: u64,
+        result: crate::schema::protocol::ReserveResult,
+    ) -> Result<(), String> {
+        let guard = self.conn.lock().await;
+        let Some(conn) = guard.as_ref().filter(|c| c.id == id) else {
+            return Ok(());
+        };
+        if !conn.reservations {
+            return Err("protocol violation by the hub: ReserveResult without RESERVATIONS".into());
+        }
+        if let Some(reservations) = self.reservations.get() {
+            reservations.answered(result);
+        }
+        Ok(())
     }
 
     /// Sends an event log result on connection `id`, if it's still current.
@@ -468,6 +519,9 @@ impl HubClient {
         }
         if let Some(log) = self.event_log.get() {
             log.ended();
+        }
+        if let Some(reservations) = self.reservations.get() {
+            reservations.connection_ended();
         }
     }
 
@@ -596,7 +650,10 @@ fn allowed(plugin_type: PluginType, code: MsgCode) -> bool {
         MsgCode::InitializeResponse | MsgCode::Shutdown | MsgCode::Ping | MsgCode::Pong => true,
         MsgCode::Event => plugin_type != PluginType::Source,
         MsgCode::Credit | MsgCode::Ack | MsgCode::Nack => plugin_type != PluginType::Sink,
-        MsgCode::LiveFeedControl | MsgCode::EventLogQuery | MsgCode::EventLogCancel => true,
+        MsgCode::LiveFeedControl
+        | MsgCode::EventLogQuery
+        | MsgCode::EventLogCancel
+        | MsgCode::ReserveResult => true,
         _ => false,
     }
 }
@@ -704,6 +761,10 @@ async fn read_loop(
                 if let Some(log) = client.event_log_for(conn_id, "EventLogQuery").await? {
                     log.start(client.clone(), conn_id, query);
                 }
+                None
+            }
+            MsgCode::ReserveResult => {
+                client.reserve_result(conn_id, decode(&frame)?).await?;
                 None
             }
             MsgCode::EventLogCancel => {

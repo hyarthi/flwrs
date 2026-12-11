@@ -14,7 +14,12 @@ pub fn read_json(dir: &Path, path: &str) -> Value {
 }
 
 /// `schema/launch_args.json` is what the kit builds for these parts.
-pub fn launch_args_file_is_current(dir: &Path, title: &str, parts: &[Part], template: Option<&str>) {
+pub fn launch_args_file_is_current(
+    dir: &Path,
+    title: &str,
+    parts: &[Part],
+    template: Option<&str>,
+) {
     let built = launch_args_schema(title, parts, template);
     let path = dir.join("schema/launch_args.json");
     let on_disk: Option<Value> = std::fs::read_to_string(&path)
@@ -53,10 +58,16 @@ pub fn flags_match(schema: &Value, command: &clap::Command) {
 /// The manifest's version, type, executable and configurator.
 pub fn manifest_matches(dir: &Path, name: &str, version: &str, plugin_type: &str) {
     let manifest = read_json(dir, "manifest.json");
-    assert_eq!(manifest["version"], version, "bump manifest.json with Cargo.toml");
+    assert_eq!(
+        manifest["version"], version,
+        "bump manifest.json with Cargo.toml"
+    );
     assert_eq!(manifest["type"], plugin_type);
     assert_eq!(manifest["executable"], format!("bin/{name}"));
-    assert_eq!(manifest["configurator"]["executable"], format!("bin/{name}-config"));
+    assert_eq!(
+        manifest["configurator"]["executable"],
+        format!("bin/{name}-config")
+    );
 }
 
 /// The remote flavour is the same plugin, described for nodes that run
@@ -69,7 +80,10 @@ pub fn remote_definition_follows(dir: &Path, id: &str, name: &str) {
     for key in ["executable", "threads"] {
         obj.remove(key);
     }
-    obj["configurator"].as_object_mut().unwrap().remove("executable");
+    obj["configurator"]
+        .as_object_mut()
+        .unwrap()
+        .remove("executable");
     obj.insert("id".into(), json!(id));
     obj.insert("name".into(), json!(name));
     obj.insert("launch".into(), json!("remote"));

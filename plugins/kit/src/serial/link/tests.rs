@@ -10,7 +10,10 @@ use serde_json::json;
 async fn the_queue_keeps_the_newest_and_survives_cancelled_sends() {
     let q = Queue::new(2);
     let p = |n: u32| PluginPayload {
-        fields: vec![PayloadField { key: n.to_string(), value: None }],
+        fields: vec![PayloadField {
+            key: n.to_string(),
+            value: None,
+        }],
     };
     q.push(p(1));
     q.push(p(2));
@@ -57,9 +60,16 @@ fn classifying_replies() {
         "reply": {"interim": ["ack"], "expect": ["done"], "error": ["error"]}
     }))
     .unwrap();
-    let Reply::Wait(rule) = p.reply.clone() else { panic!() };
+    let Reply::Wait(rule) = p.reply.clone() else {
+        panic!()
+    };
     let (tx, _rx) = mpsc::channel();
-    let pending = Pending { rule, values: Vec::new(), echo: None, tx };
+    let pending = Pending {
+        rule,
+        values: Vec::new(),
+        echo: None,
+        tx,
+    };
     let m = |b: u8| Incoming {
         bytes: vec![b, 0xFF],
         time: SystemTime::now(),
@@ -123,13 +133,18 @@ mod pty {
         PluginPayload {
             fields: vec![PayloadField {
                 key: "text".into(),
-                value: Some(FieldValue { value: Some(Value::String(t.into())) }),
+                value: Some(FieldValue {
+                    value: Some(Value::String(t.into())),
+                }),
             }],
         }
     }
 
     /// A device answering each line: echo, then a reply or two.
-    fn answer(mut master: std::fs::File, replies: Vec<(&'static str, &'static [u8])>) -> JoinHandle<Vec<String>> {
+    fn answer(
+        mut master: std::fs::File,
+        replies: Vec<(&'static str, &'static [u8])>,
+    ) -> JoinHandle<Vec<String>> {
         std::thread::spawn(move || {
             let mut seen = Vec::new();
             let mut buf = Vec::new();
@@ -141,7 +156,9 @@ mod pty {
                     let line = String::from_utf8_lossy(&buf).into_owned();
                     buf.clear();
                     seen.push(line.clone());
-                    let Some((want, reply)) = replies.next() else { break };
+                    let Some((want, reply)) = replies.next() else {
+                        break;
+                    };
                     assert_eq!(line, want);
                     master.write_all(reply).unwrap();
                 }
@@ -164,7 +181,11 @@ mod pty {
             "echo": true
         }))
         .unwrap();
-        let link = Link::spawn(settings(&dev.path, packet.clone(), true), Box::new(SchemaHooks)).unwrap();
+        let link = Link::spawn(
+            settings(&dev.path, packet.clone(), true),
+            Box::new(SchemaHooks),
+        )
+        .unwrap();
         wait_open(&link);
         let device = answer(
             dev.master.try_clone().unwrap(),
@@ -173,20 +194,35 @@ mod pty {
                 ("AT+X\r", b"AT+X\rERROR 3\r"),
             ],
         );
-        let done = link.exchange(&encode(&packet, &text("ATI")).unwrap()).unwrap();
+        let done = link
+            .exchange(&encode(&packet, &text("ATI")).unwrap())
+            .unwrap();
         assert_eq!(done.replies.len(), 3);
         assert_eq!(done.replies[2].type_name(), Some("ok"));
-        let e = link.exchange(&encode(&packet, &text("AT+X")).unwrap()).unwrap_err();
+        let e = link
+            .exchange(&encode(&packet, &text("AT+X")).unwrap())
+            .unwrap_err();
         assert!(matches!(e, ExchangeError::Refused { .. }), "{e}");
         assert!(e.to_string().contains("error (code=3)"), "{e}");
         // Nothing asked for it: an event.
-        dev.master.try_clone().unwrap().write_all(b"RING\r").unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        dev.master
+            .try_clone()
+            .unwrap()
+            .write_all(b"RING\r")
+            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
         let (_, event) = rt
-            .block_on(async { tokio::time::timeout(Duration::from_secs(5), link.queue().front()).await })
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), link.queue().front()).await
+            })
             .unwrap();
         let line = event.fields.iter().find(|f| f.key == "line").unwrap();
-        let Some(Value::Object(MapValue { value })) = line.value.clone().unwrap().value else { panic!() };
+        let Some(Value::Object(MapValue { value })) = line.value.clone().unwrap().value else {
+            panic!()
+        };
         assert_eq!(value["text"].value, Some(Value::String("RING".into())));
         // Timeout, after a retry.
         let t0 = Instant::now();
@@ -195,7 +231,9 @@ mod pty {
             r.timeout = Duration::from_millis(100);
             r.retries = 1;
         }
-        let e = link.exchange(&encode(&rule_packet, &text("AT+Y")).unwrap()).unwrap_err();
+        let e = link
+            .exchange(&encode(&rule_packet, &text("AT+Y")).unwrap())
+            .unwrap_err();
         assert!(matches!(e, ExchangeError::Timeout { attempts: 2 }), "{e}");
         assert!(t0.elapsed() >= Duration::from_millis(200));
         drop(link);
@@ -216,25 +254,46 @@ mod pty {
         .unwrap();
         let command = |addr: u32| PluginPayload {
             fields: vec![
-                PayloadField { key: "command".into(), value: Some(FieldValue { value: Some(Value::String("read".into())) }) },
+                PayloadField {
+                    key: "command".into(),
+                    value: Some(FieldValue {
+                        value: Some(Value::String("read".into())),
+                    }),
+                },
                 PayloadField {
                     key: "read".into(),
                     value: Some(FieldValue {
                         value: Some(Value::Object(MapValue {
-                            value: [("addr".to_string(), FieldValue { value: Some(Value::U32(addr)) })].into(),
+                            value: [(
+                                "addr".to_string(),
+                                FieldValue {
+                                    value: Some(Value::U32(addr)),
+                                },
+                            )]
+                            .into(),
                         })),
                     }),
                 },
             ],
         };
         // No port: nothing written.
-        let link = Link::spawn(settings("/dev/flwrs-no-such-port", packet.clone(), true), Box::new(SchemaHooks)).unwrap();
-        let e = link.exchange(&encode(&packet, &command(7)).unwrap()).unwrap_err();
+        let link = Link::spawn(
+            settings("/dev/flwrs-no-such-port", packet.clone(), true),
+            Box::new(SchemaHooks),
+        )
+        .unwrap();
+        let e = link
+            .exchange(&encode(&packet, &command(7)).unwrap())
+            .unwrap_err();
         assert!(!e.written(), "{e}");
         drop(link);
 
         let dev = device();
-        let link = Link::spawn(settings(&dev.path, packet.clone(), true), Box::new(SchemaHooks)).unwrap();
+        let link = Link::spawn(
+            settings(&dev.path, packet.clone(), true),
+            Box::new(SchemaHooks),
+        )
+        .unwrap();
         wait_open(&link);
         let mut master = dev.master.try_clone().unwrap();
         let device = std::thread::spawn(move || {
@@ -245,7 +304,9 @@ mod pty {
             master.write_all(&[cmd[0], 0x12, 0x34]).unwrap();
             cmd
         });
-        let done = link.exchange(&encode(&packet, &command(7)).unwrap()).unwrap();
+        let done = link
+            .exchange(&encode(&packet, &command(7)).unwrap())
+            .unwrap();
         assert_eq!(device.join().unwrap(), [7, 0, 1]);
         assert_eq!(done.replies.len(), 1);
         assert_eq!(done.replies[0].bytes, [7, 0x12, 0x34]);

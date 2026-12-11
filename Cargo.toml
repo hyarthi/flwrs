@@ -33,6 +33,10 @@ members = [
     "plugins/serial_source",
     "plugins/serial_sink",
     "plugins/serial_transform",
+    "plugins/file_source",
+    "plugins/file_sink",
+    "plugins/file_ops",
+    "plugins/kv",
     "e2e",
     "trellis",
 ]
@@ -56,6 +60,8 @@ flwrs-plugin = { path = "plugin", version = "0.0.13", default-features = false }
 flwrs-types = { path = "types" }
 # The script transform's state store and Lua host (the accumulator builds on them).
 flwrs-script-transform = { path = "plugins/script_transform" }
+# The codec transform's formats and record streaming (the file plugins).
+flwrs-codec = { path = "plugins/codec", default-features = false }
 # The accumulator as a library: the presets (delay, dedupe, split, join, trigger) run it.
 flwrs-accumulator = { path = "plugins/accumulator" }
 flwrs-plugin-kit = { path = "plugins/kit", default-features = false }
@@ -98,6 +104,10 @@ base64 = "0.22.1" # the JSON codec's bytes (flwrs-types)
 # Plugins' own state stores (synchronous SQLite). Must use the same
 # libsqlite3-sys as sqlx (0.37): only one crate may link the C library.
 rusqlite = { version = "0.39.0", features = ["bundled"] }
+s3s = { version = "0.17.0", default-features = false } # tests: an S3 server in the test process (flwrs-plugin-kit `s3-test-server`)
+s3s-fs = { version = "0.17.0", default-features = false } # tests: its file-system backend
+object_store = { version = "0.14.2", default-features = false } # the file plugins' object stores (S3, GCS, Azure; features per backend in the kit)
+redis = { version = "1.8.4", default-features = false, features = ["script", "cluster", "sentinel", "tls-rustls"] } # the kv plugin's Redis backend (sync; rustls on ring)
 glob = "0.3.4" # trellis: test/bench file lists and package include/exclude patterns
 # The serial source: text lines decoded by a pattern with named groups (already in the tree).
 memchr = "2.8.3" # serial framing: SIMD searches for sync and delimiter bytes
@@ -128,6 +138,8 @@ junction = "2.1.0"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading"] }
 chrono = "0.4.45"
 ulid = "3.0.0"
+notify = "9.0.0" # the file source: watching local folders
+globset = "0.4.22" # the file plugins: include / exclude globs
 
 # HTTP
 axum = { version = "0.8.9", features = ["multipart"] }

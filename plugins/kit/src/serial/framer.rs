@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 pub enum Item {
     Message(Vec<u8>),
     /// Bytes thrown away, and why.
-    Corrupt { bytes: usize, reason: &'static str },
+    Corrupt {
+        bytes: usize,
+        reason: &'static str,
+    },
 }
 
 pub struct Framer {
@@ -102,7 +105,7 @@ impl Framer {
                 &mut out,
             ),
             Framing::Binary(b) => binary(&mut self.buf, b, &mut out),
-Framing::Delimited(d) => delimited(&mut self.buf, &mut self.scan, d, &mut out),
+            Framing::Delimited(d) => delimited(&mut self.buf, &mut self.scan, d, &mut out),
         }
         out
     }
@@ -220,7 +223,10 @@ fn total_size(b: &Binary, buf: &[u8]) -> Option<Result<usize, &'static str>> {
             let end = offset + int.bytes;
             let bytes = buf.get(*offset..end)?;
             let value = if int.little {
-                bytes.iter().rev().fold(0u64, |a, b| (a << 8) | u64::from(*b))
+                bytes
+                    .iter()
+                    .rev()
+                    .fold(0u64, |a, b| (a << 8) | u64::from(*b))
             } else {
                 bytes.iter().fold(0u64, |a, b| (a << 8) | u64::from(*b))
             };
@@ -398,7 +404,10 @@ fn delimited(buf: &mut Vec<u8>, scan: &mut Scan, d: &Delimited, out: &mut Vec<It
                     skipped = 0;
                 }
                 buf.drain(..total);
-                out.push(Item::Corrupt { bytes: total, reason });
+                out.push(Item::Corrupt {
+                    bytes: total,
+                    reason,
+                });
             } else {
                 corrupt(buf, &mut skipped, reason, out);
             }
@@ -436,14 +445,18 @@ fn corrupt(buf: &mut Vec<u8>, skipped: &mut usize, reason: &'static str, out: &m
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::packet::Packet;
+    use super::*;
     use serde_json::json;
 
     const GY: [u8; 9] = [0x5A, 0x5A, 0x45, 0x04, 0x09, 0x74, 0x0A, 0x6B, 0xEF];
 
     fn framer(framing: serde_json::Value) -> Framer {
-        Framer::new(Packet::parse(&json!({ "framing": framing })).unwrap().framing)
+        Framer::new(
+            Packet::parse(&json!({ "framing": framing }))
+                .unwrap()
+                .framing,
+        )
     }
 
     fn gy() -> Framer {
@@ -470,7 +483,10 @@ mod tests {
         for b in GY.iter().chain(GY.iter()) {
             got.extend(f.push(&[*b], now));
         }
-        assert_eq!(got, [Item::Message(GY.to_vec()), Item::Message(GY.to_vec())]);
+        assert_eq!(
+            got,
+            [Item::Message(GY.to_vec()), Item::Message(GY.to_vec())]
+        );
         let stream: Vec<u8> = GY.repeat(3);
         assert_eq!(messages(&gy().push(&stream, now)).len(), 3);
     }
@@ -486,7 +502,10 @@ mod tests {
         stream.extend(GY);
         let items = gy().push(&stream, now);
         assert_eq!(messages(&items), [GY.as_slice()]);
-        assert!(items.contains(&Item::Corrupt { bytes: 1, reason: "a bad checksum" }));
+        assert!(items.contains(&Item::Corrupt {
+            bytes: 1,
+            reason: "a bad checksum"
+        }));
         // A length out of range: the 0xFF length can't fit max_size.
         let mut f = gy();
         let mut stream = vec![0x5A, 0x5A, 0x45, 0xFF];
@@ -502,9 +521,18 @@ mod tests {
         assert!(f.push(&GY[..5], t0).is_empty());
         assert!(f.idle(t0 + Duration::from_millis(500)).is_empty());
         let items = f.idle(t0 + Duration::from_secs(1));
-        assert_eq!(items, [Item::Corrupt { bytes: 5, reason: "a message stopped part-way" }]);
+        assert_eq!(
+            items,
+            [Item::Corrupt {
+                bytes: 5,
+                reason: "a message stopped part-way"
+            }]
+        );
         // And the next one is whole again.
-        assert_eq!(messages(&f.push(&GY, t0 + Duration::from_secs(2))), [GY.as_slice()]);
+        assert_eq!(
+            messages(&f.push(&GY, t0 + Duration::from_secs(2))),
+            [GY.as_slice()]
+        );
         // A stall noticed only when the next bytes come.
         let mut f = gy();
         f.push(&GY[..5], t0);
@@ -516,7 +544,8 @@ mod tests {
     fn fixed_size_without_sync_and_a_crc() {
         // Modbus-like: 8 bytes, CRC-16/MODBUS at the end.
         let now = Instant::now();
-        let mut f = framer(json!({"type": "binary", "size": 8, "checksum": {"algorithm": "crc16_modbus"}}));
+        let mut f =
+            framer(json!({"type": "binary", "size": 8, "checksum": {"algorithm": "crc16_modbus"}}));
         let request = [0x01, 0x03, 0x00, 0x00, 0x00, 0x01, 0x84, 0x0A];
         let mut stream = vec![0x07];
         stream.extend(request);
@@ -544,7 +573,10 @@ mod tests {
         // A delimiter of two bytes, split across reads.
         let mut f = framer(json!({"type": "lines", "delimiter": "\r\n", "strip_cr": false}));
         assert!(messages(&f.push(b"a\r", now)).is_empty());
-        assert_eq!(messages(&f.push(b"\nb\r\n", now)), [b"a".as_slice(), b"b".as_slice()]);
+        assert_eq!(
+            messages(&f.push(b"\nb\r\n", now)),
+            [b"a".as_slice(), b"b".as_slice()]
+        );
     }
 
     /// Each read searches only its new bytes for an end: cutting the stream
@@ -559,14 +591,18 @@ mod tests {
             ),
             (
                 json!({"type": "delimited", "end": "FF FF FF", "max_size": 8}),
-                vec![0x65, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 1, 2, 3, 4, 5, 6, 7, 8, 9,
-                     0xFF, 0xFF, 0xFF, 0x71, 0xFF, 0xFF, 0xFF, 0xFF],
+                vec![
+                    0x65, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0xFF,
+                    0xFF, 0xFF, 0x71, 0xFF, 0xFF, 0xFF, 0xFF,
+                ],
             ),
             (
                 json!({"type": "delimited", "start": "02 02", "end": "03 03", "max_size": 10}),
-                vec![0x00, 0x02, 0x02, 0x41, 0x03, 0x42, 0x03, 0x03, 0x02, 0x02, 0x02, 0x02,
-                     0x43, 0x03, 0x03, 0x02, 0x02, 1, 2, 3, 4, 5, 6, 7, 8, 0x02, 0x02, 0x44,
-                     0x03, 0x03, 0x02],
+                vec![
+                    0x00, 0x02, 0x02, 0x41, 0x03, 0x42, 0x03, 0x03, 0x02, 0x02, 0x02, 0x02, 0x43,
+                    0x03, 0x03, 0x02, 0x02, 1, 2, 3, 4, 5, 6, 7, 8, 0x02, 0x02, 0x44, 0x03, 0x03,
+                    0x02,
+                ],
             ),
         ];
         for (framing, stream) in cases {
@@ -588,7 +624,11 @@ mod tests {
             };
             let whole = run(&mut std::iter::repeat(usize::MAX));
             assert!(whole.len() >= 2, "{framing}: {whole:?}");
-            assert_eq!(run(&mut std::iter::repeat(1)), whole, "{framing}: byte by byte");
+            assert_eq!(
+                run(&mut std::iter::repeat(1)),
+                whole,
+                "{framing}: byte by byte"
+            );
             for first in 1..4 {
                 let mut sizes = std::iter::once(first).chain([2, 3, 1, 5].into_iter().cycle());
                 assert_eq!(run(&mut sizes), whole, "{framing}: chunks after {first}");
@@ -603,19 +643,34 @@ mod tests {
         let mut f = framer(json!({"type": "delimited", "end": "FF"}));
         let items = f.push(&[0x90, 0x41, 0xFF, 0x90], now);
         assert_eq!(messages(&items), [[0x90, 0x41, 0xFF].as_slice()]);
-        assert_eq!(messages(&f.push(&[0x51, 0xFF], now)), [[0x90, 0x51, 0xFF].as_slice()]);
+        assert_eq!(
+            messages(&f.push(&[0x51, 0xFF], now)),
+            [[0x90, 0x51, 0xFF].as_slice()]
+        );
         // Nextion-like: three FFs, split across reads.
         let mut f = framer(json!({"type": "delimited", "end": "FF FF FF"}));
         assert!(f.push(&[0x65, 0x00, 0xFF, 0xFF], now).is_empty());
-        assert_eq!(messages(&f.push(&[0xFF], now)), [[0x65, 0x00, 0xFF, 0xFF, 0xFF].as_slice()]);
+        assert_eq!(
+            messages(&f.push(&[0xFF], now)),
+            [[0x65, 0x00, 0xFF, 0xFF, 0xFF].as_slice()]
+        );
         // A start, an end and a checksum over what's between.
         let mut f = framer(json!({"type": "delimited", "start": "02", "end": "03",
             "checksum": {"algorithm": "xor8", "include_sync": false}}));
         let items = f.push(&[0x00, 0x02, 0x41, 0x42, 0x07, 0x03], now);
         assert!(messages(&items).is_empty());
-        assert!(items.iter().any(|i| matches!(i, Item::Corrupt { reason: "a bad checksum", .. })));
+        assert!(items.iter().any(|i| matches!(
+            i,
+            Item::Corrupt {
+                reason: "a bad checksum",
+                ..
+            }
+        )));
         let items = f.push(&[0x02, 0x41, 0x40, 0x01, 0x03], now);
-        assert_eq!(messages(&items), [[0x02, 0x41, 0x40, 0x01, 0x03].as_slice()]);
+        assert_eq!(
+            messages(&items),
+            [[0x02, 0x41, 0x40, 0x01, 0x03].as_slice()]
+        );
     }
 
     #[test]

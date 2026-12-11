@@ -11,6 +11,52 @@ pub fn main(
     program: &str,
     values: impl FnOnce(&Value) -> Result<(Map<String, Value>, Vec<String>), Vec<String>>,
 ) -> ExitCode {
+    run(
+        program,
+        values,
+        None::<fn(&Value) -> (Vec<Problem>, Vec<String>)>,
+    )
+}
+
+/// [`main`] for a configurator that also declares the read-only pre-flight
+/// mode (`--mode preflight`, contract 2): `check` gets the node's whole
+/// settings and answers its problems and warnings.
+pub fn main_with_preflight(
+    program: &str,
+    values: impl FnOnce(&Value) -> Result<(Map<String, Value>, Vec<String>), Vec<String>>,
+    check: impl FnOnce(&Value) -> (Vec<Problem>, Vec<String>),
+) -> ExitCode {
+    run(program, values, Some(check))
+}
+
+/// A pre-flight problem; `retryable`: it may go away by itself.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Problem {
+    pub message: String,
+    pub retryable: bool,
+}
+
+impl Problem {
+    pub fn permanent(message: impl Into<String>) -> Problem {
+        Problem {
+            message: message.into(),
+            retryable: false,
+        }
+    }
+
+    pub fn retryable(message: impl Into<String>) -> Problem {
+        Problem {
+            message: message.into(),
+            retryable: true,
+        }
+    }
+}
+
+fn run(
+    program: &str,
+    values: impl FnOnce(&Value) -> Result<(Map<String, Value>, Vec<String>), Vec<String>>,
+    check: Option<impl FnOnce(&Value) -> (Vec<Problem>, Vec<String>)>,
+) -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
     let flag = |name: &str| {
         argv.iter()
@@ -19,22 +65,55 @@ pub fn main(
             .cloned()
     };
     let (Some(request), Some(response)) = (flag("--request"), flag("--response")) else {
-        eprintln!("usage: {program} --request <file> --response <file>");
+        let mode = if check.is_some() {
+            "[--mode preflight] "
+        } else {
+            ""
+        };
+        eprintln!("usage: {program} {mode}--request <file> --response <file>");
         return ExitCode::from(2);
     };
-    let answer = (|| {
-        let text =
-            std::fs::read_to_string(&request).map_err(|e| vec![format!("{request}: {e}")])?;
-        let parsed: Value =
-            serde_json::from_str(&text).map_err(|e| vec![format!("{request}: {e}")])?;
-        if parsed.get("contract").and_then(Value::as_u64) != Some(1) {
-            return Err(vec!["this configurator speaks contract 1".into()]);
+    let preflight = flag("--mode").as_deref() == Some("preflight");
+    let parsed = std::fs::read_to_string(&request)
+        .map_err(|e| format!("{request}: {e}"))
+        .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| format!("{request}: {e}")));
+    let contract = parsed
+        .as_ref()
+        .ok()
+        .and_then(|p| p.get("contract"))
+        .and_then(Value::as_u64);
+    let (answer, ok) = match (preflight, check) {
+        (true, Some(check)) => {
+            let (problems, warnings) = match &parsed {
+                Err(e) => (vec![Problem::permanent(e.clone())], vec![]),
+                Ok(_) if contract != Some(2) => (
+                    vec![Problem::permanent(
+                        "this pre-flight check speaks contract 2",
+                    )],
+                    vec![],
+                ),
+                Ok(p) => check(&p["launch_args"]),
+            };
+            let ok = problems.is_empty();
+            (json!({"problems": problems, "warnings": warnings}), ok)
         }
-        values(&parsed["launch_args"])
-    })();
-    let (answer, ok) = match answer {
-        Ok((values, warnings)) => (json!({"values": values, "warnings": warnings}), true),
-        Err(errors) => (json!({"errors": errors}), false),
+        (true, None) => (
+            json!({"problems": [Problem::permanent("this configurator has no pre-flight mode")]}),
+            false,
+        ),
+        (false, _) => {
+            let answer = match &parsed {
+                Err(e) => Err(vec![e.clone()]),
+                Ok(_) if contract != Some(1) => {
+                    Err(vec!["this configurator speaks contract 1".into()])
+                }
+                Ok(p) => values(&p["launch_args"]),
+            };
+            match answer {
+                Ok((values, warnings)) => (json!({"values": values, "warnings": warnings}), true),
+                Err(errors) => (json!({"errors": errors}), false),
+            }
+        }
     };
     if let Err(e) = std::fs::write(&response, answer.to_string()) {
         eprintln!("{response}: {e}");

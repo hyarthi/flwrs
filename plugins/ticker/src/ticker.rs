@@ -9,7 +9,7 @@
 //! - The state lives across `run` calls, so after a reconnect the ticks
 //!   missed meanwhile are counted (and caught up) by the same rules.
 
-use crate::schedule::Schedule;
+use flwrs_plugin_kit::schedule::Schedule;
 use jiff::Timestamp;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -352,7 +352,7 @@ fn since(a: Timestamp, b: Timestamp) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schedule::{parse_cron, parse_duration};
+    use flwrs_plugin_kit::schedule::{parse_cron, parse_duration};
     use parking_lot::Mutex;
     use std::sync::atomic::{AtomicI64, Ordering};
     use tokio::sync::watch;

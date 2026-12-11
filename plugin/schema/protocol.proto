@@ -38,6 +38,9 @@ message MsgCode {
     EVENT_LOG_QUERY = 15;     // EventLogQuery         hub -> plugin (capability EVENT_LOG)
     EVENT_LOG_RESULT = 16;    // EventLogResult        plugin -> hub (capability EVENT_LOG)
     EVENT_LOG_CANCEL = 17;    // EventLogCancel        hub -> plugin (capability EVENT_LOG)
+    RESERVE = 18;             // Reserve               plugin -> hub (capability RESERVATIONS)
+    RESERVE_RESULT = 19;      // ReserveResult         hub -> plugin (capability RESERVATIONS)
+    RELEASE = 20;             // Release               plugin -> hub (capability RESERVATIONS)
   }
 }
 
@@ -107,6 +110,10 @@ message Capability {
     // A log of the events the plugin received, readable by the hub:
     // EVENT_LOG_QUERY, EVENT_LOG_RESULT and EVENT_LOG_CANCEL.
     EVENT_LOG = 4;
+    // Reserving resources (files, folders, remote locations, devices) for
+    // the node while it runs, so no other node holds them: RESERVE,
+    // RESERVE_RESULT and RELEASE.
+    RESERVATIONS = 5;
   }
 }
 
@@ -374,4 +381,69 @@ message EventLogResult {
 // The plugin answers with a result with done set, unless it already sent one.
 message EventLogCancel {
   uint64 query_id = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Reservations (capability RESERVATIONS)
+// ---------------------------------------------------------------------------
+
+// What sort of resource a node reserves.
+message ResourceType {
+  enum Enum {
+    UNDEFINED = 0;
+    // A device opened exclusively (a camera, a serial port): `class` says
+    // what sort; compared by `key`, the device's name.
+    DEVICE = 1;
+    // A file or folder on the machine the plugin runs on. A relative path is
+    // relative to the node's working directory.
+    PATH = 2;
+    // A remote place, as a URL (`s3://bucket/prefix`, `sftp://host/path`).
+    LOCATION = 3;
+  }
+}
+
+message Resource {
+  ResourceType.Enum type = 1;
+  // Devices only: what sort (`camera`, `serial`).
+  string class = 2;
+  // The device's name, the path, or the URL.
+  string key = 3;
+}
+
+// Plugin -> hub: reserve every resource listed for this node, or none.
+// Answered by a ReserveResult with the same request_id. Reserving what the
+// node already holds is granted. Reservations last until the node stops
+// (they survive reconnects) or the plugin releases them.
+message Reserve {
+  // Chosen by the plugin; echoed in the result.
+  uint64 request_id = 1;
+  repeated Resource resources = 2;
+}
+
+// Why a resource couldn't be reserved: another node holds an overlapping one
+// (a folder contains the other's file, or the same device).
+message ReservationConflict {
+  // The resource asked for, as the hub resolved it (an absolute path).
+  Resource resource = 1;
+  // What the other node holds.
+  Resource held = 2;
+  string scene_id = 3;
+  string node_id = 4;
+}
+
+// Hub -> plugin: the answer to a Reserve.
+message ReserveResult {
+  uint64 request_id = 1;
+  // Every resource is now reserved for the node. False: none was.
+  bool granted = 2;
+  repeated ReservationConflict conflicts = 3;
+  // A resource the hub can't take (a malformed path or URL, a missing
+  // class); empty when the refusal is only conflicts.
+  string error = 4;
+}
+
+// Plugin -> hub: release reservations this node made with Reserve (never
+// those its settings declare). Empty = every one. Not answered.
+message Release {
+  repeated Resource resources = 1;
 }

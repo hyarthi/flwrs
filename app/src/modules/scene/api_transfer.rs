@@ -36,6 +36,12 @@ pub(crate) struct SceneCheckResponse {
     /// string the node names.
     #[serde(default)]
     pub devices: std::collections::BTreeMap<String, Vec<crate::modules::scene::groups::NodeDevice>>,
+    /// By node id: what each node's settings reserve (devices, local paths
+    /// resolved to absolute ones, remote locations as canonical URLs). A
+    /// remote node's devices and paths aren't listed: they're on its machine.
+    #[serde(default)]
+    pub reservations:
+        std::collections::BTreeMap<String, Vec<crate::modules::reservations::Declared>>,
 }
 
 impl From<SceneCheck> for SceneCheckResponse {
@@ -46,6 +52,7 @@ impl From<SceneCheck> for SceneCheckResponse {
             warnings: check.warnings,
             threads: check.threads,
             devices: check.devices,
+            reservations: check.reservations,
         }
     }
 }
@@ -333,7 +340,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             json_of(&check),
-            json!({"launchable": true, "problems": [], "warnings": [], "threads": {}, "devices": {}})
+            json!({"launchable": true, "problems": [], "warnings": [], "threads": {}, "devices": {}, "reservations": {}})
         );
 
         let (status, headers_export, file) =

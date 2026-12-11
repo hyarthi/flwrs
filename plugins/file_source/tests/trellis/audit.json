@@ -1,0 +1,5 @@
+{
+  "location": { "type": "local", "root": "in" },
+  "read": "metadata",
+  "min_age": "0s"
+}

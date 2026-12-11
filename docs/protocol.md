@@ -27,6 +27,7 @@ Contents:
 17. [Open questions](#17-open-questions)
 18. [Live feed](#18-live-feed-capability-live_feed)
 19. [Event log](#19-event-log-capability-event_log)
+20. [Reservations](#20-reservations-capability-reservations)
 
 The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
@@ -134,13 +135,16 @@ Each code names exactly one body type. The table also says who may send it.
 | 15 | `EVENT_LOG_QUERY` | `EventLogQuery` | hub | Only with capability `EVENT_LOG` ([section 19](#19-event-log-capability-event_log)). |
 | 16 | `EVENT_LOG_RESULT` | `EventLogResult` | plugin | Only with capability `EVENT_LOG`. |
 | 17 | `EVENT_LOG_CANCEL` | `EventLogCancel` | hub | Only with capability `EVENT_LOG`. |
+| 18 | `RESERVE` | `Reserve` | plugin | Only with capability `RESERVATIONS` ([section 20](#20-reservations-capability-reservations)). |
+| 19 | `RESERVE_RESULT` | `ReserveResult` | hub | Only with capability `RESERVATIONS`. |
+| 20 | `RELEASE` | `Release` | plugin | Only with capability `RESERVATIONS`. |
 
 Code `0` (`UNDEFINED`) is never valid. What each plugin type may send and receive after the handshake:
 
 | | Source | Transform | Sink |
 |---|---|---|---|
-| plugin → hub | `EVENT`, `LOG`, `ERROR`, `EXIT`, `PING`, `PONG`, `LIVE_FEED`, `EVENT_LOG_RESULT` | all of the source's, plus `ACK`, `NACK` | `LOG`, `ERROR`, `EXIT`, `PING`, `PONG`, `LIVE_FEED`, `EVENT_LOG_RESULT`, `ACK`, `NACK` |
-| hub → plugin | `SHUTDOWN`, `PING`, `PONG`, `CREDIT`, `ACK`, `NACK`, `LIVE_FEED_CONTROL`, `EVENT_LOG_QUERY`, `EVENT_LOG_CANCEL` | all of the source's, plus `EVENT` | `SHUTDOWN`, `PING`, `PONG`, `EVENT`, `LIVE_FEED_CONTROL`, `EVENT_LOG_QUERY`, `EVENT_LOG_CANCEL` |
+| plugin → hub | `EVENT`, `LOG`, `ERROR`, `EXIT`, `PING`, `PONG`, `LIVE_FEED`, `EVENT_LOG_RESULT`, `RESERVE`, `RELEASE` | all of the source's, plus `ACK`, `NACK` | `LOG`, `ERROR`, `EXIT`, `PING`, `PONG`, `LIVE_FEED`, `EVENT_LOG_RESULT`, `RESERVE`, `RELEASE`, `ACK`, `NACK` |
+| hub → plugin | `SHUTDOWN`, `PING`, `PONG`, `CREDIT`, `ACK`, `NACK`, `LIVE_FEED_CONTROL`, `EVENT_LOG_QUERY`, `EVENT_LOG_CANCEL`, `RESERVE_RESULT` | all of the source's, plus `EVENT` | `SHUTDOWN`, `PING`, `PONG`, `EVENT`, `LIVE_FEED_CONTROL`, `EVENT_LOG_QUERY`, `EVENT_LOG_CANCEL`, `RESERVE_RESULT` |
 
 `ACK` and `NACK` go from consumers to the hub (for events the hub delivered), and from the hub to producers (for events they sent). A code outside its row is a protocol violation ([section 13](#13-errors-and-protocol-violations)).
 
@@ -194,7 +198,7 @@ The hub may also close a new connection right away, before reading anything, whe
 - `instance_id`, `plugin_version`, `plugin_type` and `token` (empty when the node uses a client certificate instead, [section 14](#14-security));
 - the payload schemas: `in_schema` for sinks and transforms, `out_schema` for sources and transforms ([section 11](#11-payloads-and-schemas));
 - the protocol versions the plugin speaks, `min_protocol_version` ..= `max_protocol_version`. Version 2 is the one described here;
-- the optional `capabilities` it supports (`ACKS`, `CREDITS`, `LIVE_FEED`, `EVENT_LOG`), and, for a consumer with `ACKS`, its `max_unacked` window; with `EVENT_LOG`, what its log offers (`event_log`).
+- the optional `capabilities` it supports (`ACKS`, `CREDITS`, `LIVE_FEED`, `EVENT_LOG`, `RESERVATIONS`), and, for a consumer with `ACKS`, its `max_unacked` window; with `EVENT_LOG`, what its log offers (`event_log`).
 
 The hub then checks, in order:
 
@@ -512,3 +516,32 @@ An optional way for the hub to read what a plugin keeps: a plugin that logs the 
 - A plugin answers queries off the path that handles events (another thread or task), and writes results one at a time.
 - A plugin MUST NOT queue follow updates without bound. When the hub reads slower than entries arrive, it leaves entries out and says how many in the next result's `missed`; a reader reads the gap with a page. The hub does the same towards its own readers.
 - The hub drops a result larger than its event limit ([section 12](#12-limits)), and logs it; the query then times out on the hub's side.
+
+## 20. Reservations (capability `RESERVATIONS`)
+
+Some resources can only be used by one node at a time: a camera, a serial port, a folder a source reads and moves files out of, a file a sink appends to, a bucket prefix a source lists and deletes from. The server keeps a **reservation** per node for each such resource, and refuses to start a node whose resources overlap another node's. Resources are of three types (`ResourceType`):
+
+- `DEVICE`: a device of a `class` (`camera`, `serial`), by the name the plugin opens it by (`key`). Two devices are the same when class and name are equal.
+- `PATH`: a file or folder on the plugin's machine (`key`). A relative path is relative to the plugin's working directory (its node folder). Two paths overlap when one is the other or contains it.
+- `LOCATION`: a remote place, as a URL with a host (`s3://bucket/prefix`, `sftp://host:22/dir`); the server compares scheme, host, port and the path's segments. Two locations overlap when one is the other or contains it.
+
+Services built for many clients (a database, a key-value server, a message broker) aren't reserved.
+
+**Declared reservations.** Most resources are known from a node's settings, before the plugin starts: the launch-args schema marks those settings ([plugin specification](plugin-spec.md)), and the server reserves them itself, all of a scene's at once, before it starts the nodes. A plugin needs nothing from this section for them.
+
+**Negotiation.** A plugin that finds resources out while it runs (a folder a name template resolves to, a device it picks) offers `RESERVATIONS` in `Initialize`; the hub enables it in `InitializeResponse`. Without it, neither `RESERVE` nor `RELEASE` may be sent: doing so is a protocol violation ([section 13](#13-errors-and-protocol-violations)). A plugin whose hub didn't enable it MAY go on without reserving (an older hub) or stop, as it sees fit. Any plugin type may offer it.
+
+**Reserving.** The plugin sends `Reserve` with a `request_id` (not 0, not waiting for an answer on the connection) and its `resources`. The hub answers with one `ReserveResult` carrying the same `request_id`:
+
+- `granted`: the node holds every resource now.
+- not granted, with `conflicts`: other nodes hold overlapping resources. Each `ReservationConflict` names the resource asked for (`resource`), the overlapping one held (`held`) and its holder (`scene_id`, `node_id`). Nothing was reserved.
+- not granted, with `error`: the hub couldn't take a resource (no type, an empty key, a location that isn't a URL with a host). Nothing was reserved.
+
+A refusal isn't a protocol violation: the connection stays, and the plugin decides what to do (report an `ErrorEvent`, try again later, wait). A node never conflicts with itself, so asking again for what it holds is granted. A plugin SHOULD reserve a resource before using it, and use it only once granted.
+
+**Releasing.** `Release` gives back resources the plugin reserved (`resources`; empty = all of them). It isn't answered. What the node's settings declare stays reserved.
+
+**Lifetime.** Reservations belong to the node, not to the connection: they survive a reconnect and end when the node stops (or, for a node that's changed, when it restarts). A request whose answer was cut off by a lost connection may or may not have been granted; the plugin sends it again on the next connection.
+
+**Remote plugins.** Devices and paths are on the plugin's own machine, which the hub can't see: the hub grants them to a remote node without recording them, and compares only locations.
+

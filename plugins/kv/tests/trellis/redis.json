@@ -1,0 +1,49 @@
+{
+  "backend": {
+    "type": "redis",
+    "urls": [
+      "${redis}"
+    ],
+    "timeout_ms": 2000
+  },
+  "in_schema": {
+    "fields": [
+      {
+        "key": "device",
+        "type": "STRING"
+      },
+      {
+        "key": "temp",
+        "type": "F64"
+      }
+    ]
+  },
+  "steps": [
+    {
+      "op": "get",
+      "key": "last:{device}",
+      "output": "previous",
+      "encoding": "number"
+    },
+    {
+      "op": "set",
+      "key": "last:{device}",
+      "from": "temp",
+      "encoding": "number"
+    },
+    {
+      "op": "incr",
+      "key": "count:{device}",
+      "output": "count"
+    },
+    {
+      "op": "get",
+      "key": "allowed:{device}",
+      "output": "allowed",
+      "encoding": "string",
+      "required": true
+    }
+  ],
+  "on_stopped": "emit",
+  "namespace": "${ns}"
+}

@@ -1,0 +1,10 @@
+# flwrs-trellis settings for the kv transform (its configurator writes the
+# payload schemas from the settings in tests/trellis/; the store is a SQLite
+# file in the node's folder). tests/trellis/redis.toml needs ${redis} and
+# ${ns}: tests/trellis.rs runs it when FLWRS_TEST_REDIS is set.
+
+[audit]
+launch_args = "tests/trellis/counter.json"
+
+[test]
+files = ["tests/trellis/*.test.toml"]

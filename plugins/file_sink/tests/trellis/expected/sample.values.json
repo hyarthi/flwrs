@@ -1,0 +1,19 @@
+{
+  "in_schema": {
+    "fields": [
+      {
+        "key": "device",
+        "type": "STRING"
+      },
+      {
+        "key": "ok",
+        "type": "BOOL"
+      },
+      {
+        "key": "temp",
+        "type": "F64"
+      }
+    ]
+  },
+  "reservations": []
+}

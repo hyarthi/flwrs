@@ -7,7 +7,7 @@ use super::handle::{
 };
 use super::inject::InjectError;
 use super::preflight::{WaitEnd, WaitProgress, gave_up_line, preflight_loop};
-use super::running::{Context, NodeFailure, RunningScene, nodes_to_start};
+use super::running::{Context, NodeFailure, ReloadError, RunningScene, nodes_to_start};
 use crate::modules::configurator::{self, PreflightTarget};
 use crate::modules::scene::service::{SceneSnapshot, Service as SceneService, ServiceError};
 use crate::modules::supervisor::{NodeState, workdir};
@@ -332,9 +332,15 @@ async fn scene_worker(
                     Ok(snapshot) => {
                         let targets = preflight_targets(&engine, running.as_ref(), &snapshot);
                         if targets.is_empty() {
-                            let applied =
-                                apply(&engine, &scene_id, &snapshot, &mut running, &mut errors)
-                                    .await;
+                            let applied = apply(
+                                &engine,
+                                &scene_id,
+                                &snapshot,
+                                &mut running,
+                                &mut errors,
+                                &mut failed_update,
+                            )
+                            .await;
                             if applied.is_ok() {
                                 failed_update = None;
                             }
@@ -581,7 +587,7 @@ async fn finish_wait(
 ) -> Result<(), DirectorError> {
     match end {
         WaitEnd::Passed => {
-            let applied = apply(engine, scene_id, snapshot, running, errors).await;
+            let applied = apply(engine, scene_id, snapshot, running, errors, failed_update).await;
             if applied.is_ok() {
                 *failed_update = None;
             }
@@ -737,12 +743,27 @@ async fn apply(
     snapshot: &SceneSnapshot,
     running: &mut Option<RunningScene>,
     errors: &mut Vec<String>,
+    failed_update: &mut Option<FailedUpdate>,
 ) -> Result<(), DirectorError> {
     let result = match running.as_mut() {
         Some(scene) => match scene.reload(snapshot, &engine.ctx).await {
             Ok(_) => Ok(()),
+            // Another node holds what the new graph would reserve: the
+            // running scene keeps its graph, as after a failed pre-flight.
+            Err(ReloadError::Reserved(lines)) => {
+                let shown = lines.join("; ");
+                log::error!(
+                    "Director: scene [{scene_id}] keeps its previous graph: the update needs what other nodes hold: {shown}"
+                );
+                *failed_update = Some(FailedUpdate {
+                    errors: lines,
+                    problems: vec![],
+                    fail_time: chrono::Utc::now().timestamp_millis(),
+                });
+                return Err(DirectorError::Failed(shown));
+            }
             // The stored graph can't run: stop rather than keep an old one.
-            Err(problems) => {
+            Err(ReloadError::Invalid(problems)) => {
                 if let Some(scene) = running.take() {
                     scene.stop().await;
                 }

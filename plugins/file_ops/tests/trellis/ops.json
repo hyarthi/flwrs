@@ -1,0 +1,15 @@
+{
+  "location": { "type": "local", "root": "${dir}" },
+  "in_schema": { "fields": [
+    { "key": "name", "type": "STRING" },
+    { "key": "text", "type": "STRING" }
+  ] },
+  "steps": [
+    { "op": "write", "path": "in/{name}", "from": "text", "if_exists": "fail", "output": "written" },
+    { "op": "copy", "path": "in/{name}", "to": "copies/{name}", "output": "copy" },
+    { "op": "read", "path": "copies/{name}", "as_text": true, "output": "read" },
+    { "op": "move", "path": "in/{name}", "to": "done/{name}", "if_exists": "fail", "output": "moved" },
+    { "op": "list", "path": "done", "output": "done" }
+  ],
+  "on_error": "emit"
+}

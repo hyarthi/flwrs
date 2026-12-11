@@ -184,21 +184,29 @@ The server serves only the catalogs the schema names (`GET /api/plugins/by-id/{i
 
 **Listen addresses:** `x-flwrs-listen: true` on a top-level string property says its value is an address the plugin listens on, as `host:port` (its `default` is what the plugin binds when a node leaves it out). The server's scene check then warns when two local nodes would bind the same address (the same port, on the same address or a wildcard one: `0.0.0.0`, `::`; port 0 never clashes), within a scene or with the server's other enabled scenes. Only one of them could start listening. A server that doesn't know the keyword warns about it at upload, and ignores it.
 
-**Device claims:** `x-flwrs-device` on a top-level property says the setting names a device its node opens exclusively, such as a camera. The server's scene check then reports a **problem** (enabling is refused) when two local nodes claim the same device, within a scene or against the server's other enabled scenes.
+**Reserved resources:** `x-flwrs-resource` on a top-level property says the setting names a resource its node uses exclusively while it runs: a device, a file or folder, or a remote location. The server resolves it for each node and keeps a **reservation** per node; no two nodes may hold overlapping resources. The scene check reports a **problem** (enabling is refused) for an overlap within a scene or with the server's other enabled scenes, and the server reserves a scene's resources, all at once, before it starts its nodes: a scene that would overlap another running node doesn't start (state `FAILED`), and an update of a running scene that would doesn't apply (the scene keeps its previous graph). What a node holds is in its status (`NodeReport.reservations`).
 
 ```json
+"dir":    { "type": "string", "x-flwrs-resource": { "type": "path" } },
+"bucket": { "type": "string", "x-flwrs-resource": { "type": "location" } },
 "input": {
   "$ref": "#/$defs/input",
-  "x-flwrs-device": { "kind": "camera", "field": "device", "when": { "type": "camera" }, "default": "default" }
+  "x-flwrs-resource": { "type": "device", "class": "camera", "field": "device", "when": { "type": "camera" }, "default": "default" }
 }
 ```
 
-- `kind` (required): the sort of device. Claims are only compared within a kind.
-- `field`: for an object setting, the key holding the device's name. Left out, the property's own string value is the name.
-- `when` (needs `field`): values the object's other keys must have for it to claim anything. Here, an `input` of another `type` (a folder of images) claims no device.
-- `default`: what a node claims when it names no device (here, "the default camera"). Without one, it claims nothing. An object setting that's left out entirely claims nothing either way.
+- `type` (required): `device`, `path` or `location`.
+  - `device`: needs a `class` (the sort of device: `camera`, `serial`); devices are the same when class and name are equal. Devices are **compared by the string each node names**, exactly: the server doesn't know that `0`, `/dev/video0` and a camera's name may be one device, so name a shared device the same way everywhere.
+  - `path`: a file or folder on the node's machine. A relative path is in the node's folder ([section 5.3](#53-the-node-folder)), so it's never shared; an absolute one is normalised (`.` and `..` resolved, symbolic links resolved where the path exists, letter case ignored on Windows and macOS). Two paths overlap when one is the other or contains it: no node may read a folder another writes into.
+  - `location`: a remote place, as a URL with a host: `s3://bucket/prefix`, `gcs://…`, `azure://…`, `sftp://host:22/dir`, `ftp://…`. Compared by scheme (`ftps` as `ftp`), host (any case), port and path segments; a user name, query or fragment isn't part of it. Two locations overlap when one is the other or contains it. Services built for many clients (a database, a key-value server, a broker) aren't reserved.
+- `field`: for an object setting, the key holding the value. Left out, the property's own value is it.
+- `when` (needs `field`): values the object's other keys must have for it to reserve anything. Here, an `input` of another `type` (a folder of images) reserves no camera.
+- `default`: what a node reserves when it names nothing. Without one, it reserves nothing. An object setting left out entirely reserves nothing either way.
+- The value may also be a list of strings: each is reserved.
 
-Devices are **compared by the string each node names**, exactly. The server doesn't know that `0`, `/dev/video0` and a camera's name may be one device, so two nodes naming it differently aren't reported: name a shared device the same way everywhere. Remote nodes claim nothing here, since their devices are on another machine. A server that doesn't know the keyword warns about it at upload, and ignores it.
+`x-flwrs-device: {"kind": …, "field"?, "when"?, "default"?}` is the older form of `{"type": "device", "class": <kind>, …}`, and means the same.
+
+Remote nodes reserve only locations: their devices and paths are on their own machine, which the server can't see. A plugin that learns a resource only while it runs (a folder a name template resolves to) reserves it over the hub with the `RESERVATIONS` capability ([protocol, section 20](protocol.md#20-reservations-capability-reservations)). A configurator can supply one too: mark a configured field ([section 3.6](#36-configured-settings-the-configurator)) with `x-flwrs-resource`, and what the configurator sets there is reserved like any other setting. A server that doesn't know the keywords warns about them at upload, and ignores them.
 
 ### 3.5 Per-node payload schemas
 

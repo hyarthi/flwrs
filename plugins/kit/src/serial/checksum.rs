@@ -75,7 +75,10 @@ impl Algorithm {
         let end = message.len() - size;
         let stored = &message[end..];
         let stored = match endian {
-            Endian::Le => stored.iter().rev().fold(0u32, |a, b| (a << 8) | u32::from(*b)),
+            Endian::Le => stored
+                .iter()
+                .rev()
+                .fold(0u32, |a, b| (a << 8) | u32::from(*b)),
             Endian::Be => stored.iter().fold(0u32, |a, b| (a << 8) | u32::from(*b)),
         };
         stored == self.compute(&message[from..end])
@@ -91,7 +94,11 @@ fn crc8(data: &[u8], poly: u8) -> u8 {
     for b in data {
         crc ^= b;
         for _ in 0..8 {
-            crc = if crc & 0x80 != 0 { (crc << 1) ^ poly } else { crc << 1 };
+            crc = if crc & 0x80 != 0 {
+                (crc << 1) ^ poly
+            } else {
+                crc << 1
+            };
         }
     }
     crc
@@ -102,7 +109,11 @@ fn crc8_reflected(data: &[u8], poly: u8) -> u8 {
     for b in data {
         crc ^= b;
         for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ poly } else { crc >> 1 };
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ poly
+            } else {
+                crc >> 1
+            };
         }
     }
     crc
@@ -113,7 +124,11 @@ fn crc16(data: &[u8], poly: u16, init: u16) -> u16 {
     for b in data {
         crc ^= u16::from(*b) << 8;
         for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 { (crc << 1) ^ poly } else { crc << 1 };
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ poly
+            } else {
+                crc << 1
+            };
         }
     }
     crc
@@ -124,7 +139,11 @@ fn crc16_reflected(data: &[u8], poly: u16, init: u16) -> u16 {
     for b in data {
         crc ^= u16::from(*b);
         for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ poly } else { crc >> 1 };
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ poly
+            } else {
+                crc >> 1
+            };
         }
     }
     crc
@@ -135,7 +154,11 @@ fn crc32(data: &[u8]) -> u32 {
     for b in data {
         crc ^= u32::from(*b);
         for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
         }
     }
     !crc

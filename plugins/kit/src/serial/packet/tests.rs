@@ -23,9 +23,13 @@ pub fn gy906() -> Value {
 #[test]
 fn the_template_is_valid() {
     let p = Packet::parse(&gy906()).unwrap();
-    let Framing::Binary(b) = &p.framing else { panic!() };
+    let Framing::Binary(b) = &p.framing else {
+        panic!()
+    };
     assert_eq!(b.sync, [0x5A, 0x5A]);
-    let Layout::Single(m) = &p.layout else { panic!() };
+    let Layout::Single(m) = &p.layout else {
+        panic!()
+    };
     assert_eq!(m.fields.len(), 4);
 }
 
@@ -42,7 +46,11 @@ fn hex() {
 fn int_types() {
     assert_eq!(
         int_type("u2be"),
-        Some(IntType { bytes: 2, signed: false, little: false })
+        Some(IntType {
+            bytes: 2,
+            signed: false,
+            little: false
+        })
     );
     assert_eq!(int_type("s1").map(|t| t.signed), Some(true));
     for bad in ["u2", "u1le", "u3be", "x1", "u16le", ""] {
@@ -95,8 +103,8 @@ fn reports_every_problem() {
 fn unknown_keys_are_refused() {
     let e = Packet::parse(&json!({"framing": {"type": "idle", "gapms": 5}})).unwrap_err();
     assert!(e[0].contains("gapms"), "{e:?}");
-    let e = Packet::parse(&json!({"fields": [{"name": "a", "type": "u1", "scal": 2}]}))
-        .unwrap_err();
+    let e =
+        Packet::parse(&json!({"fields": [{"name": "a", "type": "u1", "scal": 2}]})).unwrap_err();
     assert!(e[0].contains("scal"), "{e:?}");
 }
 
@@ -114,7 +122,10 @@ fn lines_need_a_pattern_with_the_groups() {
         "fields": [{"name": "t", "type": "float"}, {"name": "x", "type": "u1"}]
     }))
     .unwrap_err();
-    assert!(e.iter().any(|e| e.contains("no group named \"t\"")), "{e:?}");
+    assert!(
+        e.iter().any(|e| e.contains("no group named \"t\"")),
+        "{e:?}"
+    );
     assert!(e.iter().any(|e| e.contains("fields[1].type")), "{e:?}");
     Packet::parse(&json!({
         "framing": {"type": "lines"},
@@ -160,7 +171,9 @@ fn sizes_from_earlier_fields() {
         ]
     }))
     .unwrap();
-    let Layout::Single(m) = p.layout else { panic!() };
+    let Layout::Single(m) = p.layout else {
+        panic!()
+    };
     assert_eq!(m.fields[1].size, Size::From(0));
     assert_eq!(m.fields[2].size, Size::Rest);
     let e = Packet::parse(&json!({
@@ -190,7 +203,9 @@ fn commands_binary_and_text() {
         ]
     }))
     .unwrap();
-    let Commands::Types(list) = &p.commands else { panic!() };
+    let Commands::Types(list) = &p.commands else {
+        panic!()
+    };
     assert_eq!(list[0].event_fields().count(), 0);
     assert!(matches!(list[0].reply, Reply::None));
     assert!(matches!(&list[1].reply, Reply::Wait(r) if r.timeout == Duration::from_millis(200)));
@@ -212,10 +227,15 @@ fn commands_binary_and_text() {
         c.format.as_ref().unwrap().0,
         [
             Piece::Text("PWR ".into()),
-            Piece::Value { field: "state".into(), spec: Spec::default() }
+            Piece::Value {
+                field: "state".into(),
+                spec: Spec::default()
+            }
         ]
     );
-    assert!(matches!(&c.reply, Reply::Wait(r) if r.expect.as_deref() == Some(&["ok".to_string()][..])));
+    assert!(
+        matches!(&c.reply, Reply::Wait(r) if r.expect.as_deref() == Some(&["ok".to_string()][..]))
+    );
 }
 
 #[test]
@@ -267,14 +287,19 @@ fn delimited_framing_and_septets() {
         ]}]
     }))
     .unwrap();
-    let Framing::Delimited(d) = &p.framing else { panic!() };
+    let Framing::Delimited(d) = &p.framing else {
+        panic!()
+    };
     assert_eq!(d.end, [0xFF]);
     assert!(p.command("target").unwrap().fields[2].septets);
 }
 
 #[test]
 fn lua_fields_are_value_types() {
-    let codec = Codec { lua_decode: true, lua_encode: true };
+    let codec = Codec {
+        lua_decode: true,
+        lua_encode: true,
+    };
     let p = Packet::parse_with(
         &json!({
             "framing": {"type": "delimited", "start": "7E", "end": "7E"},
@@ -303,7 +328,12 @@ fn format_specs() {
         f.0[1],
         Piece::Value {
             field: "set".into(),
-            spec: Spec { zero: true, width: 2, conversion: Some('X'), ..Spec::default() }
+            spec: Spec {
+                zero: true,
+                width: 2,
+                conversion: Some('X'),
+                ..Spec::default()
+            }
         }
     );
     assert_eq!(f.0.last(), Some(&Piece::Text("}{".into())));

@@ -5,8 +5,8 @@ use clap::Parser;
 use flwrs_plugin::cli::Bootstrap;
 use flwrs_plugin::schema::payload::SchemaDefinition;
 use flwrs_plugin_kit::serial::args::{
-    CommandArgs, EncodeArgs, FilterArgs, PacketArgs, PortArgs, Scripts, ShapeArgs,
-    UnsolicitedArgs, check_configured,
+    CommandArgs, EncodeArgs, FilterArgs, PacketArgs, PortArgs, Scripts, ShapeArgs, UnsolicitedArgs,
+    check_configured,
 };
 use flwrs_plugin_kit::serial::event::{in_schema, out_schema};
 use flwrs_plugin_kit::serial::link::Settings;

@@ -1,0 +1,7 @@
+# flwrs-trellis settings for the file operations transform (its
+# configurator writes the payload schemas from the settings in
+# tests/trellis/; the files are in the node's folder, or under `${dir}`,
+# made by tests/trellis.rs).
+
+[audit]
+launch_args = "tests/trellis/audit.json"

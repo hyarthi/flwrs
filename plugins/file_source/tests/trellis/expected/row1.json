@@ -1,0 +1,1 @@
+{ "event_type": "record", "path": "in1.csv", "name": "in1.csv", "index": 0, "count": 1, "record": { "id": 1, "name": "a1" }, "record_index": 0 }

@@ -1,0 +1,734 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "File source settings",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "location"
+  ],
+  "properties": {
+    "location": {
+      "title": "Location",
+      "type": "object",
+      "description": "Where the files are. Files on this machine, or in an object store (S3 and S3-compatible services, Google Cloud Storage, Azure Blob Storage). Every path is below its root (a folder, or a bucket's prefix), which the node reserves: no other node may read or write files there while it runs.",
+      "oneOf": [
+        {
+          "title": "Local files",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "root"
+          ],
+          "properties": {
+            "type": {
+              "const": "local"
+            },
+            "root": {
+              "title": "Folder",
+              "type": "string",
+              "minLength": 1,
+              "description": "The folder on this machine read from (relative: in the node's folder)."
+            },
+            "follow_links": {
+              "title": "Follow symbolic links",
+              "type": "boolean",
+              "default": false,
+              "description": "Symbolic links are followed, also out of the folder (else they're left out)."
+            }
+          }
+        },
+        {
+          "title": "S3 or S3-compatible",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "bucket"
+          ],
+          "properties": {
+            "type": {
+              "const": "s3"
+            },
+            "access_key_id": {
+              "title": "Access key id",
+              "type": "string",
+              "description": "With the secret access key (Secret). Without one, credentials come from the environment (AWS_*), the instance or the task role."
+            },
+            "account_id": {
+              "title": "Account id",
+              "type": "string",
+              "description": "r2: the Cloudflare account."
+            },
+            "bucket": {
+              "title": "Bucket",
+              "type": "string",
+              "minLength": 1
+            },
+            "conditional_writes": {
+              "title": "Conditional writes",
+              "type": "boolean",
+              "description": "The service refuses to replace an object on request (If-None-Match). Default: on for aws, r2 and minio. Off: a write that mustn't replace looks first."
+            },
+            "endpoint": {
+              "title": "Endpoint",
+              "type": "string",
+              "description": "The service's URL, e.g. http://minio:9000 (overrides the provider's)."
+            },
+            "path_style": {
+              "title": "Path-style URLs",
+              "type": "boolean",
+              "description": "endpoint/bucket/key rather than bucket.endpoint/key. Default: on for minio and custom."
+            },
+            "prefix": {
+              "title": "Prefix",
+              "type": "string",
+              "default": "",
+              "description": "Everything is below this key prefix (a \"folder\" of the bucket)."
+            },
+            "provider": {
+              "title": "Provider",
+              "enum": [
+                "aws",
+                "r2",
+                "b2",
+                "wasabi",
+                "spaces",
+                "minio",
+                "custom"
+              ],
+              "default": "aws",
+              "description": "Fills in the endpoint: aws (Amazon S3), r2 (Cloudflare: account_id), b2 (Backblaze), wasabi, spaces (DigitalOcean): region; minio, custom: endpoint."
+            },
+            "region": {
+              "title": "Region",
+              "type": "string",
+              "description": "Default: us-east-1 (r2: auto)."
+            }
+          }
+        },
+        {
+          "title": "Google Cloud Storage",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "bucket"
+          ],
+          "properties": {
+            "type": {
+              "const": "gcs"
+            },
+            "bucket": {
+              "title": "Bucket",
+              "type": "string",
+              "minLength": 1
+            },
+            "endpoint": {
+              "title": "Endpoint",
+              "type": "string",
+              "description": "Another service URL (an emulator)."
+            },
+            "prefix": {
+              "title": "Prefix",
+              "type": "string",
+              "default": ""
+            }
+          }
+        },
+        {
+          "title": "Azure Blob Storage",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "account",
+            "container"
+          ],
+          "properties": {
+            "type": {
+              "const": "azure"
+            },
+            "account": {
+              "title": "Storage account",
+              "type": "string",
+              "minLength": 1
+            },
+            "auth": {
+              "title": "Sign in with",
+              "enum": [
+                "identity",
+                "key",
+                "sas",
+                "client_secret"
+              ],
+              "default": "identity",
+              "description": "identity: a managed or workload identity, or Azure CLI's; key: the account key, sas: a SAS token, client_secret: an Entra ID application's secret (each the Secret)."
+            },
+            "client_id": {
+              "title": "Client id",
+              "type": "string"
+            },
+            "container": {
+              "title": "Container",
+              "type": "string",
+              "minLength": 1
+            },
+            "endpoint": {
+              "title": "Endpoint",
+              "type": "string",
+              "description": "Another service URL (Azurite, a sovereign cloud)."
+            },
+            "prefix": {
+              "title": "Prefix",
+              "type": "string",
+              "default": ""
+            },
+            "tenant_id": {
+              "title": "Tenant id",
+              "type": "string"
+            }
+          }
+        }
+      ],
+      "x-flwrs-resource": {
+        "field": "root",
+        "type": "path",
+        "when": {
+          "type": "local"
+        }
+      },
+      "x-flwrs-order": 1
+    },
+    "recursive": {
+      "title": "Subfolders",
+      "type": "boolean",
+      "default": false,
+      "description": "Files in the folder's subfolders too.",
+      "x-flwrs-order": 2
+    },
+    "include": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "title": "Include",
+      "description": "Globs a file's path (below the root) must match one of: * within a folder, ** across folders, e.g. **/*.csv. Left out: every file.",
+      "x-flwrs-order": 3
+    },
+    "exclude": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "title": "Exclude",
+      "description": "Globs of files left out (they win over include).",
+      "x-flwrs-order": 4
+    },
+    "trigger": {
+      "title": "Trigger",
+      "enum": [
+        "watch",
+        "interval",
+        "cron",
+        "once"
+      ],
+      "description": "When the folder is looked at: watch (as files change, and every interval besides; local files only), interval, cron, or once when the node starts. Default: watch for local files, interval for an object store.",
+      "x-flwrs-order": 10
+    },
+    "interval": {
+      "title": "Interval",
+      "type": "string",
+      "description": "How often to look (trigger interval), or look again besides watching (trigger watch), e.g. 30s, 5m. Default 1m.",
+      "x-flwrs-order": 11,
+      "default": "1m"
+    },
+    "cron": {
+      "title": "Cron pattern",
+      "type": "string",
+      "description": "When to look (trigger cron): five fields (minute hour day month weekday), or six with seconds first.",
+      "x-flwrs-order": 12
+    },
+    "timezone": {
+      "title": "Time zone",
+      "type": "string",
+      "description": "The cron pattern's time zone, e.g. Europe/Berlin. Default UTC.",
+      "x-flwrs-order": 13,
+      "default": "UTC"
+    },
+    "emit": {
+      "title": "Files",
+      "enum": [
+        "new",
+        "changes",
+        "all"
+      ],
+      "default": "new",
+      "description": "Which files a look reads: new (each file once), changes (new files, and files changed since they were read), all (every file, every time).",
+      "x-flwrs-order": 14
+    },
+    "min_age": {
+      "title": "Settle time",
+      "type": "string",
+      "description": "How long a file must be unchanged before it's read (so files still being written wait), e.g. 1s, 1m. For lines: how long an unfinished last line waits. Default 1s.",
+      "x-flwrs-order": 15,
+      "default": "1s"
+    },
+    "read": {
+      "title": "Read",
+      "enum": [
+        "metadata",
+        "content",
+        "lines",
+        "records"
+      ],
+      "default": "content",
+      "description": "What an event holds: metadata (one per file), content (one per file, with its bytes), lines (one per line; files are followed as they grow), records (one per record, streamed from the file's format).",
+      "x-flwrs-order": 20
+    },
+    "as_text": {
+      "title": "Content as text",
+      "type": "boolean",
+      "default": false,
+      "description": "The content as text (a STRING field), not bytes (read content).",
+      "x-flwrs-order": 21
+    },
+    "max_content_bytes": {
+      "title": "Largest content",
+      "type": "integer",
+      "minimum": 1,
+      "default": 8388608,
+      "description": "Files larger than this aren't read as content (read content; the hub's event size limit applies too).",
+      "x-flwrs-order": 22,
+      "x-flwrs-advanced": true
+    },
+    "start_at": {
+      "title": "Start at",
+      "enum": [
+        "beginning",
+        "end"
+      ],
+      "default": "beginning",
+      "description": "Where reading lines starts in a file seen for the first time: its beginning, or its end (only lines added later).",
+      "x-flwrs-order": 23
+    },
+    "format": {
+      "title": "Format",
+      "enum": [
+        "json",
+        "yaml",
+        "msgpack",
+        "csv",
+        "xml",
+        "spreadsheet",
+        "parquet",
+        "avro",
+        "protobuf"
+      ],
+      "x-flwrs-order": 30,
+      "description": "The files' format (read records).",
+      "x-flwrs-group": "Records"
+    },
+    "records_path": {
+      "title": "Records path",
+      "type": "string",
+      "description": "Dot path inside a document to its records (a list), e.g. data.items; for XML, the elements' names below the root, e.g. entry. Left out: the document's records (CSV rows, a JSON array's items, …).",
+      "x-flwrs-order": 32,
+      "x-flwrs-group": "Records"
+    },
+    "record_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fields"
+      ],
+      "properties": {
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      },
+      "title": "Record schema",
+      "description": "The fields of one record. Left out: from the format's schema (Avro), else inferred from the sample.",
+      "x-flwrs-order": 33,
+      "x-flwrs-group": "Records"
+    },
+    "sample": {
+      "title": "Sample",
+      "description": "A sample file whose first records show the records' fields (read by the configurator only).",
+      "type": "string",
+      "x-flwrs-launch": {
+        "via": "file",
+        "source": "upload"
+      },
+      "x-flwrs-order": 34,
+      "x-flwrs-group": "Records"
+    },
+    "max_document_bytes": {
+      "title": "Largest whole document",
+      "type": "integer",
+      "minimum": 1,
+      "default": 67108864,
+      "description": "Formats and paths that don't stream (YAML, spreadsheets, Protobuf, a path with an index) are read whole up to this size.",
+      "x-flwrs-order": 35,
+      "x-flwrs-group": "Records",
+      "x-flwrs-advanced": true
+    },
+    "csv": {
+      "title": "CSV options",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "delimiter": {
+          "description": "One ASCII character, e.g. , ; | or a tab.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1,
+          "default": ","
+        },
+        "quote": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1,
+          "default": "\""
+        },
+        "header": {
+          "description": "The first row names the columns (decode); a header row is written (encode).",
+          "type": "boolean",
+          "default": true
+        },
+        "columns": {
+          "description": "Column names: instead of the header's (decode), the columns written in order (encode).",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "comment": {
+          "description": "Lines starting with this character are skipped.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 1
+        },
+        "trim": {
+          "description": "Spaces around cells are removed.",
+          "type": "boolean",
+          "default": false
+        },
+        "empty_is_null": {
+          "description": "An empty cell is null (else empty text).",
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "x-flwrs-order": 40,
+      "x-flwrs-group": "CSV",
+      "x-flwrs-advanced": true
+    },
+    "xml": {
+      "title": "XML options",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "attribute_prefix": {
+          "description": "Attributes' keys: this prefix + the name.",
+          "type": "string",
+          "default": "@"
+        },
+        "text_key": {
+          "description": "The key of an element's text when it also has attributes or children.",
+          "type": "string",
+          "minLength": 1,
+          "default": "#text"
+        },
+        "keep_namespaces": {
+          "description": "Namespace prefixes stay in names (g:price) and xmlns attributes are kept.",
+          "type": "boolean",
+          "default": false
+        },
+        "root": {
+          "description": "Encoding: the root element's name (default root).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "declaration": {
+          "description": "Encoding: an XML declaration is written first.",
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "x-flwrs-order": 41,
+      "x-flwrs-group": "XML",
+      "x-flwrs-advanced": true
+    },
+    "spreadsheet": {
+      "title": "Spreadsheet options",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sheet": {
+          "description": "The sheet read (default: the first) or written (default Sheet1).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "header": {
+          "description": "The first row (after skip_rows) names the columns (decode); a header row is written (encode).",
+          "type": "boolean",
+          "default": true
+        },
+        "columns": {
+          "description": "Column names instead of the header's (decode); the columns written, in order (encode; default: the record's fields).",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "skip_rows": {
+          "description": "Rows skipped at the top of the sheet's used area, before the header.",
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "x-flwrs-order": 42,
+      "x-flwrs-group": "Spreadsheet",
+      "x-flwrs-advanced": true
+    },
+    "parquet": {
+      "title": "Parquet options",
+      "description": "Encoding: one column per record field.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "compression": {
+          "enum": [
+            "none",
+            "snappy",
+            "gzip",
+            "zstd",
+            "lz4",
+            "brotli"
+          ],
+          "default": "snappy"
+        },
+        "row_group_rows": {
+          "description": "Rows per row group.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 100000
+        }
+      },
+      "x-flwrs-order": 43,
+      "x-flwrs-group": "Parquet",
+      "x-flwrs-advanced": true
+    },
+    "avro": {
+      "title": "Avro options",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema": {
+          "description": "The Avro schema (JSON, or its text). Needed for the datum and single_object framings; with container and confluent, what values are read as (schema resolution: defaults, promotions). Types the node's payloads when the record_schema is left out.",
+          "type": [
+            "object",
+            "array",
+            "string",
+            "null"
+          ]
+        },
+        "framing": {
+          "description": "container: an object container file (its rows; its schema inside); datum: one bare datum; single_object: one datum after C3 01 and the schema's fingerprint; confluent: one datum after a 0 byte and the registry's schema id (needs registry).",
+          "enum": [
+            "container",
+            "datum",
+            "single_object",
+            "confluent"
+          ],
+          "default": "container"
+        },
+        "compression": {
+          "description": "Writing container files.",
+          "enum": [
+            "null",
+            "deflate",
+            "snappy",
+            "zstandard"
+          ],
+          "default": "snappy"
+        }
+      },
+      "x-flwrs-order": 44,
+      "x-flwrs-group": "Avro",
+      "x-flwrs-advanced": true
+    },
+    "protobuf": {
+      "title": "Protobuf options",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "proto": {
+          "description": "A .proto file's text (it may import the uploaded proto_files and Google's well-known types).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "description": "The message's full name (package.Message). Default: the first message of the main file (proto, else the first of proto_files; with a registry, its schema's first).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "framing": {
+          "description": "plain: one message; delimited: messages each after its varint length; confluent: one message after a 0 byte, the registry's schema id and the message indexes (needs registry).",
+          "enum": [
+            "plain",
+            "delimited",
+            "confluent"
+          ],
+          "default": "plain"
+        }
+      },
+      "x-flwrs-order": 45,
+      "x-flwrs-group": "Protobuf",
+      "x-flwrs-advanced": true
+    },
+    "proto_files": {
+      "title": "Proto files",
+      "description": "Uploaded .proto files (imported by name) and compiled descriptor sets (.desc, .pb, .binpb).",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "uniqueItems": true,
+      "x-flwrs-launch": {
+        "via": "file",
+        "source": "upload"
+      },
+      "x-flwrs-order": 46,
+      "x-flwrs-group": "Protobuf",
+      "x-flwrs-advanced": true
+    },
+    "after": {
+      "title": "After reading",
+      "enum": [
+        "keep",
+        "delete",
+        "move"
+      ],
+      "default": "keep",
+      "description": "What happens to a file once its events are confirmed: kept, deleted, or moved to move_to.",
+      "x-flwrs-order": 50
+    },
+    "move_to": {
+      "title": "Move to",
+      "type": "string",
+      "description": "The folder below the root files are moved to (after move), keeping their path below the root; files in it aren't read.",
+      "x-flwrs-order": 51
+    },
+    "run_end": {
+      "title": "Run end event",
+      "type": "boolean",
+      "default": false,
+      "description": "An event (event_type run_end) when a look has read its files.",
+      "x-flwrs-order": 52
+    },
+    "on_error": {
+      "title": "On error",
+      "enum": [
+        "skip",
+        "emit"
+      ],
+      "default": "skip",
+      "description": "A file (or record) that can't be read: skip (logged; the file is tried again once it changes) or emit (an event with event_type error).",
+      "x-flwrs-order": 53
+    },
+    "max_in_flight": {
+      "title": "Events in flight",
+      "type": "integer",
+      "minimum": 1,
+      "default": 256,
+      "description": "Events sent and not yet confirmed, at most.",
+      "x-flwrs-order": 60,
+      "maximum": 65536,
+      "x-flwrs-advanced": true
+    },
+    "out_schema": {
+      "title": "Out schema",
+      "description": "Set by the configurator from the other settings.",
+      "type": "object",
+      "x-flwrs-order": 70,
+      "x-flwrs-advanced": true
+    },
+    "location_secret": {
+      "title": "Secret",
+      "type": "string",
+      "writeOnly": true,
+      "description": "s3: the secret access key; azure: the account key, the SAS token or the client secret (by auth).",
+      "x-flwrs-launch": {
+        "alias": "LOCATION_SECRET",
+        "via": "env"
+      },
+      "x-flwrs-group": "Location",
+      "x-flwrs-order": 80
+    },
+    "location_credentials": {
+      "title": "Service account key",
+      "type": "string",
+      "writeOnly": true,
+      "description": "gcs: an uploaded JSON key. Without one: the environment's (GOOGLE_APPLICATION_CREDENTIALS) or the instance's.",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-group": "Location",
+      "x-flwrs-order": 81
+    },
+    "location_ca": {
+      "title": "CA certificate",
+      "type": "string",
+      "description": "An uploaded PEM file: CAs the object store's certificate is checked with, besides the system's.",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-group": "Location",
+      "x-flwrs-order": 82,
+      "x-flwrs-advanced": true
+    },
+    "reservations": {
+      "title": "Reserved locations",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Set by the configurator: an object store's URL, which no other node may use while this one runs.",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-resource": {
+        "type": "location"
+      },
+      "x-flwrs-group": "Location",
+      "x-flwrs-order": 83,
+      "x-flwrs-advanced": true
+    }
+  }
+}

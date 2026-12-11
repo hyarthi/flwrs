@@ -1,0 +1,9 @@
+{
+  "location": { "type": "local", "root": "/data/out" },
+  "path": "{device}.jsonl",
+  "mode": "append",
+  "write": "record",
+  "format": "json",
+  "json_lines": true,
+  "sample": "readings.json"
+}

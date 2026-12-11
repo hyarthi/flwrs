@@ -1,0 +1,5 @@
+[
+  {"op": "get", "key": "last_temp:{device}", "output": "previous_temp", "encoding": "number"},
+  {"op": "set", "key": "last_temp:{device}", "from": "temp", "encoding": "number", "ttl": "7d"},
+  {"op": "incr", "key": "readings:{device}", "output": "reading_count"}
+]

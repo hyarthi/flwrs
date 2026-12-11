@@ -17,7 +17,7 @@
 //! types, `data` (bytes) or `text`.
 
 use super::decode::{Decoded, Values};
-use super::packet::{Commands, Field, WireType, Layout, Message, Packet};
+use super::packet::{Commands, Field, Layout, Message, Packet, WireType};
 use clap::ValueEnum;
 use flwrs_plugin::schema::payload::field_type::Enum as FieldType;
 use flwrs_plugin::schema::payload::field_value::Value;
@@ -119,9 +119,11 @@ pub fn out_schema(packet: &Packet, shape: Shape) -> SchemaDefinition {
         ));
     }
     match &packet.layout {
-        Layout::Raw if packet.is_text() => {
-            fields.push(def("text", FieldType::String, "The line (invalid UTF-8 replaced)"))
-        }
+        Layout::Raw if packet.is_text() => fields.push(def(
+            "text",
+            FieldType::String,
+            "The line (invalid UTF-8 replaced)",
+        )),
         Layout::Raw => fields.push(def("data", FieldType::Bytes, "The message's bytes")),
         Layout::Single(m) => fields.extend(message_fields(m)),
         Layout::Messages(messages) => {
@@ -146,11 +148,7 @@ pub fn out_schema(packet: &Packet, shape: Shape) -> SchemaDefinition {
     }
     if !matches!(packet.layout, Layout::Raw) {
         if shape.include_raw || shape.on_decode_error == OnDecodeError::Raw {
-            fields.push(def(
-                "raw",
-                FieldType::Bytes,
-                "The whole message's bytes",
-            ));
+            fields.push(def("raw", FieldType::Bytes, "The whole message's bytes"));
         }
         if shape.on_decode_error == OnDecodeError::Raw {
             fields.push(def(
@@ -298,8 +296,8 @@ fn values_of(m: &Message, values: Option<&Values>) -> Vec<PayloadField> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::decode::decode;
+    use super::*;
     use flwrs_plugin::schema::rules;
     use serde_json::json;
 
@@ -311,8 +309,16 @@ mod tests {
     fn schemas_are_well_formed_and_match_their_events() {
         let shapes = [
             Shape::default(),
-            Shape { include_raw: true, on_decode_error: OnDecodeError::Drop, reply_to: false },
-            Shape { include_raw: false, on_decode_error: OnDecodeError::Error, reply_to: true },
+            Shape {
+                include_raw: true,
+                on_decode_error: OnDecodeError::Drop,
+                reply_to: false,
+            },
+            Shape {
+                include_raw: false,
+                on_decode_error: OnDecodeError::Error,
+                reply_to: true,
+            },
         ];
         let packets = [
             (Packet::raw(), b"abc".to_vec()),
@@ -342,7 +348,14 @@ mod tests {
                 assert!(rules::check_well_formed(&schema).is_empty(), "{schema:?}");
                 let decoded = decode(packet, message);
                 let decoded = decoded.as_ref().map(|r| r.as_ref().map_err(String::as_str));
-                let p = payload(packet, shape, message, decoded, SystemTime::now(), Some("x"));
+                let p = payload(
+                    packet,
+                    shape,
+                    message,
+                    decoded,
+                    SystemTime::now(),
+                    Some("x"),
+                );
                 let payload_keys: Vec<&str> = p.fields.iter().map(|f| f.key.as_str()).collect();
                 assert_eq!(payload_keys, keys(&schema));
             }
@@ -355,9 +368,22 @@ mod tests {
         let s = out_schema(&p, Shape::default());
         assert_eq!(
             keys(&s),
-            ["receive_time", "object_c", "ambient_c", "raw", "decode_error"]
+            [
+                "receive_time",
+                "object_c",
+                "ambient_c",
+                "raw",
+                "decode_error"
+            ]
         );
-        let s = out_schema(&p, Shape { include_raw: false, on_decode_error: OnDecodeError::Drop, reply_to: false });
+        let s = out_schema(
+            &p,
+            Shape {
+                include_raw: false,
+                on_decode_error: OnDecodeError::Drop,
+                reply_to: false,
+            },
+        );
         assert_eq!(keys(&s), ["receive_time", "object_c", "ambient_c"]);
         assert_eq!(s.fields[1].r#type, FieldType::F64 as i32);
     }
@@ -379,8 +405,18 @@ mod tests {
         let s = in_schema(&p);
         assert!(rules::check_well_formed(&s).is_empty());
         assert_eq!(keys(&s), ["command", "set"]);
-        let inner: Vec<_> = s.fields[1].object_fields.iter().map(|f| (f.key.as_str(), f.r#type)).collect();
-        assert_eq!(inner, [("ch", FieldType::String as i32), ("v", FieldType::F64 as i32)]);
+        let inner: Vec<_> = s.fields[1]
+            .object_fields
+            .iter()
+            .map(|f| (f.key.as_str(), f.r#type))
+            .collect();
+        assert_eq!(
+            inner,
+            [
+                ("ch", FieldType::String as i32),
+                ("v", FieldType::F64 as i32)
+            ]
+        );
     }
 
     /// A decoded message carries its bytes only with `include_raw`.
@@ -391,10 +427,20 @@ mod tests {
         let d = super::super::decode::decode(&p, &m).unwrap().unwrap();
         let raw = |shape: Shape| {
             let p = payload(&p, shape, &m, Some(Ok(&d)), SystemTime::now(), None);
-            p.fields.iter().find(|f| f.key == "raw").unwrap().value.clone().unwrap().value
+            p.fields
+                .iter()
+                .find(|f| f.key == "raw")
+                .unwrap()
+                .value
+                .clone()
+                .unwrap()
+                .value
         };
         assert_eq!(raw(Shape::default()), None);
-        let with = Shape { include_raw: true, ..Shape::default() };
+        let with = Shape {
+            include_raw: true,
+            ..Shape::default()
+        };
         assert_eq!(raw(with), Some(Value::Bytes(m.to_vec())));
     }
 
@@ -402,10 +448,29 @@ mod tests {
     fn a_message_that_does_not_decode() {
         let p = Packet::parse(&super::super::packet::tests::gy906()).unwrap();
         let m = [0x5A, 0x5A, 0x15, 0x04, 0, 0, 0, 0, 0];
-        let p = payload(&p, Shape::default(), &m, Some(Err("kind is 21")), SystemTime::now(), None);
-        let get = |k: &str| p.fields.iter().find(|f| f.key == k).unwrap().value.clone().unwrap().value;
+        let p = payload(
+            &p,
+            Shape::default(),
+            &m,
+            Some(Err("kind is 21")),
+            SystemTime::now(),
+            None,
+        );
+        let get = |k: &str| {
+            p.fields
+                .iter()
+                .find(|f| f.key == k)
+                .unwrap()
+                .value
+                .clone()
+                .unwrap()
+                .value
+        };
         assert_eq!(get("object_c"), None);
         assert_eq!(get("raw"), Some(Value::Bytes(m.to_vec())));
-        assert_eq!(get("decode_error"), Some(Value::String("kind is 21".into())));
+        assert_eq!(
+            get("decode_error"),
+            Some(Value::String("kind is 21".into()))
+        );
     }
 }

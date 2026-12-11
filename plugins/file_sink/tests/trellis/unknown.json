@@ -1,0 +1,1 @@
+{ "location": { "type": "local", "root": "out" }, "path": "{id}.json", "write": "record", "format": "json" }

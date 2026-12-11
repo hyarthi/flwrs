@@ -1,5 +1,8 @@
-//! When ticks are due: a fixed interval or a cron pattern, as wall-clock
-//! instants. Pure functions of time; the clock and the waiting are in `ticker.rs`.
+//! Schedules (feature `schedule`): when runs or ticks are due, a fixed
+//! interval or a cron pattern, as wall-clock instants. Pure functions of
+//! time; the clock and the waiting are the plugin's (the ticker, the file
+//! source). Also the duration syntax plugins' settings share (`500ms`,
+//! `1h30m`).
 
 use croner::Cron;
 use jiff::Timestamp;
@@ -7,10 +10,10 @@ use jiff::tz::TimeZone;
 use std::time::Duration;
 
 /// Shortest interval.
-pub(crate) const MIN_INTERVAL: Duration = Duration::from_millis(10);
+pub const MIN_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone)]
-pub(crate) enum Schedule {
+pub enum Schedule {
     /// `anchor + n × period` for every whole `n` (also before the anchor).
     Every { period: Duration, anchor: Timestamp },
     /// The pattern's matches, in `tz`'s wall clock.
@@ -20,7 +23,7 @@ pub(crate) enum Schedule {
 impl Schedule {
     /// The first tick at or after `t` (`inclusive`) or strictly after it.
     /// `None` if there's no further match (a cron pattern can end, e.g. with a year).
-    pub(crate) fn next(&self, t: Timestamp, inclusive: bool) -> Option<Timestamp> {
+    pub fn next(&self, t: Timestamp, inclusive: bool) -> Option<Timestamp> {
         match self {
             Schedule::Every { period, anchor } => {
                 let period = period.as_nanos() as i128;
@@ -40,12 +43,7 @@ impl Schedule {
 
     /// How many ticks fall in `[from, to]`, counting at most `limit`; also the
     /// last of them. `from` must itself be a tick.
-    pub(crate) fn count(
-        &self,
-        from: Timestamp,
-        to: Timestamp,
-        limit: u64,
-    ) -> (u64, Option<Timestamp>) {
+    pub fn count(&self, from: Timestamp, to: Timestamp, limit: u64) -> (u64, Option<Timestamp>) {
         if to < from {
             return (0, None);
         }
@@ -74,7 +72,7 @@ impl Schedule {
 
 /// Parses a cron pattern: 5 fields, or 6 with seconds first (also `@hourly`
 /// and the other nicknames).
-pub(crate) fn parse_cron(pattern: &str) -> Result<Cron, String> {
+pub fn parse_cron(pattern: &str) -> Result<Cron, String> {
     croner::parser::CronParser::builder()
         .seconds(croner::parser::Seconds::Optional)
         .build()
@@ -84,7 +82,7 @@ pub(crate) fn parse_cron(pattern: &str) -> Result<Cron, String> {
 
 /// Parses a duration: whole numbers with units `ms`, `s`, `m`, `h`, `d`,
 /// one or more of them (`500ms`, `10s`, `1h30m`).
-pub(crate) fn parse_duration(text: &str) -> Result<Duration, String> {
+pub fn parse_duration(text: &str) -> Result<Duration, String> {
     let invalid = || format!("{text:?} isn't a duration (e.g. 500ms, 10s, 5m, 1h30m, 1d)");
     let mut rest = text.trim();
     if rest.is_empty() {

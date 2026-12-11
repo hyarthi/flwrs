@@ -1,0 +1,23 @@
+# Batches of two records into `${dir}` (tests/trellis.rs checks the files).
+# A record is acknowledged once spooled; the spool survives a crash.
+name = "batches of records, spooled across a restart"
+launch_args = "batch.json"
+
+[[steps]]
+send = "payloads/r1.json"
+expect_ack = "ack"
+
+[[steps]]
+send = "payloads/r2.json"
+expect_ack = "ack"     # the batch is full: readings.csv
+
+[[steps]]
+send = "payloads/r3.json"
+expect_ack = "ack"     # spooled
+
+[[steps]]
+restart = true         # killed: the spooled record stays
+
+[[steps]]
+send = "payloads/r4.json"
+expect_ack = "ack"     # full again: readings-1.csv, r3 and r4

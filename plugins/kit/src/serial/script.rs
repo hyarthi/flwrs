@@ -123,7 +123,9 @@ fn decoded_from(packet: &Packet, value: mlua::Value) -> Result<Decoded, String> 
     };
     let mut values = Vec::new();
     for f in &message.fields {
-        let v: mlua::Value = t.get(f.name.as_str()).map_err(|e| format!("{}: {e}", f.name))?;
+        let v: mlua::Value = t
+            .get(f.name.as_str())
+            .map_err(|e| format!("{}: {e}", f.name))?;
         let tree = from_lua(v, Some(&definition(f))).map_err(|e| format!("{}: {e}", f.name))?;
         let value = match tree {
             TreeValue::Null => None,
@@ -213,12 +215,12 @@ impl LuaEncoder {
 
 #[cfg(test)]
 mod tests {
+    use super::super::packet::Codec;
     use super::*;
     use flwrs_plugin::schema::payload::Field as PayloadField;
     use flwrs_plugin::schema::payload::MapValue;
     use flwrs_plugin::schema::payload::field_value::Value;
     use serde_json::json;
-    use super::super::packet::Codec;
 
     fn lua_packet() -> Packet {
         Packet::parse_with(
@@ -254,17 +256,25 @@ mod tests {
             Some("return event.status == nil or event.status.temp < 100"),
         )
         .unwrap();
-        let Hooked::Decoded(Some(Ok(d))) = hooks.decode(&p, &[0x7E, 1, 0x01, 0x02, 0xAA, 0x7E]) else {
+        let Hooked::Decoded(Some(Ok(d))) = hooks.decode(&p, &[0x7E, 1, 0x01, 0x02, 0xAA, 0x7E])
+        else {
             panic!()
         };
         assert_eq!(d.message.as_deref(), Some("status"));
         assert_eq!(d.values[0].1, Some(Value::F64(25.8)));
         assert_eq!(d.values[1].1, Some(Value::Bytes(vec![0xAA])));
-        assert!(matches!(hooks.decode(&p, &[0x7E, 0, 0x7E]), Hooked::Dropped));
-        let Hooked::Decoded(Some(Ok(d))) = hooks.decode(&p, &[0x7E, 2, 0x7E]) else { panic!() };
+        assert!(matches!(
+            hooks.decode(&p, &[0x7E, 0, 0x7E]),
+            Hooked::Dropped
+        ));
+        let Hooked::Decoded(Some(Ok(d))) = hooks.decode(&p, &[0x7E, 2, 0x7E]) else {
+            panic!()
+        };
         // The state lasts: the third call.
         assert_eq!(d.values[0].1, Some(Value::U64(3)));
-        let Hooked::Decoded(Some(Err(e))) = hooks.decode(&p, &[0x7E, 0x7E]) else { panic!() };
+        let Hooked::Decoded(Some(Err(e))) = hooks.decode(&p, &[0x7E, 0x7E]) else {
+            panic!()
+        };
         assert!(e.contains("decode"), "{e}");
 
         let event = |temp: f64| PluginPayload {
@@ -272,7 +282,13 @@ mod tests {
                 key: "status".into(),
                 value: Some(FieldValue {
                     value: Some(Value::Object(MapValue {
-                        value: [("temp".to_string(), FieldValue { value: Some(Value::F64(temp)) })].into(),
+                        value: [(
+                            "temp".to_string(),
+                            FieldValue {
+                                value: Some(Value::F64(temp)),
+                            },
+                        )]
+                        .into(),
                     })),
                 }),
             }],
@@ -295,18 +311,32 @@ mod tests {
         .unwrap();
         let payload = PluginPayload {
             fields: vec![
-                PayloadField { key: "command".into(), value: Some(FieldValue { value: Some(Value::String("move".into())) }) },
+                PayloadField {
+                    key: "command".into(),
+                    value: Some(FieldValue {
+                        value: Some(Value::String("move".into())),
+                    }),
+                },
                 PayloadField {
                     key: "move".into(),
                     value: Some(FieldValue {
                         value: Some(Value::Object(MapValue {
-                            value: [("steps".to_string(), FieldValue { value: Some(Value::I64(-2)) })].into(),
+                            value: [(
+                                "steps".to_string(),
+                                FieldValue {
+                                    value: Some(Value::I64(-2)),
+                                },
+                            )]
+                            .into(),
                         })),
                     }),
                 },
             ],
         };
-        assert_eq!(encoder.encode(&p, &payload).unwrap().bytes, [0x7E, 0x10, 1, 0xFF, 0xFE, 0x7E]);
+        assert_eq!(
+            encoder.encode(&p, &payload).unwrap().bytes,
+            [0x7E, 0x10, 1, 0xFF, 0xFE, 0x7E]
+        );
         assert_eq!(encoder.encode(&p, &payload).unwrap().bytes[2], 2);
         assert!(LuaEncoder::new("return (").is_err());
         assert!(check("encode", "return x", &ENCODE_PARAMS).is_ok());

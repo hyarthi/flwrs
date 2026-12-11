@@ -46,7 +46,11 @@ impl Sink for SerialSink {
                         "{}: wrote {}; reply {}",
                         command.event.name.as_deref().unwrap_or("raw command"),
                         hex(&command.bytes),
-                        if replies.is_empty() { "-".into() } else { replies.join(" | ") }
+                        if replies.is_empty() {
+                            "-".into()
+                        } else {
+                            replies.join(" | ")
+                        }
                     );
                 }
                 Ok(())

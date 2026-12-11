@@ -4,15 +4,23 @@
 //! `json-schema` (part of `http`): JSON Schema → payload schemas and
 //! validators ([`schema`]), for the sources' API documents and the codec
 //! plugin. Feature `serial`: the
-//! serial plugins' core ([`serial`]). Always: a configurator's `main`
+//! serial plugins' core ([`serial`]). Feature `schedule`: intervals and
+//! cron patterns ([`schedule`]). Feature `storage`: files on a location
+//! ([`storage`]). Always: a configurator's `main`
 //! ([`configurator`]).
 
 #[cfg(feature = "http")]
 pub mod broadcast;
 pub mod configurator;
+#[cfg(feature = "kv")]
+pub mod kv;
+#[cfg(feature = "schedule")]
+pub mod schedule;
 #[cfg(feature = "json-schema")]
 pub mod schema;
-#[cfg(feature = "http")]
-pub mod server;
 #[cfg(feature = "serial")]
 pub mod serial;
+#[cfg(feature = "http")]
+pub mod server;
+#[cfg(feature = "storage")]
+pub mod storage;

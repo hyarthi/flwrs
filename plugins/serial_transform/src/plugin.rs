@@ -47,7 +47,9 @@ async fn send_unsolicited(commander: Arc<Commander>, sink: LocalSink) {
         match sink.emit(event).await {
             Ok(()) => queue.done(seq),
             Err(e) => {
-                log::debug!("an event of a message nobody asked for wasn't sent: {e}; trying again");
+                log::debug!(
+                    "an event of a message nobody asked for wasn't sent: {e}; trying again"
+                );
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
@@ -64,10 +66,7 @@ impl Transform for SerialTransform {
         if let Some(old) = self.unsolicited.take() {
             old.abort();
         }
-        self.unsolicited = Some(tokio::spawn(send_unsolicited(
-            self.commander.clone(),
-            sink,
-        )));
+        self.unsolicited = Some(tokio::spawn(send_unsolicited(self.commander.clone(), sink)));
         Ok(InitializeRequest::new()
             .with_id(plugin_id)
             .with_version(self.version())

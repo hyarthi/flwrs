@@ -1,0 +1,466 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Key-value store settings",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "backend",
+    "steps",
+    "in_schema"
+  ],
+  "properties": {
+    "backend": {
+      "title": "Store",
+      "type": "object",
+      "description": "Where the keys live: a SQLite file on this machine, or a Redis server (Valkey and other compatible servers).",
+      "oneOf": [
+        {
+          "title": "SQLite",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "sqlite"
+            },
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "default": "kv.db",
+              "title": "File",
+              "description": "The database file (relative: in the node's folder). The node reserves it."
+            },
+            "sync": {
+              "enum": [
+                "normal",
+                "full"
+              ],
+              "default": "normal",
+              "title": "Sync",
+              "description": "full: every event's changes on disk before it's acknowledged; normal: faster, a power loss may lose the last ones."
+            }
+          }
+        },
+        {
+          "title": "Redis",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "urls"
+          ],
+          "properties": {
+            "type": {
+              "const": "redis"
+            },
+            "mode": {
+              "enum": [
+                "standalone",
+                "cluster",
+                "sentinel"
+              ],
+              "default": "standalone",
+              "title": "Mode"
+            },
+            "urls": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "pattern": "^(redis|rediss|valkey|valkeys)://"
+              },
+              "title": "Servers",
+              "description": "redis://host:6379/0 (rediss:// for TLS). standalone: one; cluster: seed nodes; sentinel: the sentinels."
+            },
+            "master": {
+              "type": "string",
+              "title": "Master",
+              "description": "sentinel: the master's name."
+            },
+            "username": {
+              "type": "string",
+              "title": "User",
+              "description": "An ACL user (the password is the redis_password setting)."
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 5000,
+              "title": "Timeout (ms)",
+              "description": "Connecting, reading and writing, each."
+            }
+          }
+        }
+      ],
+      "x-flwrs-resource": {
+        "type": "path",
+        "field": "path",
+        "default": "kv.db",
+        "when": {
+          "type": "sqlite"
+        }
+      },
+      "x-flwrs-order": 1
+    },
+    "namespace": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "default": "kv",
+      "title": "Namespace",
+      "description": "The keys' prefix: nodes sharing a store and a namespace share their keys. In Redis, keys are {namespace}:key.",
+      "x-flwrs-order": 2
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "title": "Steps",
+      "description": "What each event does to the store, in order, applied atomically: each step sees the ones before it. A step that fails (incr on a value that isn't a number) or a required get that finds nothing stops the batch; the steps before it stay done.",
+      "x-flwrs-order": 3,
+      "x-flwrs-template": "templates/steps.json",
+      "items": {
+        "oneOf": [
+          {
+            "title": "Get",
+            "description": "Reads a value.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "op",
+              "key",
+              "output"
+            ],
+            "properties": {
+              "op": {
+                "const": "get",
+                "title": "Operation"
+              },
+              "key": {
+                "type": "string",
+                "minLength": 1,
+                "title": "Key",
+                "description": "The key, a template: {field} (a dot path into the payload), {field|default}, {event_id}; {{ and }} for braces. Stored under the node's namespace."
+              },
+              "output": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "title": "Output",
+                "description": "The top-level field the result goes to (added, or replaced in place)."
+              },
+              "encoding": {
+                "enum": [
+                  "json",
+                  "string",
+                  "bytes",
+                  "integer",
+                  "number"
+                ],
+                "default": "json",
+                "title": "Encoding",
+                "description": "How the value is stored: json (typed by schema), string, bytes, integer or number."
+              },
+              "schema": {
+                "type": "object",
+                "title": "Value type",
+                "description": "With encoding json: the value's type, a field definition (e.g. {\"type\": \"OBJECT\", \"object_fields\": [{\"key\": \"temp\", \"type\": \"F64\"}]})."
+              },
+              "required": {
+                "type": "boolean",
+                "default": false,
+                "title": "Required",
+                "description": "A missing key stops the batch."
+              },
+              "default": {
+                "title": "Default",
+                "description": "The output when the key is missing (else the field is null)."
+              }
+            }
+          },
+          {
+            "title": "Set",
+            "description": "Writes a value: a constant, a field of the event, or the whole event.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "op",
+              "key"
+            ],
+            "properties": {
+              "op": {
+                "const": "set",
+                "title": "Operation"
+              },
+              "key": {
+                "type": "string",
+                "minLength": 1,
+                "title": "Key",
+                "description": "The key, a template: {field} (a dot path into the payload), {field|default}, {event_id}; {{ and }} for braces. Stored under the node's namespace."
+              },
+              "value": {
+                "title": "Value",
+                "description": "A constant (JSON)."
+              },
+              "from": {
+                "type": "string",
+                "title": "From",
+                "description": "A field (a dot path), or . for the whole payload (as JSON)."
+              },
+              "encoding": {
+                "enum": [
+                  "json",
+                  "string",
+                  "bytes",
+                  "integer",
+                  "number"
+                ],
+                "default": "json",
+                "title": "Encoding",
+                "description": "How the value is stored: json, string (a STRING field), bytes (a BYTES field), integer or number (decimal text)."
+              },
+              "ttl": {
+                "type": "string",
+                "title": "Expires after",
+                "description": "e.g. 30s, 10m, 7d. Default: never."
+              },
+              "when": {
+                "enum": [
+                  "always",
+                  "if_absent",
+                  "if_present"
+                ],
+                "default": "always",
+                "title": "When"
+              },
+              "output": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "title": "Output",
+                "description": "A BOOL field: whether it was written."
+              }
+            }
+          },
+          {
+            "title": "Delete",
+            "description": "Removes a key.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "op",
+              "key"
+            ],
+            "properties": {
+              "op": {
+                "const": "delete",
+                "title": "Operation"
+              },
+              "key": {
+                "type": "string",
+                "minLength": 1,
+                "title": "Key",
+                "description": "The key, a template: {field} (a dot path into the payload), {field|default}, {event_id}; {{ and }} for braces. Stored under the node's namespace."
+              },
+              "output": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "title": "Output",
+                "description": "A BOOL field: whether the key was there."
+              }
+            }
+          },
+          {
+            "title": "Exists",
+            "description": "Whether a key is there.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "op",
+              "key",
+              "output"
+            ],
+            "properties": {
+              "op": {
+                "const": "exists",
+                "title": "Operation"
+              },
+              "key": {
+                "type": "string",
+                "minLength": 1,
+                "title": "Key",
+                "description": "The key, a template: {field} (a dot path into the payload), {field|default}, {event_id}; {{ and }} for braces. Stored under the node's namespace."
+              },
+              "output": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "title": "Output",
+                "description": "A BOOL field."
+              }
+            }
+          },
+          {
+            "title": "Increment",
+            "description": "Adds to a counter (a missing key counts as 0) and gives the new value.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "op",
+              "key",
+              "output"
+            ],
+            "properties": {
+              "op": {
+                "const": "incr",
+                "title": "Operation"
+              },
+              "key": {
+                "type": "string",
+                "minLength": 1,
+                "title": "Key",
+                "description": "The key, a template: {field} (a dot path into the payload), {field|default}, {event_id}; {{ and }} for braces. Stored under the node's namespace."
+              },
+              "output": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "title": "Output",
+                "description": "An I64 field (F64 with float)."
+              },
+              "by": {
+                "type": "number",
+                "title": "By",
+                "description": "Default 1; negative counts down."
+              },
+              "by_field": {
+                "type": "string",
+                "title": "By field",
+                "description": "A numeric field to add instead."
+              },
+              "float": {
+                "type": "boolean",
+                "default": false,
+                "title": "Float",
+                "description": "A float counter, not an integer."
+              },
+              "ttl": {
+                "type": "string",
+                "title": "Expires after",
+                "description": "Given when the counter is created, e.g. 1h for a counter per hour. Default: never."
+              }
+            }
+          }
+        ]
+      }
+    },
+    "in_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fields"
+      ],
+      "properties": {
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      },
+      "title": "Input schema",
+      "description": "The events' fields; the output is them plus the steps' outputs.",
+      "x-flwrs-order": 4,
+      "x-flwrs-template": "templates/in_schema.json"
+    },
+    "on_stopped": {
+      "enum": [
+        "nack",
+        "drop",
+        "emit"
+      ],
+      "default": "nack",
+      "title": "When the batch stops",
+      "description": "A required key missing, a step failing, a key field missing. nack: refuse the event; drop: leave it out (a WARN); emit: send it on with the outputs it got and the reason in error_field.",
+      "x-flwrs-order": 5
+    },
+    "error_field": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "default": "kv_error",
+      "title": "Error field",
+      "description": "emit: the STRING field with the reason (null otherwise).",
+      "x-flwrs-order": 6
+    },
+    "applied_window": {
+      "type": "string",
+      "default": "1h",
+      "title": "Redelivery window",
+      "description": "How long an event's results are kept: a redelivered event within it gets them again and changes nothing (exactly once). 0s: not kept (a redelivery runs again).",
+      "x-flwrs-order": 7,
+      "x-flwrs-advanced": true
+    },
+    "redis_password": {
+      "type": "string",
+      "writeOnly": true,
+      "title": "Redis password",
+      "x-flwrs-launch": {
+        "via": "env",
+        "alias": "KV_REDIS_PASSWORD"
+      },
+      "x-flwrs-group": "Redis",
+      "x-flwrs-order": 10
+    },
+    "tls_ca": {
+      "type": "string",
+      "title": "CA certificate",
+      "description": "Uploaded PEM file with the CA(s) of the server's certificate (rediss://). Default: the system's roots.",
+      "x-flwrs-launch": {
+        "via": "file",
+        "source": "upload"
+      },
+      "x-flwrs-group": "Redis",
+      "x-flwrs-order": 11
+    },
+    "tls_cert": {
+      "type": "string",
+      "title": "Client certificate",
+      "description": "Uploaded PEM file: a client certificate (mTLS), with tls_key.",
+      "x-flwrs-launch": {
+        "via": "file",
+        "source": "upload"
+      },
+      "x-flwrs-group": "Redis",
+      "x-flwrs-order": 12
+    },
+    "tls_key": {
+      "type": "string",
+      "writeOnly": true,
+      "title": "Client key",
+      "description": "Uploaded PEM file: the client certificate's private key.",
+      "x-flwrs-launch": {
+        "via": "file",
+        "source": "upload"
+      },
+      "x-flwrs-group": "Redis",
+      "x-flwrs-order": 13
+    },
+    "schemas": {
+      "title": "Payload schemas",
+      "description": "Set by the configurator from the other settings.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "in",
+        "out"
+      ],
+      "properties": {
+        "in": {
+          "type": "object"
+        },
+        "out": {
+          "type": "object"
+        }
+      },
+      "x-flwrs-order": 30,
+      "x-flwrs-advanced": true
+    }
+  }
+}

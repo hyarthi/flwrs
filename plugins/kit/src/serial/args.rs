@@ -65,7 +65,6 @@ pub struct PacketArgs {
     /// Lua file: decodes messages (builds with Lua)
     #[arg(long)]
     pub decode: Option<PathBuf>,
-
 }
 
 /// The filter script (the source and the transform: they send events of
@@ -173,7 +172,10 @@ impl PacketArgs {
         };
         let packet = match &self.packet {
             None if codec != Codec::default() => {
-                errors.push("decode and encode scripts need a packet schema: the fields they fill or read".into());
+                errors.push(
+                    "decode and encode scripts need a packet schema: the fields they fill or read"
+                        .into(),
+                );
                 None
             }
             None => Some(Packet::raw()),
@@ -324,22 +326,40 @@ fn code(params: &[&str], signature: &str, file: &str, title: &str, description: 
 fn properties(part: Part, template: Option<&str>) -> Vec<(&'static str, Value)> {
     match part {
         Part::Port => vec![
-            ("device", json!({
-                "type": "string", "minLength": 1, "title": "Port",
-                "description": "The serial port: /dev/ttyUSB0, /dev/ttyS1, /dev/cu.usbserial-…, COM3",
-                "x-flwrs-device": {"kind": "serial"}
-            })),
-            ("baud", json!({
-                "type": "integer", "minimum": 1, "maximum": u32::MAX, "default": 9600, "title": "Speed",
-                "description": "Bits per second: any the system and the port's driver take (opening the port fails otherwise)"
-            })),
-            ("data_bits", json!({"type": "integer", "minimum": 5, "maximum": 8, "default": 8, "title": "Data bits", "x-flwrs-group": "Line"})),
-            ("parity", json!({"enum": ["none", "even", "odd"], "default": "none", "title": "Parity", "x-flwrs-group": "Line"})),
-            ("stop_bits", json!({"type": "integer", "minimum": 1, "maximum": 2, "default": 1, "title": "Stop bits", "x-flwrs-group": "Line"})),
-            ("flow_control", json!({
-                "enum": ["none", "hardware", "software"], "default": "none", "title": "Flow control",
-                "description": "hardware: RTS/CTS; software: XON/XOFF", "x-flwrs-group": "Line"
-            })),
+            (
+                "device",
+                json!({
+                    "type": "string", "minLength": 1, "title": "Port",
+                    "description": "The serial port: /dev/ttyUSB0, /dev/ttyS1, /dev/cu.usbserial-…, COM3",
+                    "x-flwrs-device": {"kind": "serial"}
+                }),
+            ),
+            (
+                "baud",
+                json!({
+                    "type": "integer", "minimum": 1, "maximum": u32::MAX, "default": 9600, "title": "Speed",
+                    "description": "Bits per second: any the system and the port's driver take (opening the port fails otherwise)"
+                }),
+            ),
+            (
+                "data_bits",
+                json!({"type": "integer", "minimum": 5, "maximum": 8, "default": 8, "title": "Data bits", "x-flwrs-group": "Line"}),
+            ),
+            (
+                "parity",
+                json!({"enum": ["none", "even", "odd"], "default": "none", "title": "Parity", "x-flwrs-group": "Line"}),
+            ),
+            (
+                "stop_bits",
+                json!({"type": "integer", "minimum": 1, "maximum": 2, "default": 1, "title": "Stop bits", "x-flwrs-group": "Line"}),
+            ),
+            (
+                "flow_control",
+                json!({
+                    "enum": ["none", "hardware", "software"], "default": "none", "title": "Flow control",
+                    "description": "hardware: RTS/CTS; software: XON/XOFF", "x-flwrs-group": "Line"
+                }),
+            ),
         ],
         Part::Packet => {
             let mut p = json!({
@@ -353,50 +373,89 @@ fn properties(part: Part, template: Option<&str>) -> Vec<(&'static str, Value)> 
             }
             vec![("packet", p)]
         }
-        Part::Decode => vec![("decode", code(
-            &DECODE_PARAMS, "fun(bytes: string, body: string, state: table): table|nil",
-            "decode.lua", "Decode script",
-            "Lua (builds with Lua): decodes a message instead of the packet schema. bytes: the whole message; body: without the framing's parts. Return a table of the fields the packet schema declares (with message types, plus message = the type's name), or nil to drop it. state lasts as long as the plugin.",
-        ))],
-        Part::Filter => vec![("filter", code(
-            &FILTER_PARAMS, "fun(event: Out, state: table): boolean",
-            "filter.lua", "Filter script",
-            "Lua (builds with Lua): runs on each event of a message nobody asked for, before it's sent; return true to send it. state lasts as long as the plugin.",
-        ))],
-        Part::Encode => vec![("encode", code(
-            &ENCODE_PARAMS, "fun(command: string, values: table, state: table): string",
-            "encode.lua", "Encode script",
-            "Lua (builds with Lua): writes a command's body instead of the packet schema (the command framing goes around it). command: the command type's name; values: its fields. Return the bytes as a string. state lasts as long as the plugin.",
-        ))],
+        Part::Decode => vec![(
+            "decode",
+            code(
+                &DECODE_PARAMS,
+                "fun(bytes: string, body: string, state: table): table|nil",
+                "decode.lua",
+                "Decode script",
+                "Lua (builds with Lua): decodes a message instead of the packet schema. bytes: the whole message; body: without the framing's parts. Return a table of the fields the packet schema declares (with message types, plus message = the type's name), or nil to drop it. state lasts as long as the plugin.",
+            ),
+        )],
+        Part::Filter => vec![(
+            "filter",
+            code(
+                &FILTER_PARAMS,
+                "fun(event: Out, state: table): boolean",
+                "filter.lua",
+                "Filter script",
+                "Lua (builds with Lua): runs on each event of a message nobody asked for, before it's sent; return true to send it. state lasts as long as the plugin.",
+            ),
+        )],
+        Part::Encode => vec![(
+            "encode",
+            code(
+                &ENCODE_PARAMS,
+                "fun(command: string, values: table, state: table): string",
+                "encode.lua",
+                "Encode script",
+                "Lua (builds with Lua): writes a command's body instead of the packet schema (the command framing goes around it). command: the command type's name; values: its fields. Return the bytes as a string. state lasts as long as the plugin.",
+            ),
+        )],
         Part::Shape => vec![
-            ("include_raw", json!({"type": "boolean", "default": false, "title": "Include raw bytes", "description": "Decoded events also carry the message's bytes (raw)"})),
-            ("on_decode_error", json!({
-                "enum": ["raw", "drop", "error"], "default": "raw", "title": "When decoding fails",
-                "description": "raw: sent with raw and decode_error (its fields null); drop: counted and logged once a minute; error: logged as an error each time"
-            })),
+            (
+                "include_raw",
+                json!({"type": "boolean", "default": false, "title": "Include raw bytes", "description": "Decoded events also carry the message's bytes (raw)"}),
+            ),
+            (
+                "on_decode_error",
+                json!({
+                    "enum": ["raw", "drop", "error"], "default": "raw", "title": "When decoding fails",
+                    "description": "raw: sent with raw and decode_error (its fields null); drop: counted and logged once a minute; error: logged as an error each time"
+                }),
+            ),
         ],
         Part::Unsolicited => vec![
-            ("min_interval_ms", json!({"type": "integer", "minimum": 0, "default": 0, "title": "Minimum interval (ms)", "description": "At most one event per message type in this long (0 = every message)"})),
-            ("only_changes", json!({"type": "boolean", "default": false, "title": "Only changes", "description": "Only messages whose values changed since their type's last event"})),
-            ("max_buffered", json!({
-                "type": "integer", "minimum": 1, "maximum": 1_000_000, "default": 1000, "title": "Buffer",
-                "description": "Events kept while the hub is slower than the port; then the oldest go", "x-flwrs-advanced": true
-            })),
+            (
+                "min_interval_ms",
+                json!({"type": "integer", "minimum": 0, "default": 0, "title": "Minimum interval (ms)", "description": "At most one event per message type in this long (0 = every message)"}),
+            ),
+            (
+                "only_changes",
+                json!({"type": "boolean", "default": false, "title": "Only changes", "description": "Only messages whose values changed since their type's last event"}),
+            ),
+            (
+                "max_buffered",
+                json!({
+                    "type": "integer", "minimum": 1, "maximum": 1_000_000, "default": 1000, "title": "Buffer",
+                    "description": "Events kept while the hub is slower than the port; then the oldest go", "x-flwrs-advanced": true
+                }),
+            ),
         ],
-        Part::Commands => vec![("retry_on_restart", json!({
-            "type": "boolean", "default": false, "title": "Retry on restart",
-            "description": "A command the hub delivers again after the plugin restarted or lost its connection is written again. It may have reached the device already: leave it off for commands that mustn't run twice (a relative move). Command types can say otherwise (retry_on_restart). The plugin never guarantees a command reached the device."
-        }))],
-        Part::InSchema => vec![("in_schema", json!({
-            "type": "object", "readOnly": true, "title": "In schema (derived)",
-            "description": "Set by the plugin's configurator from the packet schema: the command events it takes.",
-            "x-flwrs-launch": {"via": "file", "file_name": "in_schema.json"}, "x-flwrs-advanced": true
-        }))],
-        Part::OutSchema => vec![("out_schema", json!({
-            "type": "object", "readOnly": true, "title": "Out schema (derived)",
-            "description": "Set by the plugin's configurator from the packet schema, include_raw and on_decode_error.",
-            "x-flwrs-launch": {"via": "file", "file_name": "out_schema.json"}, "x-flwrs-advanced": true
-        }))],
+        Part::Commands => vec![(
+            "retry_on_restart",
+            json!({
+                "type": "boolean", "default": false, "title": "Retry on restart",
+                "description": "A command the hub delivers again after the plugin restarted or lost its connection is written again. It may have reached the device already: leave it off for commands that mustn't run twice (a relative move). Command types can say otherwise (retry_on_restart). The plugin never guarantees a command reached the device."
+            }),
+        )],
+        Part::InSchema => vec![(
+            "in_schema",
+            json!({
+                "type": "object", "readOnly": true, "title": "In schema (derived)",
+                "description": "Set by the plugin's configurator from the packet schema: the command events it takes.",
+                "x-flwrs-launch": {"via": "file", "file_name": "in_schema.json"}, "x-flwrs-advanced": true
+            }),
+        )],
+        Part::OutSchema => vec![(
+            "out_schema",
+            json!({
+                "type": "object", "readOnly": true, "title": "Out schema (derived)",
+                "description": "Set by the plugin's configurator from the packet schema, include_raw and on_decode_error.",
+                "x-flwrs-launch": {"via": "file", "file_name": "out_schema.json"}, "x-flwrs-advanced": true
+            }),
+        )],
     }
 }
 
@@ -438,7 +497,9 @@ pub fn packet_defs() -> Value {
             }
         }
     }
-    for t in ["f4le", "f4be", "f8le", "f8be", "bytes", "str", "skip", "int", "uint", "float", "bool"] {
+    for t in [
+        "f4le", "f4be", "f8le", "f8be", "bytes", "str", "skip", "int", "uint", "float", "bool",
+    ] {
         types.push(t.into());
     }
     let checksum = json!({

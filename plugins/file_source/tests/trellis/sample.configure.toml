@@ -1,0 +1,4 @@
+name = "the records' fields are inferred from an uploaded sample"
+launch_args = "sample.json"
+uploads = { "readings.json" = "readings.json" }
+values = "expected/sample.values.json"

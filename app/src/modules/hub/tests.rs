@@ -66,6 +66,9 @@ pub(super) fn expected(node_id: &str, plugin_type: PluginType) -> ExpectedNode {
         out_schema,
         auth: NodeAuth::local(TOKEN.into()),
         max_event_bytes: None,
+        scope: crate::modules::reservations::Scope::Local {
+            node_dir: std::env::temp_dir().join("flwrs-hub-tests").join(node_id),
+        },
     }
 }
 
@@ -1733,5 +1736,143 @@ mod event_log {
             })
             .await;
         plugin.expect_closed().await;
+    }
+}
+
+mod reservations {
+    use super::*;
+    use crate::modules::reservations::{NodeDeclared, Resource, ResourceType};
+    use flwrs_plugin::plugin::reservations::{location, path};
+    use flwrs_plugin::schema::protocol::{Release, Reserve, ReserveResult};
+
+    fn reserving_sink(id: &str) -> Initialize {
+        with_caps(sink_init(id, TOKEN), &[Capability::Reservations])
+    }
+
+    #[tokio::test]
+    async fn requests_are_granted_refused_and_released() {
+        let hub = start_hub(config()).await;
+        let reservations = hub.hub.reservations();
+        // Another scene's node holds a bucket prefix.
+        let held = Resource {
+            resource_type: ResourceType::Location,
+            class: None,
+            key: "s3://b/in".into(),
+        };
+        reservations
+            .declare_scene(
+                "other",
+                &std::collections::BTreeMap::from([(
+                    "m".to_string(),
+                    NodeDeclared {
+                        declared: vec![crate::modules::reservations::Declared {
+                            resource: held.clone(),
+                            field: "bucket".into(),
+                        }],
+                        fresh: true,
+                    },
+                )]),
+            )
+            .unwrap();
+        let mut link = hub.hub.expect(expected("sink", PluginType::Sink));
+        let (mut plugin, _, response) =
+            connected(&hub.hub, &mut link, reserving_sink("sink")).await;
+        assert_eq!(response.capabilities, [Capability::Reservations as i32]);
+
+        // Inside the held prefix: refused, with who holds it.
+        plugin
+            .send(&Reserve {
+                request_id: 1,
+                resources: vec![location("s3://b/in/x"), location("s3://b/out")],
+            })
+            .await;
+        let refused: ReserveResult = plugin.recv_msg().await;
+        assert_eq!(refused.request_id, 1);
+        assert!(!refused.granted);
+        assert_eq!(refused.conflicts.len(), 1);
+        assert_eq!(refused.conflicts[0].node_id, "m");
+        assert_eq!(refused.conflicts[0].scene_id, "other");
+        assert!(reservations.of("scene-1", "sink").requested.is_empty());
+
+        // Elsewhere: granted; a relative path lands in the node's folder.
+        plugin
+            .send(&Reserve {
+                request_id: 2,
+                resources: vec![location("S3://b/out/"), path("work")],
+            })
+            .await;
+        let granted: ReserveResult = plugin.recv_msg().await;
+        assert!(granted.granted, "{granted:?}");
+        let mine = reservations.of("scene-1", "sink").requested;
+        assert_eq!(mine.len(), 2);
+        assert_eq!(mine[0].key, "s3://b/out");
+        assert!(mine[1].key.ends_with("sink/work"), "{}", mine[1].key);
+
+        // A malformed one: an error, nothing taken.
+        plugin
+            .send(&Reserve {
+                request_id: 3,
+                resources: vec![location("not a url")],
+            })
+            .await;
+        let bad: ReserveResult = plugin.recv_msg().await;
+        assert!(!bad.granted && !bad.error.is_empty());
+
+        // Released one, then all (no answer).
+        plugin
+            .send(&Release {
+                resources: vec![location("s3://b/out")],
+            })
+            .await;
+        eventually("one released", || {
+            reservations.of("scene-1", "sink").requested.len() == 1
+        })
+        .await;
+        plugin.send(&Release { resources: vec![] }).await;
+        eventually("all released", || {
+            reservations.of("scene-1", "sink").requested.is_empty()
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_reservation_without_the_capability_is_a_violation() {
+        let hub = start_hub(config()).await;
+        let mut link = hub.hub.expect(expected("sink", PluginType::Sink));
+        let (mut plugin, _) = connected_sink(&hub.hub, &mut link).await;
+        plugin
+            .send(&Reserve {
+                request_id: 1,
+                resources: vec![location("s3://b")],
+            })
+            .await;
+        match next(&mut link).await {
+            HubEvent::Disconnected { reason, .. } => {
+                assert!(reason.contains("RESERVATIONS"), "{reason}")
+            }
+            other => panic!("expected Disconnected, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_nodes_reserve_only_locations() {
+        let hub = start_hub(config()).await;
+        let reservations = hub.hub.reservations();
+        let mut link = hub.hub.expect(ExpectedNode {
+            scope: crate::modules::reservations::Scope::Remote,
+            ..expected("sink", PluginType::Sink)
+        });
+        let (mut plugin, _, _) = connected(&hub.hub, &mut link, reserving_sink("sink")).await;
+        plugin
+            .send(&Reserve {
+                request_id: 1,
+                resources: vec![path("/data"), location("s3://b")],
+            })
+            .await;
+        let granted: ReserveResult = plugin.recv_msg().await;
+        assert!(granted.granted);
+        let mine = reservations.of("scene-1", "sink").requested;
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].resource_type, ResourceType::Location);
     }
 }

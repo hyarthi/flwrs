@@ -18,9 +18,9 @@ Events from edge devices (camera detections, sensor readings, webhooks) can stay
 
 ## The open question: the crypto provider
 
-The workspace uses rustls with the `ring` provider everywhere and keeps `aws-lc` out (a C/CMake build that complicates the cross builds in `release/`). As far as we know, `ring` has no ML-KEM, and rustls ships the hybrid group with its `aws-lc-rs` provider. Options to weigh, checking each crate's state at the time:
+The workspace builds its rustls configs with the `ring` provider. `aws-lc-rs` is nonetheless linked into default builds already: reqwest 0.13's `default-tls` turns on rustls's `aws-lc-rs` feature (barebones builds don't have it), and the release cross builds handle it. As far as we know, `ring` has no ML-KEM, and rustls ships the hybrid group with its `aws-lc-rs` provider. Options to weigh, checking each crate's state at the time:
 
-1. Switch to `aws-lc-rs` (ML-KEM and FIPS validation; costs build complexity on every target, incl. musl, Windows via cargo-xwin and the BSDs).
+1. Switch the configs to the `aws-lc-rs` provider (ML-KEM and FIPS validation; little new build cost where reqwest already links it, but barebones builds and the plugins without reqwest would gain the C library).
 2. Keep `ring` and add only the key-exchange group from a pure-Rust ML-KEM (RustCrypto `ml-kem`, or the formally verified `libcrux-ml-kem`) through rustls's `SupportedKxGroup` trait, or a crate that already does this.
 3. Wait until `ring` or a ring-based provider ships it.
 

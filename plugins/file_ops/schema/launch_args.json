@@ -1,0 +1,632 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "File operations settings",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "location",
+    "steps",
+    "in_schema"
+  ],
+  "properties": {
+    "location": {
+      "title": "Location",
+      "type": "object",
+      "description": "Where the files are. Files on this machine, or in an object store (S3 and S3-compatible services, Google Cloud Storage, Azure Blob Storage). Every path is below its root (a folder, or a bucket's prefix), which the node reserves: no other node may read or write files there while it runs.",
+      "oneOf": [
+        {
+          "title": "Local files",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "root"
+          ],
+          "properties": {
+            "type": {
+              "const": "local"
+            },
+            "root": {
+              "title": "Folder",
+              "type": "string",
+              "minLength": 1,
+              "description": "The folder on this machine the paths are in (relative: in the node's folder, made if missing)."
+            },
+            "follow_links": {
+              "title": "Follow symbolic links",
+              "type": "boolean",
+              "default": false,
+              "description": "Symbolic links are followed, also out of the folder (else they're left out)."
+            }
+          }
+        },
+        {
+          "title": "S3 or S3-compatible",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "bucket"
+          ],
+          "properties": {
+            "type": {
+              "const": "s3"
+            },
+            "access_key_id": {
+              "title": "Access key id",
+              "type": "string",
+              "description": "With the secret access key (Secret). Without one, credentials come from the environment (AWS_*), the instance or the task role."
+            },
+            "account_id": {
+              "title": "Account id",
+              "type": "string",
+              "description": "r2: the Cloudflare account."
+            },
+            "bucket": {
+              "title": "Bucket",
+              "type": "string",
+              "minLength": 1
+            },
+            "conditional_writes": {
+              "title": "Conditional writes",
+              "type": "boolean",
+              "description": "The service refuses to replace an object on request (If-None-Match). Default: on for aws, r2 and minio. Off: a write that mustn't replace looks first."
+            },
+            "endpoint": {
+              "title": "Endpoint",
+              "type": "string",
+              "description": "The service's URL, e.g. http://minio:9000 (overrides the provider's)."
+            },
+            "path_style": {
+              "title": "Path-style URLs",
+              "type": "boolean",
+              "description": "endpoint/bucket/key rather than bucket.endpoint/key. Default: on for minio and custom."
+            },
+            "prefix": {
+              "title": "Prefix",
+              "type": "string",
+              "default": "",
+              "description": "Everything is below this key prefix (a \"folder\" of the bucket)."
+            },
+            "provider": {
+              "title": "Provider",
+              "enum": [
+                "aws",
+                "r2",
+                "b2",
+                "wasabi",
+                "spaces",
+                "minio",
+                "custom"
+              ],
+              "default": "aws",
+              "description": "Fills in the endpoint: aws (Amazon S3), r2 (Cloudflare: account_id), b2 (Backblaze), wasabi, spaces (DigitalOcean): region; minio, custom: endpoint."
+            },
+            "region": {
+              "title": "Region",
+              "type": "string",
+              "description": "Default: us-east-1 (r2: auto)."
+            }
+          }
+        },
+        {
+          "title": "Google Cloud Storage",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "bucket"
+          ],
+          "properties": {
+            "type": {
+              "const": "gcs"
+            },
+            "bucket": {
+              "title": "Bucket",
+              "type": "string",
+              "minLength": 1
+            },
+            "endpoint": {
+              "title": "Endpoint",
+              "type": "string",
+              "description": "Another service URL (an emulator)."
+            },
+            "prefix": {
+              "title": "Prefix",
+              "type": "string",
+              "default": ""
+            }
+          }
+        },
+        {
+          "title": "Azure Blob Storage",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "account",
+            "container"
+          ],
+          "properties": {
+            "type": {
+              "const": "azure"
+            },
+            "account": {
+              "title": "Storage account",
+              "type": "string",
+              "minLength": 1
+            },
+            "auth": {
+              "title": "Sign in with",
+              "enum": [
+                "identity",
+                "key",
+                "sas",
+                "client_secret"
+              ],
+              "default": "identity",
+              "description": "identity: a managed or workload identity, or Azure CLI's; key: the account key, sas: a SAS token, client_secret: an Entra ID application's secret (each the Secret)."
+            },
+            "client_id": {
+              "title": "Client id",
+              "type": "string"
+            },
+            "container": {
+              "title": "Container",
+              "type": "string",
+              "minLength": 1
+            },
+            "endpoint": {
+              "title": "Endpoint",
+              "type": "string",
+              "description": "Another service URL (Azurite, a sovereign cloud)."
+            },
+            "prefix": {
+              "title": "Prefix",
+              "type": "string",
+              "default": ""
+            },
+            "tenant_id": {
+              "title": "Tenant id",
+              "type": "string"
+            }
+          }
+        }
+      ],
+      "x-flwrs-resource": {
+        "field": "root",
+        "type": "path",
+        "when": {
+          "type": "local"
+        }
+      },
+      "x-flwrs-order": 1
+    },
+    "steps": {
+      "title": "Steps",
+      "description": "What's done per event, in order (at most 16). A step that fails stops the rest; those before it stay done.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "items": {
+        "oneOf": [
+          {
+            "title": "Read",
+            "description": "The file's contents into output (BYTES, or STRING with as_text).",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "op",
+              "path",
+              "output"
+            ],
+            "properties": {
+              "op": {
+                "const": "read"
+              },
+              "path": {
+                "title": "Path",
+                "type": "string",
+                "description": "A path below the root, made from each event: {field} (a payload field; {a.b} nested, {field|default} when it's missing), {time:%Y/%m/%d} (the event's create time; strftime), {event_id}, {trace_id}, {node_id}, {ulid}; {{ and }} for braces."
+              },
+              "as_text": {
+                "title": "As text",
+                "type": "boolean",
+                "default": false,
+                "description": "The contents are UTF-8 text (a STRING output)."
+              },
+              "max_bytes": {
+                "title": "Largest file",
+                "type": "integer",
+                "minimum": 1,
+                "default": 16777216,
+                "description": "A larger file fails the step."
+              },
+              "required": {
+                "title": "Required",
+                "type": "boolean",
+                "default": true,
+                "description": "A missing file fails the step (else the output is null)."
+              },
+              "output": {
+                "title": "Output",
+                "type": "string",
+                "minLength": 1,
+                "description": "The top-level field the result goes to (replaced if the event has it)."
+              }
+            }
+          },
+          {
+            "title": "Stat",
+            "description": "The file's path, name, size, modify time and ETag as an object in output; null when it's missing.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "op",
+              "path",
+              "output"
+            ],
+            "properties": {
+              "op": {
+                "const": "stat"
+              },
+              "path": {
+                "title": "Path",
+                "type": "string",
+                "description": "A path below the root, made from each event: {field} (a payload field; {a.b} nested, {field|default} when it's missing), {time:%Y/%m/%d} (the event's create time; strftime), {event_id}, {trace_id}, {node_id}, {ulid}; {{ and }} for braces."
+              },
+              "output": {
+                "title": "Output",
+                "type": "string",
+                "minLength": 1,
+                "description": "The top-level field the result goes to (replaced if the event has it)."
+              }
+            }
+          },
+          {
+            "title": "List",
+            "description": "The files in the folder path (\"\": the root) as a list of objects (path, name, size, modify time, ETag), by path.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "op",
+              "path",
+              "output"
+            ],
+            "properties": {
+              "op": {
+                "const": "list"
+              },
+              "path": {
+                "title": "Folder",
+                "type": "string",
+                "description": "The folder listed, a template like a path (\"\": the root)."
+              },
+              "recursive": {
+                "title": "Recursive",
+                "type": "boolean",
+                "default": false,
+                "description": "The folders below too."
+              },
+              "include": {
+                "title": "Include",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Globs on paths relative to the folder (* within a segment, ** across); none: every file."
+              },
+              "exclude": {
+                "title": "Exclude",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Globs of files left out (an exclude wins)."
+              },
+              "max_entries": {
+                "title": "Most files",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100000,
+                "default": 1000,
+                "description": "More files fail the step."
+              },
+              "output": {
+                "title": "Output",
+                "type": "string",
+                "minLength": 1,
+                "description": "The top-level field the result goes to (replaced if the event has it)."
+              }
+            }
+          },
+          {
+            "title": "Write",
+            "description": "A field's bytes (or text) written as the file, whole; output: the path written (null when skipped).",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "op",
+              "path",
+              "from"
+            ],
+            "properties": {
+              "op": {
+                "const": "write"
+              },
+              "path": {
+                "title": "Path",
+                "type": "string",
+                "description": "A path below the root, made from each event: {field} (a payload field; {a.b} nested, {field|default} when it's missing), {time:%Y/%m/%d} (the event's create time; strftime), {event_id}, {trace_id}, {node_id}, {ulid}; {{ and }} for braces."
+              },
+              "from": {
+                "title": "From field",
+                "type": "string",
+                "minLength": 1,
+                "description": "The field written (BYTES or STRING; a dot path)."
+              },
+              "if_exists": {
+                "title": "If the target is there",
+                "enum": [
+                  "overwrite",
+                  "skip",
+                  "fail",
+                  "unique"
+                ],
+                "default": "overwrite",
+                "description": "overwrite (replaced), skip (left; the output is null), fail (the step fails) or unique (name-1.ext, name-2.ext, …)."
+              },
+              "output": {
+                "title": "Output",
+                "type": "string",
+                "minLength": 1,
+                "description": "The top-level field the result goes to (replaced if the event has it)."
+              }
+            }
+          },
+          {
+            "title": "Delete",
+            "description": "The file deleted (a missing one is fine); output: whether it was there.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "op",
+              "path"
+            ],
+            "properties": {
+              "op": {
+                "const": "delete"
+              },
+              "path": {
+                "title": "Path",
+                "type": "string",
+                "description": "A path below the root, made from each event: {field} (a payload field; {a.b} nested, {field|default} when it's missing), {time:%Y/%m/%d} (the event's create time; strftime), {event_id}, {trace_id}, {node_id}, {ulid}; {{ and }} for braces."
+              },
+              "output": {
+                "title": "Output",
+                "type": "string",
+                "minLength": 1,
+                "description": "The top-level field the result goes to (replaced if the event has it)."
+              }
+            }
+          },
+          {
+            "title": "Copy",
+            "description": "The file copied to to; output: the path written (null when skipped).",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "op",
+              "path",
+              "to"
+            ],
+            "properties": {
+              "op": {
+                "const": "copy"
+              },
+              "path": {
+                "title": "Path",
+                "type": "string",
+                "description": "A path below the root, made from each event: {field} (a payload field; {a.b} nested, {field|default} when it's missing), {time:%Y/%m/%d} (the event's create time; strftime), {event_id}, {trace_id}, {node_id}, {ulid}; {{ and }} for braces."
+              },
+              "to": {
+                "title": "To",
+                "type": "string",
+                "minLength": 1,
+                "description": "The target's path, a template like path."
+              },
+              "if_exists": {
+                "title": "If the target is there",
+                "enum": [
+                  "overwrite",
+                  "skip",
+                  "fail",
+                  "unique"
+                ],
+                "default": "overwrite",
+                "description": "overwrite (replaced), skip (left; the output is null), fail (the step fails) or unique (name-1.ext, name-2.ext, …)."
+              },
+              "output": {
+                "title": "Output",
+                "type": "string",
+                "minLength": 1,
+                "description": "The top-level field the result goes to (replaced if the event has it)."
+              }
+            }
+          },
+          {
+            "title": "Move",
+            "description": "The file moved to to; output: the path written (null when skipped).",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "op",
+              "path",
+              "to"
+            ],
+            "properties": {
+              "op": {
+                "const": "move"
+              },
+              "path": {
+                "title": "Path",
+                "type": "string",
+                "description": "A path below the root, made from each event: {field} (a payload field; {a.b} nested, {field|default} when it's missing), {time:%Y/%m/%d} (the event's create time; strftime), {event_id}, {trace_id}, {node_id}, {ulid}; {{ and }} for braces."
+              },
+              "to": {
+                "title": "To",
+                "type": "string",
+                "minLength": 1,
+                "description": "The target's path, a template like path."
+              },
+              "if_exists": {
+                "title": "If the target is there",
+                "enum": [
+                  "overwrite",
+                  "skip",
+                  "fail",
+                  "unique"
+                ],
+                "default": "overwrite",
+                "description": "overwrite (replaced), skip (left; the output is null), fail (the step fails) or unique (name-1.ext, name-2.ext, …)."
+              },
+              "output": {
+                "title": "Output",
+                "type": "string",
+                "minLength": 1,
+                "description": "The top-level field the result goes to (replaced if the event has it)."
+              }
+            }
+          }
+        ]
+      },
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 10
+    },
+    "in_schema": {
+      "title": "In schema",
+      "description": "The events' payload schema ({\"fields\": […]}): the fields the paths and writes read; the results are added to it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fields"
+      ],
+      "properties": {
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      },
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 20
+    },
+    "on_error": {
+      "title": "On error",
+      "enum": [
+        "nack",
+        "drop",
+        "emit"
+      ],
+      "default": "nack",
+      "description": "What a step that fails for good does: nack (the event is refused), drop (left out, logged) or emit (sent on with error_field set). A failure that may pass (the network, a busy store) is always a retryable NACK.",
+      "x-flwrs-order": 30
+    },
+    "error_field": {
+      "title": "Error field",
+      "type": "string",
+      "minLength": 1,
+      "default": "file_error",
+      "description": "The field emit writes why a step failed to.",
+      "x-flwrs-order": 31
+    },
+    "timezone": {
+      "title": "Time zone",
+      "type": "string",
+      "default": "UTC",
+      "description": "The time zone of {time} in paths, e.g. Europe/Berlin.",
+      "x-flwrs-order": 40
+    },
+    "schemas": {
+      "title": "Payload schemas",
+      "description": "Set by the configurator from the other settings.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "in",
+        "out"
+      ],
+      "properties": {
+        "in": {
+          "type": "object"
+        },
+        "out": {
+          "type": "object"
+        }
+      },
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 70,
+      "x-flwrs-advanced": true
+    },
+    "location_secret": {
+      "title": "Secret",
+      "type": "string",
+      "writeOnly": true,
+      "description": "s3: the secret access key; azure: the account key, the SAS token or the client secret (by auth).",
+      "x-flwrs-launch": {
+        "alias": "LOCATION_SECRET",
+        "via": "env"
+      },
+      "x-flwrs-group": "Location",
+      "x-flwrs-order": 80
+    },
+    "location_credentials": {
+      "title": "Service account key",
+      "type": "string",
+      "writeOnly": true,
+      "description": "gcs: an uploaded JSON key. Without one: the environment's (GOOGLE_APPLICATION_CREDENTIALS) or the instance's.",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-group": "Location",
+      "x-flwrs-order": 81
+    },
+    "location_ca": {
+      "title": "CA certificate",
+      "type": "string",
+      "description": "An uploaded PEM file: CAs the object store's certificate is checked with, besides the system's.",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-group": "Location",
+      "x-flwrs-order": 82,
+      "x-flwrs-advanced": true
+    },
+    "reservations": {
+      "title": "Reserved locations",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Set by the configurator: an object store's URL, which no other node may use while this one runs.",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-resource": {
+        "type": "location"
+      },
+      "x-flwrs-group": "Location",
+      "x-flwrs-order": 83,
+      "x-flwrs-advanced": true
+    }
+  }
+}

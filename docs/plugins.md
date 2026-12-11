@@ -12,6 +12,7 @@ In the web UI's scene editor, the palette lists every installed plugin by its fi
 | [HTTP source](../plugins/http_source) | `http-source` | Serves an OpenAPI 3.1 API; requests become typed events. Flavours: `-edge` (no Swagger UI), `-server`. |
 | [WebSocket source](../plugins/ws_source) | `ws-source` | A WebSocket server typed by an AsyncAPI 3.x document; messages become typed events. |
 | [MQTT source](../plugins/mqtt_source) | `mqtt-source` | Turns MQTT messages into events, acknowledged to the broker once the hub has them; shared subscriptions. |
+| [File source](../plugins/file_source) | `file-source` | Reads files from a folder or an object store (S3 and S3-compatible, GCS, Azure Blob Storage) as they appear (watched, or listed on a schedule), on a schedule or once: their metadata, contents, lines (following files as they grow) or records streamed from CSV, JSON, XML, YAML, MessagePack, spreadsheets, Parquet, Avro or Protobuf; files kept, deleted or moved once read. |
 | [Serial source](../plugins/serial_source) | `serial-source` | A serial port's messages as bytes, or decoded by a [packet schema](serial-packet-schema.md) with message types. Local and remote (`serial-source-remote`) flavours. |
 | [Vision source](../plugins/cv_source) | `cv-source` | A graph of ONNX models on a camera (USB, built-in, CSI through V4L2 or libcamera), an IP camera (RTSP, H.264 / H.265), a GStreamer pipeline, a video or an image folder, with tracking, rules and Lua. |
 
@@ -20,6 +21,8 @@ In the web UI's scene editor, the palette lists every installed plugin by its fi
 | Plugin | Id | What it does |
 |---|---|---|
 | [Script transform](../plugins/script_transform) | `script-transform` | Runs a Lua script per event; keyed state, changed exactly once. |
+| [File operations](../plugins/file_ops) | `file-ops` | Runs file operations per event at paths made from it: read, stat, list, write, delete, copy, move, in a folder or an object store (S3, GCS, Azure); results added to the event. |
+| [Key-value store](../plugins/kv) | `kv` | Reads and writes a key-value store (a SQLite file, or Redis / Valkey: standalone, Sentinel, Cluster) per event: lookups, counters, seen-before checks, last values; atomic and exactly once. |
 | [Codec](../plugins/codec) | `codec` | Decodes JSON, YAML, MessagePack, CSV, XML, spreadsheet (XLSX, XLS, ODS), Parquet, Avro or Protobuf documents (also through a schema registry) into typed records (one event each, if asked), or encodes values into documents; schemas from a sample, a declaration or a JSON Schema, with an optional validate step. |
 | [Validate](../plugins/validate) | `validate` | Checks events against a JSON Schema (ranges, patterns, enums, required fields, formats) and refuses, drops or annotates the ones that fail; the schema can also type the node. |
 | [Crypto](../plugins/crypto) | `crypto` | Steps on payload fields: SHA-2 hashes and checksums, HMAC signing and webhook signature checks (GitHub, Slack style), AES-256-GCM / ChaCha20-Poly1305 encryption, gzip / zstd / brotli / LZ4 / Snappy compression, hex and base64. |
@@ -48,6 +51,7 @@ Ready-made nodes with plain settings, no code: each runs the accumulator, and it
 | [WebSocket sink](../plugins/ws_sink) | `ws-sink` | Sends each event as a WebSocket message; acknowledged when written, or when the server replies. |
 | [WebSocket push sink](../plugins/ws_push_sink) | `ws-push-sink` | Broadcasts events to connected WebSocket clients, with replay. |
 | [MQTT sink](../plugins/mqtt_sink) | `mqtt-sink` | Publishes each event to an MQTT broker (MQTT 5 or 3.1.1), acknowledged once the broker has it. |
+| [File sink](../plugins/file_sink) | `file-sink` | Writes files, in a folder or an object store (S3 and S3-compatible, GCS, Azure Blob Storage), at paths made from each event: one per event (atomically), appended to, or batches of records (CSV, JSON lines, Parquet, Avro, …) rolled by count, size and age, spooled until written; large uploads resume where they stopped. |
 | [Serial sink](../plugins/serial_sink) | `serial-sink` | Writes events to a device as commands, encoded by the packet schema or Lua, acknowledged by the device's reply. Local and remote (`serial-sink-remote`) flavours. |
 
 ## Built into the server

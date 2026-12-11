@@ -72,6 +72,10 @@ pub const CASES: &[(&str, &str)] = &[
         "a plugin offering LIVE_FEED sends none while the hub hasn't enabled it",
     ),
     (
+        "reservations",
+        "a plugin offering RESERVATIONS sends no RESERVE / RELEASE while the hub hasn't enabled it",
+    ),
+    (
         "event-log",
         "with EVENT_LOG: pages in order, done, refusals, follow until cancelled",
     ),
@@ -151,6 +155,7 @@ impl Audit {
             "reconnects" => reconnects(&mut fixture).await,
             "closes-on-violation" => closes_on_violation(&mut fixture).await,
             "live-feed" => live_feed(&mut fixture).await,
+            "reservations" => reservations(&mut fixture).await,
             "event-log" => crate::audit_event_log::event_log(&mut fixture).await,
             other => Err(format!("unknown case {other}")),
         };
@@ -543,6 +548,37 @@ async fn live_feed(f: &mut Fixture) -> CaseResultInner {
         }
     };
     // Quiet about it until the deadline: a pass.
+    tokio::time::timeout(Duration::from_millis(500), watch)
+        .await
+        .unwrap_or(Ok(Outcome::Pass))
+}
+
+/// The hub may leave `RESERVATIONS` off (an older hub): a plugin offering it
+/// must then keep its requests to itself. (When it's on, the fake hub grants
+/// every request in every case.)
+async fn reservations(f: &mut Fixture) -> CaseResultInner {
+    let (mut conn, init, _) = f.accepted_as(&[], false).await?;
+    if !init
+        .capabilities
+        .contains(&(Capability::Reservations as i32))
+    {
+        return Ok(Outcome::Pass); // nothing to break
+    }
+    let watch = async {
+        loop {
+            match conn.reader.read_next().await {
+                Ok(Some(frame)) if matches!(frame.code(), MsgCode::Reserve | MsgCode::Release) => {
+                    return Err(format!(
+                        "{:?} sent though the hub didn't enable RESERVATIONS",
+                        frame.code()
+                    ));
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => return Err("the plugin closed the connection".into()),
+                Err(_) => return Ok(Outcome::Pass),
+            }
+        }
+    };
     tokio::time::timeout(Duration::from_millis(500), watch)
         .await
         .unwrap_or(Ok(Outcome::Pass))

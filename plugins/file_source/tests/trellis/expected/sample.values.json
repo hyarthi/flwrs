@@ -1,0 +1,76 @@
+{
+  "out_schema": {
+    "fields": [
+      {
+        "description": "file, line, record, error or run_end",
+        "key": "event_type",
+        "type": "STRING"
+      },
+      {
+        "description": "The file's path below the root",
+        "key": "path",
+        "type": "STRING"
+      },
+      {
+        "description": "The file's name",
+        "key": "name",
+        "type": "STRING"
+      },
+      {
+        "description": "The file's size in bytes",
+        "key": "size",
+        "type": "U64"
+      },
+      {
+        "description": "When the file was last modified",
+        "key": "modify_time",
+        "type": "DATETIME"
+      },
+      {
+        "description": "The run that read it (a ULID)",
+        "key": "run_id",
+        "type": "STRING"
+      },
+      {
+        "description": "When the run started",
+        "key": "run_time",
+        "type": "DATETIME"
+      },
+      {
+        "description": "The file's place in the run (from 0)",
+        "key": "index",
+        "type": "U64"
+      },
+      {
+        "description": "How many files the run reads",
+        "key": "count",
+        "type": "U64"
+      },
+      {
+        "description": "One record of the file",
+        "key": "record",
+        "objectFields": [
+          {
+            "key": "device",
+            "type": "STRING"
+          },
+          {
+            "key": "ok",
+            "type": "BOOL"
+          },
+          {
+            "key": "temp",
+            "type": "F64"
+          }
+        ],
+        "type": "OBJECT"
+      },
+      {
+        "description": "The record's place in the file (from 0)",
+        "key": "record_index",
+        "type": "U64"
+      }
+    ]
+  },
+  "reservations": []
+}

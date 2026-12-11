@@ -17,6 +17,7 @@ flwrs-plugin = { workspace = true, features = ["package"] } # payload schema rul
 chrono.workspace = true
 jiff.workspace = true # inject repeats: cron patterns in a time zone
 croner.workspace = true
+url.workspace = true # reservations: remote locations as canonical URLs
 log.workspace = true
 parking_lot.workspace = true
 tokio.workspace = true

@@ -35,7 +35,8 @@ fn details(e: ServiceError) -> String {
     }
 }
 
-/// `test-threaded` (takes a core count) and `test-camera` (claims a camera).
+/// `test-threaded` (takes a core count), `test-camera` (claims a camera)
+/// and `test-files` (reserves a folder and a remote location).
 async fn register(f: &Fixture) {
     let db = f.plugins.service.db().sqlite_pool();
     let mut conn = db.acquire().await.unwrap();
@@ -50,6 +51,13 @@ async fn register(f: &Fixture) {
             "",
             r#"{"type":"object","additionalProperties":false,"properties":{
                 "input":{"type":"object","x-flwrs-device":{"kind":"camera","field":"device","when":{"type":"camera"},"default":"default"}}}}"#,
+        ),
+        (
+            "test-files",
+            "",
+            r#"{"type":"object","additionalProperties":false,"properties":{
+                "dir":{"type":"string","x-flwrs-resource":{"type":"path"}},
+                "bucket":{"type":"string","x-flwrs-resource":{"type":"location"}}}}"#,
         ),
     ] {
         let manifest = format!(
@@ -455,7 +463,7 @@ async fn two_nodes_claiming_one_device_are_a_problem() {
     let clashes = |c: &SceneCheck| {
         c.problems
             .iter()
-            .filter(|p| p.contains("claim"))
+            .filter(|p| p.contains("reserve"))
             .cloned()
             .collect::<Vec<_>>()
     };
@@ -497,6 +505,73 @@ async fn two_nodes_claiming_one_device_are_a_problem() {
     let found = clashes(&f.service.check(&s.id).await.unwrap());
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(found[0].contains(&other.id) && found[0].contains("/dev/video0"));
+}
+
+#[tokio::test]
+async fn overlapping_paths_and_locations_are_a_problem() {
+    let f = fixture().await;
+    register(&f).await;
+    let clashes = |c: &SceneCheck| {
+        c.problems
+            .iter()
+            .filter(|p| p.contains("reserve"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let root = tempfile::tempdir().unwrap();
+    let at = |p: &str| root.path().join(p).to_string_lossy().into_owned();
+    let s = f.scene().await;
+    let a = f
+        .node(
+            &s.id,
+            "test-files",
+            json!({"launch_args": {"dir": at("data"), "bucket": "s3://b/in"}}),
+        )
+        .await;
+    // Relative paths are in each node's own folder: never shared.
+    f.node(&s.id, "test-files", json!({"launch_args": {"dir": "out"}}))
+        .await;
+    f.node(&s.id, "test-files", json!({"launch_args": {"dir": "out"}}))
+        .await;
+    let check = f.service.check(&s.id).await.unwrap();
+    assert!(clashes(&check).is_empty(), "{:?}", check.problems);
+    let mine = &check.reservations[&a.id];
+    assert_eq!(mine.len(), 2);
+    assert!(
+        mine.iter()
+            .any(|d| d.resource.key == "s3://b/in" && d.field == "bucket")
+    );
+
+    // A file inside the folder, and the bucket's prefix above it.
+    let b = f
+        .node(
+            &s.id,
+            "test-files",
+            json!({"launch_args": {"dir": at("data/x/../in/a.csv"), "bucket": "S3://b"}}),
+        )
+        .await;
+    let found = clashes(&f.service.check(&s.id).await.unwrap());
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found.iter().all(|p| p.contains(&a.id) && p.contains(&b.id)));
+    assert!(found.iter().any(|p| p.contains("s3://b/in")));
+    f.service.delete_node(&s.id, &b.id).await.unwrap();
+
+    // A malformed location is a problem of its own.
+    f.node(
+        &s.id,
+        "test-files",
+        json!({"launch_args": {"bucket": "s3:///x"}}),
+    )
+    .await;
+    let check = f.service.check(&s.id).await.unwrap();
+    assert!(
+        check
+            .problems
+            .iter()
+            .any(|p| p.contains("bucket: location")),
+        "{:?}",
+        check.problems
+    );
 }
 
 #[tokio::test]

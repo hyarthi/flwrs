@@ -18,7 +18,12 @@ fn json(path: &str) -> serde_json::Value {
 
 #[test]
 fn manifest_matches_the_crate() {
-    package::manifest_matches(dir(), env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"), "SOURCE");
+    package::manifest_matches(
+        dir(),
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        "SOURCE",
+    );
 }
 
 #[test]
@@ -38,7 +43,9 @@ fn launch_args_schema_matches_the_cli() {
 
 #[test]
 fn the_default_out_schema_is_the_raw_one() {
-    let declared = rules::parse_json(&std::fs::read_to_string(dir().join("schema/out.raw.json")).unwrap()).unwrap();
+    let declared =
+        rules::parse_json(&std::fs::read_to_string(dir().join("schema/out.raw.json")).unwrap())
+            .unwrap();
     let code = out_schema(&Packet::raw(), Shape::default());
     assert_eq!(rules::diff(&declared, &code), Vec::<String>::new());
 }

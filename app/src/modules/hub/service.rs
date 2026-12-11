@@ -21,6 +21,7 @@ use super::pending::{PendingLimits, PendingSlot};
 use super::wire::{self, DataEvent, InitInfo, Negotiated};
 use crate::modules::plugin::manifest::PluginType;
 use crate::modules::rate_limit::RateLimit;
+use crate::modules::reservations::{self, Reservations, Scope};
 use flwrs_plugin::plugin::frame::{
     Frame, LimitedFrame, PROTOCOL_VERSION, SeqCounter, WireMessage, encode_frame, encode_message,
     read_frame_limited,
@@ -28,8 +29,9 @@ use flwrs_plugin::plugin::frame::{
 use flwrs_plugin::schema::payload::{Field, SchemaDefinition, field_value::Value};
 use flwrs_plugin::schema::protocol::{
     Ack, Credit, ErrorEvent, EventLogResult, EventMetadata, Exit, FrameHeader, Initialize,
-    InitializeResponse, LiveFeed, LiveFeedControl, LogEvent, Nack, Ping, Pong, Shutdown,
-    capability::Enum as Capability, log_level::Enum as LogLevel, msg_code::Enum as MsgCode,
+    InitializeResponse, LiveFeed, LiveFeedControl, LogEvent, Nack, Ping, Pong, Release, Reserve,
+    ReserveResult, Shutdown, capability::Enum as Capability, log_level::Enum as LogLevel,
+    msg_code::Enum as MsgCode,
 };
 use flwrs_plugin::schema::rules;
 use parking_lot::Mutex;
@@ -84,6 +86,8 @@ pub(crate) struct ExpectedNode {
     /// The node's own event size limit (`runtime.queue.max_event_bytes`); the
     /// hub applies the lower of this and its own.
     pub max_event_bytes: Option<usize>,
+    /// Where the node runs, for the resources its plugin reserves.
+    pub scope: Scope,
 }
 
 /// How a node's plugin authenticates.
@@ -221,6 +225,9 @@ struct Inner {
     live: LiveFeeds,
     /// Nodes' event logs.
     event_logs: EventLogs,
+    /// What nodes hold (the director's declared reservations, the plugins'
+    /// requests).
+    reservations: Reservations,
 }
 
 struct NodeEntry {
@@ -362,6 +369,7 @@ impl Hub {
                 failed_handshakes: AtomicU64::new(0),
                 live: LiveFeeds::default(),
                 event_logs: EventLogs::default(),
+                reservations: Reservations::default(),
             }),
         })
     }
@@ -395,6 +403,11 @@ impl Hub {
     /// Nodes' event logs (what the events views read).
     pub(crate) fn event_logs(&self) -> EventLogs {
         self.inner.event_logs.clone()
+    }
+
+    /// What nodes hold, server-wide.
+    pub(crate) fn reservations(&self) -> Reservations {
+        self.inner.reservations.clone()
     }
 
     /// The address plugins connect to (with the actual port if `port = 0`).
@@ -728,6 +741,7 @@ fn negotiate(config: &HubConfig, plugin_type: PluginType, init: &InitInfo) -> Ne
         max_unacked,
         live_feed: init.capabilities.contains(&Capability::LiveFeed),
         event_log: init.capabilities.contains(&Capability::EventLog),
+        reservations: init.capabilities.contains(&Capability::Reservations),
     }
 }
 
@@ -1159,6 +1173,8 @@ async fn serve_connection(
         max_event_bytes,
         live: inner.live.clone(),
         event_logs: inner.event_logs.clone(),
+        reservations: inner.reservations.clone(),
+        expected: expected.clone(),
         max_live_feed_bytes: inner.config.max_live_feed_bytes,
         live_drop_log: RateLimit::new(LIVE_DROP_LOG_INTERVAL),
     };
@@ -1250,6 +1266,9 @@ struct Running {
     max_event_bytes: usize,
     live: LiveFeeds,
     event_logs: EventLogs,
+    reservations: Reservations,
+    /// The node, for its reservations.
+    expected: Arc<ExpectedNode>,
     max_live_feed_bytes: usize,
     live_drop_log: RateLimit,
 }
@@ -1334,6 +1353,35 @@ impl Running {
             }
             MsgCode::LiveFeed => {
                 self.live_feed(&frame)?;
+                return Ok(true);
+            }
+            MsgCode::Reserve => {
+                self.require_reservations("Reserve")?;
+                let request: Reserve = decode(&frame)?;
+                let result = self.reserve(request);
+                let _ = self.conn.out.send(encode_message(&result)).await;
+                return Ok(true);
+            }
+            MsgCode::Release => {
+                self.require_reservations("Release")?;
+                let release: Release = decode(&frame)?;
+                // What can't be resolved was never reserved.
+                let resources: Vec<_> = release
+                    .resources
+                    .iter()
+                    .filter_map(|r| {
+                        reservations::from_wire(r, &self.expected.scope)
+                            .ok()
+                            .flatten()
+                    })
+                    .collect();
+                if release.resources.is_empty() || !resources.is_empty() {
+                    self.reservations.release(
+                        &self.expected.scene_id,
+                        &self.expected.node_id,
+                        &resources,
+                    );
+                }
                 return Ok(true);
             }
             MsgCode::EventLogResult => {
@@ -1449,6 +1497,56 @@ impl Running {
             Ok(())
         } else {
             Err("EventLogResult without the EVENT_LOG capability".into())
+        }
+    }
+
+    fn require_reservations(&self, what: &str) -> Result<(), String> {
+        if self.conn.negotiated.reservations {
+            Ok(())
+        } else {
+            Err(format!("{what} without the RESERVATIONS capability"))
+        }
+    }
+
+    /// Answers a plugin's reservation request: all of it, or nothing.
+    fn reserve(&self, request: Reserve) -> ReserveResult {
+        let mut resources = vec![];
+        for r in &request.resources {
+            match reservations::from_wire(r, &self.expected.scope) {
+                Ok(Some(resource)) => resources.push(resource),
+                Ok(None) => {} // on the remote node's own machine
+                Err(error) => {
+                    return ReserveResult {
+                        request_id: request.request_id,
+                        error,
+                        ..Default::default()
+                    };
+                }
+            }
+        }
+        match self
+            .reservations
+            .request(&self.expected.scene_id, &self.expected.node_id, resources)
+        {
+            Ok(()) => ReserveResult {
+                request_id: request.request_id,
+                granted: true,
+                ..Default::default()
+            },
+            Err(conflicts) => {
+                let lines: Vec<String> = conflicts.iter().map(|c| c.line("it")).collect();
+                log::info!(
+                    "Hub: {} was refused a reservation: {}",
+                    self.tag,
+                    lines.join("; ")
+                );
+                ReserveResult {
+                    request_id: request.request_id,
+                    granted: false,
+                    conflicts: conflicts.iter().map(|c| c.to_wire()).collect(),
+                    error: String::new(),
+                }
+            }
         }
     }
 

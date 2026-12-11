@@ -1,0 +1,1 @@
+{ "location": { "type": "local", "root": "in" }, "read": "records", "format": "xml", "records_path": "entry" }

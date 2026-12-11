@@ -1,0 +1,79 @@
+{
+  "reservations": [],
+  "schemas": {
+    "in": {
+      "fields": [
+        {
+          "key": "name",
+          "type": "STRING"
+        },
+        {
+          "key": "text",
+          "type": "STRING"
+        }
+      ]
+    },
+    "out": {
+      "fields": [
+        {
+          "key": "name",
+          "type": "STRING"
+        },
+        {
+          "key": "text",
+          "type": "STRING"
+        },
+        {
+          "key": "written",
+          "type": "STRING"
+        },
+        {
+          "key": "copy",
+          "type": "STRING"
+        },
+        {
+          "key": "read",
+          "type": "STRING"
+        },
+        {
+          "key": "moved",
+          "type": "STRING"
+        },
+        {
+          "key": "done",
+          "nestedTypeDefinition": {
+            "key": "item",
+            "objectFields": [
+              {
+                "key": "path",
+                "type": "STRING"
+              },
+              {
+                "key": "name",
+                "type": "STRING"
+              },
+              {
+                "key": "size",
+                "type": "U64"
+              },
+              {
+                "key": "modify_time",
+                "type": "DATETIME"
+              },
+              {
+                "key": "etag",
+                "type": "STRING"
+              }
+            ],
+            "type": "OBJECT"
+          },
+          "type": "ARRAY"
+        },
+        {
+          "key": "file_error",
+          "type": "STRING"
+        }
+      ]
+    }
+  }
+}

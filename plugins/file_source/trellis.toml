@@ -1,0 +1,6 @@
+# flwrs-trellis settings for the file source (its configurator writes the out
+# schema from the settings in tests/trellis/; the folders are made by the
+# tests in tests/trellis.rs).
+
+[audit]
+launch_args = "tests/trellis/metadata.json"

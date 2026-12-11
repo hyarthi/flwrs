@@ -2,7 +2,7 @@
 //! line's fields from its pattern's named groups. With message types, the
 //! first type whose constants (and pattern) match is the message's.
 
-use super::packet::{Const, Field, Framing, WireType, Layout, Message, Packet, Size};
+use super::packet::{Const, Field, Framing, Layout, Message, Packet, Size, WireType};
 use flwrs_plugin::schema::payload::field_value::Value;
 
 /// A decoded value; `None` is null (a line's optional group that didn't match).
@@ -184,7 +184,10 @@ fn binary_value(f: &Field, bytes: &[u8]) -> Result<(Option<i128>, Option<Value>)
         WireType::Float { bytes: 4, little } => {
             let v = f32::from_bits(read_uint(bytes, little) as u32);
             check_float(f, f64::from(v))?;
-            (None, Some(scaled_float(f, f64::from(v)).unwrap_or(Value::F32(v))))
+            (
+                None,
+                Some(scaled_float(f, f64::from(v)).unwrap_or(Value::F32(v))),
+            )
         }
         WireType::Float { little, .. } => {
             let v = f64::from_bits(read_uint(bytes, little));
@@ -214,7 +217,12 @@ fn binary_value(f: &Field, bytes: &[u8]) -> Result<(Option<i128>, Option<Value>)
             (None, Some(Value::String(text.to_string())))
         }
         WireType::Skip => (None, None),
-        _ => return Err(Fail::Bad(format!("{}: a text field in a binary message", f.name))),
+        _ => {
+            return Err(Fail::Bad(format!(
+                "{}: a text field in a binary message",
+                f.name
+            )));
+        }
     })
 }
 
@@ -240,8 +248,7 @@ fn scaled(f: &Field, v: f64) -> f64 {
 }
 
 fn scaled_float(f: &Field, v: f64) -> Option<Value> {
-    (f.scale.is_some() || f.add.is_some())
-        .then(|| Value::F64(scaled(f, v)))
+    (f.scale.is_some() || f.add.is_some()).then(|| Value::F64(scaled(f, v)))
 }
 
 /// An integer's output: its name, scaled, or as its type.
@@ -294,7 +301,9 @@ fn decode_line(m: &Message, line: &[u8]) -> Result<Values, Fail> {
             }
             WireType::TextInt | WireType::TextUint => {
                 let n: i128 = if f.wire_type == WireType::TextInt {
-                    s.parse::<i64>().map(i128::from).map_err(|_| bad("an integer"))?
+                    s.parse::<i64>()
+                        .map(i128::from)
+                        .map_err(|_| bad("an integer"))?
                 } else {
                     s.parse::<u64>()
                         .map(i128::from)
@@ -449,7 +458,10 @@ mod tests {
         assert!(matches!(d.values[0].1, Some(Value::F64(v)) if (v + 1.0).abs() < 1e-9));
         let d = ok(&p, &[0xAA, 0x03, 0x02, b'h', b'i']);
         assert_eq!(d.message.as_deref(), Some("label"));
-        assert_eq!(d.values, [("text".into(), Some(Value::String("hi".into())))]);
+        assert_eq!(
+            d.values,
+            [("text".into(), Some(Value::String("hi".into())))]
+        );
         let d = ok(&p, &[0xAA, 0x01, 0x09]);
         assert_eq!(d.message.as_deref(), Some("other"));
         assert_eq!(d.values, [("kind".into(), Some(Value::U32(9)))]);
@@ -518,7 +530,10 @@ mod tests {
         let d = ok(&p, &[0x84, 0x03, 0x70, 0x2E, 0xFF]);
         assert_eq!(
             d.values,
-            [("ch".into(), Some(Value::U32(3))), ("target".into(), Some(Value::U32(6000)))]
+            [
+                ("ch".into(), Some(Value::U32(3))),
+                ("target".into(), Some(Value::U32(6000)))
+            ]
         );
     }
 

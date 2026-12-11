@@ -93,15 +93,18 @@ mod pty {
         let (path, seen, writer) = device();
         let writer = Arc::new(Mutex::new(writer));
         // The stimulus: the device says something nobody asked for.
-        let mut tester = Tester::new(target())
-            .var("pty", path)
-            .stimulus(move |_: flwrs_trellis::StimulusCtx| {
+        let mut tester = Tester::new(target()).var("pty", path).stimulus(
+            move |_: flwrs_trellis::StimulusCtx| {
                 let writer = writer.clone();
                 async move {
-                    writer.lock().write_all(b"RING\r").map_err(|e| e.to_string())?;
+                    writer
+                        .lock()
+                        .write_all(b"RING\r")
+                        .map_err(|e| e.to_string())?;
                     Ok(None)
                 }
-            });
+            },
+        );
         let result = tester.run_file(&dir().join("at.test.toml")).await;
         assert_eq!(
             result.outcome,
@@ -112,6 +115,9 @@ mod pty {
         // The redelivered PING wasn't written again.
         let seen = seen.lock().clone();
         assert_eq!(seen.iter().filter(|l| *l == "PING").count(), 2, "{seen:?}");
-        assert!(seen.ends_with(&["BAD".to_string(), "SLOW".to_string()]), "{seen:?}");
+        assert!(
+            seen.ends_with(&["BAD".to_string(), "SLOW".to_string()]),
+            "{seen:?}"
+        );
     }
 }

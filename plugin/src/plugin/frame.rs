@@ -13,7 +13,7 @@
 use crate::schema::protocol::{
     Ack, Credit, ErrorEvent, Event, EventLogCancel, EventLogQuery, EventLogResult, Exit,
     FrameHeader, Initialize, InitializeResponse, LiveFeed, LiveFeedControl, LogEvent, Nack, Ping,
-    Pong, Shutdown, msg_code::Enum as MsgCode,
+    Pong, Release, Reserve, ReserveResult, Shutdown, msg_code::Enum as MsgCode,
 };
 use bytes::Bytes;
 use prost::Message;
@@ -158,6 +158,9 @@ wire_message! {
     EventLogQuery => EventLogQuery,
     EventLogResult => EventLogResult,
     EventLogCancel => EventLogCancel,
+    Reserve => Reserve,
+    ReserveResult => ReserveResult,
+    Release => Release,
 }
 
 /// A header with only a code (every frame except data events).

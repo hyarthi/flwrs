@@ -6,6 +6,7 @@ mod catch;
 mod groups;
 mod inject;
 mod preflight;
+mod reservations;
 mod stores;
 mod tunnel;
 

@@ -16,7 +16,7 @@ tokio.workspace = true
 clap.workspace = true
 log.workspace = true
 jiff.workspace = true
-croner.workspace = true
+flwrs-plugin-kit = { workspace = true, features = ["schedule"] } # the schedule (interval, cron)
 pbjson-types.workspace = true # DATETIME values
 getrandom.workspace = true # jitter
 

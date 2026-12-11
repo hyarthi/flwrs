@@ -26,6 +26,7 @@ use crate::modules::plugin::node_rules::{NodeRules, Side};
 use crate::modules::plugin::service::{
     Plugin, Service as PluginService, ServiceError as PluginError,
 };
+use crate::modules::reservations::{self, Declared, ResourceType, Scope};
 use crate::modules::scene::graph;
 use crate::modules::scene::groups::{self as scene_groups, Member, NodeDevice, NodeThreads, Split};
 pub(crate) use crate::storage::Store;
@@ -711,20 +712,29 @@ impl Service {
             .await
     }
 
-    /// The devices a scene's local nodes claim: (label, node id, claim), from
-    /// their plugins' `x-flwrs-device` settings.
-    async fn device_claims(
+    /// What a scene's nodes declare they hold (`x-flwrs-resource`,
+    /// `x-flwrs-device`), resolved as the director will: (label, node id,
+    /// declared), plus the problems resolving them (a malformed path or URL).
+    async fn declared_resources(
         &self,
         conn: &mut (impl Ops + ?Sized),
         store: Store,
         scene_id: &str,
-    ) -> Result<Vec<(String, String, NodeDevice)>, ServiceError> {
+    ) -> Result<(Vec<(String, String, Declared)>, Vec<String>), ServiceError> {
         let mut out = vec![];
+        let mut problems = vec![];
         for row in conn.list_nodes(store, scene_id).await? {
             let node = Node::try_from(row)?;
-            if node.config.launch != crate::modules::node_config::LaunchMode::Local {
-                continue;
-            }
+            let scope = match node.config.launch {
+                crate::modules::node_config::LaunchMode::Local => Scope::Local {
+                    node_dir: crate::modules::supervisor::workdir::node_dir(
+                        &self.files.nodes_dir,
+                        scene_id,
+                        &node.id,
+                    ),
+                },
+                crate::modules::node_config::LaunchMode::Remote => Scope::Remote,
+            };
             let Ok(plugin) = self.plugins.get(&node.plugin_id).await else {
                 continue;
             };
@@ -735,19 +745,16 @@ impl Service {
                 Some(name) => format!("node {} ({name})", node.id),
                 None => format!("node {}", node.id),
             };
-            for claim in rules.spec.device_claims(&node.config.launch_args) {
-                out.push((
-                    label.clone(),
-                    node.id.clone(),
-                    NodeDevice {
-                        kind: claim.kind,
-                        device: claim.device,
-                        field: claim.field,
-                    },
-                ));
-            }
+            let (declared, errors) =
+                reservations::declared(&rules.spec, &node.config.launch_args, &scope);
+            problems.extend(errors.into_iter().map(|e| format!("{label}: {e}")));
+            out.extend(
+                declared
+                    .into_iter()
+                    .map(|d| (label.clone(), node.id.clone(), d)),
+            );
         }
-        Ok(out)
+        Ok((out, problems))
     }
 
     /// The registry entries of the plugins named (those that exist).
@@ -850,15 +857,23 @@ impl Service {
             );
         }
 
-        // Two local nodes claiming one device: only one can open it.
-        let same = |a: &NodeDevice, b: &NodeDevice| a.kind == b.kind && a.device == b.device;
-        let mine = self.device_claims(conn, store, scene_id).await?;
-        for (i, (a_label, _, a)) in mine.iter().enumerate() {
+        // Two nodes holding overlapping resources (the same device, a folder
+        // and a file in it): only one of them may run with it.
+        let (mine, problems) = self.declared_resources(conn, store, scene_id).await?;
+        check.problems.extend(problems);
+        let clash = |a: &Declared, b: &Declared| {
+            if a.resource == b.resource {
+                a.resource.describe()
+            } else {
+                format!("{} and {}", a.resource.describe(), b.resource.describe())
+            }
+        };
+        for (i, (a_label, a_id, a)) in mine.iter().enumerate() {
             for (b_label, b_id, b) in &mine[i + 1..] {
-                if same(a, b) && mine[i].1 != *b_id {
+                if a_id != b_id && a.resource.overlaps(&b.resource) {
                     check.problems.push(format!(
-                        "{a_label} and {b_label} both claim {} {:?}: only one of them can open it",
-                        a.kind, a.device
+                        "{a_label} and {b_label} both reserve {}: only one node may hold it",
+                        clash(a, b)
                     ));
                 }
             }
@@ -867,18 +882,36 @@ impl Service {
             if other == scene_id {
                 continue;
             }
-            let theirs = self.device_claims(conn, Store::Live, &other).await?;
+            let (theirs, _) = self.declared_resources(conn, Store::Live, &other).await?;
             for (a_label, _, a) in &mine {
-                for (b_label, _, _) in theirs.iter().filter(|(_, _, b)| same(a, b)) {
+                for (b_label, _, b) in theirs
+                    .iter()
+                    .filter(|(_, _, b)| a.resource.overlaps(&b.resource))
+                {
                     check.problems.push(format!(
-                        "{a_label} claims {} {:?}, as does {b_label} of enabled scene {other}: only one of them can open it",
-                        a.kind, a.device
+                        "{a_label} reserves {}, as does {b_label} of enabled scene {other}: only one node may hold it",
+                        clash(a, b)
                     ));
                 }
             }
         }
-        for (_, node_id, claim) in mine {
-            check.devices.entry(node_id).or_default().push(claim);
+        for (_, node_id, declared) in mine {
+            if declared.resource.resource_type == ResourceType::Device {
+                check
+                    .devices
+                    .entry(node_id.clone())
+                    .or_default()
+                    .push(NodeDevice {
+                        kind: declared.resource.class.clone().unwrap_or_default(),
+                        device: declared.resource.key.clone(),
+                        field: declared.field.clone(),
+                    });
+            }
+            check
+                .reservations
+                .entry(node_id)
+                .or_default()
+                .push(declared);
         }
         Ok(())
     }
@@ -2562,6 +2595,8 @@ pub(crate) struct SceneCheck {
     pub threads: BTreeMap<String, NodeThreads>,
     /// The devices each local node claims.
     pub devices: BTreeMap<String, Vec<NodeDevice>>,
+    /// What each node's settings reserve (devices too), resolved.
+    pub reservations: BTreeMap<String, Vec<Declared>>,
 }
 
 /// Upper bound for a scene's `max_hops` (the DB has the same CHECK). High

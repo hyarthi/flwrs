@@ -1,0 +1,17 @@
+# One object per event in a bucket of an S3 server in the test process
+# (`${endpoint}`, started by tests/trellis.rs, which checks the objects).
+name = "an object per event, in S3"
+launch_args = "s3.json"
+
+[[steps]]
+send = "payloads/a.json"
+expect_ack = "ack"
+
+[[steps]]
+send = "payloads/no_content.json"
+expect_ack = { nack = { retryable = false } }
+
+# if_exists fail: the object is there (a conditional write), refused for good.
+[[steps]]
+send = "payloads/a.json"
+expect_ack = { nack = { retryable = false } }

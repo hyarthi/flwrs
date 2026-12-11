@@ -1,0 +1,26 @@
+# Files under `${dir}` (made by tests/trellis.rs, which checks them).
+name = "write, copy, read, move and list, per event"
+launch_args = "ops.json"
+
+[[steps]]
+send = "payloads/a.json"
+expect_ack = "ack"
+expect_outputs = [{ payload = "expected/a.json", match = "subset" }]
+
+[[steps]]
+send = "payloads/b.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "done[1].name", eq = "b.txt" }]
+
+# A path field missing: emitted with the error, nothing written.
+[[steps]]
+send = "payloads/noname.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "file_error", eq = "steps[0] (write): the event has no name (for the path)" }]
+
+# The same name again: written, copied and read, but the move refuses
+# (if_exists fail: done/a.txt is there).
+[[steps]]
+send = "payloads/a.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "file_error", contains = "steps[3] (move)" }]

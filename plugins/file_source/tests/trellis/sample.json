@@ -1,0 +1,7 @@
+{
+  "location": { "type": "local", "root": "/data/in" },
+  "read": "records",
+  "format": "json",
+  "records_path": "items",
+  "sample": "readings.json"
+}

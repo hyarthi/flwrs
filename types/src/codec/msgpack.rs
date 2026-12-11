@@ -25,6 +25,16 @@ mod imp {
         Ok(out)
     }
 
+    /// The next value of a stream, or `None` at its end.
+    pub fn read_value(input: &mut dyn std::io::BufRead) -> Result<Option<Value>, String> {
+        if input.fill_buf().map_err(|e| e.to_string())?.is_empty() {
+            return Ok(None);
+        }
+        let m = rmpv::decode::read_value_with_max_depth(&mut &mut *input, MAX_DEPTH + 1)
+            .map_err(|e| e.to_string())?;
+        from_msgpack(m).map(Some)
+    }
+
     fn from_msgpack(m: M) -> Result<Value, String> {
         Ok(match m {
             M::Nil => Value::Null,
@@ -148,7 +158,12 @@ mod imp {
 }
 
 #[cfg(feature = "msgpack")]
-pub use imp::{decode_all, encode};
+pub use imp::{decode_all, encode, read_value};
+
+#[cfg(not(feature = "msgpack"))]
+pub fn read_value(_: &mut dyn std::io::BufRead) -> Result<Option<Value>, String> {
+    Err(super::not_built("MessagePack"))
+}
 
 #[cfg(not(feature = "msgpack"))]
 pub fn decode_all(_: &[u8]) -> Result<Vec<Value>, String> {

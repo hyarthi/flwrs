@@ -101,6 +101,9 @@ mod pty {
         // The redelivered PING wasn't written again.
         let seen = seen.lock().clone();
         assert_eq!(seen.iter().filter(|l| *l == "PING").count(), 1, "{seen:?}");
-        assert!(seen.ends_with(&["BAD".to_string(), "SLOW".to_string()]), "{seen:?}");
+        assert!(
+            seen.ends_with(&["BAD".to_string(), "SLOW".to_string()]),
+            "{seen:?}"
+        );
     }
 }

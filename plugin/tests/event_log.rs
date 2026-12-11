@@ -56,7 +56,11 @@ struct LogSink {
 }
 
 impl Sink for LogSink {
-    fn initialize(&mut self, id: String, _: LogLevel) -> Result<InitializeRequest, InitializeError> {
+    fn initialize(
+        &mut self,
+        id: String,
+        _: LogLevel,
+    ) -> Result<InitializeRequest, InitializeError> {
         Ok(InitializeRequest::new()
             .with_id(id)
             .with_version(self.version())
@@ -109,7 +113,9 @@ fn seqs(result: &EventLogResult) -> Vec<u64> {
 /// Sends an event and waits for its ACK (and returns any result that came
 /// on the way).
 async fn send(hub: &mut FakeHub, word: &str) -> Vec<EventLogResult> {
-    let seq = hub.send_event(payload(vec![text("word", word)]), None).await;
+    let seq = hub
+        .send_event(payload(vec![text("word", word)]), None)
+        .await;
     let mut results = vec![];
     loop {
         let frame = hub.next().await;
@@ -156,7 +162,13 @@ async fn queries_pages_and_follows() {
     hub.send(&query(1, 2, true, false)).await;
     let page = result(&mut hub).await;
     assert_eq!(
-        (page.query_id, seqs(&page), page.more, page.done, page.log_id.as_str()),
+        (
+            page.query_id,
+            seqs(&page),
+            page.more,
+            page.done,
+            page.log_id.as_str()
+        ),
         (1, vec![3, 2], true, true, "log-1")
     );
     let mut next = query(2, 2, true, false);
@@ -199,7 +211,10 @@ async fn queries_pages_and_follows() {
     let page = result(&mut hub).await;
     assert_eq!((seqs(&page), page.done), (vec![2], false));
     let mut updates = send(&mut hub, "delta").await;
-    send(&mut hub, "xyz").await.iter().for_each(|r| updates.push(r.clone()));
+    send(&mut hub, "xyz")
+        .await
+        .iter()
+        .for_each(|r| updates.push(r.clone()));
     while updates.iter().map(|r| r.entries.len()).sum::<usize>() < 1 {
         updates.push(result(&mut hub).await);
     }
@@ -212,5 +227,6 @@ async fn queries_pages_and_follows() {
     // Cancelled: no more updates.
     let late = send(&mut hub, "epsilon").await;
     assert!(late.is_empty(), "updates after the cancel: {late:?}");
-    hub.expect_quiet(std::time::Duration::from_millis(200)).await;
+    hub.expect_quiet(std::time::Duration::from_millis(200))
+        .await;
 }

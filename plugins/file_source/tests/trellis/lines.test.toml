@@ -1,0 +1,27 @@
+# Each stimulus appends one line, line <n>, to app.log in `${dir}`; looked at
+# every 200 ms, the file is followed as it grows.
+name = "a log file followed as it grows"
+launch_args = "lines.json"
+
+[[steps]]
+stimulus = true
+within_ms = 5000
+expect_outputs = [{ path = "line", eq = "line 1" }]
+
+[[steps]]
+stimulus = true
+within_ms = 5000
+expect_outputs = [{ path = "line_number", eq = 2 }]
+
+# The plugin notes how far it read once the hub confirmed the line: a
+# restart (a kill) before that would read line 2 again (at least once).
+[[steps]]
+wait_ms = 500
+
+[[steps]]
+restart = true
+
+[[steps]]
+stimulus = true
+within_ms = 5000
+expect_outputs = [{ path = "line", eq = "line 3" }]
