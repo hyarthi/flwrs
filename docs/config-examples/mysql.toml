@@ -1,0 +1,24 @@
+# The main database and node queues on MySQL 8.0+ or MariaDB 10.6+. A MySQL
+# database plays the part of a Postgres schema: each feature works in its own
+# (created when missing). Needs a build with the `mysql` feature (the default
+# `full` build has it).
+#
+# Every key: docs/configuration.md (Stores)
+
+[http]
+port = 8080
+
+[stores.my]
+backend = "mysql"
+url = "mysql://flwrs@db.example.com:3306"
+password_file = "/run/secrets/flwrs-mysql"
+tls = "verify_full"
+ca = "/etc/flwrs/mysql-ca.pem"
+
+[db.main]
+store = "my"
+schema = "flwrs_main"        # the database holding the main tables
+
+[director]
+queue_store = "my"
+queue_schema = "flwrs_queues"

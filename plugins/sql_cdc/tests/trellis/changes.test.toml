@@ -1,0 +1,20 @@
+name = "changes once each, also across a restart"
+launch_args = "changes.json"
+
+[[steps]]
+stimulus = true
+within_ms = 10000
+expect_outputs = [{ path = "new.trellis_cdc.t.id", eq = 1 }]
+
+# The slot learns what the hub confirmed within a second or two: a restart
+# (a kill) before that would send the change again (at least once).
+[[steps]]
+wait_ms = 2500
+
+[[steps]]
+restart = true
+
+[[steps]]
+stimulus = true
+within_ms = 10000
+expect_outputs = [{ path = "new.trellis_cdc.t.id", eq = 2 }]

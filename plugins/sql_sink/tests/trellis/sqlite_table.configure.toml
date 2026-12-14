@@ -1,0 +1,3 @@
+name = "table mode makes an upsert (SQLite: the same as PostgreSQL's)"
+launch_args = "sqlite_table.json"
+values = "expected/table.values.json"

@@ -1,0 +1,24 @@
+# Plugins running on other machines connect to this server's hub over TLS:
+# with a token per node, or a client certificate (mTLS). Local plugins keep
+# using the plain listener on loopback. Needs the `remote` feature (part of
+# the `edge` and `full` builds).
+#
+# Every key: docs/configuration.md ([hub], [hub.tls])
+
+[http]
+port = 8080
+
+[hub]
+host = "127.0.0.1"           # the plain listener: local plugins only
+port = 7400
+
+[hub.tls]
+host = "0.0.0.0"
+port = 7401
+cert = "/etc/flwrs/tls/hub.pem"
+key = "/etc/flwrs/tls/hub.key"
+client_ca = "/etc/flwrs/tls/clients-ca.pem"   # for mtls nodes named by their instance id
+
+[plugins]
+# Remote nodes' configurator endpoints may live under these URLs.
+remote_configurator_urls = ["https://plugins.example.com/configure"]

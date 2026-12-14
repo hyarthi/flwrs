@@ -8,7 +8,15 @@ use tokio::sync::OnceCell;
 
 #[derive(Embed)]
 #[folder = "resources/migrations/sqlite/main/"]
-struct MigrationDefs;
+struct SqliteMigrations;
+
+#[derive(Embed)]
+#[folder = "resources/migrations/postgres/main/"]
+struct PostgresMigrations;
+
+#[derive(Embed)]
+#[folder = "resources/migrations/mysql/main/"]
+struct MysqlMigrations;
 
 static DB: OnceCell<Arc<dyn MainStore>> = OnceCell::const_new();
 
@@ -32,7 +40,11 @@ pub(crate) async fn main_db() -> &'static dyn MainStore {
 /// The storage traits over a database the core layer opened.
 fn store_of(db: Database) -> Arc<dyn MainStore> {
     match db {
-        Database::SQLite(db) => Arc::new(SqliteMain::new(db.delegate)),
+        Database::SQLite(db) => Arc::new(SqliteMain::new(db.pool)),
+        #[cfg(feature = "postgres")]
+        Database::Postgres(db) => Arc::new(crate::storage::postgres::PostgresMain::new(db.pool)),
+        #[cfg(feature = "mysql")]
+        Database::Mysql(db) => Arc::new(crate::storage::mysql::MysqlMain::new(db.pool)),
     }
 }
 
@@ -40,24 +52,84 @@ async fn build_main_db() -> Result<Database, DbError> {
     build_db("main", migrations()?, None).await
 }
 
-/// The main DB's embedded migrations, per backend (SQLite only so far).
+/// The main DB's embedded migrations, per backend.
 fn migrations() -> Result<Migrations, DbError> {
-    let load = |suffix: &str| -> Result<Vec<MigrationDef>, DbError> {
-        MigrationDefs::iter()
+    fn load<E: Embed>(suffix: &str) -> Result<Vec<MigrationDef>, DbError> {
+        E::iter()
             .filter(|file_name| file_name.ends_with(suffix))
             .map(|file_name| {
-                let file = MigrationDefs::get(file_name.as_ref()).expect("embedded file listed");
+                let file = E::get(file_name.as_ref()).expect("embedded file listed");
                 MigrationDef::new(file_name.to_string(), file)
             })
             .collect()
-    };
-    Ok(Migrations::default().with("sqlite", load(".up.sql")?, load(".down.sql")?))
+    }
+    Ok(Migrations::default()
+        .with(
+            "sqlite",
+            load::<SqliteMigrations>(".up.sql")?,
+            load::<SqliteMigrations>(".down.sql")?,
+        )
+        .with(
+            "postgres",
+            load::<PostgresMigrations>(".up.sql")?,
+            load::<PostgresMigrations>(".down.sql")?,
+        )
+        .with(
+            "mysql",
+            load::<MysqlMigrations>(".up.sql")?,
+            load::<MysqlMigrations>(".down.sql")?,
+        ))
 }
 
-/// A fully migrated main DB in a fresh SQLite file, for tests. Leaked so it
+/// A fully migrated main DB for tests: a fresh SQLite file at `path`, or,
+/// with `FLWRS_TEST_MAIN_DB=postgres`, a fresh schema on the Postgres server
+/// `FLWRS_TEST_POSTGRES` names, or with `FLWRS_TEST_MAIN_DB=mysql` /
+/// `mariadb` a fresh database on the server `FLWRS_TEST_MYSQL` /
+/// `FLWRS_TEST_MARIADB` names (so the whole suite runs on any). Leaked so it
 /// can be handed to services that expect `&'static dyn MainStore`.
 #[cfg(test)]
 pub(crate) async fn test_db(path: &std::path::Path) -> &'static dyn MainStore {
+    #[cfg(feature = "mysql")]
+    if let Ok(which @ ("mysql" | "mariadb")) = std::env::var("FLWRS_TEST_MAIN_DB").as_deref() {
+        let var = format!("FLWRS_TEST_{}", which.to_ascii_uppercase());
+        let store = flwrs_core::mysql::test_store_from(&var)
+            .unwrap_or_else(|| panic!("FLWRS_TEST_MAIN_DB={which} needs {var}"));
+        let database = format!("test_{}", ulid::Ulid::generate().to_string().to_lowercase());
+        let db = flwrs_core::db::build_db_in_mysql(
+            "main",
+            &store,
+            &database,
+            migrations().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let store: &'static Arc<dyn MainStore> = Box::leak(Box::new(store_of(db)));
+        return store.as_ref();
+    }
+    #[cfg(feature = "postgres")]
+    if std::env::var("FLWRS_TEST_MAIN_DB").as_deref() == Ok("postgres") {
+        let store = flwrs_core::postgres::test_store()
+            .expect("FLWRS_TEST_MAIN_DB=postgres needs FLWRS_TEST_POSTGRES");
+        let schema = format!("test_{}", ulid::Ulid::generate().to_string().to_lowercase());
+        let db = flwrs_core::db::build_db_in_postgres(
+            "main",
+            &store,
+            &schema,
+            migrations().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let store: &'static Arc<dyn MainStore> = Box::leak(Box::new(store_of(db)));
+        return store.as_ref();
+    }
+    test_sqlite_db(path).await
+}
+
+/// [`test_db`] in SQLite, whatever the tests run on (SQLite-only tests).
+#[cfg(test)]
+pub(crate) async fn test_sqlite_db(path: &std::path::Path) -> &'static dyn MainStore {
     let db =
         flwrs_core::db::build_db_at("main", &path.to_string_lossy(), migrations().unwrap(), None)
             .await

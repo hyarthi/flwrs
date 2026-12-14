@@ -1,0 +1,6 @@
+{
+  "connection": {"type": "postgres", "url": "${pg}", "tls": "disable"},
+  "table": "readings",
+  "columns": {"nope": "device"},
+  "in_schema": {"fields": [{"key": "device", "type": "STRING"}]}
+}

@@ -38,8 +38,7 @@ fn details(e: ServiceError) -> String {
 /// `test-threaded` (takes a core count), `test-camera` (claims a camera)
 /// and `test-files` (reserves a folder and a remote location).
 async fn register(f: &Fixture) {
-    let db = f.plugins.service.db().sqlite_pool();
-    let mut conn = db.acquire().await.unwrap();
+    let db = f.plugins.service.db().raw();
     for (id, extra, schema) in [
         (
             "test-threaded",
@@ -66,15 +65,12 @@ async fn register(f: &Fixture) {
         let install = f.plugins.dir.path().join(format!("installed-{id}"));
         std::fs::create_dir_all(&install).unwrap();
         std::fs::write(install.join("run"), "").unwrap();
-        sqlx::query("INSERT INTO plugins (id, name, version, \"type\", manifest, launch_args_schema, in_schema, install_path, archive_sha256) VALUES ($1, 'T', '1.0.0', 'SINK', $2, $3, $4, $5, 'x')")
-            .bind(id)
-            .bind(manifest)
-            .bind(schema)
-            .bind(r#"{"fields":[{"key":"text","type":"STRING"}]}"#)
-            .bind(install.to_string_lossy().into_owned())
-            .execute(&mut *conn)
-            .await
-            .unwrap();
+        db.execute(
+        "INSERT INTO plugins (id, name, version, \"type\", manifest, launch_args_schema, in_schema, install_path, archive_sha256) VALUES (?1, 'T', '1.0.0', 'SINK', ?2, ?3, ?4, ?5, 'x')",
+        flwrs_core::sqlite::args![id, manifest, schema, r#"{"fields":[{"key":"text","type":"STRING"}]}"#, install.to_string_lossy().into_owned()],
+    )
+    .await
+    .unwrap();
     }
 }
 
@@ -86,13 +82,13 @@ async fn scene_with(f: &Fixture, groups: Vec<Group>) -> Scene {
 }
 
 async fn set_enabled_in_db(f: &Fixture, scene: &str) {
-    let db = f.plugins.service.db().sqlite_pool();
-    let mut conn = db.acquire().await.unwrap();
-    sqlx::query("UPDATE scenes SET enabled = TRUE WHERE id = $1")
-        .bind(scene)
-        .execute(&mut *conn)
-        .await
-        .unwrap();
+    let db = f.plugins.service.db().raw();
+    db.execute(
+        "UPDATE scenes SET enabled = TRUE WHERE id = ?1",
+        flwrs_core::sqlite::args![scene],
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -583,37 +579,36 @@ async fn the_groups_migration_goes_down_and_up_again() {
         .node(&s.id, "test-threaded", json!({"groups": ["b"]}))
         .await;
     f.service.start_draft(&s.id).await.unwrap();
-    let db = f.plugins.service.db().sqlite_pool();
-    let mut conn = db.acquire().await.unwrap();
-    let run = |sql: &'static str| sqlx::raw_sql(sqlx::AssertSqlSafe(sql));
+    // The SQLite migrations' own scripts.
+    let Some(db) = f.plugins.service.db().raw().sqlite() else {
+        return;
+    };
+    let run = |sql: &'static str| db.call(move |c| c.execute_batch(sql));
     run(include_str!(
         "../../../../resources/migrations/sqlite/main/1.0.0-14.down.sql"
     ))
-    .execute(&mut *conn)
     .await
     .unwrap();
     for (table, id) in [("scene_nodes", &n.id), ("scene_draft_nodes", &n.id)] {
-        let config: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT config FROM {table} WHERE id = $1"
-        )))
-        .bind(id)
-        .fetch_one(&mut *conn)
-        .await
-        .unwrap();
+        let config: String = db
+            .query_one(
+                format!("SELECT config FROM {table} WHERE id = ?1"),
+                flwrs_core::sqlite::args![id],
+            )
+            .await
+            .unwrap();
         assert!(!config.contains("groups"), "{table}: {config}");
     }
-    let history: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scene_draft_history")
-        .fetch_one(&mut *conn)
+    let history: i64 = db
+        .query_one("SELECT COUNT(*) FROM scene_draft_history", vec![])
         .await
         .unwrap();
     assert_eq!(history, 0, "states recorded with groups went");
     run(include_str!(
         "../../../../resources/migrations/sqlite/main/1.0.0-14.up.sql"
     ))
-    .execute(&mut *conn)
     .await
     .unwrap();
-    drop(conn);
     let back = f.service.get_scene(&s.id).await.unwrap();
     assert!(back.groups.is_empty());
     assert!(

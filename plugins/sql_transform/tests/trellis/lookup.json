@@ -1,0 +1,5 @@
+{
+  "connection": {"type": "postgres", "url": "${pg}", "tls": "disable"},
+  "query": "SELECT name, site, threshold, :value::float8 > threshold AS over FROM ${schema}.devices WHERE id = :device",
+  "in_schema": {"fields": [{"key": "device", "type": "STRING"}, {"key": "value", "type": "F64"}]}
+}

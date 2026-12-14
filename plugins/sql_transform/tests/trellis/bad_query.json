@@ -1,0 +1,5 @@
+{
+  "connection": {"type": "postgres", "url": "${pg}", "tls": "disable"},
+  "query": "SELECT nope FROM ${schema}.devices WHERE id = :device",
+  "in_schema": {"fields": [{"key": "device", "type": "STRING"}]}
+}

@@ -11,11 +11,9 @@ use super::index::{LIST_CHUNK, Listing};
 use super::store::{Durability, LiveQueues, Opened, QueueBackend, QueueId, QueueStore, Row};
 use crate::modules::hub::wire::DataEvent;
 use async_trait::async_trait;
+use flwrs_core::sqlite::rusqlite::{self, params};
+use flwrs_core::sqlite::{Options, Pool, Synchronous};
 use flwrs_core::store::StoreError;
-use sqlx::sqlite::{
-    SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
-};
-use sqlx::{Row as _, SqlitePool};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -184,8 +182,17 @@ impl QueueBackend for SqliteQueues {
 
 /// One queue's file.
 struct SqliteQueue {
-    pool: SqlitePool,
+    pool: Pool,
     file: PathBuf,
+}
+
+/// Its totals: rows, bytes, highest seq.
+fn totals(c: &rusqlite::Connection) -> rusqlite::Result<(i64, i64, i64)> {
+    c.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(size), 0), COALESCE(MAX(seq), 0) FROM events",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
 }
 
 impl SqliteQueue {
@@ -194,53 +201,48 @@ impl SqliteQueue {
         file: &Path,
         durability: Durability,
         merge: &[PathBuf],
-    ) -> Result<Opened, sqlx::Error> {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(file)
-                    .create_if_missing(true)
-                    .journal_mode(SqliteJournalMode::Wal)
-                    .synchronous(match durability {
-                        Durability::Spill => SqliteSynchronous::Normal,
-                        Durability::Durable => SqliteSynchronous::Full,
-                    })
-                    .auto_vacuum(SqliteAutoVacuum::Incremental),
-            )
-            .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS events (
-                seq          INTEGER PRIMARY KEY AUTOINCREMENT,
-                enqueue_time INTEGER NOT NULL,
-                size         INTEGER NOT NULL,
-                header       BLOB    NOT NULL,
-                event        BLOB    NOT NULL
-            )",
+    ) -> Result<Opened, flwrs_core::sqlite::Error> {
+        let pool = Pool::open(
+            Options::new(file)
+                .create_if_missing(true)
+                .wal(true)
+                .synchronous(match durability {
+                    Durability::Spill => Synchronous::Normal,
+                    Durability::Durable => Synchronous::Full,
+                })
+                .auto_vacuum_incremental(true)
+                .max_connections(1),
         )
-        .execute(&pool)
+        .await?;
+        pool.call(|c| {
+            c.execute_batch(
+                "CREATE TABLE IF NOT EXISTS events (
+                    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    enqueue_time INTEGER NOT NULL,
+                    size         INTEGER NOT NULL,
+                    header       BLOB    NOT NULL,
+                    event        BLOB    NOT NULL
+                )",
+            )
+        })
         .await?;
         // Newer files of the same node are merged in after the oldest one's
         // rows (renumbered after them, so they replay in order).
         for other in merge {
-            let merged = async {
-                let mut conn = pool.acquire().await?;
-                sqlx::query("ATTACH DATABASE $1 AS other")
-                    .bind(other.to_string_lossy().into_owned())
-                    .execute(&mut *conn)
-                    .await?;
-                let copied = sqlx::query(
-                    "INSERT INTO events (enqueue_time, size, header, event)
-                     SELECT enqueue_time, size, header, event FROM other.events ORDER BY seq",
-                )
-                .execute(&mut *conn)
+            let path = other.to_string_lossy().into_owned();
+            let merged = pool
+                .call(move |c| {
+                    c.execute("ATTACH DATABASE ?1 AS other", [path])?;
+                    let copied = c.execute(
+                        "INSERT INTO events (enqueue_time, size, header, event)
+                         SELECT enqueue_time, size, header, event FROM other.events ORDER BY seq",
+                        [],
+                    );
+                    c.execute("DETACH DATABASE other", [])?;
+                    copied.map(|_| ())
+                })
                 .await;
-                sqlx::query("DETACH DATABASE other")
-                    .execute(&mut *conn)
-                    .await?;
-                copied.map(|_| ())
-            };
-            match merged.await {
+            match merged {
                 Ok(()) => delete_files(other).await,
                 Err(err) => log::error!(
                     "Spool {}: couldn't merge it into {}: {err}",
@@ -250,15 +252,11 @@ impl SqliteQueue {
             }
         }
         // Only the totals: the queue lists the rows themselves as it goes.
-        let totals = sqlx::query(
-            "SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes, COALESCE(MAX(seq), 0) AS last FROM events",
-        )
-        .fetch_one(&pool)
-        .await?;
+        let (rows, bytes, max_seq) = pool.call(|c| totals(c)).await?;
         Ok(Opened {
-            rows: u64::try_from(totals.get::<i64, _>("n")).unwrap_or(0),
-            bytes: u64::try_from(totals.get::<i64, _>("bytes")).unwrap_or(0),
-            max_seq: totals.get::<i64, _>("last"),
+            rows: u64::try_from(rows).unwrap_or(0),
+            bytes: u64::try_from(bytes).unwrap_or(0),
+            max_seq,
             store: Box::new(SqliteQueue {
                 pool,
                 file: file.to_path_buf(),
@@ -277,43 +275,62 @@ impl QueueStore for SqliteQueue {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-        let mut tx = self.pool.begin().await?;
-        let mut seqs = Vec::with_capacity(batch.len());
-        for (event, size) in batch {
-            let row = sqlx::query(
-                "INSERT INTO events (enqueue_time, size, header, event) VALUES ($1, $2, $3, $4) RETURNING seq",
-            )
-            .bind(now)
-            .bind(i64::try_from(*size).unwrap_or(i64::MAX))
-            .bind(encode_header(event))
-            .bind(event.body.to_vec())
-            .fetch_one(&mut *tx)
-            .await?;
-            seqs.push(row.get::<i64, _>("seq"));
-        }
-        tx.commit().await?;
-        Ok(seqs)
+        let rows: Vec<(i64, Vec<u8>, bytes::Bytes)> = batch
+            .iter()
+            .map(|(event, size)| {
+                (
+                    i64::try_from(*size).unwrap_or(i64::MAX),
+                    encode_header(event),
+                    event.body.clone(),
+                )
+            })
+            .collect();
+        Ok(self
+            .pool
+            .call(move |c| {
+                let tx = c.transaction()?;
+                let mut seqs = Vec::with_capacity(rows.len());
+                {
+                    let mut insert = tx.prepare_cached(
+                        "INSERT INTO events (enqueue_time, size, header, event) VALUES (?1, ?2, ?3, ?4) RETURNING seq",
+                    )?;
+                    for (size, header, body) in &rows {
+                        seqs.push(insert.query_row(
+                            params![now, size, header, &body[..]],
+                            |r| r.get(0),
+                        )?);
+                    }
+                }
+                tx.commit()?;
+                Ok(seqs)
+            })
+            .await?)
     }
 
     async fn read_range(&self, first: i64, last: i64) -> Result<Vec<Row>, StoreError> {
-        let rows = sqlx::query(
-            "SELECT seq, size, header, event FROM events WHERE seq >= $1 AND seq <= $2 ORDER BY seq",
-        )
-        .bind(first)
-        .bind(last)
-        .fetch_all(&self.pool)
-        .await?;
+        let rows: Vec<(i64, i64, Vec<u8>, Vec<u8>)> = self
+            .pool
+            .call(move |c| {
+                c.prepare_cached(
+                    "SELECT seq, size, header, event FROM events WHERE seq >= ?1 AND seq <= ?2 ORDER BY seq",
+                )?
+                .query_map([first, last], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .collect()
+            })
+            .await?;
         Ok(rows
             .into_iter()
-            .map(|row| {
-                let event = decode(&row.get::<Vec<u8>, _>("header"), row.get("event"));
+            .map(|(seq, size, header, body)| {
+                let event = decode(&header, body);
                 if event.is_none() {
                     // Can't happen for files we wrote; skip rather than stall.
                     log::error!("Spool {}: skipped an unreadable event", self.file.display());
                 }
                 Row {
-                    seq: row.get("seq"),
-                    size: usize::try_from(row.get::<i64, _>("size")).unwrap_or(usize::MAX),
+                    seq,
+                    size: usize::try_from(size).unwrap_or(usize::MAX),
                     event,
                 }
             })
@@ -328,16 +345,20 @@ impl QueueStore for SqliteQueue {
             if chunk == 0 {
                 break;
             }
-            let rows =
-                sqlx::query("SELECT seq, size FROM events WHERE seq > $1 ORDER BY seq LIMIT $2")
-                    .bind(after)
-                    .bind(i64::try_from(chunk).unwrap_or(i64::MAX))
-                    .fetch_all(&self.pool)
-                    .await?;
+            let limit = i64::try_from(chunk).unwrap_or(i64::MAX);
+            let rows: Vec<(i64, i64)> = self
+                .pool
+                .call(move |c| {
+                    c.prepare_cached(
+                        "SELECT seq, size FROM events WHERE seq > ?1 ORDER BY seq LIMIT ?2",
+                    )?
+                    .query_map([after, limit], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+                })
+                .await?;
             let done = rows.len() < chunk;
-            for row in rows {
-                let seq: i64 = row.get("seq");
-                let size = usize::try_from(row.get::<i64, _>("size")).unwrap_or(usize::MAX);
+            for (seq, size) in rows {
+                let size = usize::try_from(size).unwrap_or(usize::MAX);
                 out.push((seq, size));
                 after = seq;
                 bytes += size as u64;
@@ -353,9 +374,8 @@ impl QueueStore for SqliteQueue {
     }
 
     async fn delete_through(&self, last: i64) -> Result<(), StoreError> {
-        sqlx::query("DELETE FROM events WHERE seq <= $1")
-            .bind(last)
-            .execute(&self.pool)
+        self.pool
+            .call(move |c| c.execute("DELETE FROM events WHERE seq <= ?1", [last]))
             .await?;
         Ok(())
     }
@@ -364,24 +384,33 @@ impl QueueStore for SqliteQueue {
         if seqs.is_empty() {
             return Ok(());
         }
-        let mut tx = self.pool.begin().await?;
-        for seq in seqs {
-            sqlx::query("DELETE FROM events WHERE seq = $1")
-                .bind(seq)
-                .execute(&mut *tx)
-                .await?;
-        }
-        Ok(tx.commit().await?)
+        let seqs = seqs.to_vec();
+        self.pool
+            .call(move |c| {
+                let tx = c.transaction()?;
+                {
+                    let mut delete = tx.prepare_cached("DELETE FROM events WHERE seq = ?1")?;
+                    for seq in &seqs {
+                        delete.execute([seq])?;
+                    }
+                }
+                tx.commit()
+            })
+            .await?;
+        Ok(())
     }
 
     async fn compact(&self) {
-        let _ = sqlx::query("PRAGMA incremental_vacuum")
-            .execute(&self.pool)
+        let _ = self
+            .pool
+            .call(|c| c.execute_batch("PRAGMA incremental_vacuum"))
             .await;
     }
 
     async fn close(self: Box<Self>, destroy: bool) {
-        self.pool.close().await;
+        self.pool.close();
+        // The connection closes when the pool's last handle goes.
+        drop(self.pool);
         if destroy {
             delete_files(&self.file).await;
         }
@@ -442,16 +471,10 @@ pub(super) async fn delete_files(file: &Path) {
 }
 
 /// How many events a file holds (for a purge's count).
-async fn count_rows(file: &Path) -> Result<u64, sqlx::Error> {
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(SqliteConnectOptions::new().filename(file))
-        .await?;
-    let n: i64 = sqlx::query("SELECT count(*) AS n FROM events")
-        .fetch_one(&pool)
-        .await?
-        .get("n");
-    pool.close().await;
+async fn count_rows(file: &Path) -> Result<u64, flwrs_core::sqlite::Error> {
+    let pool = Pool::open(Options::new(file).max_connections(1)).await?;
+    let (n, _, _) = pool.call(|c| totals(c)).await?;
+    pool.close();
     Ok(u64::try_from(n).unwrap_or(0))
 }
 
@@ -589,13 +612,20 @@ mod tests {
         );
 
         // The main DB's set-up is its migrations, in its own file.
-        let main = crate::db::test_db(&dir.path().join("main.db")).await;
-        let tables: Vec<String> = sqlx::query_scalar(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'migrations'",
-        )
-        .fetch_all(main.sqlite_pool())
-        .await
-        .unwrap();
+        let main = crate::db::test_sqlite_db(&dir.path().join("main.db")).await;
+        let tables: Vec<String> = main
+            .raw()
+            .sqlite()
+            .expect("a SQLite main DB")
+            .call(|c| {
+                c.prepare(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'migrations'",
+                )?
+                .query_map([], |r| r.get(0))?
+                .collect()
+            })
+            .await
+            .unwrap();
         assert_eq!(tables, ["migrations"]);
         assert_eq!(
             db_files(&dir.path().join("spool")).len(),
@@ -613,6 +643,8 @@ mod tests {
             default_store: default_store.into(),
             spool_dir: "spool".into(),
             min_free_bytes: 0,
+            postgres_schema: "flwrs_queues".into(),
+            postgres_tables: Default::default(),
         }
     }
 

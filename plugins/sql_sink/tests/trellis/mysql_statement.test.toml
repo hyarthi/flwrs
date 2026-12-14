@@ -1,0 +1,17 @@
+name = "MySQL / MariaDB: a statement per event"
+launch_args = "mysql_statement.json"
+
+[[steps]]
+send = "payloads/a.json"
+expect_ack = "ack"
+
+[[steps]]
+send = "payloads/b.json"
+expect_ack = "ack"
+
+[[steps]]
+restart = true
+
+[[steps]]
+send = "payloads/nodevice.json"
+expect_ack = "ack"

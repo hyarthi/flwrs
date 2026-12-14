@@ -320,13 +320,15 @@ pub(crate) fn sections() -> &'static [Section] {
                 schema: schema::<StoresSection>,
                 parse: parse::<StoresSection>,
                 extra: stores_extra,
-                secrets: &[],
+                // Postgres and MySQL stores' passwords (one in a `url` is the
+                // operator's choice: use `password` or `password_file`).
+                secrets: &["/*/password"],
                 locked: &[],
             },
             Section {
                 key: "db.main",
                 title: "Database",
-                summary: "The main database: the store holding it and, for SQLite, its file.",
+                summary: "The main database: the store holding it and, for SQLite, its file (for Postgres, its schema; for MySQL / MariaDB, its database).",
                 schema: schema::<flwrs_core::db::DbConfig>,
                 parse: parse::<flwrs_core::db::DbConfig>,
                 extra: none,

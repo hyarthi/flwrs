@@ -1,0 +1,28 @@
+# The server's stats exported to an OpenTelemetry collector and kept in local
+# files. Needs the `otel` and `telemetry-file` features (part of `edge` and
+# `full`).
+#
+# Every key: docs/configuration.md ([telemetry])
+
+[http]
+port = 8080
+
+[telemetry.otlp]
+endpoint = "http://otel-collector:4318/v1/metrics"
+interval_ms = 15000
+temporality = "cumulative"   # "delta" for Datadog- or Dynatrace-style back-ends
+service_name = "flwrs"
+
+[telemetry.otlp.resource]
+"deployment.environment" = "production"
+
+[[telemetry.file]]
+format = "openmetrics"
+dir = "telemetry"
+partition = "1h"
+max_age = "7d"
+
+[[telemetry.file]]
+format = "sqlite"
+dir = "telemetry"
+max_files = 30

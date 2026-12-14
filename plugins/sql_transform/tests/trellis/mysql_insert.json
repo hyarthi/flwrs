@@ -1,0 +1,7 @@
+{
+  "connection": {"type": "mysql", "url": "${mysql}", "tls": "disable"},
+  "query": "INSERT INTO readings (event_id, device, value) SELECT :@event_id, :device, :value FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM readings WHERE event_id = :@event_id)",
+  "result": "count",
+  "output": "inserted",
+  "in_schema": {"fields": [{"key": "device", "type": "STRING"}, {"key": "value", "type": "F64"}]}
+}

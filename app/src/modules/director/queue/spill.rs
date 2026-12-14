@@ -439,8 +439,6 @@ pub(super) mod tests {
     use super::*;
     use crate::modules::node_config::WhenFull;
     use crate::modules::supervisor::SpillSpec;
-    use sqlx::SqlitePool;
-    use sqlx::sqlite::SqliteConnectOptions;
     use std::path::Path;
 
     const SIZE: usize = 10;
@@ -842,17 +840,11 @@ pub(super) mod tests {
 
     /// Deletes `seqs` from a spool file behind its queue's back.
     pub(in crate::modules::director::queue) async fn delete_rows(file: &Path, seqs: &[i64]) {
-        let pool = SqlitePool::connect_with(SqliteConnectOptions::new().filename(file))
-            .await
-            .unwrap();
+        let conn = flwrs_core::sqlite::rusqlite::Connection::open(file).unwrap();
         for seq in seqs {
-            sqlx::query("DELETE FROM events WHERE seq = $1")
-                .bind(seq)
-                .execute(&pool)
-                .await
+            conn.execute("DELETE FROM events WHERE seq = ?1", [seq])
                 .unwrap();
         }
-        pool.close().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -37,17 +37,12 @@ async fn register(s: &Setup) {
     let manifest = format!(
         r#"{{"manifest_version":2,"id":"{PLUGIN}","name":"T","version":"1.0.0","type":"SINK","executable":"run.sh","payload_schemas":{{"in":"i.json"}},"threads":{{"via":"env","name":"FLWRS_TEST_CORES"}}}}"#
     );
-    let db = s.f.plugins.service.db().sqlite_pool();
-    let mut conn = db.acquire().await.unwrap();
-    sqlx::query(
+    let db = s.f.plugins.service.db().raw();
+    db.execute(
         "INSERT INTO plugins (id, name, version, \"type\", manifest, install_path, archive_sha256, in_schema) \
-         VALUES ($1, $1, '1.0.0', 'SINK', $2, $3, 'x', $4)",
+         VALUES (?1, ?1, '1.0.0', 'SINK', ?2, ?3, 'x', ?4)",
+        flwrs_core::sqlite::args![PLUGIN, manifest, install.to_string_lossy().into_owned(), TEXT_SCHEMA_JSON],
     )
-    .bind(PLUGIN)
-    .bind(manifest)
-    .bind(install.to_string_lossy().into_owned())
-    .bind(TEXT_SCHEMA_JSON)
-    .execute(&mut *conn)
     .await
     .unwrap();
 }

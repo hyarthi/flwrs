@@ -27,7 +27,7 @@ pub(crate) struct NodeFiles {
 }
 
 /// A file uploaded to a node.
-#[derive(sqlx::FromRow, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NodeUpload {
     pub node_id: String,
     pub name: String,

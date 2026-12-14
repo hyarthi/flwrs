@@ -1,0 +1,304 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "connection": {
+      "description": "The database: a PostgreSQL, MySQL or MariaDB server (its password is the Password setting, a secret, never part of the URL) or a SQLite file.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "application_name": {
+              "default": "flwrs",
+              "description": "Shown in the server's pg_stat_activity.",
+              "title": "Application name",
+              "type": "string",
+              "x-flwrs-advanced": true
+            },
+            "connect_timeout_ms": {
+              "default": 10000,
+              "minimum": 1,
+              "title": "Connect timeout (ms)",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "max_connections": {
+              "default": 4,
+              "description": "Connections kept open at most.",
+              "maximum": 256,
+              "minimum": 1,
+              "title": "Connections",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "statement_timeout_ms": {
+              "default": 30000,
+              "description": "The longest a statement may run (0: no limit). A statement that runs longer is cancelled by the server and tried again.",
+              "minimum": 0,
+              "title": "Statement timeout (ms)",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "tls": {
+              "default": "verify_full",
+              "description": "verify_full: TLS, the server's certificate checked against the CA upload (else the public roots) and its name. disable: plain TCP, for a server on this machine or a private network.",
+              "enum": [
+                "verify_full",
+                "disable"
+              ],
+              "title": "TLS"
+            },
+            "type": {
+              "const": "postgres"
+            },
+            "url": {
+              "description": "postgres://user@host:5432/database (or libpq's key=value form). Several hosts are tried in order (host1,host2); target_session_attrs=read-write picks the primary.",
+              "minLength": 1,
+              "title": "URL",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "url"
+          ],
+          "title": "PostgreSQL",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "connect_timeout_ms": {
+              "default": 10000,
+              "minimum": 1,
+              "title": "Connect timeout (ms)",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "max_connections": {
+              "default": 4,
+              "description": "Connections kept open at most.",
+              "maximum": 256,
+              "minimum": 1,
+              "title": "Connections",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "statement_timeout_ms": {
+              "default": 30000,
+              "description": "The longest a statement may run (0: no limit): MariaDB's max_statement_time (every statement), MySQL's max_execution_time (SELECTs only). A statement stopped for it is tried again.",
+              "minimum": 0,
+              "title": "Statement timeout (ms)",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "tls": {
+              "default": "verify_full",
+              "description": "verify_full: TLS, the server's certificate checked against the CA upload (else the public roots) and its name. disable: plain TCP, for a server on this machine or a private network.",
+              "enum": [
+                "verify_full",
+                "disable"
+              ],
+              "title": "TLS"
+            },
+            "type": {
+              "const": "mysql"
+            },
+            "url": {
+              "description": "mysql://user@host:3306/database. Connections work in UTC (time_zone '+00:00'): TIMESTAMP columns read and write as UTC, and DATETIMEs are taken as UTC.",
+              "minLength": 1,
+              "pattern": "^mysql://",
+              "title": "URL",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "url"
+          ],
+          "title": "MySQL / MariaDB",
+          "type": "object"
+        }
+      ],
+      "title": "Database",
+      "type": "object",
+      "x-flwrs-group": "Database",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 0
+    },
+    "max_in_flight": {
+      "default": 256,
+      "description": "Events waiting for the hub's answer at most.",
+      "maximum": 65536,
+      "minimum": 1,
+      "title": "Events in flight",
+      "type": "integer",
+      "x-flwrs-advanced": true,
+      "x-flwrs-order": 30
+    },
+    "operations": {
+      "default": [
+        "insert",
+        "update",
+        "delete",
+        "truncate"
+      ],
+      "description": "The changes that become events.",
+      "items": {
+        "enum": [
+          "insert",
+          "update",
+          "delete",
+          "truncate"
+        ]
+      },
+      "minItems": 1,
+      "title": "Operations",
+      "type": "array",
+      "uniqueItems": true,
+      "x-flwrs-group": "Changes",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 12
+    },
+    "out_schema": {
+      "description": "Set by the configurator: the change, and the published tables' columns as the database describes them.",
+      "title": "Payload schema",
+      "type": "object",
+      "x-flwrs-advanced": true,
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 31
+    },
+    "password": {
+      "description": "The database user's password (a server: PostgreSQL, MySQL, MariaDB).",
+      "title": "Password",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-group": "Database",
+      "x-flwrs-launch": {
+        "alias": "SQL_PASSWORD",
+        "via": "env"
+      },
+      "x-flwrs-order": 1
+    },
+    "position": {
+      "default": "auto",
+      "description": "MySQL / MariaDB: how the node finds its place in the binary log again. auto: by GTID where the server has them (MariaDB; MySQL with gtid_mode = ON), so it goes on after a failover to a replica or another server holding the same transactions; else by file and offset, which belong to one server. file: always by file and offset. gtid: by GTID only (refused where the server has none).",
+      "enum": [
+        "auto",
+        "file",
+        "gtid"
+      ],
+      "title": "Position",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-order": 15
+    },
+    "publication": {
+      "description": "PostgreSQL (required there): the publication whose tables' changes are streamed (CREATE PUBLICATION orders FOR TABLE orders, items). Made with Tables when it doesn't exist.",
+      "pattern": "^[a-z0-9_]{1,63}$",
+      "title": "Publication",
+      "type": "string",
+      "x-flwrs-group": "Changes",
+      "x-flwrs-order": 10
+    },
+    "server_id": {
+      "description": "MySQL / MariaDB: the id the node reads the binary log as, a replica's server_id. Default: a number from the node's id. It must differ from the server's and every other replica's (a second reader with the same id makes the server drop the first).",
+      "maximum": 4294967295,
+      "minimum": 1,
+      "title": "Replica id",
+      "type": "integer",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Changes",
+      "x-flwrs-order": 14
+    },
+    "slot": {
+      "description": "PostgreSQL: the replication slot that keeps the changes until the node confirms them (made if missing). Default: flwrs_ and the node's id. Two nodes must not share one. A slot keeps the database's WAL until it's read: drop it once the node is gone (SELECT pg_drop_replication_slot('\u2026')).",
+      "pattern": "^[a-z0-9_]{1,63}$",
+      "title": "Replication slot",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Changes",
+      "x-flwrs-order": 13
+    },
+    "snapshot": {
+      "default": false,
+      "description": "Before streaming changes, send every row the tables have as an event (op snapshot), read in chunks by primary key; then the changes since the stream's start follow (those made while the rows were read come again, in order). Each table is read once: one added later is read when it first streams; progress is kept in the node's folder, so a restart goes on where it stopped.",
+      "title": "Initial snapshot",
+      "type": "boolean",
+      "x-flwrs-order": 16
+    },
+    "snapshot_chunk": {
+      "default": 1000,
+      "description": "Rows read at a time in the snapshot (a table without a primary key is read whole).",
+      "maximum": 1000000,
+      "minimum": 1,
+      "title": "Snapshot chunk",
+      "type": "integer",
+      "x-flwrs-advanced": true,
+      "x-flwrs-order": 32
+    },
+    "tables": {
+      "description": "MySQL / MariaDB (required there): the tables whose changes stream (table, in the URL's database, or database.table). PostgreSQL: the tables (table or schema.table) the publication is made with, if it doesn't exist yet (the user must own them); an existing publication is used as it is.",
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": "Tables",
+      "type": "array",
+      "uniqueItems": true,
+      "x-flwrs-group": "Changes",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 11
+    },
+    "tls_ca": {
+      "description": "An uploaded PEM file: the CA(s) the server's certificate is checked with (else the public roots). Servers only.",
+      "title": "CA certificate",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Database",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 2
+    },
+    "tls_cert": {
+      "description": "An uploaded PEM file: a client certificate, for a server that asks for one.",
+      "title": "Client certificate",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Database",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 3
+    },
+    "tls_key": {
+      "description": "An uploaded PEM file: the client certificate's key.",
+      "title": "Client key",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Database",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 4
+    }
+  },
+  "required": [
+    "connection"
+  ],
+  "title": "SQL changes settings",
+  "type": "object"
+}

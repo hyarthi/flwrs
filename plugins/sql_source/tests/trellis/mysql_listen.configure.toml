@@ -1,0 +1,4 @@
+name = "MySQL has no notifications"
+launch_args = "mysql_listen.json"
+expect = "error"
+errors_contain = ["mysql has no notifications"]

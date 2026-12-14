@@ -1,0 +1,9 @@
+# The smallest useful config: the web UI and API on port 8080, everything else
+# at its defaults (SQLite files in the working directory, console logging at
+# INFO, plugins in ./plugins). With no secret key, only this machine may use
+# the API and the web UI (open http://localhost:8080/).
+#
+# Every key: docs/configuration.md
+
+[http]
+port = 8080

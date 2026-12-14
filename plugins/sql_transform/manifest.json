@@ -1,0 +1,41 @@
+{
+  "manifest_version": 2,
+  "id": "sql-transform",
+  "name": "SQL query",
+  "version": "0.0.1",
+  "type": "TRANSFORM",
+  "description": "Runs a SQL statement per event (PostgreSQL) with the event's fields as parameters, and adds the rows it returns: lookups, enrichment, writes that return rows.",
+  "executable": "bin/flwrs-sql-transform",
+  "launch_args_schema": "schema/launch_args.json",
+  "launch_args_style": "flags",
+  "threads": {
+    "via": "arg",
+    "name": "threads"
+  },
+  "payload_schemas": {
+    "in": {
+      "from_launch_args": "/schemas/in"
+    },
+    "out": {
+      "from_launch_args": "/schemas/out"
+    }
+  },
+  "configurator": {
+    "executable": "bin/flwrs-sql-transform-config",
+    "fields": [
+      "schemas"
+    ],
+    "preflight": true
+  },
+  "runtime_defaults": {
+    "is_critical_path": false
+  },
+  "ui": {
+    "icon": "ui/sql.svg",
+    "categories": [
+      "Transform",
+      "Storage"
+    ],
+    "docs": "README.md"
+  }
+}

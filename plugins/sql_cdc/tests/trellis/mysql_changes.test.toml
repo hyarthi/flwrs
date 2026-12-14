@@ -1,0 +1,20 @@
+name = "MySQL / MariaDB: changes once each, also across a restart"
+launch_args = "mysql_changes.json"
+
+[[steps]]
+stimulus = true
+within_ms = 10000
+expect_outputs = [{ path = "new.trellis_cdc.t.id", eq = 1 }]
+
+# The position handed on is written within a second: a restart (a kill)
+# before that would send the change again (at least once).
+[[steps]]
+wait_ms = 2500
+
+[[steps]]
+restart = true
+
+[[steps]]
+stimulus = true
+within_ms = 10000
+expect_outputs = [{ path = "new.trellis_cdc.t.id", eq = 2 }]

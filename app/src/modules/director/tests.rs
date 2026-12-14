@@ -433,8 +433,7 @@ const PLUGINS: [(&str, &str, &str, &str); 10] = [
 /// [`plugin_scripts`]. Their output goes to `<dir>/out.txt`.
 async fn register_plugins(f: &Fixture, _dir: &Path) {
     let scripts = plugin_scripts();
-    let db = f.plugins.service.db().sqlite_pool();
-    let mut conn = db.acquire().await.unwrap();
+    let db = f.plugins.service.db().raw();
     for (id, plugin_type, mode, schemas) in PLUGINS {
         let script = format!("{mode}.sh");
         let manifest = format!(
@@ -442,19 +441,13 @@ async fn register_plugins(f: &Fixture, _dir: &Path) {
         );
         let has_in = plugin_type != "SOURCE";
         let has_out = plugin_type != "SINK";
-        sqlx::query(
-            "INSERT INTO plugins (id, name, version, \"type\", manifest, install_path, archive_sha256, in_schema, out_schema) \
-             VALUES ($1, $1, '1.0.0', $2, $3, $4, 'x', $5, $6)",
-        )
-        .bind(id)
-        .bind(plugin_type)
-        .bind(manifest)
-        .bind(scripts.to_string_lossy().into_owned())
-        .bind(has_in.then_some(TEXT_SCHEMA_JSON))
-        .bind(has_out.then_some(TEXT_SCHEMA_JSON))
-        .execute(&mut *conn)
-        .await
-        .unwrap();
+        db.execute(
+        "INSERT INTO plugins (id, name, version, \"type\", manifest, install_path, archive_sha256, in_schema, out_schema) \
+             VALUES (?1, ?1, '1.0.0', ?2, ?3, ?4, 'x', ?5, ?6)",
+        flwrs_core::sqlite::args![id, plugin_type, manifest, scripts.to_string_lossy().into_owned(), has_in.then_some(TEXT_SCHEMA_JSON), has_out.then_some(TEXT_SCHEMA_JSON)],
+    )
+    .await
+    .unwrap();
     }
 }
 
@@ -1132,15 +1125,11 @@ async fn a_scene_that_fails_its_checks_doesnt_start() {
     let sink = s.node(&scene, "t-sink").await;
     s.edge(&scene, &source, &sink).await;
     // Break the graph behind the scene service's back: a sink → source edge.
-    let db = s.f.plugins.service.db().sqlite_pool();
-    let mut conn = db.acquire().await.unwrap();
-    sqlx::query(
-        "INSERT INTO scene_edges (id, scene_id, source_node_id, target_node_id) VALUES ('bad', $1, $2, $3)",
+    let db = s.f.plugins.service.db().raw();
+    db.execute(
+        "INSERT INTO scene_edges (id, scene_id, source_node_id, target_node_id) VALUES ('bad', ?1, ?2, ?3)",
+        flwrs_core::sqlite::args![&scene, &sink, &source],
     )
-    .bind(&scene)
-    .bind(&sink)
-    .bind(&source)
-    .execute(&mut *conn)
     .await
     .unwrap();
 
@@ -1164,6 +1153,113 @@ async fn a_scene_that_fails_its_checks_doesnt_start() {
 #[tokio::test]
 async fn a_durable_scene_keeps_its_events_across_a_restart() {
     let mut s = setup().await;
+    durable_restart(&mut s).await;
+}
+
+/// The same, with the queues in a Postgres store (`FLWRS_TEST_POSTGRES`),
+/// in each table layout.
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn a_durable_scene_keeps_its_events_across_a_restart_in_postgres() {
+    use crate::modules::director::config::QueueTables;
+    let Some(store) = flwrs_core::postgres::test_store() else {
+        return;
+    };
+    for tables in [QueueTables::PerQueue, QueueTables::Shared] {
+        let mut s = setup().await;
+        let text = format!(
+            "[pg]\nbackend = \"postgres\"\nurl = \"{}\"\ntls = \"disable\"",
+            store.url
+        );
+        let stores =
+            flwrs_core::store::Stores::parse(&text.parse::<toml::Table>().unwrap()).unwrap();
+        let schema = format!("test_{}", ulid::Ulid::generate().to_string().to_lowercase());
+        s.queue_stores = Some(
+            super::queue::QueueStores::new(
+                &stores,
+                &super::queue::store::QueueStoreSettings {
+                    default_store: "pg".into(),
+                    spool_dir: "spool".into(),
+                    min_free_bytes: 0,
+                    postgres_schema: schema,
+                    postgres_tables: tables,
+                },
+            )
+            .unwrap(),
+        );
+        durable_restart(&mut s).await;
+        assert_eq!(
+            files_under(&s.dir.path().join("spool")),
+            0,
+            "{tables:?}: nothing in files"
+        );
+        s.stop_director().await;
+    }
+}
+
+/// The same, with the queues in a MySQL / MariaDB store
+/// (`FLWRS_TEST_MYSQL`, `FLWRS_TEST_MARIADB`), in each table layout.
+#[cfg(feature = "mysql")]
+#[tokio::test]
+async fn a_durable_scene_keeps_its_events_across_a_restart_in_mysql() {
+    use crate::modules::director::config::QueueTables;
+    for var in ["FLWRS_TEST_MYSQL", "FLWRS_TEST_MARIADB"] {
+        let Some(store) = flwrs_core::mysql::test_store_from(var) else {
+            continue;
+        };
+        for tables in [QueueTables::PerQueue, QueueTables::Shared] {
+            let mut s = setup().await;
+            let text = format!(
+                "[my]\nbackend = \"mysql\"\nurl = \"{}\"\ntls = \"disable\"",
+                store.url
+            );
+            let stores =
+                flwrs_core::store::Stores::parse(&text.parse::<toml::Table>().unwrap()).unwrap();
+            let database = format!("test_{}", ulid::Ulid::generate().to_string().to_lowercase());
+            s.queue_stores = Some(
+                super::queue::QueueStores::new(
+                    &stores,
+                    &super::queue::store::QueueStoreSettings {
+                        default_store: "my".into(),
+                        spool_dir: "spool".into(),
+                        min_free_bytes: 0,
+                        postgres_schema: database,
+                        postgres_tables: tables,
+                    },
+                )
+                .unwrap(),
+            );
+            durable_restart(&mut s).await;
+            assert_eq!(
+                files_under(&s.dir.path().join("spool")),
+                0,
+                "{var} {tables:?}: nothing in files"
+            );
+            s.stop_director().await;
+        }
+    }
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+fn files_under(dir: &std::path::Path) -> usize {
+    walk(dir).len()
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(walk(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
+}
+
+async fn durable_restart(s: &mut Setup) {
     s.start_director(32).await;
     let scene = s.f.scene().await.id;
     let input = crate::modules::scene::service::SceneInput {
@@ -1190,7 +1286,7 @@ async fn a_durable_scene_keeps_its_events_across_a_restart() {
     // The sink keeps rejecting: the three events wait in its durable queue.
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
-        let queue = queue_of(&s, &scene, &sink).await;
+        let queue = queue_of(s, &scene, &sink).await;
         if queue.durable && queue.disk_len == 3 && queue.nacked >= 3 {
             break;
         }
@@ -1518,16 +1614,11 @@ async fn without_lua_a_scene_with_lua_doesnt_start() {
     let source = s.node(&scene, "t-source").await;
     let sink = s.node(&scene, "t-sink").await;
     // The scene service refuses Lua in this build; put it there like an import would.
-    let db = s.f.plugins.service.db().sqlite_pool();
-    let mut conn = db.acquire().await.unwrap();
-    sqlx::query(
-        "INSERT INTO scene_edges (id, scene_id, source_node_id, target_node_id, mapping) VALUES ('lua', $1, $2, $3, $4)",
+    let db = s.f.plugins.service.db().raw();
+    db.execute(
+        "INSERT INTO scene_edges (id, scene_id, source_node_id, target_node_id, mapping) VALUES ('lua', ?1, ?2, ?3, ?4)",
+        flwrs_core::sqlite::args![&scene, &source, &sink, r#"{"script": {"lua": "return payload"}}"#],
     )
-    .bind(&scene)
-    .bind(&source)
-    .bind(&sink)
-    .bind(r#"{"script": {"lua": "return payload"}}"#)
-    .execute(&mut *conn)
     .await
     .unwrap();
     let err = s.director.reload(&scene).await.unwrap_err();

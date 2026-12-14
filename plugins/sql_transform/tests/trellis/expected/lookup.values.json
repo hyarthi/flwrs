@@ -1,0 +1,44 @@
+{
+  "schemas": {
+    "in": {
+      "fields": [
+        {
+          "key": "device",
+          "type": "STRING"
+        },
+        {
+          "key": "value",
+          "type": "F64"
+        }
+      ]
+    },
+    "out": {
+      "fields": [
+        {
+          "key": "device",
+          "type": "STRING"
+        },
+        {
+          "key": "value",
+          "type": "F64"
+        },
+        {
+          "key": "name",
+          "type": "STRING"
+        },
+        {
+          "key": "site",
+          "type": "STRING"
+        },
+        {
+          "key": "threshold",
+          "type": "F64"
+        },
+        {
+          "key": "over",
+          "type": "BOOL"
+        }
+      ]
+    }
+  }
+}

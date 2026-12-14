@@ -1,0 +1,3 @@
+{
+  "sql": "INSERT INTO \"readings\" (\"device\", \"value\") VALUES (:device, :value)"
+}

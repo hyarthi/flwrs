@@ -1,0 +1,4 @@
+name = "a query the database refuses"
+launch_args = "bad_query.json"
+expect = "error"
+errors_contain = ["query: column \"nope\" does not exist"]

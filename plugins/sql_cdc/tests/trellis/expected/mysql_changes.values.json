@@ -1,0 +1,103 @@
+{
+  "out_schema": {
+    "fields": [
+      {
+        "description": "insert, update, delete or truncate; snapshot: a row as it was when the initial snapshot read it",
+        "key": "op",
+        "type": "STRING"
+      },
+      {
+        "description": "The table's database",
+        "key": "schema",
+        "type": "STRING"
+      },
+      {
+        "description": "The table",
+        "key": "table",
+        "type": "STRING"
+      },
+      {
+        "description": "Where the change's event ends in the binary log, file:offset (one event may hold several rows)",
+        "key": "lsn",
+        "type": "STRING"
+      },
+      {
+        "description": "Where its transaction's commit ends in the binary log, file:offset",
+        "key": "commit_lsn",
+        "type": "STRING"
+      },
+      {
+        "description": "Its transaction's XID (0 without one: a TRUNCATE, a table that isn't transactional)",
+        "key": "xid",
+        "type": "U64"
+      },
+      {
+        "description": "When its transaction committed (snapshot: when the row was read)",
+        "key": "commit_time",
+        "type": "DATETIME"
+      },
+      {
+        "description": "The row after an insert or update, under its schema and table",
+        "key": "new",
+        "objectFields": [
+          {
+            "key": "trellis_cdc",
+            "objectFields": [
+              {
+                "key": "t",
+                "objectFields": [
+                  {
+                    "key": "id",
+                    "type": "I64"
+                  },
+                  {
+                    "key": "v",
+                    "type": "STRING"
+                  }
+                ],
+                "type": "OBJECT"
+              }
+            ],
+            "type": "OBJECT"
+          }
+        ],
+        "type": "OBJECT"
+      },
+      {
+        "description": "The row before an update or delete: all of it with binlog_row_image = FULL, else its key (the others null)",
+        "key": "old",
+        "objectFields": [
+          {
+            "key": "trellis_cdc",
+            "objectFields": [
+              {
+                "key": "t",
+                "objectFields": [
+                  {
+                    "key": "id",
+                    "type": "I64"
+                  },
+                  {
+                    "key": "v",
+                    "type": "STRING"
+                  }
+                ],
+                "type": "OBJECT"
+              }
+            ],
+            "type": "OBJECT"
+          }
+        ],
+        "type": "OBJECT"
+      },
+      {
+        "description": "Columns an update didn't send (binlog_row_image other than FULL): null in new",
+        "key": "unchanged",
+        "nestedTypeDefinition": {
+          "type": "STRING"
+        },
+        "type": "ARRAY"
+      }
+    ]
+  }
+}

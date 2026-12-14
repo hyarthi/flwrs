@@ -1,0 +1,4 @@
+name = "a publication that doesn't exist, without tables to make it with"
+launch_args = "no_publication.json"
+expect = "error"
+errors_contain = ["publication \"trellis_cdc_nowhere\" doesn't exist"]

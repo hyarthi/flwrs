@@ -1,0 +1,12 @@
+DROP TABLE scene_node_configure_warnings;
+DROP TABLE scene_draft_history_uploads;
+DROP TABLE scene_draft_history;
+DROP TABLE scene_draft_node_uploads;
+DROP TABLE scene_draft_edges;
+DROP TABLE scene_draft_nodes;
+DROP TABLE scene_drafts;
+DROP TABLE scene_node_uploads;
+DROP TABLE scene_edges;
+DROP TABLE scene_nodes;
+DROP TABLE plugins;
+DROP TABLE scenes;

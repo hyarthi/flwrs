@@ -1,0 +1,460 @@
+//! Postgres (feature `sql-postgres`): tokio-postgres connections in a
+//! deadpool pool, TLS through rustls (ring), statements described before
+//! they run (their parameters' and columns' types, from the server), and
+//! values in the binary format both ways ([`codec`]).
+
+#[cfg(feature = "sql-cdc")]
+pub mod cdc;
+pub mod codec;
+
+use super::columns::Column;
+use super::params::{self, ParamRef, Placeholders};
+use super::{Credentials, Described, PostgresConfig, SqlError, TlsMode};
+use codec::{Param, check_param, field_of};
+use deadpool_postgres::{
+    GenericClient, Manager, ManagerConfig, Object, Pool, RecyclingMethod, Runtime,
+};
+use flwrs_types::value::Value;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use std::time::Duration;
+use tokio_postgres::types::Type;
+
+pub use deadpool_postgres;
+pub use tokio_postgres;
+
+/// How long a caller waits for a pooled connection.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A database error, with whether trying again may help: connection
+/// problems, serialization failures, deadlocks, a server shutting down or
+/// out of resources, a cancelled (timed-out) statement.
+pub fn error(e: &tokio_postgres::Error) -> SqlError {
+    let Some(db) = e.as_db_error() else {
+        // No answer from the server: a broken or closed connection.
+        return SqlError::retryable(format!("the connection: {e}"));
+    };
+    let code = db.code().code();
+    let retryable = retryable_code(code);
+    let mut message = format!("{} ({code})", db.message());
+    if let Some(detail) = db.detail() {
+        message.push_str(&format!(": {detail}"));
+    }
+    if let Some(hint) = db.hint() {
+        message.push_str(&format!(" (hint: {hint})"));
+    }
+    SqlError { message, retryable }
+}
+
+/// Whether a SQLSTATE says trying again may help: connection problems
+/// (08), insufficient resources (53), serialization failures and deadlocks,
+/// a server shutting down or starting, a cancelled statement, a lock not
+/// available, an object in use (a replication slot another session holds).
+pub(crate) fn retryable_code(code: &str) -> bool {
+    code.starts_with("08")
+        || code.starts_with("53")
+        || matches!(
+            code,
+            "40001" | "40P01" | "57P01" | "57P02" | "57P03" | "57014" | "55P03" | "55006"
+        )
+}
+
+fn pool_error(e: deadpool_postgres::PoolError) -> SqlError {
+    match e {
+        deadpool_postgres::PoolError::Backend(e) => error(&e),
+        other => SqlError::retryable(format!("the connection pool: {other}")),
+    }
+}
+
+/// A pool of connections to one server.
+pub struct Postgres {
+    pool: Pool,
+    label: String,
+    /// What a connection of its own (LISTEN) is opened with.
+    direct: (
+        tokio_postgres::Config,
+        Option<tokio_postgres_rustls::MakeRustlsConnect>,
+    ),
+}
+
+impl Postgres {
+    /// Connects (the first connection is opened here, so a server that
+    /// can't be reached fails now).
+    pub async fn connect(
+        config: &PostgresConfig,
+        credentials: &Credentials,
+    ) -> Result<Self, SqlError> {
+        let postgres = Self::new(config, credentials)?;
+        drop(postgres.client().await?);
+        Ok(postgres)
+    }
+
+    /// The pool, connecting when a connection is first asked for (a
+    /// plugin starts while its database is down; its events wait).
+    pub fn new(config: &PostgresConfig, credentials: &Credentials) -> Result<Self, SqlError> {
+        let mut pg: tokio_postgres::Config = config
+            .url
+            .parse()
+            .map_err(|e| SqlError::permanent(format!("connection.url: {e}")))?;
+        if let Some(password) = &credentials.password {
+            pg.password(password);
+        }
+        let connect_timeout = Duration::from_millis(config.connect_timeout_ms.unwrap_or(10_000));
+        pg.connect_timeout(connect_timeout)
+            .application_name(config.application_name.as_deref().unwrap_or("flwrs"));
+        let statement_timeout = config.statement_timeout_ms.unwrap_or(30_000);
+        // After the URL's own options (a search path, say), not instead.
+        let own = pg
+            .get_options()
+            .map(|o| format!("{o} "))
+            .unwrap_or_default();
+        pg.options(format!("{own}-c statement_timeout={statement_timeout}"));
+        let hosts: Vec<String> = pg
+            .get_hosts()
+            .iter()
+            .map(|h| match h {
+                tokio_postgres::config::Host::Tcp(h) => h.clone(),
+                #[cfg(unix)]
+                tokio_postgres::config::Host::Unix(p) => p.display().to_string(),
+            })
+            .collect();
+        let label = format!(
+            "postgres {}/{}",
+            hosts.join(","),
+            pg.get_dbname().unwrap_or("")
+        );
+        let manager_config = ManagerConfig {
+            recycling_method: RecyclingMethod::Fast,
+        };
+        let (manager, direct) = match config.tls {
+            TlsMode::Disable => {
+                pg.ssl_mode(tokio_postgres::config::SslMode::Disable);
+                (
+                    Manager::from_config(pg.clone(), tokio_postgres::NoTls, manager_config),
+                    (pg, None),
+                )
+            }
+            TlsMode::VerifyFull => {
+                pg.ssl_mode(tokio_postgres::config::SslMode::Require);
+                let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config(credentials)?);
+                (
+                    Manager::from_config(pg.clone(), tls.clone(), manager_config),
+                    (pg, Some(tls)),
+                )
+            }
+        };
+        let pool = Pool::builder(manager)
+            .max_size(config.max_connections.unwrap_or(4).max(1))
+            .wait_timeout(Some(WAIT_TIMEOUT))
+            .create_timeout(Some(connect_timeout))
+            .runtime(Runtime::Tokio1)
+            .build()
+            .map_err(|e| SqlError::permanent(e.to_string()))?;
+        Ok(Postgres {
+            pool,
+            label,
+            direct,
+        })
+    }
+
+    /// Where it connects to, for logs.
+    pub fn describe(&self) -> &str {
+        &self.label
+    }
+
+    /// A connection of its own (not pooled) listening on `channels`
+    /// (`LISTEN`): their notifications, in order, until it breaks.
+    pub async fn listen(&self, channels: &[String]) -> Result<Listener, SqlError> {
+        let (tx, rx) = tokio::sync::mpsc::channel(LISTEN_BUFFER);
+        let (config, tls) = &self.direct;
+        let client = match tls {
+            None => {
+                let (client, conn) = config
+                    .connect(tokio_postgres::NoTls)
+                    .await
+                    .map_err(|e| error(&e))?;
+                tokio::spawn(forward(conn, tx));
+                client
+            }
+            Some(tls) => {
+                let (client, conn) = config.connect(tls.clone()).await.map_err(|e| error(&e))?;
+                tokio::spawn(forward(conn, tx));
+                client
+            }
+        };
+        for channel in channels {
+            let sql = format!("LISTEN \"{}\"", channel.replace('"', "\"\""));
+            client.batch_execute(&sql).await.map_err(|e| error(&e))?;
+        }
+        Ok(Listener {
+            _client: client,
+            notifications: rx,
+        })
+    }
+
+    /// A pooled connection.
+    pub async fn client(&self) -> Result<Object, SqlError> {
+        self.pool.get().await.map_err(pool_error)
+    }
+
+    /// The statement's parameters and columns, as the server sees them
+    /// (nothing runs). `Err(Ok(problems))`: the statement is wrong, or has
+    /// types the plugin can't send or read; `Err(Err(e))`: the server
+    /// couldn't be asked.
+    pub async fn describe_sql(
+        &self,
+        sql: &str,
+    ) -> Result<Described, Result<Vec<String>, SqlError>> {
+        let client = self.client().await.map_err(Err)?;
+        describe(&client, sql).await
+    }
+}
+
+/// Notifications waiting to be read at most (more wait in the socket).
+const LISTEN_BUFFER: usize = 1024;
+
+/// A notification (`NOTIFY channel, 'payload'`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notification {
+    pub channel: String,
+    pub payload: String,
+    /// The notifying backend's process id.
+    pub process_id: i32,
+}
+
+/// A listening connection ([`Postgres::listen`]); dropping it closes it.
+pub struct Listener {
+    _client: tokio_postgres::Client,
+    notifications: tokio::sync::mpsc::Receiver<Result<Notification, SqlError>>,
+}
+
+impl Listener {
+    /// The next notification; an error once the connection broke (a new
+    /// listener is needed, and notifications sent meanwhile are lost).
+    pub async fn next(&mut self) -> Result<Notification, SqlError> {
+        match self.notifications.recv().await {
+            Some(n) => n,
+            None => Err(SqlError::retryable("the listening connection closed")),
+        }
+    }
+}
+
+/// Drives a listening connection, passing its notifications on.
+async fn forward<S, T>(
+    mut conn: tokio_postgres::Connection<S, T>,
+    tx: tokio::sync::mpsc::Sender<Result<Notification, SqlError>>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    loop {
+        let message = std::future::poll_fn(|cx| conn.poll_message(cx)).await;
+        let sent = match message {
+            Some(Ok(tokio_postgres::AsyncMessage::Notification(n))) => {
+                tx.send(Ok(Notification {
+                    channel: n.channel().to_string(),
+                    payload: n.payload().to_string(),
+                    process_id: n.process_id(),
+                }))
+                .await
+            }
+            Some(Ok(_)) => Ok(()),
+            Some(Err(e)) => {
+                let _ = tx.send(Err(error(&e))).await;
+                return;
+            }
+            None => return,
+        };
+        if sent.is_err() {
+            return;
+        }
+    }
+}
+
+/// [`Postgres::describe_sql`] on a connection.
+pub async fn describe(
+    client: &impl GenericClient,
+    sql: &str,
+) -> Result<Described, Result<Vec<String>, SqlError>> {
+    {
+        let statement = params::parse(sql, Placeholders::Numbered).map_err(|e| Ok(vec![e]))?;
+        let prepared = match client.prepare(&statement.sql).await {
+            Ok(p) => p,
+            Err(e) if e.as_db_error().is_some() => {
+                let e = error(&e);
+                return Err(if e.retryable {
+                    Err(e)
+                } else {
+                    Ok(vec![e.message])
+                });
+            }
+            Err(e) => return Err(Err(error(&e))),
+        };
+        let mut problems = vec![];
+        let params: Vec<(ParamRef, Type)> = statement
+            .params
+            .into_iter()
+            .zip(prepared.params().iter().cloned())
+            .collect();
+        for (reference, ty) in &params {
+            if let Err(e) = check_param(&reference.name(), ty) {
+                problems.push(format!(":{}: {e}", reference.name()));
+            }
+        }
+        let columns: Vec<Column> = prepared
+            .columns()
+            .iter()
+            .filter_map(|c| match field_of(c.type_()) {
+                Ok(field) => Some(Column {
+                    name: c.name().to_string(),
+                    db_type: c.type_().name().to_string(),
+                    field: flwrs_plugin::schema::payload::FieldDefinition {
+                        key: c.name().to_string(),
+                        ..field
+                    },
+                    dynamic: false,
+                }),
+                Err(e) => {
+                    problems.push(format!("column {:?}: {e}", c.name()));
+                    None
+                }
+            })
+            .collect();
+        if !problems.is_empty() {
+            return Err(Ok(problems));
+        }
+        let (params, types): (Vec<ParamRef>, Vec<Type>) = params.into_iter().unzip();
+        Ok(Described {
+            sql: statement.sql,
+            params,
+            param_types: types.iter().map(|t| t.name().to_string()).collect(),
+            columns,
+        })
+    }
+}
+
+/// Rows of `sql` with `params` on `client` (the statement cached per
+/// connection), each a value per column.
+pub async fn query(
+    client: &impl GenericClient,
+    sql: &str,
+    params: &[Param],
+) -> Result<Vec<Vec<Value>>, SqlError> {
+    let statement = client.prepare_cached(sql).await.map_err(|e| error(&e))?;
+    let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+        params.iter().map(|p| p as _).collect();
+    let rows = client
+        .query(&statement, &refs)
+        .await
+        .map_err(|e| param_or_db_error(&e))?;
+    rows.iter()
+        .map(|row| {
+            (0..row.len())
+                .map(|i| {
+                    row.try_get::<_, codec::Column>(i)
+                        .map(|c| c.0)
+                        .map_err(|e| {
+                            SqlError::permanent(format!(
+                                "column {:?}: {}",
+                                row.columns()[i].name(),
+                                source_text(&e)
+                            ))
+                        })
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// `sql` with `params` on `client`: the rows it changed.
+pub async fn execute(
+    client: &impl GenericClient,
+    sql: &str,
+    params: &[Param],
+) -> Result<u64, SqlError> {
+    let statement = client.prepare_cached(sql).await.map_err(|e| error(&e))?;
+    let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+        params.iter().map(|p| p as _).collect();
+    client
+        .execute(&statement, &refs)
+        .await
+        .map_err(|e| param_or_db_error(&e))
+}
+
+/// A value that couldn't be sent is the event's fault (never retryable).
+fn param_or_db_error(e: &tokio_postgres::Error) -> SqlError {
+    if e.as_db_error().is_none() && e.to_string().contains("error serializing parameter") {
+        return SqlError::permanent(source_text(e));
+    }
+    error(e)
+}
+
+fn source_text(e: &tokio_postgres::Error) -> String {
+    let mut text = e.to_string();
+    let mut source = std::error::Error::source(e);
+    while let Some(s) = source {
+        text.push_str(&format!(": {s}"));
+        source = s.source();
+    }
+    text
+}
+
+/// The client's TLS: the CA given (else the public roots) and a client
+/// certificate, if any.
+pub(crate) fn tls_config(credentials: &Credentials) -> Result<rustls::ClientConfig, SqlError> {
+    let bad = |what: &str, e: &dyn std::fmt::Display| SqlError::permanent(format!("{what}: {e}"));
+    let mut roots = rustls::RootCertStore::empty();
+    match &credentials.ca {
+        Some(ca) => {
+            for cert in CertificateDer::pem_slice_iter(ca) {
+                roots
+                    .add(cert.map_err(|e| bad("tls_ca", &e))?)
+                    .map_err(|e| bad("tls_ca", &e))?;
+            }
+            if roots.is_empty() {
+                return Err(SqlError::permanent("tls_ca: no certificate in it"));
+            }
+        }
+        None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+    }
+    let builder = rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::ring::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()
+    .map_err(|e| SqlError::permanent(e.to_string()))?
+    .with_root_certificates(roots);
+    match (&credentials.cert, &credentials.key) {
+        (Some(cert), Some(key)) => {
+            let chain = CertificateDer::pem_slice_iter(cert)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| bad("tls_cert", &e))?;
+            let key = PrivateKeyDer::from_pem_slice(key).map_err(|e| bad("tls_key", &e))?;
+            builder
+                .with_client_auth_cert(chain, key)
+                .map_err(|e| bad("the client certificate", &e))
+        }
+        (None, None) => Ok(builder.with_no_client_auth()),
+        _ => Err(SqlError::permanent("tls_cert and tls_key go together")),
+    }
+}
+
+/// Tests: the server `FLWRS_TEST_POSTGRES` names (plain TCP unless the URL
+/// says `sslmode=require`), if set.
+pub fn test_config() -> Option<PostgresConfig> {
+    let url = std::env::var("FLWRS_TEST_POSTGRES").ok()?;
+    Some(PostgresConfig {
+        tls: if url.contains("sslmode=require") {
+            TlsMode::VerifyFull
+        } else {
+            TlsMode::Disable
+        },
+        url,
+        max_connections: None,
+        connect_timeout_ms: Some(5_000),
+        statement_timeout_ms: None,
+        application_name: None,
+    })
+}
+
+#[cfg(test)]
+mod tests;

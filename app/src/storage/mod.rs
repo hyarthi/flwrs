@@ -2,9 +2,13 @@
 //! database's entities (scenes, graphs, uploads, drafts, undo history,
 //! configurator notes, plugins). Services talk to an [`Ops`] handle (a
 //! connection; [`Ops::begin`] gives a [`WriteTx`] on it) and never see
-//! SQL; each backend implements the traits (`sqlite`, the only one so
-//! far). The node queues' storage is the director's (`director::queue::store`).
+//! SQL; each backend implements the traits (`sqlite`, `postgres`,
+//! `mysql`). The node queues' storage is the director's (`director::queue::store`).
 
+#[cfg(feature = "mysql")]
+pub(crate) mod mysql;
+#[cfg(feature = "postgres")]
+pub(crate) mod postgres;
 pub(crate) mod sqlite;
 
 use crate::modules::node_config::SceneDefaults;
@@ -76,15 +80,13 @@ pub(crate) struct EdgeValues<'a> {
 }
 
 /// A draft's own row: its scene settings and where it started from.
-#[derive(sqlx::FromRow, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct DraftRow {
     pub scene_id: String,
     pub base_revision: i64,
     pub name: String,
     pub max_hops: Option<u32>,
-    #[sqlx(json)]
     pub defaults: SceneDefaults,
-    #[sqlx(json)]
     pub groups: Vec<Group>,
     pub base_hash: String,
     pub conflict: Option<String>,
@@ -101,7 +103,7 @@ pub(crate) struct DraftRow {
 }
 
 /// A draft node's or edge's own columns.
-#[derive(sqlx::FromRow, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RowMeta {
     pub id: String,
     /// The live row's content hash at the base; `None` = added in the draft.
@@ -127,9 +129,175 @@ pub(crate) trait MainStore: Send + Sync {
     /// [`Ops::begin`]).
     async fn conn(&self) -> Result<Box<dyn Ops>, StoreError>;
 
-    /// Tests run raw SQL against the SQLite backend (setting up odd states).
+    /// Tests run raw SQL against the database (setting up odd states).
     #[cfg(test)]
-    fn sqlite_pool(&self) -> &sqlx::SqlitePool;
+    fn raw(&self) -> Raw<'_>;
+}
+
+/// Tests: the database underneath, for raw SQL. Statements are written for
+/// both backends (`?N` parameters, plain SQL); [`Raw::execute`] turns them
+/// into Postgres' form when the tests run there.
+#[cfg(test)]
+pub(crate) enum Raw<'a> {
+    Sqlite(&'a flwrs_core::sqlite::Pool),
+    #[cfg(feature = "postgres")]
+    Postgres(&'a flwrs_core::postgres::deadpool_postgres::Pool),
+    #[cfg(feature = "mysql")]
+    Mysql(&'a flwrs_core::mysql::Pool),
+}
+
+#[cfg(test)]
+impl<'a> Raw<'a> {
+    /// The SQLite pool (tests of SQLite-only behaviour), if that's the backend.
+    pub(crate) fn sqlite(&self) -> Option<&'a flwrs_core::sqlite::Pool> {
+        match self {
+            Raw::Sqlite(pool) => Some(pool),
+            #[cfg(feature = "postgres")]
+            Raw::Postgres(_) => None,
+            #[cfg(feature = "mysql")]
+            Raw::Mysql(_) => None,
+        }
+    }
+
+    /// Runs one statement with `?N` parameters; the rows it changed.
+    pub(crate) async fn execute(
+        &self,
+        sql: &str,
+        params: Vec<flwrs_core::sqlite::rusqlite::types::Value>,
+    ) -> Result<u64, StoreError> {
+        match self {
+            Raw::Sqlite(pool) => Ok(pool.execute(sql.to_string(), params).await? as u64),
+            #[cfg(feature = "postgres")]
+            Raw::Postgres(pool) => {
+                let (sql, params) = postgres_form(sql, params);
+                let refs: Vec<&(dyn flwrs_core::postgres::tokio_postgres::types::ToSql + Sync)> =
+                    params.iter().map(|p| p.as_ref() as _).collect();
+                Ok(pool.get().await?.execute(&sql, &refs).await?)
+            }
+            #[cfg(feature = "mysql")]
+            Raw::Mysql(pool) => {
+                use flwrs_core::mysql::mysql_async::prelude::Queryable;
+                let (sql, params) = mysql_form(sql, params);
+                let mut c = pool.get().await?;
+                let result = c.exec_iter(sql, params).await?;
+                let n = result.affected_rows();
+                result.drop_result().await?;
+                Ok(n)
+            }
+        }
+    }
+
+    /// One integer `sql` answers (e.g. a count).
+    pub(crate) async fn query_i64(
+        &self,
+        sql: &str,
+        params: Vec<flwrs_core::sqlite::rusqlite::types::Value>,
+    ) -> Result<i64, StoreError> {
+        match self {
+            Raw::Sqlite(pool) => Ok(pool.query_one(sql.to_string(), params).await?),
+            #[cfg(feature = "postgres")]
+            Raw::Postgres(pool) => {
+                let (sql, params) = postgres_form(sql, params);
+                let refs: Vec<&(dyn flwrs_core::postgres::tokio_postgres::types::ToSql + Sync)> =
+                    params.iter().map(|p| p.as_ref() as _).collect();
+                Ok(pool.get().await?.query_one(&sql, &refs).await?.try_get(0)?)
+            }
+            #[cfg(feature = "mysql")]
+            Raw::Mysql(pool) => {
+                use flwrs_core::mysql::mysql_async::prelude::Queryable;
+                let (sql, params) = mysql_form(sql, params);
+                let n: Option<i64> = pool.get().await?.exec_first(sql, params).await?;
+                n.ok_or(StoreError::NotFound)
+            }
+        }
+    }
+}
+
+/// `?N` → `?`, with the values in the order they're used.
+#[cfg(all(test, feature = "mysql"))]
+fn mysql_form(
+    sql: &str,
+    params: Vec<flwrs_core::sqlite::rusqlite::types::Value>,
+) -> (String, Vec<flwrs_core::mysql::mysql_async::Value>) {
+    use flwrs_core::mysql::mysql_async::Value as My;
+    use flwrs_core::sqlite::rusqlite::types::Value;
+    let mut out = String::with_capacity(sql.len());
+    let mut values = vec![];
+    let mut chars = sql.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '?' {
+            out.push(ch);
+            continue;
+        }
+        let mut digits = String::new();
+        while let Some(d) = chars.peek().filter(|d| d.is_ascii_digit()) {
+            digits.push(*d);
+            chars.next();
+        }
+        let n: usize = digits.parse().expect("?N parameters");
+        out.push('?');
+        values.push(match &params[n - 1] {
+            Value::Integer(i) => My::from(*i),
+            Value::Real(f) => My::from(*f),
+            Value::Text(t) => My::from(t.as_str()),
+            Value::Blob(b) => My::from(b.as_slice()),
+            Value::Null => My::NULL,
+        });
+    }
+    (out, values)
+}
+
+/// `?N` → `$N` (a null as `NULL` in place, since Postgres types parameters
+/// by their place), and the values as Postgres parameters.
+#[cfg(all(test, feature = "postgres"))]
+#[allow(clippy::type_complexity)]
+fn postgres_form(
+    sql: &str,
+    params: Vec<flwrs_core::sqlite::rusqlite::types::Value>,
+) -> (
+    String,
+    Vec<Box<dyn flwrs_core::postgres::tokio_postgres::types::ToSql + Sync + Send>>,
+) {
+    use flwrs_core::sqlite::rusqlite::types::Value;
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    let mut numbers: Vec<usize> = Vec::new();
+    while let Some(ch) = chars.next() {
+        if ch != '?' {
+            out.push(ch);
+            continue;
+        }
+        let mut digits = String::new();
+        while let Some(d) = chars.peek().filter(|d| d.is_ascii_digit()) {
+            digits.push(*d);
+            chars.next();
+        }
+        let n: usize = digits.parse().expect("?N parameters");
+        if matches!(params.get(n - 1), Some(Value::Null)) {
+            out.push_str("NULL");
+        } else {
+            if !numbers.contains(&n) {
+                numbers.push(n);
+            }
+            out.push('$');
+            out.push_str(&(numbers.iter().position(|&m| m == n).unwrap() + 1).to_string());
+        }
+    }
+    let values = numbers
+        .iter()
+        .map(
+            |&n| -> Box<dyn flwrs_core::postgres::tokio_postgres::types::ToSql + Sync + Send> {
+                match &params[n - 1] {
+                    Value::Integer(i) => Box::new(*i),
+                    Value::Real(f) => Box::new(*f),
+                    Value::Text(t) => Box::new(t.clone()),
+                    Value::Blob(b) => Box::new(b.clone()),
+                    Value::Null => unreachable!(),
+                }
+            },
+        )
+        .collect();
+    (out, values)
 }
 
 /// A connection to the main database: every entity's operations.

@@ -1,0 +1,38 @@
+{
+  "manifest_version": 2,
+  "id": "sql-sink",
+  "name": "SQL writer",
+  "version": "0.0.1",
+  "type": "SINK",
+  "description": "Writes events to a SQL database (PostgreSQL): rows of a table inserted, upserted or deleted, or a statement per event, in batches of one transaction.",
+  "executable": "bin/flwrs-sql-sink",
+  "launch_args_schema": "schema/launch_args.json",
+  "launch_args_style": "flags",
+  "threads": {
+    "via": "arg",
+    "name": "threads"
+  },
+  "payload_schemas": {
+    "in": {
+      "from_launch_args": "/in_schema"
+    }
+  },
+  "configurator": {
+    "executable": "bin/flwrs-sql-sink-config",
+    "fields": [
+      "sql"
+    ],
+    "preflight": true
+  },
+  "runtime_defaults": {
+    "is_critical_path": false
+  },
+  "ui": {
+    "icon": "ui/sql.svg",
+    "categories": [
+      "Sink",
+      "Storage"
+    ],
+    "docs": "README.md"
+  }
+}

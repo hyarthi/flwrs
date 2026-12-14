@@ -1,0 +1,6 @@
+# flwrs-trellis settings for the SQL transform. Its test files need a
+# PostgreSQL server (${pg}, a URL) and a schema with their tables
+# (${schema}): tests/trellis.rs makes them when FLWRS_TEST_POSTGRES is set.
+
+[test]
+files = ["tests/trellis/*.test.toml"]

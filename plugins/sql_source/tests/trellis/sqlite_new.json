@@ -1,0 +1,9 @@
+{
+  "connection": {"type": "sqlite", "path": "${sqlite}"},
+  "query": "SELECT id, v FROM t WHERE id > :@cursor ORDER BY id",
+  "trigger": "interval",
+  "interval": "200ms",
+  "emit": "new",
+  "cursor": "id",
+  "cursor_start": 0
+}

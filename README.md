@@ -12,7 +12,7 @@ With flwrs you build workflows (data flows) of any complexity from **pre-compile
 > - a **web UI** served by the server: a visual scene editor (drafts with undo, review and submit; node settings generated from each plugin's schema; an edge mapping editor with a live test; groups with shared core budgets; a canvas for plugins whose settings are a graph, with live per-node stats and video), the live scenes list, plugin pages, an overview with live charts, and the server's own configuration; everything it does is also in the REST API;
 > - running scenes: the director launches and supervises plugins (local, or remote over TLS with tokens or client certificates), checks each node before it starts (pre-flight), routes events through bounded queues (credit-based flow control, at-least-once delivery with acks, optionally durable on disk), applies edge mappings (dot notation and Lua), and applies edits to a running scene as a diff, restarting only what changed;
 > - scene export / import between servers, status endpoints, and telemetry export (OpenTelemetry, or local files);
-> - twenty-eight base plugins in Rust (HTTP, WebSocket and MQTT in and out, push to browsers, files in and out, locally or in object stores (S3, GCS, Azure: watched folders, files followed as they grow, records streamed, batches, resumable transfers, file operations per event), serial devices in, out and both ways by a packet schema, a ticker, Lua scripting, a key-value store (SQLite or Redis: lookups, counters, seen-before checks), data formats (CSV, XML, YAML, MessagePack, spreadsheets, Parquet, Avro, Protobuf, schema registries), JSON Schema validation, hashes, webhook signatures, encryption and compression, windowed aggregation, flow control presets, a debug sink with an event log) and a **vision source** (ML models on a camera, an IP camera over RTSP, a GStreamer pipeline or a video: detection, pose, hands and gestures, tracking, rules), plus minimal demo plugins in Python, Go, TypeScript and Java.
+> - thirty-two base plugins in Rust (HTTP, WebSocket and MQTT in and out, push to browsers, files in and out, locally or in object stores (S3, GCS, Azure: watched folders, files followed as they grow, records streamed, batches, resumable transfers, file operations per event), serial devices in, out and both ways by a packet schema, a ticker, Lua scripting, a key-value store (SQLite or Redis: lookups, counters, seen-before checks), SQL databases in, out and per event (PostgreSQL: queries on a schedule or on NOTIFY, new or changed rows, a change stream (logical replication), lookups, batched writes), data formats (CSV, XML, YAML, MessagePack, spreadsheets, Parquet, Avro, Protobuf, schema registries), JSON Schema validation, hashes, webhook signatures, encryption and compression, windowed aggregation, flow control presets, a debug sink with an event log) and a **vision source** (ML models on a camera, an IP camera over RTSP, a GStreamer pipeline or a video: detection, pose, hands and gestures, tracking, rules), plus minimal demo plugins in Python, Go, TypeScript and Java.
 >
 > Ready-made demos live in [flwrs-demos](https://github.com/hyarthi/flwrs-demos) (below).
 >
@@ -132,7 +132,7 @@ Runs (each with per-scenario JSON, `summary.csv` and a Markdown report):
 | `examples/plugins/` | — | Minimal, unsupported demo plugins (HTTP sinks in Python, Go, TypeScript and Java). |
 | `trellis/` | `flwrs-trellis` | Developer toolkit for plugins (any language): `package`, `audit` (protocol conformance), `test`, `bench`, and `suite` (the benchmark suite). `cargo trellis <command>` in this repo (`cargo trellis-release …`: an optimised build). |
 | `bench/` | — | The benchmark suite's scenarios, machines and results ([below](#benchmarks)). |
-| `docs/` | — | Specifications for plugin authors: the [plugin protocol](docs/protocol.md) and the [plugin specification](docs/plugin-spec.md) (packages, manifests, launching). |
+| `docs/` | — | Specifications for plugin authors: the [plugin protocol](docs/protocol.md) and the [plugin specification](docs/plugin-spec.md) (packages, manifests, launching); the server's [configuration reference](docs/configuration.md) and [sample configs](docs/config-examples/). |
 | `ideas/` | — | Design notes for possible future work. |
 
 See [AGENTS.md](AGENTS.md) for a file-by-file map.
@@ -170,69 +170,25 @@ cargo trellis package plugins/http_sink --out dist/   # release build of a plugi
 
 ## Running the server
 
-Create a `config.toml` (pass a different path with `--config`). Every section is optional: `[http]` defaults to `0.0.0.0:80`, `[logging]` to console output at INFO, `[db.main]` to `main.db`, `[hub]` (where plugins connect) to `127.0.0.1` on a free port, `[director]` to a hop limit of 32, `[plugins]` to `./plugins` with uploads off, and `[telemetry]` to no export at all.
+The server reads one TOML file, `config.toml` in the working directory (pass another path with `--config`). Every section is optional: without one the server listens on port 80, logs to the console at INFO, keeps its data in SQLite files in the working directory, and lets only this machine use the API and the web UI.
+
+- **[Configuration reference](docs/configuration.md):** every section and key, with its default and what it does.
+- **[Sample configs](docs/configuration.md#sample-files)** ([`docs/config-examples/`](docs/config-examples/)): a minimal one, a server behind a reverse proxy, an edge device, Postgres and MySQL stores, remote plugins over TLS, telemetry.
+
+A small config to start from:
 
 ```toml
 [http]
-host = "0.0.0.0"
 port = 8080
-# enabled = true      # false: no management API and no web UI (scenes still run; e.g. an edge box once configured)
-# swagger_ui = false  # opt-in: Swagger UI at /swagger-ui (builds with the swagger-ui feature); /api-docs/openapi.json is always served
-# config_edit = false # let the web UI's server page edit this file (some keys stay locked; saving asks for the key again; only set here)
 
-[server]             # restarts from the web UI's server page
-# restart = "exec"     # exec: restart in place (Unix: same PID, so systemd / launchd keep tracking it); exit: stop with status 75 for a service manager
-# confirm_timeout_s = 120  # after a restart with a changed config, confirm it on the page within this time or the previous config comes back
-
-[http.auth]          # who may use the API and the web UI; without a key, loopback clients only
-# secret_key = "…"    # or secret_key_file = "/run/secrets/flwrs-key", or FLWRS_SECRET_KEY; at least 16 bytes (openssl rand -hex 32)
-# session_ttl = "7d"  # how long a login lasts
-# allowed_origins = ["https://flwrs.example.com"]   # a proxy serving the UI under another name
-# secure_cookie = true   # default: when a proxy says the request came over HTTPS (X-Forwarded-Proto)
-
-[runtime]
-# threads = 0        # cores the server uses: 1 = single-threaded, N = main + N - 1 workers; 0 / unset = one worker per core
-
-[logging]
-format = "PLAIN"
-level = "INFO"
-
-[[logging.sinks]]
-sink_type = "CONSOLE"
-
-[db.main]
-filename = "main.db"
+[http.auth]
+secret_key_file = "/etc/flwrs/secret-key"   # at least 16 bytes: openssl rand -hex 32
 
 [hub]
-host = "127.0.0.1"   # local plugins connect here (plain TCP)
-port = 7400          # 0 = pick a free port
-# max_inflight_bytes = 536870912   # all queued events, across scenes
-# heartbeat_interval_ms = 10000    # PING every connection this often (0 = never)
-# credit_window = 64               # events a producer with CREDITS may have in flight
-# max_unacked = 1024               # upper bound for a consumer's window (default_max_unacked = 64)
-# max_pending_connections = 256    # connections still in their handshake; more are closed at once (0 = no limit)
-# max_pending_per_ip = 8           # the same per source address; loopback not counted (0 = no limit)
+port = 7400            # a fixed port for plugins (0 = a free one, fine for local plugins)
 
-[hub.tls]            # optional: a second listener, with TLS, for remote plugins (remote feature)
-port = 7401
-cert = "hub.pem"     # the hub's certificate chain and key (PEM)
-key = "hub.key"
-# client_ca = "clients-ca.pem"     # CA of the client certificates of mtls nodes
-# host = "0.0.0.0"
-
-[director]
-# max_hops = 32      # an event is dropped after this many handovers (stops loops); scenes can override it
-# queue_store = "sqlite"     # the store spill and durable queues use (see Stores)
-# spool_dir = "./scenes"     # SQLite stores: queue files (relative to the store's dir)
-# spill_default = false      # spill for nodes that don't say
-# nodes_dir = "./nodes"      # local nodes' folders (their working directories)
-# files_dir = "./files"      # files uploaded to nodes
-# plugin_threads = 0         # cores each local plugin may use, for nodes that don't set runtime.threads (0 = the plugins decide)
-
-[scenes]
-# max_upload_bytes = 1073741824   # one file uploaded to a node
-# max_import_bytes = 1073741824   # one scene import (and what an archive unpacks to)
-# stream_interval_ms = 1000       # how often the live list (GET /api/scenes/stream) sends status
+[plugins]
+allow_upload = true    # install plugins from the web UI (uploads are code this server runs)
 ```
 
 ```sh
@@ -396,12 +352,83 @@ With **spill to disk** (`"queue": {"spill": {"enabled": true}}`, or `[director] 
 
 **Durable queues** (`"queue": {"durable": true}`, or the scene's `defaults.durable`): every event is committed to the node's queue store before its producer is told it's taken, and stays there until the consumer acks it, so it survives a server restart or a power loss. Limits are the spill ones (`spill.*`): memory is a cache of the oldest events, and the disk limits make the queue full. When a durable node's scene is disabled, its file stays and is delivered when the scene runs again (or dropped with `DELETE …/spool`). Files of deleted scenes and removed nodes are deleted, also at start-up.
 
-**Stores.** Where the server keeps its data is configured per feature, through named stores. `[stores.<name>]` defines one (its `backend`, and that backend's settings); a store named `sqlite` (files on this machine) always exists, so a config without `[stores]` works as is. The main database names its store in `[db.main] store`, node queues in `[director] queue_store`, overridden per scene (`defaults.queue_store`) and per node (`runtime.queue.store`). SQLite is the only backend so far; the groundwork is there for others (e.g. Postgres) to be added. A SQLite store's `dir` is the base folder of its features' relative file settings (`[db.main] filename`, `[director] spool_dir`), so two SQLite stores can keep queues on different disks. A node moved to another queue store gets a fresh queue: what its durable queue held in the old store is dropped, as when its queue kind changes. A node or scene naming a store the server doesn't have is a problem in the scene's check (it won't start).
+**Stores.** Where the server keeps its data is configured per feature, through named stores. `[stores.<name>]` defines one (its `backend`, and that backend's settings); a store named `sqlite` (files on this machine) always exists, so a config without `[stores]` works as is. The main database names its store in `[db.main] store`, node queues in `[director] queue_store`, overridden per scene (`defaults.queue_store`) and per node (`runtime.queue.store`). There are three backends: `sqlite` (files on this machine), `postgres` (a Postgres server, 12 or newer) and `mysql` (MySQL 8.0+ or MariaDB 10.6+); the last two in `full` builds. A SQLite store's `dir` is the base folder of its features' relative file settings (`[db.main] filename`, `[director] spool_dir`), so two SQLite stores can keep queues on different disks. A node moved to another queue store gets a fresh queue: what its durable queue held in the old store is dropped, as when its queue kind changes. A node or scene naming a store the server doesn't have is a problem in the scene's check (it won't start).
+
+A Postgres store keeps each feature's tables in a schema of its own, created if it's missing: the main database in `[db.main] schema` (default `flwrs_main`), node queues in `[director] queue_schema` (default `flwrs_queues`). So one database can serve several features, or several servers (each with its own schemas). Its connection is TLS with the server's certificate and name checked (`tls = "verify_full"`, against `ca` or the public roots; `client_cert` / `client_key` for servers that ask for one), or plain TCP with `tls = "disable"`. Durable queues' events are committed to Postgres before their producer is told they're taken; spill queues' overflow goes to unlogged tables (lost on a database crash, like a spill file on a server restart).
+
+By default each queue gets a table of its own (`[director] queue_tables = "per_queue"`), named `queue_<n>` after its row in the schema's `queues` registry (which says what scene and node it belongs to; so does the table's comment). Postgres keeps a file per table, so a busy queue's churn stays out of the others' way, and a queue's space comes back when it's emptied or dropped. That needs the right to create tables in the schema. For a role without it, `queue_tables = "shared"` keeps every queue's events in two shared tables, which an administrator can create beforehand:
+
+```sql
+CREATE SCHEMA flwrs_queues;  -- [director] queue_schema
+SET search_path = flwrs_queues;
+CREATE SEQUENCE queue_seq;
+CREATE TABLE queues (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, store TEXT NOT NULL,
+    scene_id TEXT NOT NULL, node_id TEXT NOT NULL, durable BOOLEAN NOT NULL,
+    layout TEXT NOT NULL DEFAULT 'shared' CHECK (layout IN ('shared', 'per_queue')));
+CREATE INDEX queues__node_idx ON queues (store, scene_id, node_id);
+CREATE TABLE durable_events (
+    queue_id BIGINT NOT NULL REFERENCES queues (id) ON DELETE CASCADE,
+    seq BIGINT NOT NULL DEFAULT nextval('queue_seq'), enqueue_time BIGINT NOT NULL,
+    size BIGINT NOT NULL, header BYTEA NOT NULL, event BYTEA NOT NULL,
+    PRIMARY KEY (queue_id, seq));
+CREATE UNLOGGED TABLE spill_events (
+    queue_id BIGINT NOT NULL,
+    seq BIGINT NOT NULL DEFAULT nextval('queue_seq'), enqueue_time BIGINT NOT NULL,
+    size BIGINT NOT NULL, header BYTEA NOT NULL, event BYTEA NOT NULL,
+    PRIMARY KEY (queue_id, seq));
+GRANT USAGE ON SCHEMA flwrs_queues TO flwrs;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA flwrs_queues TO flwrs;
+GRANT USAGE ON SEQUENCE queue_seq TO flwrs;
+```
+
+A **MySQL or MariaDB** store (`backend = "mysql"`: MySQL 8.0+, MariaDB 10.6+; in `full` builds) works the same way, with a database in place of each schema (`[db.main] schema`, `[director] queue_schema`; created if missing, `utf8mb4` with binary collation). Its connection is TLS by default as above. MySQL has no unlogged tables, so spill queues are written like durable ones, and its DDL isn't transactional. For a user that may not create tables or databases, `queue_tables = "shared"` with these made beforehand:
+
+```sql
+CREATE DATABASE flwrs_queues CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;  -- [director] queue_schema
+USE flwrs_queues;
+CREATE TABLE flwrs_write_lock (id TINYINT PRIMARY KEY) ENGINE = InnoDB;
+INSERT INTO flwrs_write_lock (id) VALUES (1);
+CREATE TABLE queues (
+    id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, store VARCHAR(255) NOT NULL,
+    scene_id VARCHAR(255) NOT NULL, node_id VARCHAR(255) NOT NULL, durable BOOLEAN NOT NULL,
+    layout VARCHAR(16) NOT NULL CHECK (layout IN ('shared', 'per_queue')),
+    KEY queues__node_idx (store, scene_id, node_id)) ENGINE = InnoDB;
+CREATE TABLE queue_seq (id TINYINT NOT NULL PRIMARY KEY, next BIGINT NOT NULL) ENGINE = InnoDB;
+INSERT INTO queue_seq (id, next) VALUES (1, 0);
+CREATE TABLE durable_events (
+    queue_id BIGINT NOT NULL, seq BIGINT NOT NULL, enqueue_time BIGINT NOT NULL,
+    size BIGINT NOT NULL, header LONGBLOB NOT NULL, event LONGBLOB NOT NULL,
+    PRIMARY KEY (queue_id, seq),
+    FOREIGN KEY (queue_id) REFERENCES queues (id) ON DELETE CASCADE) ENGINE = InnoDB;
+CREATE TABLE spill_events (
+    queue_id BIGINT NOT NULL, seq BIGINT NOT NULL, enqueue_time BIGINT NOT NULL,
+    size BIGINT NOT NULL, header LONGBLOB NOT NULL, event LONGBLOB NOT NULL,
+    PRIMARY KEY (queue_id, seq)) ENGINE = InnoDB;
+GRANT SELECT, INSERT, UPDATE, DELETE ON flwrs_queues.* TO 'flwrs'@'%';
+```
+
+Switching between the two keeps durable queues' events: each is moved to the new layout when its scene next starts. There's no free-space guard there (`spill_min_free_bytes` is for file stores): the database's disk is its administrator's. Moving an existing server's data from SQLite to Postgres or MySQL isn't supported yet: a new store starts empty (export scenes as `.far` files and import them).
 
 ```toml
 [stores.fast]
 backend = "sqlite"
 dir = "/mnt/ssd/flwrs"     # queue files under /mnt/ssd/flwrs/<spool_dir>
+
+[stores.pg]
+backend = "postgres"
+url = "postgres://flwrs@db.example.com:5432/flwrs"
+password_file = "/run/secrets/flwrs-pg"   # or password = "…" (a secret on the server page)
+# tls = "verify_full"; ca = "/etc/flwrs/pg-ca.pem"; client_cert = "…"; client_key = "…"
+# max_connections = 10; connect_timeout_ms = 10000
+
+[stores.my]
+backend = "mysql"          # MySQL 8.0+ or MariaDB 10.6+
+url = "mysql://flwrs@db.example.com:3306"
+# password_file = "…"; tls = "verify_full"; ca = "…" (as for Postgres)
+
+[db.main]
+store = "pg"               # scenes, nodes, drafts, plugins: in schema flwrs_main
 
 [director]
 queue_store = "fast"       # spill and durable queues go there unless a node or scene says otherwise
@@ -629,7 +656,7 @@ Plugins are packaged and run as described in the [plugin specification](docs/plu
 flwrs is in early development. The main things still missing, roughly in order:
 
 1. **More base plugins.** Common sources, transforms and sinks, so typical workflows need no custom plugin: still missing are files, databases and general ML inference as a transform, among others. What there is today is listed in [docs/plugins.md](docs/plugins.md).
-2. **Alternative storage back-ends**, such as PostgreSQL. Today scenes, nodes, edges and the plugin registry live in SQLite only (the `Database` enum in `flwrs-core` has a single variant); a shared database is also a step towards running several servers.
+2. **More storage back-ends.** The main database and node queues can live in SQLite, PostgreSQL or MySQL / MariaDB (see *Stores*); next are tools to move a server's data between stores. A shared database is also a step towards running several servers.
 3. **Running as a cluster.** The server currently runs in **single-node mode only**: one server runs every scene it has, and there's no swarming, no handover of scenes between servers, and no load balancing. Remote plugins can run on other machines, but they all connect to one hub. Running properly in a data-centre environment (in-cluster) needs scenes spread across servers, failover, and load balancing.
 4. **Profiling and optimisation.** Throughput, latency and memory are measured per plugin with `trellis bench` (each plugin's README has a *Footprint* section), and for the server with its plugins by the [benchmark suite](#benchmarks): so far on a Raspberry Pi 3; more machines (an Intel NUC, a laptop, a server) are next. Done so far: credit handed to a source's waiting senders in order, longest-waiting first (up to 1.7× for sources whose clients outrun their credit); per-connection buffer settings for the WebSocket plugins (~130 → ~11 KiB per push-sink client); a small HTTP/2 send buffer for the server plugins (1 000 HTTP/2 SSE subscribers: ~3.7× the throughput at a fifth of the memory); trellis's own timer lateness kept out of its latency numbers. Open: batching writes to many WebSocket clients, durable queues' fixed 5 ms batching window, keyed parallelism in the script transforms, TLS handshake cost when connections churn, and the HTTP and WebSocket sources' binary sizes (18–22 MB). See `ideas/` for the designs.
 5. **The web UI, beyond a single admin.** The UI itself is in: login with the secret key, the overview (live charts while it's open), the scenes list, the scene editor (canvas, drafts with undo and review, node settings with templates, the edge mapping editor with a live test, live flow and health on the canvas), node logs and stats, plugin pages and the remote plugin wizard, and the server's configuration with guarded restarts. Next: users in a database and single sign-on (OIDC), drafts per user (today one per scene), history beyond what an open page has seen (from the telemetry files), and settings that apply without a restart.

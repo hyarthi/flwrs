@@ -42,7 +42,7 @@ use ulid::Ulid;
 
 const MAX_NAME_CHARS: usize = 200;
 
-#[derive(sqlx::FromRow, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct Scene {
     pub id: String,
     pub name: String,
@@ -50,10 +50,8 @@ pub(crate) struct Scene {
     /// Hop limit for this scene; `None` = the server default.
     pub max_hops: Option<u32>,
     /// Defaults for the scene's nodes (durable queues, remote auth).
-    #[sqlx(json)]
     pub defaults: SceneDefaults,
     /// Groups of the scene's nodes (membership is on the nodes).
-    #[sqlx(json)]
     pub groups: Vec<Group>,
     /// Counts committed changes to the live graph (settings, nodes, edges,
     /// uploads); a draft remembers the one it's based on.
@@ -62,12 +60,11 @@ pub(crate) struct Scene {
     pub update_time: chrono::DateTime<Local>,
 }
 
-#[derive(sqlx::FromRow, Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct NodeRow {
     pub id: String,
     pub name: Option<String>,
     pub scene_id: String,
-    #[sqlx(rename = "type")]
     pub node_type: String,
     pub plugin_id: String,
     pub plugin_version: Option<String>,
@@ -205,7 +202,7 @@ pub(crate) type InnerPlaces =
     BTreeMap<String, BTreeMap<String, BTreeMap<String, Option<Position>>>>;
 
 /// A node using a plugin.
-#[derive(Debug, Clone, sqlx::FromRow, serde::Serialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
 pub(crate) struct PluginUse {
     pub plugin_id: String,
     pub scene_id: String,
@@ -297,7 +294,7 @@ impl TryFrom<NodeRow> for Node {
     }
 }
 
-#[derive(sqlx::FromRow, Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct EdgeRow {
     pub id: String,
     pub name: Option<String>,
@@ -416,6 +413,7 @@ fn not_found(what: &'static str) -> impl Fn(StoreError) -> ServiceError {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ListFilters {
     pub(crate) offset: i64,
     pub(crate) limit: i64,
@@ -2753,20 +2751,18 @@ pub(crate) mod tests {
     /// launch args, a Lua code field, secrets) straight in the DB; their
     /// files aren't needed for config-time tests.
     async fn install_other_types(plugins: &PluginFixture) {
-        let db = plugins.service.db().sqlite_pool();
-        let mut conn = db.acquire().await.unwrap();
-        sqlx::query("INSERT INTO plugins (id, name, version, \"type\", manifest, launch_args_schema, out_schema, install_path, archive_sha256) VALUES ('test-script', 'Script', '1.0.0', 'TRANSFORM', $1, $2, $3, '/nonexistent/test-script', 'x')")
-            .bind(r#"{"manifest_version":2,"id":"test-script","name":"Script","version":"1.0.0","type":"TRANSFORM","executable":"run","launch_args_schema":"l.json","payload_schemas":{"in":{"from_launch_args":"/schemas/in"},"out":{"from_launch_args":"/schemas/out","default":"o.json"}}}"#)
-            .bind(r#"{"type":"object","additionalProperties":false,"properties":{
+        let db = plugins.service.db().raw();
+        db.execute(
+        "INSERT INTO plugins (id, name, version, \"type\", manifest, launch_args_schema, out_schema, install_path, archive_sha256) VALUES ('test-script', 'Script', '1.0.0', 'TRANSFORM', ?1, ?2, ?3, '/nonexistent/test-script', 'x')",
+        flwrs_core::sqlite::args![r#"{"manifest_version":2,"id":"test-script","name":"Script","version":"1.0.0","type":"TRANSFORM","executable":"run","launch_args_schema":"l.json","payload_schemas":{"in":{"from_launch_args":"/schemas/in"},"out":{"from_launch_args":"/schemas/out","default":"o.json"}}}"#, r#"{"type":"object","additionalProperties":false,"properties":{
                 "schemas":{"type":"object","properties":{"in":{"type":"object"},"out":{"type":"object"}}},
                 "script":{"type":"string","x-flwrs-launch":{"via":"file"},"x-flwrs-code":{"language":"lua","params":["payload","meta"]}},
                 "api_key":{"type":"string","writeOnly":true,"x-flwrs-launch":{"via":"env"}},
                 "model":{"type":"string","x-flwrs-launch":{"via":"file","source":"upload"}},
-                "key":{"type":"string","writeOnly":true,"x-flwrs-launch":{"via":"file","source":"upload"}}}}"#)
-            .bind(r#"{"fields":[{"key":"text","type":"STRING"}]}"#)
-            .execute(&mut *conn)
-            .await
-            .unwrap();
+                "key":{"type":"string","writeOnly":true,"x-flwrs-launch":{"via":"file","source":"upload"}}}}"#, r#"{"fields":[{"key":"text","type":"STRING"}]}"#],
+    )
+    .await
+    .unwrap();
         for (id, t, manifest) in [
             (
                 "test-source",
@@ -2779,14 +2775,12 @@ pub(crate) mod tests {
                 r#"{"manifest_version":1,"id":"test-transform","name":"T","version":"1.0.0","type":"TRANSFORM","executable":"run","payload_schemas":{"in":"i.json","out":"o.json"}}"#,
             ),
         ] {
-            sqlx::query("INSERT INTO plugins (id, name, version, \"type\", manifest, install_path, archive_sha256) VALUES ($1, $1, '1.0.0', $2, $3, $4, 'x')")
-                .bind(id)
-                .bind(t)
-                .bind(manifest)
-                .bind(format!("/nonexistent/{id}"))
-                .execute(&mut *conn)
-                .await
-                .unwrap();
+            db.execute(
+        "INSERT INTO plugins (id, name, version, \"type\", manifest, install_path, archive_sha256) VALUES (?1, ?1, '1.0.0', ?2, ?3, ?4, 'x')",
+        flwrs_core::sqlite::args![id, t, manifest, format!("/nonexistent/{id}")],
+    )
+    .await
+    .unwrap();
         }
     }
 
@@ -3027,13 +3021,13 @@ pub(crate) mod tests {
             .await;
         assert_eq!(remote.node_type, "SINK");
         // One made local behind the service's back (an import, an old row): the check lists it.
-        let db = f.plugins.service.db().sqlite_pool();
-        let mut conn = db.acquire().await.unwrap();
-        sqlx::query("UPDATE scene_nodes SET config = '{}' WHERE id = $1")
-            .bind(&remote.id)
-            .execute(&mut *conn)
-            .await
-            .unwrap();
+        let db = f.plugins.service.db().raw();
+        db.execute(
+            "UPDATE scene_nodes SET config = '{}' WHERE id = ?1",
+            flwrs_core::sqlite::args![&remote.id],
+        )
+        .await
+        .unwrap();
         let check = f.service.check(&s.id).await.unwrap();
         assert!(
             check
@@ -3419,16 +3413,14 @@ pub(crate) mod tests {
     async fn nodes_listening_on_the_same_address_are_warned_about() {
         let f = fixture().await;
         {
-            let db = f.service.plugins.db().sqlite_pool();
-            let mut conn = db.acquire().await.unwrap();
-            sqlx::query("INSERT INTO plugins (id, name, version, \"type\", manifest, launch_args_schema, in_schema, install_path, archive_sha256) VALUES ('test-listener', 'L', '1.0.0', 'SINK', $1, $2, $3, '/nonexistent/test-listener', 'x')")
-                .bind(r#"{"manifest_version":2,"id":"test-listener","name":"L","version":"1.0.0","type":"SINK","executable":"run","launch_args_schema":"l.json","payload_schemas":{"in":"i.json"}}"#)
-                .bind(r#"{"type":"object","additionalProperties":false,"properties":{
-                    "listen":{"type":"string","default":"127.0.0.1:8080","x-flwrs-listen":true}}}"#)
-                .bind(r#"{"fields":[{"key":"text","type":"STRING"}]}"#)
-                .execute(&mut *conn)
-                .await
-                .unwrap();
+            let db = f.service.plugins.db().raw();
+            db.execute(
+        "INSERT INTO plugins (id, name, version, \"type\", manifest, launch_args_schema, in_schema, install_path, archive_sha256) VALUES ('test-listener', 'L', '1.0.0', 'SINK', ?1, ?2, ?3, '/nonexistent/test-listener', 'x')",
+        flwrs_core::sqlite::args![r#"{"manifest_version":2,"id":"test-listener","name":"L","version":"1.0.0","type":"SINK","executable":"run","launch_args_schema":"l.json","payload_schemas":{"in":"i.json"}}"#, r#"{"type":"object","additionalProperties":false,"properties":{
+                    "listen":{"type":"string","default":"127.0.0.1:8080","x-flwrs-listen":true}}}"#, r#"{"fields":[{"key":"text","type":"STRING"}]}"#],
+    )
+    .await
+    .unwrap();
         }
         let listen = |at: Option<&str>| match at {
             Some(at) => json!({"launch": "local", "launch_args": {"listen": at}}),
@@ -3466,13 +3458,13 @@ pub(crate) mod tests {
             .await;
         assert_eq!(warnings(f.service.check(&scene.id).await.unwrap()).len(), 1);
         {
-            let db = f.service.plugins.db().sqlite_pool();
-            let mut conn = db.acquire().await.unwrap();
-            sqlx::query("UPDATE scenes SET enabled = TRUE WHERE id = $1")
-                .bind(&other.id)
-                .execute(&mut *conn)
-                .await
-                .unwrap();
+            let db = f.service.plugins.db().raw();
+            db.execute(
+                "UPDATE scenes SET enabled = TRUE WHERE id = ?1",
+                flwrs_core::sqlite::args![&other.id],
+            )
+            .await
+            .unwrap();
         }
         let found = warnings(f.service.check(&scene.id).await.unwrap());
         assert_eq!(found.len(), 2, "{found:?}");

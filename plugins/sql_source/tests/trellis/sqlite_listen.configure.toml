@@ -1,0 +1,4 @@
+name = "SQLite has no notifications"
+launch_args = "sqlite_listen.json"
+expect = "error"
+errors_contain = ["sqlite has no notifications"]

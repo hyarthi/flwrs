@@ -32,6 +32,8 @@ pub(crate) fn init() -> Result<&'static DirectorHandle, String> {
             default_store: config.queue_store.clone(),
             spool_dir: config.spool_dir.clone(),
             min_free_bytes: config.spill_min_free_bytes,
+            postgres_schema: config.queue_schema.clone(),
+            postgres_tables: config.queue_tables,
         },
     )?;
     let (handle, _) = DIRECTOR.get_or_init(|| {

@@ -510,6 +510,28 @@ pub(crate) use preflight::preflight;
 mod tests {
     use super::*;
 
+    /// The sample configs in `docs/config-examples/` are ones the server takes.
+    /// (Files they name, such as a key file, needn't exist here.)
+    #[test]
+    fn sample_configs_pass_the_check() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/config-examples");
+        let mut seen = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "toml") {
+                continue;
+            }
+            seen += 1;
+            let text = std::fs::read_to_string(&path).unwrap();
+            let problems: Vec<_> = check(&text)
+                .into_iter()
+                .filter(|p| !p.message.starts_with("secret_key_file "))
+                .collect();
+            assert!(problems.is_empty(), "{}: {problems:#?}", path.display());
+        }
+        assert!(seen > 0, "no samples in {}", dir.display());
+    }
+
     #[test]
     fn checks_report_syntax_unknown_keys_and_values() {
         assert!(check("").is_empty());

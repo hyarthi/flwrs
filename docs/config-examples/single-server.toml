@@ -1,0 +1,48 @@
+# One server on a host or VM, reached over the network through a reverse proxy
+# that terminates TLS (nginx, Caddy, Traefik) and forwards to 127.0.0.1:8080.
+# Data under /var/lib/flwrs, logs in rotating files, plugins installed from the
+# web UI with an admin token.
+#
+# Every key: docs/configuration.md
+
+[http]
+host = "127.0.0.1"           # only the proxy talks to the server
+port = 8080
+config_edit = true           # the web UI's server page may edit this file
+
+[http.auth]
+# The key isn't kept in this file: put it in FLWRS_SECRET_KEY (e.g. a systemd
+# EnvironmentFile), or name a file with secret_key_file.
+session_ttl = "12h"
+allowed_origins = ["https://flwrs.example.com"]
+secure_cookie = true
+
+[server]
+restart = "exit"             # systemd (Restart=always) starts it again
+
+[logging]
+level = "INFO"
+
+[[logging.sinks]]
+sink_type = "FILE"
+file_directory = "/var/log/flwrs"
+file_max_size_bytes = 10485760
+file_max_log_history = 20
+
+[stores.sqlite]              # replaces the built-in store: its files go here
+backend = "sqlite"
+dir = "/var/lib/flwrs"
+
+[db.main]
+filename = "main.db"         # /var/lib/flwrs/main.db
+
+[director]
+spool_dir = "scenes"         # /var/lib/flwrs/scenes (queue files)
+nodes_dir = "/var/lib/flwrs/nodes"
+files_dir = "/var/lib/flwrs/files"
+spill_default = true         # full queues go on to disk instead of blocking
+
+[plugins]
+dir = "/var/lib/flwrs/plugins"
+allow_upload = true
+# admin_token = "…"          # set it: uploads are code this server runs

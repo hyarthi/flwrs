@@ -1,0 +1,20 @@
+name = "rows upserted by the event's id"
+launch_args = "table.json"
+
+[[steps]]
+send = "payloads/a.json"
+expect_ack = "ack"
+
+# The same event again (same event id): the same row.
+[[steps]]
+redeliver = 1
+expect_ack = "ack"
+
+[[steps]]
+send = "payloads/b.json"
+expect_ack = "ack"
+
+# A NOT NULL column without a value: refused for good.
+[[steps]]
+send = "payloads/nodevice.json"
+expect_ack = { nack = { retryable = false } }

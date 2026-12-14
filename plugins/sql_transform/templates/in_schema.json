@@ -1,0 +1,6 @@
+{
+  "fields": [
+    { "key": "device", "type": "STRING", "description": "The device's id" },
+    { "key": "value", "type": "F64" }
+  ]
+}

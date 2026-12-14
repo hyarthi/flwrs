@@ -22,6 +22,10 @@ pub const BUILT_IN: &str = "sqlite";
 pub enum StoreConfig {
     /// SQLite files on this machine.
     Sqlite(SqliteStore),
+    /// A Postgres server (builds with the `postgres` feature).
+    Postgres(PostgresStore),
+    /// A MySQL or MariaDB server (builds with the `mysql` feature).
+    Mysql(MysqlStore),
 }
 
 impl StoreConfig {
@@ -29,6 +33,8 @@ impl StoreConfig {
     pub fn backend(&self) -> &'static str {
         match self {
             StoreConfig::Sqlite(_) => "sqlite",
+            StoreConfig::Postgres(_) => "postgres",
+            StoreConfig::Mysql(_) => "mysql",
         }
     }
 }
@@ -53,6 +59,140 @@ impl SqliteStore {
             _ => path.to_path_buf(),
         }
     }
+}
+
+/// `backend = "postgres"`: a Postgres server (12 or newer). Each feature
+/// keeps its tables in a schema of its own (the main DB: `[db.main]
+/// schema`), so several features, or servers, may share one database.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PostgresStore {
+    /// Where to connect: a URL (`postgres://user@host:5432/database`) or
+    /// libpq's `key=value` form. A password may be in it, or below.
+    pub url: String,
+    /// The password, unless the URL has it (or `password_file`).
+    #[serde(default)]
+    pub password: Option<String>,
+    /// A file holding the password (trailing whitespace ignored).
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub password_file: Option<PathBuf>,
+    /// `verify_full` (the default): TLS, the server's certificate checked
+    /// against `ca` (or the public roots) and its name; `disable`: plain TCP
+    /// (a socket on this machine, or a trusted network).
+    #[serde(default)]
+    pub tls: PostgresTls,
+    /// CA certificates (PEM) the server's certificate must chain to.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub ca: Option<PathBuf>,
+    /// A client certificate (PEM chain) and its key, for servers that ask.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub client_cert: Option<PathBuf>,
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub client_key: Option<PathBuf>,
+    /// Connections per feature using the store (the main DB, the queues).
+    #[serde(default = "PostgresStore::default_max_connections")]
+    pub max_connections: usize,
+    /// How long to wait for a connection to open.
+    #[serde(default = "PostgresStore::default_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+}
+
+impl PostgresStore {
+    fn default_max_connections() -> usize {
+        10
+    }
+
+    fn default_connect_timeout_ms() -> u64 {
+        10_000
+    }
+
+    /// A store at `url` with the defaults (tests and tools).
+    pub fn at(url: &str) -> Self {
+        Self {
+            url: url.to_string(),
+            password: None,
+            password_file: None,
+            tls: PostgresTls::default(),
+            ca: None,
+            client_cert: None,
+            client_key: None,
+            max_connections: Self::default_max_connections(),
+            connect_timeout_ms: Self::default_connect_timeout_ms(),
+        }
+    }
+}
+
+/// `backend = "mysql"`: a MySQL (8.0 or newer) or MariaDB (10.6 or newer)
+/// server. Each feature keeps its tables in a database of its own (the main
+/// DB: `[db.main] schema`, created if missing), so several features, or
+/// servers, may share one server.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MysqlStore {
+    /// Where to connect: `mysql://user@host:3306`. A password may be in it,
+    /// or below; a database in it is only where the connection starts.
+    pub url: String,
+    /// The password, unless the URL has it (or `password_file`).
+    #[serde(default)]
+    pub password: Option<String>,
+    /// A file holding the password (trailing whitespace ignored).
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub password_file: Option<PathBuf>,
+    /// `verify_full` (the default): TLS, the server's certificate checked
+    /// against `ca` (or the public roots) and its name; `disable`: plain TCP
+    /// (a socket on this machine, or a trusted network).
+    #[serde(default)]
+    pub tls: PostgresTls,
+    /// CA certificates (PEM) the server's certificate must chain to.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub ca: Option<PathBuf>,
+    /// A client certificate (PEM chain) and its key, for servers that ask.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub client_cert: Option<PathBuf>,
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub client_key: Option<PathBuf>,
+    /// Connections per feature using the store (the main DB, the queues).
+    #[serde(default = "PostgresStore::default_max_connections")]
+    pub max_connections: usize,
+    /// How long to wait for a connection to open.
+    #[serde(default = "PostgresStore::default_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+}
+
+impl MysqlStore {
+    /// A store at `url` with the defaults (tests and tools).
+    pub fn at(url: &str) -> Self {
+        Self {
+            url: url.to_string(),
+            password: None,
+            password_file: None,
+            tls: PostgresTls::default(),
+            ca: None,
+            client_cert: None,
+            client_key: None,
+            max_connections: PostgresStore::default_max_connections(),
+            connect_timeout_ms: PostgresStore::default_connect_timeout_ms(),
+        }
+    }
+}
+
+/// A Postgres or MySQL store's TLS.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PostgresTls {
+    /// Plain TCP.
+    Disable,
+    /// TLS, with the certificate and the host name checked.
+    #[default]
+    VerifyFull,
 }
 
 /// Errors from any store, whatever its backend. Backends map their own errors
@@ -85,21 +225,99 @@ impl StoreError {
     }
 }
 
-impl From<sqlx::Error> for StoreError {
-    fn from(e: sqlx::Error) -> Self {
-        use sqlx::error::ErrorKind;
+impl From<crate::sqlite::Error> for StoreError {
+    fn from(e: crate::sqlite::Error) -> Self {
+        use crate::sqlite::Error;
+        use rusqlite::ErrorCode;
         match e {
-            sqlx::Error::RowNotFound => StoreError::NotFound,
-            sqlx::Error::Database(ref db) => match db.kind() {
-                ErrorKind::UniqueViolation => StoreError::Unique(db.message().to_string()),
-                ErrorKind::ForeignKeyViolation => StoreError::ForeignKey(db.message().to_string()),
-                _ => StoreError::Other(Box::new(e)),
-            },
-            sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Io(_) => {
+            Error::Sqlite(rusqlite::Error::QueryReturnedNoRows) => StoreError::NotFound,
+            Error::Sqlite(rusqlite::Error::SqliteFailure(ref f, ref message))
+                if f.code == ErrorCode::ConstraintViolation =>
+            {
+                let message = message.clone().unwrap_or_else(|| f.to_string());
+                match f.extended_code.get() {
+                    rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                    | rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY => StoreError::Unique(message),
+                    rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY => StoreError::ForeignKey(message),
+                    _ => StoreError::Other(Box::new(e)),
+                }
+            }
+            Error::Sqlite(rusqlite::Error::SqliteFailure(ref f, _))
+                if matches!(
+                    f.code,
+                    ErrorCode::CannotOpen | ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+                ) =>
+            {
                 StoreError::Unavailable(e.to_string())
             }
+            Error::Unavailable(_) | Error::Lost => StoreError::Unavailable(e.to_string()),
             other => StoreError::Other(Box::new(other)),
         }
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl From<tokio_postgres::Error> for StoreError {
+    fn from(e: tokio_postgres::Error) -> Self {
+        use tokio_postgres::error::SqlState;
+        let Some(db) = e.as_db_error() else {
+            // No answer from the server: the connection, TLS, a timeout.
+            return StoreError::Unavailable(e.to_string());
+        };
+        let message = db.message().to_string();
+        match *db.code() {
+            SqlState::UNIQUE_VIOLATION => StoreError::Unique(message),
+            SqlState::FOREIGN_KEY_VIOLATION => StoreError::ForeignKey(message),
+            SqlState::ADMIN_SHUTDOWN
+            | SqlState::CRASH_SHUTDOWN
+            | SqlState::CANNOT_CONNECT_NOW
+            | SqlState::TOO_MANY_CONNECTIONS
+            | SqlState::CONNECTION_EXCEPTION
+            | SqlState::CONNECTION_FAILURE
+            | SqlState::INVALID_PASSWORD
+            | SqlState::INVALID_AUTHORIZATION_SPECIFICATION => {
+                StoreError::Unavailable(e.to_string())
+            }
+            _ => StoreError::Other(Box::new(e)),
+        }
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl From<deadpool_postgres::PoolError> for StoreError {
+    fn from(e: deadpool_postgres::PoolError) -> Self {
+        match e {
+            deadpool_postgres::PoolError::Backend(e) => e.into(),
+            other => StoreError::Unavailable(other.to_string()),
+        }
+    }
+}
+
+#[cfg(feature = "mysql")]
+impl From<mysql_async::Error> for StoreError {
+    fn from(e: mysql_async::Error) -> Self {
+        use mysql_async::Error as E;
+        match &e {
+            E::Server(s) => match s.code {
+                1062 | 1586 => StoreError::Unique(s.message.clone()),
+                1216 | 1217 | 1451 | 1452 => StoreError::ForeignKey(s.message.clone()),
+                // Too many connections, shutting down, access denied, read
+                // only (a failover), killed.
+                1040 | 1045 | 1053 | 1290 | 1792 | 1836 | 1927 => {
+                    StoreError::Unavailable(e.to_string())
+                }
+                _ => StoreError::Other(Box::new(e)),
+            },
+            // No answer from the server: the connection, TLS, the pool.
+            E::Io(_) | E::Driver(_) => StoreError::Unavailable(e.to_string()),
+            _ => StoreError::Other(Box::new(e)),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        crate::sqlite::Error::from(e).into()
     }
 }
 
@@ -225,13 +443,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stores.names().collect::<Vec<_>>(), ["local", "sqlite"]);
-        let StoreConfig::Sqlite(local) = stores.get("local").unwrap();
+        let StoreConfig::Sqlite(local) = stores.get("local").unwrap() else {
+            panic!("a SQLite store")
+        };
         assert_eq!(
             local.resolve(Path::new("main.db")),
             Path::new("/data/main.db")
         );
         assert_eq!(local.resolve(Path::new("/abs.db")), Path::new("/abs.db"));
-        let StoreConfig::Sqlite(built_in) = stores.get(BUILT_IN).unwrap();
+        let StoreConfig::Sqlite(built_in) = stores.get(BUILT_IN).unwrap() else {
+            panic!("a SQLite store")
+        };
         assert_eq!(built_in.dir.as_deref(), Some(Path::new("/elsewhere")));
     }
 

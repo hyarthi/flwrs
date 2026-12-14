@@ -18,6 +18,10 @@ mod durable;
 mod index;
 mod spill;
 pub(crate) mod store;
+#[cfg(feature = "mysql")]
+mod store_mysql;
+#[cfg(feature = "postgres")]
+mod store_postgres;
 mod store_sqlite;
 
 pub(crate) use durable::DurableSettings;

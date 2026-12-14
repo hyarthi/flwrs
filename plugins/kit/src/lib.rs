@@ -6,7 +6,7 @@
 //! plugin. Feature `serial`: the
 //! serial plugins' core ([`serial`]). Feature `schedule`: intervals and
 //! cron patterns ([`schedule`]). Feature `storage`: files on a location
-//! ([`storage`]). Always: a configurator's `main`
+//! ([`storage`]). Feature `sql`: relational databases ([`sql`]). Always: a configurator's `main`
 //! ([`configurator`]).
 
 #[cfg(feature = "http")]
@@ -22,5 +22,7 @@ pub mod schema;
 pub mod serial;
 #[cfg(feature = "http")]
 pub mod server;
+#[cfg(feature = "sql")]
+pub mod sql;
 #[cfg(feature = "storage")]
 pub mod storage;

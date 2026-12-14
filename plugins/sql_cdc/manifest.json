@@ -1,0 +1,38 @@
+{
+  "manifest_version": 2,
+  "id": "sql-cdc",
+  "name": "SQL changes",
+  "version": "0.0.1",
+  "type": "SOURCE",
+  "description": "Streams a PostgreSQL, MySQL or MariaDB database's changes (logical replication, the binary log): rows inserted, updated and deleted, and tables truncated, as events, each sent at least once.",
+  "executable": "bin/flwrs-sql-cdc",
+  "launch_args_schema": "schema/launch_args.json",
+  "launch_args_style": "flags",
+  "threads": {
+    "via": "arg",
+    "name": "threads"
+  },
+  "payload_schemas": {
+    "out": {
+      "from_launch_args": "/out_schema"
+    }
+  },
+  "configurator": {
+    "executable": "bin/flwrs-sql-cdc-config",
+    "fields": [
+      "out_schema"
+    ],
+    "preflight": true
+  },
+  "runtime_defaults": {
+    "is_critical_path": false
+  },
+  "ui": {
+    "icon": "ui/sql.svg",
+    "categories": [
+      "Source",
+      "Storage"
+    ],
+    "docs": "README.md"
+  }
+}

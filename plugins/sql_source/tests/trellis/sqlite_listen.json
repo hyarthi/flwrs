@@ -1,0 +1,6 @@
+{
+  "connection": {"type": "sqlite", "path": "${sqlite}"},
+  "query": "SELECT id, v FROM t ORDER BY id",
+  "trigger": "listen",
+  "channels": ["changes"]
+}

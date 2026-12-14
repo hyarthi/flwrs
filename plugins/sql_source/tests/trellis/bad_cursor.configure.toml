@@ -1,0 +1,4 @@
+name = "a cursor the query doesn't return"
+launch_args = "bad_cursor.json"
+expect = "error"
+errors_contain = ["cursor: the query returns no column \"nope\""]

@@ -1,0 +1,4 @@
+name = "a column the table doesn't have"
+launch_args = "bad_column.json"
+expect = "error"
+errors_contain = ["has no column \"nope\""]

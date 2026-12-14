@@ -1,0 +1,26 @@
+# The main database and node queues on a Postgres server (12 or newer). Each
+# feature keeps its tables in its own schema, so several flwrs servers can
+# share one database as long as each has its own schemas. Needs a build with
+# the `postgres` feature (the default `full` build has it).
+#
+# Every key: docs/configuration.md (Stores)
+
+[http]
+port = 8080
+
+[stores.pg]
+backend = "postgres"
+url = "postgres://flwrs@db.example.com:5432/flwrs"
+password_file = "/run/secrets/flwrs-pg"
+tls = "verify_full"
+ca = "/etc/flwrs/pg-ca.pem"
+max_connections = 10
+
+[db.main]
+store = "pg"
+schema = "flwrs_main"
+
+[director]
+queue_store = "pg"           # spill and durable queues
+queue_schema = "flwrs_queues"
+queue_tables = "per_queue"   # "shared" for a role without CREATE (see the README)

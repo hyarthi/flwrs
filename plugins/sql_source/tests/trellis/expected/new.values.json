@@ -1,0 +1,14 @@
+{
+  "out_schema": {
+    "fields": [
+      {
+        "key": "id",
+        "type": "I64"
+      },
+      {
+        "key": "v",
+        "type": "STRING"
+      }
+    ]
+  }
+}

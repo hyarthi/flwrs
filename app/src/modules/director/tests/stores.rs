@@ -27,6 +27,8 @@ fn two_stores(dir: &Path) -> QueueStores {
             default_store: flwrs_core::store::BUILT_IN.into(),
             spool_dir: "spool".into(),
             min_free_bytes: 0,
+            postgres_schema: "flwrs_queues".into(),
+            postgres_tables: Default::default(),
         },
     )
     .unwrap()

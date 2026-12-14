@@ -1,0 +1,25 @@
+# Different data in different places: the main database on Postgres (backed up
+# with the rest of the company's data), queue files on a fast local disk.
+#
+# Every key: docs/configuration.md (Stores)
+
+[http]
+port = 8080
+
+[stores.pg]
+backend = "postgres"
+url = "postgres://flwrs@db.example.com:5432/flwrs"
+password_file = "/run/secrets/flwrs-pg"
+
+[stores.fast]
+backend = "sqlite"
+dir = "/mnt/ssd/flwrs"
+
+[db.main]
+store = "pg"
+
+[director]
+queue_store = "fast"         # queue files under /mnt/ssd/flwrs/scenes
+spool_dir = "scenes"
+# A scene or a node can still pick another store
+# (defaults.queue_store, runtime.queue.store).

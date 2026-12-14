@@ -396,12 +396,13 @@ pub(super) mod tests {
         f.node(&s.id, "test-sink", Value::Null).await;
         // A node whose plugin isn't here (as after an import).
         let other = f.node(&s.id, "test-sink", Value::Null).await;
-        let db = f.plugins.service.db().sqlite_pool();
-        sqlx::query("UPDATE scene_nodes SET plugin_id = 'missing-plugin' WHERE id = $1")
-            .bind(&other.id)
-            .execute(&mut *db.acquire().await.unwrap())
-            .await
-            .unwrap();
+        let db = f.plugins.service.db().raw();
+        db.execute(
+            "UPDATE scene_nodes SET plugin_id = 'missing-plugin' WHERE id = ?1",
+            flwrs_core::sqlite::args![&other.id],
+        )
+        .await
+        .unwrap();
 
         let stopping = CancellationToken::new();
         let app = router(StreamState {

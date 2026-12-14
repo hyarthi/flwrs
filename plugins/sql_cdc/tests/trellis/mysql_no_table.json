@@ -1,0 +1,4 @@
+{
+  "connection": {"type": "mysql", "url": "${mysql}", "tls": "disable"},
+  "tables": ["t", "nope"]
+}

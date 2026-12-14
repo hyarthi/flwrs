@@ -1,0 +1,1048 @@
+//! Node queues in MySQL / MariaDB (feature `mysql`), in the database
+//! `[director] queue_schema` names (default `flwrs_queues`) on the store's
+//! server.
+//!
+//! As in Postgres (`store_postgres.rs`): a registry, `queues`, has a row per
+//! opened queue (store, scene, node, durability, layout), and its events are
+//! kept by `[director] queue_tables`: `per_queue` (a table of its own,
+//! `queue_<registry id>`, with a `COMMENT` naming it) or `shared` (two
+//! tables, `durable_events` and `spill_events`, keyed by `(queue_id, seq)`;
+//! [`SHARED_TABLES`] for a user that may not create tables). Seqs come from
+//! one counter (`queue_seq`, a range taken per batch outside the batch's
+//! transaction), so they increase within a queue across truncates and
+//! merges. Every operation is scoped by store name.
+//!
+//! MySQL's DDL commits on its own, so a queue's table and its registry row
+//! aren't made or dropped atomically: the row is written first and the table
+//! made with `IF NOT EXISTS` (again when adopted), and on removal the row
+//! goes first; tables no row names are dropped by `init`. MySQL has no
+//! unlogged tables: spill queues are written like durable ones.
+
+use super::codec::{decode, encode_header};
+use super::index::{LIST_CHUNK, Listing};
+use super::store::{Durability, LiveQueues, Opened, QueueBackend, QueueId, QueueStore, Row};
+use crate::modules::director::config::QueueTables;
+use crate::modules::hub::wire::DataEvent;
+use async_trait::async_trait;
+use flwrs_core::mysql::Pool;
+use flwrs_core::mysql::mysql_async::prelude::Queryable;
+use flwrs_core::mysql::mysql_async::{Conn, TxOpts, Value};
+use flwrs_core::store::{MysqlStore, StoreError};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::OnceCell;
+
+/// The registry and the seq counter, whatever the layout.
+const REGISTRY: [&str; 3] = [
+    "CREATE TABLE IF NOT EXISTS queues (
+        id       BIGINT       NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        store    VARCHAR(255) NOT NULL,
+        scene_id VARCHAR(255) NOT NULL,
+        node_id  VARCHAR(255) NOT NULL,
+        durable  BOOLEAN      NOT NULL,
+        layout   VARCHAR(16)  NOT NULL CHECK (layout IN ('shared', 'per_queue')),
+        KEY queues__node_idx (store, scene_id, node_id)
+    ) ENGINE = InnoDB",
+    "CREATE TABLE IF NOT EXISTS queue_seq (
+        id     TINYINT NOT NULL PRIMARY KEY,
+        next   BIGINT  NOT NULL
+    ) ENGINE = InnoDB",
+    "INSERT IGNORE INTO queue_seq (id, next) VALUES (1, 0)",
+];
+
+/// The shared layout's tables: what a user without the right to create
+/// tables needs made for it beforehand (with [`REGISTRY`]).
+pub(crate) const SHARED_TABLES: [&str; 2] = [
+    "CREATE TABLE IF NOT EXISTS durable_events (
+        queue_id     BIGINT   NOT NULL,
+        seq          BIGINT   NOT NULL,
+        enqueue_time BIGINT   NOT NULL,
+        size         BIGINT   NOT NULL,
+        header       LONGBLOB NOT NULL,
+        event        LONGBLOB NOT NULL,
+        PRIMARY KEY (queue_id, seq),
+        CONSTRAINT durable_events__queue_fk FOREIGN KEY (queue_id) REFERENCES queues (id) ON DELETE CASCADE
+    ) ENGINE = InnoDB",
+    "CREATE TABLE IF NOT EXISTS spill_events (
+        queue_id     BIGINT   NOT NULL,
+        seq          BIGINT   NOT NULL,
+        enqueue_time BIGINT   NOT NULL,
+        size         BIGINT   NOT NULL,
+        header       LONGBLOB NOT NULL,
+        event        LONGBLOB NOT NULL,
+        PRIMARY KEY (queue_id, seq)
+    ) ENGINE = InnoDB",
+];
+
+/// A per-queue table emptied after this many bytes went through it since it
+/// was last truncated is truncated (its space given back).
+const COMPACT_BYTES: u64 = 1024 * 1024;
+
+/// Payload bytes per INSERT statement (several statements per batch, one
+/// transaction): well under the servers' default `max_allowed_packet`.
+const INSERT_BYTES: usize = 4 * 1024 * 1024;
+
+fn layout_name(tables: QueueTables) -> &'static str {
+    match tables {
+        QueueTables::PerQueue => "per_queue",
+        QueueTables::Shared => "shared",
+    }
+}
+
+/// Takes `n` seqs from the counter (in a statement of its own, so the
+/// counter's row isn't held while a batch is written); returns the first.
+async fn take_seqs(c: &mut Conn, n: u64) -> Result<i64, StoreError> {
+    c.exec_drop(
+        "UPDATE queue_seq SET next = LAST_INSERT_ID(next + ?) WHERE id = 1",
+        (n,),
+    )
+    .await?;
+    let last: i64 = c
+        .query_first("SELECT LAST_INSERT_ID()")
+        .await?
+        .ok_or_else(|| StoreError::other("queue_seq: no value"))?;
+    Ok(last - i64::try_from(n).unwrap_or(i64::MAX) + 1)
+}
+
+/// A queue's registry entry.
+#[derive(Clone, Debug)]
+struct Entry {
+    scene: String,
+    node: String,
+    place: Place,
+}
+
+/// Where a queue's events are, as SQL fragments (the id is ours, from the
+/// registry: a number spliced in, never a caller's text).
+#[derive(Clone, Debug)]
+struct Place {
+    id: i64,
+    durable: bool,
+    per_queue: bool,
+}
+
+impl Place {
+    fn table(&self) -> String {
+        match (self.per_queue, self.durable) {
+            (true, _) => format!("queue_{}", self.id),
+            (false, true) => "durable_events".to_string(),
+            (false, false) => "spill_events".to_string(),
+        }
+    }
+
+    /// ` WHERE` conditions start with this (the shared tables' filter).
+    fn scope(&self) -> String {
+        if self.per_queue {
+            "TRUE".to_string()
+        } else {
+            format!("queue_id = {}", self.id)
+        }
+    }
+
+    /// The column list of an insert, and the value prefix of each row.
+    fn insert(&self) -> (&'static str, String) {
+        if self.per_queue {
+            ("(seq, enqueue_time, size, header, event)", String::new())
+        } else {
+            (
+                "(queue_id, seq, enqueue_time, size, header, event)",
+                format!("{}, ", self.id),
+            )
+        }
+    }
+
+    /// Makes its table (per-queue layout), if it isn't there.
+    async fn create(&self, c: &mut Conn, describe: &str) -> Result<(), StoreError> {
+        if !self.per_queue {
+            return Ok(());
+        }
+        c.query_drop(format!(
+            "CREATE TABLE IF NOT EXISTS {} (
+                seq          BIGINT   NOT NULL PRIMARY KEY,
+                enqueue_time BIGINT   NOT NULL,
+                size         BIGINT   NOT NULL,
+                header       LONGBLOB NOT NULL,
+                event        LONGBLOB NOT NULL
+            ) ENGINE = InnoDB COMMENT = '{}'",
+            self.table(),
+            describe.replace('\\', "\\\\").replace('\'', "''")
+        ))
+        .await?;
+        Ok(())
+    }
+
+    /// How many events it holds.
+    async fn count(&self, c: &mut Conn) -> Result<u64, StoreError> {
+        let n: Option<u64> = c
+            .query_first(format!(
+                "SELECT COUNT(*) FROM {} WHERE {}",
+                self.table(),
+                self.scope()
+            ))
+            .await?;
+        Ok(n.unwrap_or(0))
+    }
+
+    /// Drops its registry row, then its events (its table, per queue);
+    /// returns how many events went.
+    async fn drop(&self, c: &mut Conn) -> Result<u64, StoreError> {
+        if self.per_queue {
+            let n = self.count(c).await.unwrap_or(0);
+            c.exec_drop("DELETE FROM queues WHERE id = ?", (self.id,))
+                .await?;
+            c.query_drop(format!("DROP TABLE IF EXISTS {}", self.table()))
+                .await?;
+            Ok(n)
+        } else {
+            let mut tx = c.start_transaction(TxOpts::default()).await?;
+            tx.query_drop(format!(
+                "DELETE FROM {} WHERE {}",
+                self.table(),
+                self.scope()
+            ))
+            .await?;
+            let n = tx.affected_rows();
+            tx.exec_drop("DELETE FROM queues WHERE id = ?", (self.id,))
+                .await?;
+            tx.commit().await?;
+            Ok(n)
+        }
+    }
+}
+
+/// A MySQL / MariaDB store's node queues.
+pub(crate) struct MysqlQueues {
+    name: String,
+    store: MysqlStore,
+    database: String,
+    tables: QueueTables,
+    pool: OnceCell<Pool>,
+}
+
+impl MysqlQueues {
+    pub(crate) fn new(name: &str, store: MysqlStore, database: &str, tables: QueueTables) -> Self {
+        Self {
+            name: name.to_string(),
+            store,
+            database: database.to_string(),
+            tables,
+            pool: OnceCell::new(),
+        }
+    }
+
+    /// The pool (opened by `init`, or on first use).
+    async fn pool(&self) -> Result<&Pool, StoreError> {
+        self.pool
+            .get_or_try_init(|| flwrs_core::mysql::open(&self.store, &self.database))
+            .await
+    }
+
+    /// This store's queues, oldest first.
+    async fn entries(&self, c: &mut Conn) -> Result<Vec<Entry>, StoreError> {
+        let rows: Vec<(i64, String, String, bool, String)> = c
+            .exec(
+                "SELECT id, scene_id, node_id, durable, layout FROM queues WHERE store = ? ORDER BY id",
+                (&self.name,),
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, scene, node, durable, layout)| Entry {
+                scene,
+                node,
+                place: Place {
+                    id,
+                    durable,
+                    per_queue: layout == "per_queue",
+                },
+            })
+            .collect())
+    }
+
+    /// Drops this store's queues `which` picks; returns the events they held.
+    async fn drop_where(&self, which: impl Fn(&Entry) -> bool) -> Result<u64, StoreError> {
+        let mut c = self.pool().await?.get().await?;
+        let mut dropped = 0;
+        for entry in self.entries(&mut c).await? {
+            if which(&entry) {
+                dropped += entry.place.drop(&mut c).await?;
+            }
+        }
+        Ok(dropped)
+    }
+
+    /// Which of `tables` are in the database.
+    async fn existing(&self, c: &mut Conn, tables: &[&str]) -> Result<usize, StoreError> {
+        let n: Option<u64> = c
+            .exec_first(
+                format!(
+                    "SELECT COUNT(*) FROM information_schema.tables \
+                     WHERE table_schema = DATABASE() AND table_name IN ({})",
+                    vec!["?"; tables.len()].join(", ")
+                ),
+                tables.to_vec(),
+            )
+            .await?;
+        Ok(usize::try_from(n.unwrap_or(0)).unwrap_or(0))
+    }
+}
+
+#[async_trait]
+impl QueueBackend for MysqlQueues {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn init(&self) -> Result<(), StoreError> {
+        let mut c = self.pool().await?.get().await?;
+        let lock = format!("flwrs-queues:{}", self.database);
+        c.exec_drop("SELECT GET_LOCK(?, 60)", (&lock,)).await?;
+        let result = async {
+            // Nothing made when it's all there: a user that may not create
+            // tables works with tables made for it (shared layout).
+            let all = ["queues", "queue_seq", "durable_events", "spill_events"];
+            if self.existing(&mut c, &all).await? < all.len() {
+                let made = async {
+                    for statement in REGISTRY.iter().chain(SHARED_TABLES.iter()) {
+                        c.query_drop(*statement).await?;
+                    }
+                    Ok::<_, StoreError>(())
+                }
+                .await;
+                if let Err(err) = made {
+                    return Err(StoreError::Unavailable(format!(
+                        "store \"{}\": can't create the node queues' tables in database {} ({err}); \
+                         with [director] queue_tables = \"shared\", an administrator can create them \
+                         beforehand (see the README)",
+                        self.name, self.database
+                    )));
+                }
+            }
+            // Spill events whose queue is gone, and per-queue tables no
+            // registry row names (a server stopped halfway through a drop).
+            c.query_drop(
+                "DELETE FROM spill_events WHERE queue_id NOT IN (SELECT id FROM queues)",
+            )
+            .await?;
+            let orphans: Vec<String> = c
+                .query(
+                    "SELECT table_name FROM information_schema.tables \
+                     WHERE table_schema = DATABASE() AND table_name LIKE 'queue\\_%' \
+                     AND table_name <> 'queue_seq'",
+                )
+                .await?;
+            let known: HashSet<i64> = c
+                .query::<i64, _>("SELECT id FROM queues")
+                .await?
+                .into_iter()
+                .collect();
+            for table in orphans {
+                let id = table["queue_".len()..].parse::<i64>();
+                if id.is_ok_and(|id| !known.contains(&id)) {
+                    c.query_drop(format!("DROP TABLE IF EXISTS {table}"))
+                        .await?;
+                }
+            }
+            Ok(())
+        }
+        .await;
+        c.exec_drop("SELECT RELEASE_LOCK(?)", (&lock,)).await?;
+        result
+    }
+
+    async fn collect_garbage(&self, live: &LiveQueues) {
+        let dropped = self
+            .drop_where(|e| {
+                !live
+                    .get(&e.scene)
+                    .is_some_and(|nodes| nodes.contains(&e.node))
+            })
+            .await;
+        match dropped {
+            Ok(n) if n > 0 => log::info!(
+                "Queues in store \"{}\": removed {n} orphaned events",
+                self.name
+            ),
+            Ok(_) => {}
+            Err(err) => log::warn!(
+                "Queues in store \"{}\": garbage collection failed: {err}",
+                self.name
+            ),
+        }
+    }
+
+    async fn prepare_scene(
+        &self,
+        scene: &str,
+        durable: &HashSet<String>,
+    ) -> Result<(), StoreError> {
+        self.drop_where(|e| e.scene == scene && !(e.place.durable && durable.contains(&e.node)))
+            .await?;
+        Ok(())
+    }
+
+    async fn open(
+        &self,
+        queue: &QueueId,
+        durability: Durability,
+        adopt: bool,
+    ) -> Result<Opened, StoreError> {
+        let durable = durability == Durability::Durable;
+        let layout = layout_name(self.tables);
+        let per_queue = self.tables == QueueTables::PerQueue;
+        let describe = format!("{}/{} in store \"{}\"", queue.scene, queue.node, self.name);
+        let pool = self.pool().await?.clone();
+        let mut c = pool.get().await?;
+        let existing: Vec<Place> = if adopt {
+            self.entries(&mut c)
+                .await?
+                .into_iter()
+                .filter(|e| {
+                    e.scene == queue.scene && e.node == queue.node && e.place.durable == durable
+                })
+                .map(|e| e.place)
+                .collect()
+        } else {
+            vec![]
+        };
+        // The oldest queue, if it's in today's layout; else a new one, and
+        // everything kept is copied into it.
+        let (place, merge) = match existing.split_first() {
+            Some((first, rest)) if first.per_queue == per_queue => (first.clone(), rest.to_vec()),
+            _ => {
+                c.exec_drop(
+                    "INSERT INTO queues (store, scene_id, node_id, durable, layout) VALUES (?, ?, ?, ?, ?)",
+                    (&self.name, &queue.scene, &queue.node, durable, layout),
+                )
+                .await?;
+                let id = c
+                    .last_insert_id()
+                    .and_then(|id| i64::try_from(id).ok())
+                    .ok_or_else(|| StoreError::other("queues: no id"))?;
+                (
+                    Place {
+                        id,
+                        durable,
+                        per_queue,
+                    },
+                    existing,
+                )
+            }
+        };
+        if let Err(err) = place.create(&mut c, &describe).await {
+            let _ = c
+                .exec_drop("DELETE FROM queues WHERE id = ?", (place.id,))
+                .await;
+            return Err(StoreError::Unavailable(format!(
+                "store \"{}\": can't create queue table {} in database {} ({err}); \
+                 [director] queue_tables = \"shared\" needs no new tables",
+                self.name,
+                place.table(),
+                self.database
+            )));
+        }
+        // Merged in order, renumbered after the target's own rows.
+        let (columns, prefix) = place.insert();
+        for other in &merge {
+            let n = other.count(&mut c).await.unwrap_or(0);
+            if n > 0 {
+                let first = take_seqs(&mut c, n).await?;
+                c.exec_drop(
+                    format!(
+                        "INSERT INTO {} {columns} SELECT {prefix}? - 1 + ROW_NUMBER() OVER (ORDER BY seq), \
+                         enqueue_time, size, header, event FROM {} WHERE {}",
+                        place.table(),
+                        other.table(),
+                        other.scope()
+                    ),
+                    (first,),
+                )
+                .await?;
+            }
+            other.drop(&mut c).await?;
+        }
+        let (rows, bytes, max_seq): (i64, i64, i64) = c
+            .query_first(format!(
+                "SELECT COUNT(*), CAST(COALESCE(SUM(size), 0) AS SIGNED), COALESCE(MAX(seq), 0) \
+                 FROM {} WHERE {}",
+                place.table(),
+                place.scope()
+            ))
+            .await?
+            .unwrap_or((0, 0, 0));
+        drop(c);
+        Ok(Opened {
+            rows: u64::try_from(rows).unwrap_or(0),
+            bytes: u64::try_from(bytes).unwrap_or(0),
+            max_seq,
+            store: Box::new(MysqlQueue::new(pool, place, describe)),
+        })
+    }
+
+    async fn drop_stored(&self, scene: &str, node: Option<&str>) -> u64 {
+        let dropped = self
+            .drop_where(|e| e.scene == scene && node.is_none_or(|n| e.node == n))
+            .await;
+        dropped.unwrap_or_else(|err| {
+            log::warn!(
+                "Queues in store \"{}\": couldn't drop {scene}'s: {err}",
+                self.name
+            );
+            0
+        })
+    }
+
+    async fn scene_stopped(&self, _scene: &str) {
+        // No per-scene structures: tables and rows are the queues'.
+    }
+
+    async fn remove_scene(&self, scene: &str) {
+        if let Err(err) = self.drop_where(|e| e.scene == scene).await {
+            log::warn!(
+                "Queues in store \"{}\": couldn't remove {scene}'s: {err}",
+                self.name
+            );
+        }
+    }
+
+    async fn has_room(&self, _scene: &str, _bytes: u64) -> Result<(), String> {
+        // The server's own limits apply (`[director] spill_max_bytes`); the
+        // database's disk is its administrator's.
+        Ok(())
+    }
+}
+
+/// One queue's events.
+struct MysqlQueue {
+    pool: Pool,
+    place: Place,
+    describe: String,
+    /// Bytes written since the table was last truncated.
+    written: AtomicU64,
+}
+
+impl MysqlQueue {
+    fn new(pool: Pool, place: Place, describe: String) -> Self {
+        let table = place.table();
+        Self {
+            describe: format!("{describe} ({table})"),
+            pool,
+            place,
+            written: AtomicU64::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl QueueStore for MysqlQueue {
+    fn describe(&self) -> String {
+        self.describe.clone()
+    }
+
+    async fn append(&self, batch: &[(&DataEvent, usize)]) -> Result<Vec<i64>, StoreError> {
+        if batch.is_empty() {
+            return Ok(vec![]);
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        let mut c = self.pool.get().await?;
+        let first = take_seqs(&mut c, batch.len() as u64).await?;
+        let seqs: Vec<i64> = (first..).take(batch.len()).collect();
+        let (table, (columns, prefix)) = (self.place.table(), self.place.insert());
+        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        let mut rows = batch.iter().zip(&seqs).peekable();
+        let mut total = 0u64;
+        while rows.peek().is_some() {
+            let (mut values, mut params, mut bytes) = (vec![], Vec::<Value>::new(), 0usize);
+            while let Some(((event, size), seq)) = rows.peek() {
+                let header = encode_header(event);
+                let len = header.len() + event.body.len();
+                if !values.is_empty() && bytes + len > INSERT_BYTES {
+                    break;
+                }
+                bytes += len;
+                values.push(format!("({prefix}?, ?, ?, ?, ?)"));
+                params.extend([
+                    Value::from(**seq),
+                    Value::from(now),
+                    Value::from(i64::try_from(*size).unwrap_or(i64::MAX)),
+                    Value::from(header),
+                    Value::from(&event.body[..]),
+                ]);
+                rows.next();
+            }
+            total += bytes as u64;
+            tx.exec_drop(
+                format!("INSERT INTO {table} {columns} VALUES {}", values.join(", ")),
+                params,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        self.written.fetch_add(total, Ordering::Relaxed);
+        Ok(seqs)
+    }
+
+    async fn read_range(&self, first: i64, last: i64) -> Result<Vec<Row>, StoreError> {
+        let mut c = self.pool.get().await?;
+        let rows: Vec<(i64, i64, Vec<u8>, Vec<u8>)> = c
+            .exec(
+                format!(
+                    "SELECT seq, size, header, event FROM {} \
+                     WHERE {} AND seq >= ? AND seq <= ? ORDER BY seq",
+                    self.place.table(),
+                    self.place.scope()
+                ),
+                (first, last),
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(seq, size, header, body)| {
+                let event = decode(&header, body);
+                if event.is_none() {
+                    log::error!("Queue {}: skipped an unreadable event", self.describe);
+                }
+                Row {
+                    seq,
+                    size: usize::try_from(size).unwrap_or(usize::MAX),
+                    event,
+                }
+            })
+            .collect())
+    }
+
+    async fn list(&self, listing: &Listing) -> Result<Vec<(i64, usize)>, StoreError> {
+        let mut c = self.pool.get().await?;
+        let sql = format!(
+            "SELECT seq, size FROM {} WHERE {} AND seq > ? ORDER BY seq LIMIT ?",
+            self.place.table(),
+            self.place.scope()
+        );
+        let mut out = Vec::new();
+        let (mut after, mut bytes) = (listing.after, 0u64);
+        loop {
+            let chunk = listing.max_rows.saturating_sub(out.len()).min(LIST_CHUNK);
+            if chunk == 0 {
+                break;
+            }
+            let rows: Vec<(i64, i64)> = c.exec(&sql, (after, chunk as u64)).await?;
+            let done = rows.len() < chunk;
+            for (seq, size) in rows {
+                let size = usize::try_from(size).unwrap_or(usize::MAX);
+                out.push((seq, size));
+                after = seq;
+                bytes += size as u64;
+                if listing.want_bytes.is_some_and(|want| bytes >= want) {
+                    return Ok(out);
+                }
+            }
+            if done {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    async fn delete_through(&self, last: i64) -> Result<(), StoreError> {
+        let mut c = self.pool.get().await?;
+        c.exec_drop(
+            format!(
+                "DELETE FROM {} WHERE {} AND seq <= ?",
+                self.place.table(),
+                self.place.scope()
+            ),
+            (last,),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn delete(&self, seqs: &[i64]) -> Result<(), StoreError> {
+        if seqs.is_empty() {
+            return Ok(());
+        }
+        let mut c = self.pool.get().await?;
+        for chunk in seqs.chunks(1000) {
+            c.exec_drop(
+                format!(
+                    "DELETE FROM {} WHERE {} AND seq IN ({})",
+                    self.place.table(),
+                    self.place.scope(),
+                    vec!["?"; chunk.len()].join(", ")
+                ),
+                chunk.to_vec(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn compact(&self) {
+        // Its own table: emptied, a truncate gives its space back. Only once
+        // enough went through it (a queue that keeps up empties after every
+        // batch), and only if it's still empty (the queue's task is the only
+        // writer).
+        if !self.place.per_queue || self.written.load(Ordering::Relaxed) < COMPACT_BYTES {
+            return;
+        }
+        let truncated = async {
+            let mut c = self.pool.get().await?;
+            if self.place.count(&mut c).await? == 0 {
+                c.query_drop(format!("TRUNCATE TABLE {}", self.place.table()))
+                    .await?;
+                self.written.store(0, Ordering::Relaxed);
+            }
+            Ok::<_, StoreError>(())
+        }
+        .await;
+        if let Err(err) = truncated {
+            log::debug!("Queue {}: couldn't truncate: {err}", self.describe);
+        }
+    }
+
+    async fn close(self: Box<Self>, destroy: bool) {
+        if !destroy {
+            return;
+        }
+        let dropped = async {
+            let mut c = self.pool.get().await?;
+            self.place.drop(&mut c).await
+        }
+        .await;
+        if let Err(err) = dropped {
+            log::warn!("Queue {}: couldn't drop it: {err}", self.describe);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    const LAYOUTS: [QueueTables; 2] = [QueueTables::PerQueue, QueueTables::Shared];
+    const SERVERS: [&str; 2] = ["FLWRS_TEST_MYSQL", "FLWRS_TEST_MARIADB"];
+
+    fn event(n: usize) -> DataEvent {
+        DataEvent {
+            body: n.to_string().into(),
+            attempt: 1,
+            ..Default::default()
+        }
+    }
+
+    fn id(scene: &str, node: &str) -> QueueId {
+        QueueId {
+            scene: scene.into(),
+            node: node.into(),
+        }
+    }
+
+    fn fresh_database() -> String {
+        format!("test_{}", ulid::Ulid::generate().to_string().to_lowercase())
+    }
+
+    async fn backend(
+        var: &str,
+        name: &str,
+        database: &str,
+        tables: QueueTables,
+    ) -> Option<MysqlQueues> {
+        let store = flwrs_core::mysql::test_store_from(var)?;
+        let q = MysqlQueues::new(name, store, database, tables);
+        q.init().await.unwrap();
+        Some(q)
+    }
+
+    /// The per-queue tables in the backend's database.
+    async fn queue_tables(q: &MysqlQueues) -> Vec<String> {
+        let mut c = q.pool().await.unwrap().get().await.unwrap();
+        c.query(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() \
+             AND table_name LIKE 'queue\\_%' AND table_name <> 'queue_seq' ORDER BY table_name",
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn keep(q: &MysqlQueues, scene: &str, node: &str, n: usize) {
+        let opened = q
+            .open(&id(scene, node), Durability::Durable, true)
+            .await
+            .unwrap();
+        let events: Vec<DataEvent> = (0..n).map(event).collect();
+        let batch: Vec<(&DataEvent, usize)> = events.iter().map(|e| (e, 10)).collect();
+        opened.store.append(&batch).await.unwrap();
+        opened.store.close(false).await;
+    }
+
+    fn bodies(rows: &[Row]) -> Vec<String> {
+        rows.iter()
+            .map(|r| String::from_utf8(r.event.as_ref().unwrap().body.to_vec()).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn rows_are_stored_listed_read_and_deleted() {
+        for var in SERVERS {
+            for tables in LAYOUTS {
+                let Some(q) = backend(var, "a", &fresh_database(), tables).await else {
+                    continue;
+                };
+                for durability in [Durability::Spill, Durability::Durable] {
+                    let opened = q.open(&id("s", "n"), durability, false).await.unwrap();
+                    assert_eq!((opened.rows, opened.bytes, opened.max_seq), (0, 0, 0));
+                    let events: Vec<DataEvent> = (0..5).map(event).collect();
+                    let batch: Vec<(&DataEvent, usize)> = events.iter().map(|e| (e, 7)).collect();
+                    let seqs = opened.store.append(&batch).await.unwrap();
+                    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+                    let listed = opened
+                        .store
+                        .list(&Listing {
+                            after: 0,
+                            max_rows: 10,
+                            want_bytes: None,
+                        })
+                        .await
+                        .unwrap();
+                    assert_eq!(listed, seqs.iter().map(|s| (*s, 7)).collect::<Vec<_>>());
+                    let rows = opened.store.read_range(seqs[1], seqs[3]).await.unwrap();
+                    assert_eq!(bodies(&rows), ["1", "2", "3"]);
+                    opened.store.delete_through(seqs[1]).await.unwrap();
+                    opened.store.delete(&[seqs[3]]).await.unwrap();
+                    let rows = opened.store.read_range(0, i64::MAX).await.unwrap();
+                    assert_eq!(bodies(&rows), ["2", "4"], "{var} {tables:?}");
+                    opened.store.delete_through(i64::MAX).await.unwrap();
+                    opened.store.compact().await;
+                    let again = opened.store.append(&batch[..1]).await.unwrap();
+                    assert!(again[0] > seqs[4], "seqs go on");
+                    opened.store.close(true).await;
+                }
+                assert_eq!(q.drop_stored("s", None).await, 0, "closed with destroy");
+                assert!(queue_tables(&q).await.is_empty(), "{var} {tables:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_emptied_table_is_truncated_and_seqs_go_on() {
+        for var in SERVERS {
+            let Some(q) = backend(var, "a", &fresh_database(), QueueTables::PerQueue).await else {
+                continue;
+            };
+            let opened = q
+                .open(&id("s", "n"), Durability::Spill, false)
+                .await
+                .unwrap();
+            let big = DataEvent {
+                body: vec![7u8; 64 * 1024].into(),
+                ..Default::default()
+            };
+            // More than one INSERT's worth: several statements, one batch.
+            let batch: Vec<(&DataEvent, usize)> = (0..80).map(|_| (&big, 64 * 1024)).collect();
+            let seqs = opened.store.append(&batch).await.unwrap();
+            assert_eq!(seqs.len(), 80);
+            opened.store.delete_through(i64::MAX).await.unwrap();
+            opened.store.compact().await;
+            assert_eq!(opened.store.read_range(0, i64::MAX).await.unwrap().len(), 0);
+            let again = opened.store.append(&batch[..1]).await.unwrap();
+            assert!(again[0] > seqs[79], "seqs go on after a truncate");
+            opened.store.close(true).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn adopting_merges_a_nodes_queues_in_order() {
+        for var in SERVERS {
+            for tables in LAYOUTS {
+                let Some(q) = backend(var, "a", &fresh_database(), tables).await else {
+                    continue;
+                };
+                keep(&q, "scene", "n", 2).await;
+                let second = q
+                    .open(&id("scene", "n"), Durability::Durable, false)
+                    .await
+                    .unwrap();
+                let events: Vec<DataEvent> = (10..12).map(event).collect();
+                let batch: Vec<(&DataEvent, usize)> = events.iter().map(|e| (e, 10)).collect();
+                second.store.append(&batch).await.unwrap();
+                second.store.close(false).await;
+
+                let adopted = q
+                    .open(&id("scene", "n"), Durability::Durable, true)
+                    .await
+                    .unwrap();
+                assert_eq!((adopted.rows, adopted.bytes), (4, 40));
+                let rows = adopted.store.read_range(0, i64::MAX).await.unwrap();
+                assert_eq!(bodies(&rows), ["0", "1", "10", "11"], "{var} {tables:?}");
+                assert_eq!(rows.last().unwrap().seq, adopted.max_seq);
+                adopted.store.close(false).await;
+                if tables == QueueTables::PerQueue {
+                    assert_eq!(queue_tables(&q).await.len(), 1, "merged tables dropped");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_durable_queue_survives_a_change_of_layout() {
+        for var in SERVERS {
+            let database = fresh_database();
+            for (from, to) in [
+                (QueueTables::Shared, QueueTables::PerQueue),
+                (QueueTables::PerQueue, QueueTables::Shared),
+            ] {
+                let Some(before) = backend(var, "a", &database, from).await else {
+                    break;
+                };
+                keep(&before, "scene", "n", 2).await;
+                let after = backend(var, "a", &database, to).await.unwrap();
+                let adopted = after
+                    .open(&id("scene", "n"), Durability::Durable, true)
+                    .await
+                    .unwrap();
+                let rows = adopted.store.read_range(0, i64::MAX).await.unwrap();
+                assert_eq!(bodies(&rows), ["0", "1"], "{var} {from:?} → {to:?}");
+                adopted.store.close(true).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_tables_made_beforehand_need_no_ddl() {
+        use flwrs_core::mysql::mysql_async::{Conn, Opts};
+        for var in SERVERS {
+            let Some(store) = flwrs_core::mysql::test_store_from(var) else {
+                continue;
+            };
+            let database = fresh_database();
+            let user = format!("u_{}", &database[5..]);
+            // The README's script, as it's written there, run by an
+            // administrator for a user that may only use the tables.
+            let readme = include_str!("../../../../../README.md");
+            let start = readme
+                .find("CREATE DATABASE flwrs_queues")
+                .expect("the README's script");
+            let script = &readme[start..start + readme[start..].find("```").unwrap()];
+            let mut admin = Conn::new(Opts::from_url(&store.url).unwrap())
+                .await
+                .unwrap();
+            admin
+                .query_drop(format!("CREATE USER '{user}'@'%' IDENTIFIED BY 'pw'"))
+                .await
+                .unwrap();
+            let made = admin
+                .query_drop(
+                    script
+                        .replace("flwrs_queues", &database)
+                        .replace("'flwrs'@'%'", &format!("'{user}'@'%'")),
+                )
+                .await;
+            if let Err(err) = made {
+                // The test user may not grant (no GRANT OPTION): skipped.
+                eprintln!("{var}: skipped, the script failed: {err}");
+                admin
+                    .query_drop(format!(
+                        "DROP DATABASE IF EXISTS {database}; DROP USER '{user}'@'%'"
+                    ))
+                    .await
+                    .unwrap();
+                continue;
+            }
+            let mut limited = store.clone();
+            limited.url = {
+                let rest = &store.url[store.url.find('@').unwrap() + 1..];
+                format!("mysql://{user}:pw@{rest}")
+            };
+            limited.password = None;
+            limited.password_file = None;
+
+            let shared = MysqlQueues::new("a", limited.clone(), &database, QueueTables::Shared);
+            shared.init().await.unwrap();
+            keep(&shared, "scene", "n", 3).await;
+            let adopted = shared
+                .open(&id("scene", "n"), Durability::Durable, true)
+                .await
+                .unwrap();
+            assert_eq!(adopted.rows, 3, "{var}");
+            adopted.store.close(true).await;
+
+            // Per queue needs CREATE: refused when the queue opens.
+            let per_queue = MysqlQueues::new("a", limited, &database, QueueTables::PerQueue);
+            per_queue.init().await.unwrap();
+            assert!(
+                per_queue
+                    .open(&id("scene", "m"), Durability::Durable, false)
+                    .await
+                    .is_err()
+            );
+            admin
+                .query_drop(format!("DROP DATABASE {database}; DROP USER '{user}'@'%'"))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn orphaned_tables_are_dropped_at_init() {
+        for var in SERVERS {
+            let database = fresh_database();
+            let Some(q) = backend(var, "a", &database, QueueTables::PerQueue).await else {
+                continue;
+            };
+            let opened = q
+                .open(&id("s", "n"), Durability::Durable, false)
+                .await
+                .unwrap();
+            opened.store.close(false).await;
+            let mut c = q.pool().await.unwrap().get().await.unwrap();
+            c.query_drop("DELETE FROM queues").await.unwrap();
+            drop(c);
+            assert_eq!(queue_tables(&q).await.len(), 1);
+            q.init().await.unwrap();
+            assert!(queue_tables(&q).await.is_empty(), "{var}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stores_sharing_a_database_keep_to_their_own_queues() {
+        for var in SERVERS {
+            for tables in LAYOUTS {
+                let database = fresh_database();
+                let Some(a) = backend(var, "a", &database, tables).await else {
+                    continue;
+                };
+                let b = backend(var, "b", &database, tables).await.unwrap();
+                keep(&a, "scene", "n", 2).await;
+                keep(&b, "scene", "n", 3).await;
+                keep(&a, "scene", "gone", 1).await;
+                keep(&a, "old-scene", "n", 1).await;
+
+                b.collect_garbage(&HashMap::new()).await;
+                b.prepare_scene("scene", &HashSet::new()).await.unwrap();
+                let live: LiveQueues =
+                    HashMap::from([("scene".to_string(), HashSet::from(["n".to_string()]))]);
+                a.collect_garbage(&live).await;
+                assert_eq!(a.drop_stored("old-scene", None).await, 0, "collected");
+                assert_eq!(a.drop_stored("scene", Some("gone")).await, 0, "collected");
+                assert_eq!(
+                    b.drop_stored("scene", None).await,
+                    0,
+                    "b's prepare dropped it"
+                );
+                a.prepare_scene("scene", &HashSet::from(["n".to_string()]))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    a.drop_stored("scene", Some("n")).await,
+                    2,
+                    "{var} {tables:?}"
+                );
+                assert!(queue_tables(&a).await.is_empty(), "{var} {tables:?}");
+            }
+        }
+    }
+}

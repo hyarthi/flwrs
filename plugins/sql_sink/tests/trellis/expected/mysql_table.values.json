@@ -1,0 +1,3 @@
+{
+  "sql": "INSERT INTO `readings` (`device`, `id`, `value`) VALUES (:device, :@event_id, :value) ON DUPLICATE KEY UPDATE `device` = VALUES(`device`), `value` = VALUES(`value`)"
+}

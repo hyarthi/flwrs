@@ -1,0 +1,3 @@
+name = "table mode makes an upsert, spelt MySQL's way"
+launch_args = "mysql_table.json"
+values = "expected/mysql_table.values.json"

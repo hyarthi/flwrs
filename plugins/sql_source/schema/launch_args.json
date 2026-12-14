@@ -1,0 +1,402 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "channels": {
+      "description": "listen: the channels to LISTEN on (a trigger can NOTIFY them: pg_notify('orders_changed', '')).",
+      "items": {
+        "maxLength": 63,
+        "minLength": 1,
+        "type": "string"
+      },
+      "minItems": 1,
+      "title": "Channels",
+      "type": "array",
+      "uniqueItems": true,
+      "x-flwrs-group": "When",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 15
+    },
+    "connection": {
+      "description": "The database: a PostgreSQL, MySQL or MariaDB server (its password is the Password setting, a secret, never part of the URL) or a SQLite file.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "application_name": {
+              "default": "flwrs",
+              "description": "Shown in the server's pg_stat_activity.",
+              "title": "Application name",
+              "type": "string",
+              "x-flwrs-advanced": true
+            },
+            "connect_timeout_ms": {
+              "default": 10000,
+              "minimum": 1,
+              "title": "Connect timeout (ms)",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "max_connections": {
+              "default": 4,
+              "description": "Connections kept open at most.",
+              "maximum": 256,
+              "minimum": 1,
+              "title": "Connections",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "statement_timeout_ms": {
+              "default": 30000,
+              "description": "The longest a statement may run (0: no limit). A statement that runs longer is cancelled by the server and tried again.",
+              "minimum": 0,
+              "title": "Statement timeout (ms)",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "tls": {
+              "default": "verify_full",
+              "description": "verify_full: TLS, the server's certificate checked against the CA upload (else the public roots) and its name. disable: plain TCP, for a server on this machine or a private network.",
+              "enum": [
+                "verify_full",
+                "disable"
+              ],
+              "title": "TLS"
+            },
+            "type": {
+              "const": "postgres"
+            },
+            "url": {
+              "description": "postgres://user@host:5432/database (or libpq's key=value form). Several hosts are tried in order (host1,host2); target_session_attrs=read-write picks the primary.",
+              "minLength": 1,
+              "title": "URL",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "url"
+          ],
+          "title": "PostgreSQL",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "connect_timeout_ms": {
+              "default": 10000,
+              "minimum": 1,
+              "title": "Connect timeout (ms)",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "max_connections": {
+              "default": 4,
+              "description": "Connections kept open at most.",
+              "maximum": 256,
+              "minimum": 1,
+              "title": "Connections",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "statement_timeout_ms": {
+              "default": 30000,
+              "description": "The longest a statement may run (0: no limit): MariaDB's max_statement_time (every statement), MySQL's max_execution_time (SELECTs only). A statement stopped for it is tried again.",
+              "minimum": 0,
+              "title": "Statement timeout (ms)",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "tls": {
+              "default": "verify_full",
+              "description": "verify_full: TLS, the server's certificate checked against the CA upload (else the public roots) and its name. disable: plain TCP, for a server on this machine or a private network.",
+              "enum": [
+                "verify_full",
+                "disable"
+              ],
+              "title": "TLS"
+            },
+            "type": {
+              "const": "mysql"
+            },
+            "url": {
+              "description": "mysql://user@host:3306/database. Connections work in UTC (time_zone '+00:00'): TIMESTAMP columns read and write as UTC, and DATETIMEs are taken as UTC.",
+              "minLength": 1,
+              "pattern": "^mysql://",
+              "title": "URL",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "url"
+          ],
+          "title": "MySQL / MariaDB",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "busy_timeout_ms": {
+              "default": 5000,
+              "description": "How long a statement waits while another connection (or program) holds the file's lock.",
+              "minimum": 0,
+              "title": "Busy timeout (ms)",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "foreign_keys": {
+              "default": true,
+              "description": "Enforce foreign keys on the plugin's connections (SQLite's own default is off).",
+              "title": "Foreign keys",
+              "type": "boolean",
+              "x-flwrs-advanced": true
+            },
+            "max_connections": {
+              "default": 4,
+              "description": "Connections kept open at most (SQLite writes one at a time whatever this is).",
+              "maximum": 64,
+              "minimum": 1,
+              "title": "Connections",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "path": {
+              "description": "The database file on the machine the node runs on, an absolute path. It must exist (the plugin doesn't make databases); other programs may use it at the same time.",
+              "minLength": 1,
+              "title": "File",
+              "type": "string"
+            },
+            "read_only": {
+              "default": false,
+              "description": "Open the file read-only: writes are refused.",
+              "title": "Read-only",
+              "type": "boolean"
+            },
+            "statement_timeout_ms": {
+              "default": 30000,
+              "description": "The longest a statement may run (0: no limit). A statement that runs longer is interrupted and tried again.",
+              "minimum": 0,
+              "title": "Statement timeout (ms)",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "type": {
+              "const": "sqlite"
+            }
+          },
+          "required": [
+            "type",
+            "path"
+          ],
+          "title": "SQLite",
+          "type": "object"
+        }
+      ],
+      "title": "Database",
+      "type": "object",
+      "x-flwrs-group": "Database",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 0
+    },
+    "cron": {
+      "description": "cron: 5 or 6 fields (with seconds).",
+      "title": "Cron pattern",
+      "type": "string",
+      "x-flwrs-group": "When",
+      "x-flwrs-order": 13,
+      "x-flwrs-widget": "cron"
+    },
+    "cursor": {
+      "description": "new: the column that orders the rows (an id or a time that only grows). The last confirmed row's value is kept, and :@cursor is it.",
+      "minLength": 1,
+      "title": "Cursor column",
+      "type": "string",
+      "x-flwrs-group": "Rows",
+      "x-flwrs-order": 21
+    },
+    "cursor_start": {
+      "description": "new: :@cursor before the first row (default null: write WHERE :@cursor IS NULL OR id > :@cursor).",
+      "title": "Cursor start",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Rows",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 22
+    },
+    "emit": {
+      "default": "all",
+      "description": "all: every row of every run. new: the rows past the cursor (the query reads :@cursor and orders by the cursor column). changes: the rows whose content changed since they were last sent, told apart by key.",
+      "enum": [
+        "all",
+        "new",
+        "changes"
+      ],
+      "title": "Emit",
+      "x-flwrs-group": "Rows",
+      "x-flwrs-order": 20
+    },
+    "interval": {
+      "default": "10s",
+      "description": "interval: how often the query runs. listen: how often it runs besides (none: only on notifications).",
+      "title": "Interval",
+      "type": "string",
+      "x-flwrs-group": "When",
+      "x-flwrs-order": 12,
+      "x-flwrs-widget": "duration"
+    },
+    "key": {
+      "description": "changes: the columns that identify a row.",
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "minItems": 1,
+      "title": "Key columns",
+      "type": "array",
+      "uniqueItems": true,
+      "x-flwrs-group": "Rows",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 23
+    },
+    "max_in_flight": {
+      "default": 256,
+      "description": "Events waiting for the hub's answer at most.",
+      "maximum": 65536,
+      "minimum": 1,
+      "title": "Events in flight",
+      "type": "integer",
+      "x-flwrs-advanced": true,
+      "x-flwrs-order": 30
+    },
+    "out_schema": {
+      "description": "Set by the configurator: the query's rows, as the database describes them.",
+      "title": "Payload schema",
+      "type": "object",
+      "x-flwrs-advanced": true,
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 31
+    },
+    "password": {
+      "description": "The database user's password (a server: PostgreSQL, MySQL, MariaDB).",
+      "title": "Password",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-group": "Database",
+      "x-flwrs-launch": {
+        "alias": "SQL_PASSWORD",
+        "via": "env"
+      },
+      "x-flwrs-order": 1
+    },
+    "query": {
+      "contentMediaType": "application/sql",
+      "description": "One SQL query; each row it returns becomes an event, its columns the event's fields. With emit new, :@cursor is the last sent row's cursor column (cursor_start before the first).",
+      "minLength": 1,
+      "title": "Query",
+      "type": "string",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 10,
+      "x-flwrs-template": "templates/query.sql",
+      "x-flwrs-widget": "code"
+    },
+    "row_schema": {
+      "additionalProperties": false,
+      "description": "The events' fields, when not the columns as they come: a subset, other types (numeric as F64, json as an OBJECT).",
+      "properties": {
+        "fields": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "fields"
+      ],
+      "title": "Row schema",
+      "type": "object",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Rows",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 24
+    },
+    "timezone": {
+      "description": "cron: the pattern's time zone (Europe/Berlin; default: the system's).",
+      "title": "Time zone",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "When",
+      "x-flwrs-order": 14
+    },
+    "tls_ca": {
+      "description": "An uploaded PEM file: the CA(s) the server's certificate is checked with (else the public roots). Servers only.",
+      "title": "CA certificate",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Database",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 2
+    },
+    "tls_cert": {
+      "description": "An uploaded PEM file: a client certificate, for a server that asks for one.",
+      "title": "Client certificate",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Database",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 3
+    },
+    "tls_key": {
+      "description": "An uploaded PEM file: the client certificate's key.",
+      "title": "Client key",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Database",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 4
+    },
+    "trigger": {
+      "default": "interval",
+      "description": "interval: every interval. cron: on a cron pattern. once: when the node starts (again only after a restart). listen: on each NOTIFY on the channels (a burst: one run), at the start, and every interval if one is given.",
+      "enum": [
+        "interval",
+        "cron",
+        "once",
+        "listen"
+      ],
+      "title": "Runs",
+      "x-flwrs-group": "When",
+      "x-flwrs-order": 11
+    }
+  },
+  "required": [
+    "connection",
+    "query"
+  ],
+  "title": "SQL reader settings",
+  "type": "object"
+}

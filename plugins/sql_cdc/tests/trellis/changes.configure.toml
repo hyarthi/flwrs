@@ -1,0 +1,3 @@
+name = "the out schema has the published tables' columns"
+launch_args = "changes.json"
+values = "expected/changes.values.json"

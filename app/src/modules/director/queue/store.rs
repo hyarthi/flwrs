@@ -4,8 +4,8 @@
 //! tables, namespaces) and sets up and drops its own structures; nothing
 //! here is a migration. A [`QueueStore`] is one queue's storage, owned by
 //! that queue's task. Queues are named only by [`QueueId`]; where and how
-//! they're kept is the backend's business. SQLite (one file per queue) is
-//! the only backend so far (`store_sqlite`).
+//! they're kept is the backend's business: SQLite (one file per queue,
+//! `store_sqlite`) or Postgres (tables in a schema, `store_postgres`).
 //!
 //! The director calls a backend's lifecycle at fixed points: [`init`] and
 //! [`collect_garbage`] at start, [`prepare_scene`] before a scene starts,
@@ -154,6 +154,67 @@ pub(crate) struct QueueStoreSettings {
     pub spool_dir: std::path::PathBuf,
     /// File backends: free space a write must leave on the device.
     pub min_free_bytes: u64,
+    /// Postgres backends: the schema holding the queues' tables; MySQL /
+    /// MariaDB backends: the database.
+    #[cfg_attr(
+        not(any(feature = "postgres", feature = "mysql")),
+        allow(dead_code, reason = "read by the database backends only")
+    )]
+    pub postgres_schema: String,
+    /// Database backends: a table per queue, or shared tables.
+    #[cfg_attr(
+        not(any(feature = "postgres", feature = "mysql")),
+        allow(dead_code, reason = "read by the database backends only")
+    )]
+    pub postgres_tables: crate::modules::director::config::QueueTables,
+}
+
+/// A store this build can't use for queues (its backend's feature is off):
+/// refuses to open queues, so only scenes that use it fail.
+#[cfg(not(all(feature = "postgres", feature = "mysql")))]
+struct Unsupported {
+    name: String,
+}
+
+#[cfg(not(all(feature = "postgres", feature = "mysql")))]
+#[async_trait]
+impl QueueBackend for Unsupported {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn init(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    async fn collect_garbage(&self, _live: &LiveQueues) {}
+
+    async fn prepare_scene(
+        &self,
+        _scene: &str,
+        _durable: &HashSet<String>,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    async fn open(&self, _: &QueueId, _: Durability, _: bool) -> Result<Opened, StoreError> {
+        Err(StoreError::Unavailable(format!(
+            "store \"{}\": this build has no Postgres support (feature `postgres`)",
+            self.name
+        )))
+    }
+
+    async fn drop_stored(&self, _scene: &str, _node: Option<&str>) -> u64 {
+        0
+    }
+
+    async fn scene_stopped(&self, _scene: &str) {}
+
+    async fn remove_scene(&self, _scene: &str) {}
+
+    async fn has_room(&self, _scene: &str, _bytes: u64) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// The queue backends of every configured store, by name.
@@ -186,6 +247,28 @@ impl QueueStores {
                         settings.min_free_bytes,
                     ))
                 }
+                #[cfg(feature = "postgres")]
+                StoreConfig::Postgres(pg) => Arc::new(super::store_postgres::PostgresQueues::new(
+                    name,
+                    pg.clone(),
+                    &settings.postgres_schema,
+                    settings.postgres_tables,
+                )),
+                #[cfg(not(feature = "postgres"))]
+                StoreConfig::Postgres(_) => Arc::new(Unsupported {
+                    name: name.to_string(),
+                }),
+                #[cfg(feature = "mysql")]
+                StoreConfig::Mysql(my) => Arc::new(super::store_mysql::MysqlQueues::new(
+                    name,
+                    my.clone(),
+                    &settings.postgres_schema,
+                    settings.postgres_tables,
+                )),
+                #[cfg(not(feature = "mysql"))]
+                StoreConfig::Mysql(_) => Arc::new(Unsupported {
+                    name: name.to_string(),
+                }),
             };
             by_name.insert(name.to_string(), backend);
         }
@@ -207,6 +290,8 @@ impl QueueStores {
                 default_store: flwrs_core::store::BUILT_IN.to_string(),
                 spool_dir: spool_dir.to_path_buf(),
                 min_free_bytes,
+                postgres_schema: "flwrs_queues".into(),
+                postgres_tables: Default::default(),
             },
         )
         .expect("one store")

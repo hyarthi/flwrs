@@ -1,0 +1,13 @@
+name = "MySQL / MariaDB: a lookup adds the row's columns to the event"
+launch_args = "mysql_lookup.json"
+
+[[steps]]
+send = "payloads/a.json"
+expect_ack = "ack"
+expect_outputs = [{ payload = "expected/a.json", match = "exact" }]
+
+# No row: sent on with the row's fields null.
+[[steps]]
+send = "payloads/unknown.json"
+expect_ack = "ack"
+expect_outputs = [{ payload = "expected/unknown.json", match = "exact" }]

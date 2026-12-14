@@ -12,12 +12,11 @@ use thiserror::Error;
 use ulid::Ulid;
 
 /// A registered plugin (a row of `plugins`).
-#[derive(sqlx::FromRow, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct Plugin {
     pub id: String,
     pub name: String,
     pub version: String,
-    #[sqlx(rename = "type")]
     pub plugin_type: String,
     pub description: Option<String>,
     pub manifest: String,
@@ -36,6 +35,7 @@ impl Plugin {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct NewPlugin {
     pub id: String,
     pub name: String,
@@ -901,19 +901,29 @@ pub(crate) mod tests {
         }
 
         async fn add_node(&self, node_id: &str, plugin_id: &str, config: &str) {
-            let db = self.service.db.sqlite_pool();
-            let mut conn = db.acquire().await.unwrap();
-            sqlx::query("INSERT OR IGNORE INTO scenes (id, name) VALUES ('s1', 'scene')")
-                .execute(&mut *conn)
+            let db = self.service.db.raw();
+            // Written for every backend: no upsert syntax they all share.
+            let scenes = db
+                .query_i64(
+                    "SELECT COUNT(*) FROM scenes WHERE id = 's1'",
+                    flwrs_core::sqlite::args![],
+                )
                 .await
                 .unwrap();
-            sqlx::query("INSERT INTO scene_nodes (id, scene_id, type, plugin_id, config) VALUES ($1, 's1', 'SINK', $2, $3)")
-                .bind(node_id)
-                .bind(plugin_id)
-                .bind(config)
-                .execute(&mut *conn)
+            if scenes == 0 {
+                db.execute(
+                    "INSERT INTO scenes (id, name) VALUES ('s1', 'scene')",
+                    flwrs_core::sqlite::args![],
+                )
                 .await
                 .unwrap();
+            }
+            db.execute(
+                "INSERT INTO scene_nodes (id, scene_id, type, plugin_id, config) VALUES (?1, 's1', 'SINK', ?2, ?3)",
+                flwrs_core::sqlite::args![node_id, plugin_id, config],
+            )
+            .await
+            .unwrap();
         }
     }
 
@@ -1054,12 +1064,13 @@ pub(crate) mod tests {
             "disabled scene isn't reloaded"
         );
 
-        let db = f.service.db.sqlite_pool();
-        let mut conn = db.acquire().await.unwrap();
-        sqlx::query("UPDATE scenes SET enabled = TRUE")
-            .execute(&mut *conn)
-            .await
-            .unwrap();
+        let db = f.service.db.raw();
+        db.execute(
+            "UPDATE scenes SET enabled = TRUE",
+            flwrs_core::sqlite::args![],
+        )
+        .await
+        .unwrap();
         f.service
             .upgrade("test-sink", &f.upload("test-sink", "1.0.2"))
             .await
@@ -1122,10 +1133,8 @@ pub(crate) mod tests {
         let err = f.service.delete("test-sink").await.unwrap_err();
         assert!(matches!(err, ServiceError::InUse(nodes) if nodes == ["n1"]));
 
-        let db = f.service.db.sqlite_pool();
-        let mut conn = db.acquire().await.unwrap();
-        sqlx::query("DELETE FROM scene_nodes")
-            .execute(&mut *conn)
+        let db = f.service.db.raw();
+        db.execute("DELETE FROM scene_nodes", flwrs_core::sqlite::args![])
             .await
             .unwrap();
         f.service.delete("test-sink").await.unwrap();

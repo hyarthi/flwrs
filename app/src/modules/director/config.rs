@@ -3,6 +3,19 @@ use flwrs_core::config::{self, main_config};
 use serde::Deserialize;
 use std::path::PathBuf;
 
+/// How a Postgres store lays out node queues' tables.
+#[derive(
+    Deserialize, serde::Serialize, Clone, Copy, Debug, Default, PartialEq, Eq, utoipa::ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum QueueTables {
+    /// A table per queue, `queue_<registry id>`.
+    #[default]
+    PerQueue,
+    /// Two shared tables (`durable_events`, `spill_events`).
+    Shared,
+}
+
 /// `[director]` config section. Every field is optional.
 #[derive(Deserialize, Clone, Debug, serde::Serialize, utoipa::ToSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -20,6 +33,16 @@ pub(crate) struct DirectorConfig {
     /// starts; durable queues' files stay until their node replays them.
     #[schema(value_type = String)]
     pub spool_dir: PathBuf,
+    /// Postgres stores: the schema holding node queues' tables; MySQL /
+    /// MariaDB stores: the database (created if missing; lowercase letters,
+    /// digits and `_`).
+    pub queue_schema: String,
+    /// Postgres and MySQL / MariaDB stores: `per_queue` (the default) gives
+    /// each queue a table of its own (`queue_<id>`, created and dropped with
+    /// the queue: needs the right to create tables); `shared` keeps every
+    /// queue's events in two shared tables, for a role without that right
+    /// (the tables can be made beforehand by an administrator).
+    pub queue_tables: QueueTables,
     /// Spill to disk for nodes that don't say (`runtime.queue.spill.enabled`).
     pub spill_default: bool,
     /// Memory soft limit across all spill-enabled queues: once reached, their
@@ -53,6 +76,8 @@ impl Default for DirectorConfig {
             max_hops: 32,
             queue_store: flwrs_core::store::BUILT_IN.to_string(),
             spool_dir: PathBuf::from("./scenes"),
+            queue_schema: "flwrs_queues".to_string(),
+            queue_tables: QueueTables::default(),
             spill_default: false,
             memory_soft_inflight_bytes: 128 * 1024 * 1024,
             spill_max_bytes: 10 * 1024 * 1024 * 1024,

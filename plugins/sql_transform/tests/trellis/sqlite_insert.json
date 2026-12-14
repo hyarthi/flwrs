@@ -1,0 +1,7 @@
+{
+  "connection": {"type": "sqlite", "path": "${sqlite}"},
+  "query": "INSERT INTO readings (event_id, device, value) VALUES (:@event_id, :device, :value) ON CONFLICT (event_id) DO NOTHING",
+  "result": "count",
+  "output": "inserted",
+  "in_schema": {"fields": [{"key": "device", "type": "STRING"}, {"key": "value", "type": "F64"}]}
+}

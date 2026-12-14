@@ -25,12 +25,13 @@ fn node_change(draft: &draft::Draft, id: &str) -> (Change, Option<Conflict>) {
 /// Enables the scene in the DB (the fixture's source and transform plugins
 /// have no files, so `set_enabled` would refuse).
 async fn enable(f: &super::tests::Fixture, scene_id: &str) {
-    let db = f.plugins.service.db().sqlite_pool();
-    sqlx::query("UPDATE scenes SET enabled = TRUE WHERE id = $1")
-        .bind(scene_id)
-        .execute(&mut *db.acquire().await.unwrap())
-        .await
-        .unwrap();
+    let db = f.plugins.service.db().raw();
+    db.execute(
+        "UPDATE scenes SET enabled = TRUE WHERE id = ?1",
+        flwrs_core::sqlite::args![scene_id],
+    )
+    .await
+    .unwrap();
 }
 
 fn sink(timeout: i64) -> Value {

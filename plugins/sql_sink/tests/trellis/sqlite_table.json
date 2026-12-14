@@ -1,0 +1,8 @@
+{
+  "connection": {"type": "sqlite", "path": "${sqlite}"},
+  "table": "readings",
+  "op": "upsert",
+  "keys": ["id"],
+  "columns": {"id": "@event_id", "device": "device", "value": "value"},
+  "in_schema": {"fields": [{"key": "device", "type": "STRING"}, {"key": "value", "type": "F64"}]}
+}

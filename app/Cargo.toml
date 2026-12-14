@@ -28,7 +28,6 @@ utoipa.workspace = true
 utoipa-swagger-ui = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
-sqlx.workspace = true
 async-trait.workspace = true
 ulid.workspace = true
 serde_json.workspace = true
@@ -70,8 +69,14 @@ junction.workspace = true # node folders: links to the package's folders
 # Swagger UI), barebones = `--no-default-features` (low-end devices: no
 # optional feature).
 default = ["full"]
-full = ["edge", "swagger-ui"]
+full = ["edge", "swagger-ui", "postgres", "mysql"]
 edge = ["mapping-lua", "mapping-template", "mapping-formats", "otel", "telemetry-file", "remote", "web-ui"]
+# Postgres stores (`[stores.<name>] backend = "postgres"`) for the main
+# database and node queues: a data-centre extra, in `full` only.
+postgres = ["flwrs-core/postgres"]
+# MySQL / MariaDB stores (`[stores.<name>] backend = "mysql"`) for the main
+# DB and node queues.
+mysql = ["flwrs-core/mysql"]
 # Swagger UI for the management API (its assets are embedded). The OpenAPI
 # document is served either way; the UI is opt-in at run time too
 # (`[http] swagger_ui = true`).

@@ -1,0 +1,17 @@
+name = "a statement per event"
+launch_args = "statement.json"
+
+[[steps]]
+send = "payloads/a.json"
+expect_ack = "ack"
+
+[[steps]]
+send = "payloads/b.json"
+expect_ack = "ack"
+
+[[steps]]
+restart = true
+
+[[steps]]
+send = "payloads/nodevice.json"
+expect_ack = "ack"

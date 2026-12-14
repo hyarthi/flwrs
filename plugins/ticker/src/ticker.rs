@@ -604,7 +604,9 @@ mod tests {
         assert_eq!(ticks.len(), 3);
         for t in ticks {
             let delay = since(t.emit_time, t.tick_time);
-            assert!(delay < Duration::from_millis(300), "{delay:?}");
+            // Rolled in [0, 300 ms); tokio's timer wakes on the next whole
+            // millisecond, so a roll in [299, 300) goes out at 300 ms.
+            assert!(delay <= Duration::from_millis(300), "{delay:?}");
             assert_eq!(t.missed, 0);
         }
     }

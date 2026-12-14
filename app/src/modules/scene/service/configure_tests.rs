@@ -205,8 +205,11 @@ async fn check_shows_the_warnings_of_the_run_behind_the_settings() {
     assert!(warned(f.service.check(&scene.id).await.unwrap()).is_empty());
     // Gone with the node.
     f.service.delete_node(&scene.id, &node.id).await.unwrap();
-    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scene_node_configure_warnings")
-        .fetch_one(f.service.db.sqlite_pool())
+    let left: i64 = f
+        .service
+        .db
+        .raw()
+        .query_i64("SELECT COUNT(*) FROM scene_node_configure_warnings", vec![])
         .await
         .unwrap();
     assert_eq!(left, 0);
@@ -449,13 +452,13 @@ async fn check_reports_a_stale_configuration_and_configure_fixes_it() {
         .node(&scene.id, PLUGIN, json!({"launch_args": {"spec": "a"}}))
         .await;
     // As if imported from a server with another version of the plugin.
-    let db = f.plugins.service.db().sqlite_pool();
-    let mut conn = db.acquire().await.unwrap();
-    sqlx::query("UPDATE scene_nodes SET plugin_version = '0.9.0' WHERE id = $1")
-        .bind(&node.id)
-        .execute(&mut *conn)
-        .await
-        .unwrap();
+    let db = f.plugins.service.db().raw();
+    db.execute(
+        "UPDATE scene_nodes SET plugin_version = '0.9.0' WHERE id = ?1",
+        flwrs_core::sqlite::args![&node.id],
+    )
+    .await
+    .unwrap();
     let check = f.service.check(&scene.id).await.unwrap();
     assert!(
         check

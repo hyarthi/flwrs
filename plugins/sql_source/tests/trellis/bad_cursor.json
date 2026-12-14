@@ -1,0 +1,6 @@
+{
+  "connection": {"type": "postgres", "url": "${pg}", "tls": "disable"},
+  "query": "SELECT id, v FROM t WHERE id > :@cursor ORDER BY id",
+  "emit": "new",
+  "cursor": "nope"
+}

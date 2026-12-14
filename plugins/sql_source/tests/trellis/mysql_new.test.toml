@@ -1,0 +1,14 @@
+name = "new rows once each, also across a restart (MySQL / MariaDB)"
+launch_args = "mysql_new.json"
+
+[[steps]]
+wait_ms = 500
+expect_outputs = [{ path = "id", eq = 1 }, { path = "id", eq = 2 }]
+
+# The cursor is kept in the node's folder: nothing is sent again.
+[[steps]]
+restart = true
+
+[[steps]]
+wait_ms = 600
+expect_outputs = [{ count = 0 }]

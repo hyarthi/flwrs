@@ -1,0 +1,269 @@
+# Server configuration
+
+The flwrs server reads one TOML file: `--config <path>`, by default `./config.toml`. Every section and every key is optional; what's left out gets the default listed here. Misspelt keys aren't ignored silently: the strict sections (`[hub]`, `[director]`, `[scenes]`, `[http.auth]`, `[telemetry.otlp]`, the stores) refuse them at start-up, and the web UI's check lists every unknown key. Relative paths resolve against the server's working directory (file settings of a store against its `dir`: see [Stores](#stores)).
+
+The web UI's server page shows the same settings as forms, with each value's source (file, environment, default), and checks a change before it's saved (`[http] config_edit`; see [`[server]`](#server)).
+
+Sizes are bytes, times with `_ms` milliseconds and with `_s` seconds; durations written as text take `90s`, `30m`, `6h`, `1d`, `2w`.
+
+Contents: [Sample files](#sample-files) · [`[http]`](#http) · [`[http.auth]`](#httpauth) · [`[server]`](#server) · [`[runtime]`](#runtime) · [`[logging]`](#logging) · [Stores](#stores) · [`[db.main]`](#dbmain) · [`[hub]`](#hub) · [`[hub.tls]`](#hubtls) · [`[director]`](#director) · [`[scenes]`](#scenes) · [`[plugins]`](#plugins) · [`[telemetry]`](#telemetry) · [Environment variables](#environment-variables)
+
+## Sample files
+
+Complete configs for common set-ups, in [`config-examples/`](config-examples/). Copy one and adjust it. A test checks each of them the way the server does, so they stay valid as settings change.
+
+| File | For |
+|---|---|
+| [`minimal.toml`](config-examples/minimal.toml) | Trying it out: the web UI on port 8080, everything else at its defaults, open to this machine only. |
+| [`single-server.toml`](config-examples/single-server.toml) | One server behind a reverse proxy that terminates TLS: a secret key, file logging, data under `/var/lib/flwrs`, plugin uploads, restarts by systemd. |
+| [`edge.toml`](config-examples/edge.toml) | A small device: few threads, small queue budgets, syslog, stats in local files written rarely (flash), plugins installed from a bundled folder. |
+| [`postgres.toml`](config-examples/postgres.toml) | The main database and node queues on Postgres. |
+| [`mysql.toml`](config-examples/mysql.toml) | The same on MySQL or MariaDB. |
+| [`mixed-stores.toml`](config-examples/mixed-stores.toml) | The main database on Postgres, queue files on a fast local disk. |
+| [`remote-plugins.toml`](config-examples/remote-plugins.toml) | Plugins on other machines connecting over TLS (tokens or client certificates), and remote configurator endpoints. |
+| [`telemetry.toml`](config-examples/telemetry.toml) | Stats exported to an OpenTelemetry collector and kept in local files. |
+
+The repository's [`config.dev.toml`](../config.dev.toml) is the development config (`cargo dev`): everything under `./.data/`.
+
+## `[http]`
+
+The management API and the web UI.
+
+| Key | Default | What it does |
+|---|---|---|
+| `enabled` | `true` | `false`: no HTTP server at all. Scenes still run, e.g. on an edge box that was configured and then runs without its management API. |
+| `host` | `"0.0.0.0"` | The address to listen on (`0.0.0.0`: every interface). |
+| `port` | `80` | The port to listen on. |
+| `swagger_ui` | `false` | Serve Swagger UI at `/swagger-ui`, where the build has it (feature `swagger-ui`). The OpenAPI document at `/api-docs/openapi.json` is always served. |
+| `config_edit` | `false` | Let the web UI's server page edit this file. Some keys stay locked even then (below), saving asks for the secret key again, and this key can only be set here. |
+
+## `[http.auth]`
+
+Who may use the API and the web UI. With a key, the web UI asks for it once and keeps a session cookie, and scripts send `Authorization: Bearer <key>`. Without a key, only clients on this machine get in, and only when they name the server by a loopback address. An invalid section stops the start. The whole section is locked against editing from the web UI.
+
+| Key | Default | What it does |
+|---|---|---|
+| `secret_key` | none | The key, at least 16 bytes (`openssl rand -hex 32`). Prefer `secret_key_file` or `FLWRS_SECRET_KEY`, so the key needn't sit in this file. |
+| `secret_key_file` | none | A file holding the key (surrounding whitespace ignored). Used when `secret_key` isn't set. |
+| `session_ttl` | `"7d"` | How long a login lasts (at most a year). |
+| `allowed_origins` | `[]` | Other origins (`https://flwrs.example.com`) allowed to send state-changing requests with a session, e.g. when a proxy serves the UI under another name than the `Host` the server sees. |
+| `secure_cookie` | unset | `Secure` on the session cookie. Unset: set when a proxy says the request came over HTTPS (`X-Forwarded-Proto: https`). |
+
+The key travels with every login or bearer request, so put TLS in front of the server (a reverse proxy) when it's reached over a network. Behind a proxy on the same machine every client looks like loopback, so set a key there.
+
+## `[server]`
+
+Restarts from the web UI's server page.
+
+| Key | Default | What it does |
+|---|---|---|
+| `restart` | `"exec"` | `exec`: the server restarts itself (on Unix in place, with the same PID, so systemd and launchd keep tracking it; elsewhere it starts a new process and exits). `exit`: it stops with status 75, for a service manager to start it again. |
+| `confirm_timeout_s` | `120` | After a restart with a changed config, the change must be confirmed on the page within this time, or the previous config comes back (with another restart). At least 30. |
+
+## `[runtime]`
+
+| Key | Default | What it does |
+|---|---|---|
+| `threads` | `0` | Cores the server itself uses: `1` = single-threaded, N = the main thread + N - 1 workers, `0` = one worker per core. Plugins are separate processes: see `[director] plugin_threads`. |
+
+## `[logging]`
+
+The server's own log. Without this section: the console, at INFO.
+
+| Key | Default | What it does |
+|---|---|---|
+| `id` | `"flwrs"` | The syslog process name and the log files' prefix. |
+| `format` | `"PLAIN"` | The line format (only `PLAIN` so far). |
+| `level` | `"INFO"` | `TRACE`, `DEBUG`, `INFO`, `WARN` or `ERROR`. |
+
+Each `[[logging.sinks]]` entry is a place records go (default: one `CONSOLE`):
+
+| Key | Default | What it does |
+|---|---|---|
+| `sink_type` | required | `CONSOLE`, `FILE` or `SYSLOG`. |
+| `file_directory` | `"logs/"` | `FILE`: the folder for the rotating log files. |
+| `file_max_size_bytes` | `5242880` (5 MiB) | `FILE`: rotate after this many bytes. |
+| `file_max_log_history` | `10` | `FILE`: how many rotated files to keep. |
+
+Plugins' logs (their `LogEvent`s, stdout and stderr) go to this log too, tagged with their scene and node, and to each node's log book in the web UI.
+
+## Stores
+
+Where data lives is set per feature through named stores. A store called `sqlite` (SQLite files, in the working directory) always exists; `[stores.<name>]` defines more, or replaces it. The features that use stores name one: the main database (`[db.main] store`) and node queues (`[director] queue_store`, a scene's `defaults.queue_store`, a node's `runtime.queue.store`). Several features can share a store: each keeps its own tables (in Postgres, its own schema; in MySQL / MariaDB, its own database).
+
+`backend = "sqlite"`:
+
+| Key | Default | What it does |
+|---|---|---|
+| `dir` | none | The base folder for the store's files: relative file settings of the features using it (`[db.main] filename`, `[director] spool_dir`) resolve against it. None: as written (the working directory). |
+
+`backend = "postgres"` (builds with the `postgres` feature, part of the default `full` build; elsewhere such a store is refused where it's used). Postgres 12 or newer:
+
+| Key | Default | What it does |
+|---|---|---|
+| `url` | required | Where to connect: a URL (`postgres://user@host:5432/database`) or libpq's `key=value` form. A password may be in it, or below. |
+| `password` | none | The password, unless the URL has it. A secret: the web UI never shows it. |
+| `password_file` | none | A file holding the password (trailing whitespace ignored). |
+| `tls` | `"verify_full"` | `verify_full`: TLS, with the server's certificate checked against `ca` (or the public roots) and its name. `disable`: plain TCP (a socket on this machine, or a trusted network). |
+| `ca` | none | CA certificates (PEM) the server's certificate must chain to. |
+| `client_cert`, `client_key` | none | A client certificate (PEM chain) and its key, for servers that ask. |
+| `max_connections` | `10` | Connections per feature using the store (the main DB, the queues). |
+| `connect_timeout_ms` | `10000` | How long to wait for a connection to open. |
+
+`backend = "mysql"` (builds with the `mysql` feature, part of the default `full` build; elsewhere such a store is refused where it's used). MySQL 8.0 or newer, or MariaDB 10.6 or newer:
+
+| Key | Default | What it does |
+|---|---|---|
+| `url` | required | Where to connect: `mysql://user@host:3306`. A database in the URL is ignored: each feature works in its own (below). A password may be in it, or below. |
+| `password` | none | The password, unless the URL has it. A secret: the web UI never shows it. |
+| `password_file` | none | A file holding the password (trailing whitespace ignored). |
+| `tls` | `"verify_full"` | `verify_full`: TLS, with the server's certificate checked against `ca` (or the public roots) and its name. `disable`: plain TCP. |
+| `ca` | none | CA certificates (PEM) the server's certificate must chain to. |
+| `client_cert`, `client_key` | none | A client certificate (PEM chain) and its key, for servers that ask. |
+| `max_connections` | `10` | Connections per feature using the store (the main DB, the queues). |
+| `connect_timeout_ms` | `10000` | How long to wait for a connection to open. |
+
+A MySQL database plays the part of a Postgres schema: each feature keeps its tables in a database of its own (`[db.main] schema`, `[director] queue_schema`), created when missing (`utf8mb4`, binary collation), so the user needs the right to create databases, or one made for it. MySQL's DDL isn't transactional: a main DB migration that fails halfway can leave part of its changes behind (each script is undone by its `down` script where it can be).
+
+Writers take turns per schema in every backend (SQLite's single writer; a transaction-scoped advisory lock in Postgres; a locked row in MySQL), so servers can share a Postgres or MySQL server as long as each has its own schemas or databases.
+
+## `[db.main]`
+
+The main database: scenes, nodes, edges, drafts, the plugin registry. Its migrations run at start-up.
+
+| Key | Default | What it does |
+|---|---|---|
+| `store` | `"sqlite"` | The store holding it. |
+| `filename` | `"main.db"` | SQLite stores: the file (relative to the store's `dir`); parent folders are created. |
+| `schema` | `"flwrs_main"` | Postgres stores: the schema holding its tables; MySQL / MariaDB stores: the database (created if missing). |
+
+## `[hub]`
+
+Where plugins connect. The hub binds its port at start-up, before any plugin is launched, so local plugins are told the actual port.
+
+| Key | Default | What it does |
+|---|---|---|
+| `host` | `"127.0.0.1"` | The address the plain listener binds. Loopback suits local plugins; set a reachable address (or `0.0.0.0`) for remote plugins over plain TCP (better: `[hub.tls]`). |
+| `port` | `0` | `0` picks a free port, fine for local plugins. Remote plugins need a fixed one. |
+| `max_event_bytes` | `16777216` (16 MiB) | The largest data event a plugin may send (its encoded payload). Larger ones are refused with a NACK and the connection goes on. Nodes can lower it (`runtime.queue.max_event_bytes`). |
+| `max_live_feed_bytes` | `4194304` (4 MiB) | The largest live feed frame (a stats sample, a preview image) the hub keeps; larger ones are dropped, the connection and its data go on. A node's lower event limit applies too. |
+| `max_inflight_bytes` | `536870912` (512 MiB) | The budget for event bytes waiting in node queues, across every scene. When it's used up, `block` producers wait and `drop_*` queues drop. An event larger than this can never be queued. |
+| `handshake_timeout_ms` | `10000` | How long a new connection may take to send its `Initialize`. |
+| `max_handshake_bytes` | `1048576` (1 MiB) | The largest `Initialize` accepted from a connection not authenticated yet. |
+| `max_pending_connections` | `256` | Connections still in their handshake, both listeners together; more are closed as soon as they're accepted. Each node has at most one connection past the handshake, so this bounds the total too. `0` = no limit. |
+| `max_pending_per_ip` | `8` | The same per source address, so one address can't take every slot. Loopback isn't counted (every local plugin connects from it). `0` = no limit. |
+| `heartbeat_interval_ms` | `10000` | The hub pings every connection this often (announced to the plugin); a connection silent for three intervals is closed. `0` = no heartbeats. |
+| `credit_window` | `64` | For producers with `CREDITS`: events they may have sent that the hub hasn't finished routing. Larger: more throughput per producer, more memory per producer. |
+| `max_unacked` | `1024` | The most a consumer may ask to have in flight unacknowledged (`max_unacked` in its `Initialize`). |
+| `default_max_unacked` | `64` | The window for a consumer that asks for `0` (no preference). |
+
+A flood of connections that never authenticate is bounded by the pending limits; one from many addresses, or one that fills the OS accept backlog, needs a firewall or proxy in front of the hub.
+
+## `[hub.tls]`
+
+A second listener, with TLS, for remote plugins (builds with the `remote` feature, part of `edge` and `full`). Local plugins keep using the plain one. Present = on. Certificates are read at start-up.
+
+| Key | Default | What it does |
+|---|---|---|
+| `host` | `"0.0.0.0"` | The address to listen on (remote plugins must reach it). |
+| `port` | required | The port (remote plugins need a fixed one; `0` picks a free one, for tests). |
+| `cert`, `key` | required | The hub's certificate chain and private key (PEM files). |
+| `client_ca` | none | CA certificate(s) (PEM) that the client certificates of `mtls` nodes chain to (their name must then be the node's instance id). Without it, `mtls` nodes need a pinned certificate fingerprint. |
+
+Remote token nodes may use the plain listener only when their `require_tls` is off.
+
+## `[director]`
+
+Runs the enabled scenes: their nodes, queues and routing.
+
+| Key | Default | What it does |
+|---|---|---|
+| `max_hops` | `32` | An event is dropped once it has been handed over this many times, which stops runaway loops in scenes with cycles. Scenes can set their own (`max_hops`, 1–10 000). |
+| `queue_store` | `"sqlite"` | The store spill and durable queues keep their events in, for nodes and scenes that don't name one. |
+| `spool_dir` | `"./scenes"` | File stores: where queue files go, `<spool_dir>/<scene-id>/<node-id>.<ulid>.db` (relative to the store's `dir`). Orphans (of deleted scenes and nodes) are removed when the director starts; durable queues' files stay until their node replays them. |
+| `queue_schema` | `"flwrs_queues"` | Postgres stores: the schema holding the queues' tables; MySQL / MariaDB stores: the database (created if missing; lowercase letters, digits and `_`). |
+| `queue_tables` | `"per_queue"` | Postgres and MySQL / MariaDB stores: `per_queue` gives each queue a table of its own, created and dropped with it (needs the right to create tables); `shared` keeps every queue's events in two shared tables, `durable_events` and `spill_events`, for a role without that right (an administrator can make them beforehand). |
+| `spill_default` | `false` | Spill to disk for nodes that don't say (`runtime.queue.spill.enabled`): a queue past its memory share goes on in its store instead of blocking or dropping. |
+| `memory_soft_inflight_bytes` | `134217728` (128 MiB) | The memory soft limit across all spilling queues: past it, their new events go to their stores. |
+| `spill_max_bytes` | `10737418240` (10 GiB) | The most all spill and durable queues keep in their stores together. |
+| `spill_min_free_bytes` | `1073741824` (1 GiB) | File stores: never write when the spool's filesystem would have less free space than this. |
+| `nodes_dir` | `"./nodes"` | Local nodes' folders, their working directories: `<nodes_dir>/<scene-id>/<node-id>/`. Kept until the node or its scene is deleted. |
+| `files_dir` | `"./files"` | Files uploaded to nodes: `<files_dir>/<stem>_<sha256><.ext>`, stored once per name and content, removed once no node has them. |
+| `plugin_threads` | none | Cores each local plugin may use, for nodes that don't say (`runtime.threads`) and plugins whose manifest sets no default. None or `0`: the plugins decide. Keeps cores free for other work on the machine. |
+| `preflight_retry` | see below | How a scene waits out retryable pre-flight problems (state `WAITING`) before it starts or fails, whichever limit comes first: `max_attempts` (`10`), `max_wait` (`"5m"`), `initial_delay` (`"1s"`), `max_delay` (`"30s"`). Scenes can override each key in their `defaults`. |
+
+Memory and spill queues lose their events when the server stops; durable queues (`runtime.queue.durable`, or a scene's `defaults.durable`) replay theirs.
+
+## `[scenes]`
+
+| Key | Default | What it does |
+|---|---|---|
+| `max_upload_bytes` | `1073741824` (1 GiB) | The largest file uploaded to a node. |
+| `max_import_bytes` | `1073741824` (1 GiB) | The largest scene import, and separately the most an imported archive may unpack to. |
+| `max_import_entries` | `10000` | The most entries in an imported archive. |
+| `stream_interval_ms` | `1000` | How often the live scene list and the overview (`GET /api/scenes/stream`, `/api/status/stream`) send the scenes' status. At least 100. |
+
+## `[plugins]`
+
+The plugin registry. Installing a plugin installs code this server runs, so changes are off by default.
+
+| Key | Default | What it does |
+|---|---|---|
+| `dir` | `"./plugins"` | Where packages are installed, `<dir>/<plugin-id>/<version>/`. Locked against editing from the web UI. |
+| `allow_upload` | `false` | Turns on the upload, upgrade and delete endpoints for packages. Locked against editing from the web UI. Remote plugin definitions (which run nothing here) don't need it. |
+| `admin_token` | none | If set, those endpoints also need `X-Flwrs-Admin-Token: <token>`, on top of `[http.auth]`; if not, they accept only loopback clients. A secret, locked against editing from the web UI. |
+| `max_upload_bytes` | `268435456` (256 MiB) | The largest package ZIP. |
+| `max_unpacked_bytes` | `1073741824` (1 GiB) | The most a package may unpack to. |
+| `max_entries` | `10000` | The most entries in a package. |
+| `max_compression_ratio` | `200` | The highest compression ratio of a single large entry (a zip-bomb guard). |
+| `configure_timeout_ms` | `30000` | How long a plugin's configurator may run. |
+| `configure_max_response_bytes` | `1048576` (1 MiB) | The most a configurator's answer may hold. |
+| `remote_configurator_urls` | `[]` | URL prefixes that remote nodes' configurator endpoints, and the files they return, may be at. A prefix matches itself and what follows it after a `/` or `?`. Empty: remote configurators are off. |
+| `install_dir` | none | A folder of packages (ZIPs) installed at start-up: a plugin not installed yet is installed, one installed in an older version is upgraded, the rest are left alone. For bundles that ship the server with its plugins. |
+
+## `[telemetry]`
+
+The server's stats (per node: events, drops, queues, restarts, heartbeats, connections; hub-wide: memory and disk use) exported to a collector or to files. Without an entry, nothing is exported; the status API and the web UI still show the current numbers.
+
+### `[telemetry.otlp]`
+
+To an OpenTelemetry collector over OTLP/HTTP with protobuf (builds with the `otel` feature). Present = on. Unset keys fall back to the standard `OTEL_*` environment variables (the metrics-specific one, then the generic one), then to the defaults.
+
+| Key | Default | What it does |
+|---|---|---|
+| `endpoint` | `"http://localhost:4318/v1/metrics"` | The full URL of the metrics endpoint. |
+| `headers` | `{}` | Extra HTTP headers, e.g. `authorization`. Values aren't logged. |
+| `interval_ms` | `60000` | How often to export. |
+| `timeout_ms` | `10000` | How long an export may take. |
+| `temporality` | `"cumulative"` | `cumulative` (totals since the start: Prometheus-style back-ends) or `delta` (change since the last export: Datadog- or Dynatrace-style ones). |
+| `service_name` | `"flwrs"` | `service.name`. |
+| `service_instance_id` | a new id per start | `service.instance.id`, identifying this server. |
+| `resource` | `{}` | Extra resource attributes, e.g. `deployment.environment = "edge"`. |
+
+Failures are logged (at most a WARN a minute), `Retry-After` is honoured, and a last export goes out at shutdown.
+
+### `[[telemetry.file]]`
+
+To local files (builds with the `telemetry-file` feature), one entry per format. Two entries with the same `dir` and `format` are refused.
+
+| Key | Default | What it does |
+|---|---|---|
+| `format` | required | `sqlite` (`.db`), `influx` (InfluxDB line protocol, `.lp`), `openmetrics` (`.om`, written when a partition closes) or `otlp-json` (OTLP JSON Lines, `.jsonl`; needs `otel` too). |
+| `dir` | `"./telemetry"` | The folder for the files; created if missing. |
+| `interval_ms` | `10000` | How often stats are collected. |
+| `flush_interval_ms` | `60000` | How often collected stats are written (fewer, bigger writes wear flash storage less). A crash loses at most this much. |
+| `partition` | `"1d"` | The length of one file, aligned to UTC; at least a minute, in whole minutes. |
+| `max_files` | `30` | Files kept, the current one included; the oldest go first. `0` = no limit. |
+| `max_bytes` | `1073741824` (1 GiB) | The oldest closed files are deleted while this entry's files take more. `0` = no limit. |
+| `max_age` | none | Files whose partition ended longer ago than this are deleted. |
+| `compress` | `true` | gzip closed partitions of the text formats (not SQLite). |
+
+## Environment variables
+
+| Variable | What it does |
+|---|---|
+| `FLWRS_SECRET_KEY` | The API's key, when neither `[http.auth] secret_key` nor `secret_key_file` is set. |
+| `OTEL_EXPORTER_OTLP_*`, `OTEL_METRIC_EXPORT_INTERVAL`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_SERVICE_NAME` | `[telemetry.otlp]` keys left unset (only when the section is present). |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` | Proxies for the server's outgoing HTTP (OTLP export, remote configurators). The OS proxy settings aren't read. |
+
+Each scene and node has settings of its own on top of these: a scene's hop limit and `defaults` (queue kind, store, remote auth, pre-flight retries), and a node's `runtime` (queue, delivery, timings, threads). They're set through the API and the web UI, not this file.

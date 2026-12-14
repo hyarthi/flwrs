@@ -16,18 +16,12 @@ async fn register(s: &Setup) {
     );
     let schema = r#"{"type":"object","additionalProperties":false,"properties":{
         "dir":{"type":"string","x-flwrs-resource":{"type":"path"},"x-flwrs-launch":{"via":"none"}}}}"#;
-    let db = s.f.plugins.service.db().sqlite_pool();
-    let mut conn = db.acquire().await.unwrap();
-    sqlx::query(
+    let db = s.f.plugins.service.db().raw();
+    db.execute(
         "INSERT INTO plugins (id, name, version, \"type\", manifest, launch_args_schema, install_path, archive_sha256, in_schema) \
-         VALUES ($1, $1, '1.0.0', 'SINK', $2, $3, $4, 'x', $5)",
+         VALUES (?1, ?1, '1.0.0', 'SINK', ?2, ?3, ?4, 'x', ?5)",
+        flwrs_core::sqlite::args![PLUGIN, manifest, schema, plugin_scripts().to_string_lossy().into_owned(), TEXT_SCHEMA_JSON],
     )
-    .bind(PLUGIN)
-    .bind(manifest)
-    .bind(schema)
-    .bind(plugin_scripts().to_string_lossy().into_owned())
-    .bind(TEXT_SCHEMA_JSON)
-    .execute(&mut *conn)
     .await
     .unwrap();
 }

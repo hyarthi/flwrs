@@ -1,0 +1,103 @@
+{
+  "out_schema": {
+    "fields": [
+      {
+        "description": "insert, update, delete or truncate; snapshot: a row as it was when the initial snapshot read it",
+        "key": "op",
+        "type": "STRING"
+      },
+      {
+        "description": "The table's schema",
+        "key": "schema",
+        "type": "STRING"
+      },
+      {
+        "description": "The table",
+        "key": "table",
+        "type": "STRING"
+      },
+      {
+        "description": "The change's place in the WAL (with commit_lsn, it tells changes apart)",
+        "key": "lsn",
+        "type": "STRING"
+      },
+      {
+        "description": "Its transaction's commit LSN",
+        "key": "commit_lsn",
+        "type": "STRING"
+      },
+      {
+        "description": "Its transaction's id",
+        "key": "xid",
+        "type": "U32"
+      },
+      {
+        "description": "When its transaction committed (snapshot: when the row was read)",
+        "key": "commit_time",
+        "type": "DATETIME"
+      },
+      {
+        "description": "The row after an insert or update, under its schema and table",
+        "key": "new",
+        "objectFields": [
+          {
+            "key": "trellis_cdc",
+            "objectFields": [
+              {
+                "key": "t",
+                "objectFields": [
+                  {
+                    "key": "id",
+                    "type": "I64"
+                  },
+                  {
+                    "key": "v",
+                    "type": "STRING"
+                  }
+                ],
+                "type": "OBJECT"
+              }
+            ],
+            "type": "OBJECT"
+          }
+        ],
+        "type": "OBJECT"
+      },
+      {
+        "description": "The row before an update or delete: its key columns (the others null), or all of them with REPLICA IDENTITY FULL; updates have it only when the key changed or with FULL",
+        "key": "old",
+        "objectFields": [
+          {
+            "key": "trellis_cdc",
+            "objectFields": [
+              {
+                "key": "t",
+                "objectFields": [
+                  {
+                    "key": "id",
+                    "type": "I64"
+                  },
+                  {
+                    "key": "v",
+                    "type": "STRING"
+                  }
+                ],
+                "type": "OBJECT"
+              }
+            ],
+            "type": "OBJECT"
+          }
+        ],
+        "type": "OBJECT"
+      },
+      {
+        "description": "Columns not sent because they didn't change (large TOASTed values): null in new",
+        "key": "unchanged",
+        "nestedTypeDefinition": {
+          "type": "STRING"
+        },
+        "type": "ARRAY"
+      }
+    ]
+  }
+}

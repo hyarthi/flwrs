@@ -1,0 +1,4 @@
+name = "MySQL / MariaDB: a table that doesn't exist"
+launch_args = "mysql_no_table.json"
+expect = "error"
+errors_contain = ["table trellis_cdc.nope doesn't exist"]

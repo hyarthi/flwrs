@@ -1,0 +1,26 @@
+name = "an insert runs once per event"
+launch_args = "insert.json"
+
+[[steps]]
+send = "payloads/a.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "inserted", eq = 1 }]
+
+# The same event again (same event id): nothing new.
+[[steps]]
+redeliver = 1
+expect_ack = "ack"
+expect_outputs = [{ path = "inserted", eq = 0 }]
+
+# A NOT NULL column without a value: refused for good.
+[[steps]]
+send = "payloads/nodevice.json"
+expect_ack = { nack = { retryable = false } }
+
+# The database outlives the plugin.
+[[steps]]
+restart = true
+
+[[steps]]
+send = "payloads/a.json"
+expect_outputs = [{ path = "inserted", eq = 1 }]

@@ -37,6 +37,10 @@ members = [
     "plugins/file_sink",
     "plugins/file_ops",
     "plugins/kv",
+    "plugins/sql_cdc",
+    "plugins/sql_sink",
+    "plugins/sql_source",
+    "plugins/sql_transform",
     "e2e",
     "trellis",
 ]
@@ -101,9 +105,10 @@ zip = { version = "9.3.0", default-features = false, features = ["deflate"] }
 # Scene imports from tar / tar.gz archives (no xattr support needed).
 tar = { version = "0.4.44", default-features = false }
 base64 = "0.22.1" # the JSON codec's bytes (flwrs-types)
-# Plugins' own state stores (synchronous SQLite). Must use the same
-# libsqlite3-sys as sqlx (0.37): only one crate may link the C library.
-rusqlite = { version = "0.39.0", features = ["bundled"] }
+# SQLite everywhere: the server (through `flwrs_core::sqlite`, a pool on
+# blocking threads) and plugins' own stores. Only one crate in a binary may
+# link the C library, so nothing else may bring another binding.
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 s3s = { version = "0.17.0", default-features = false } # tests: an S3 server in the test process (flwrs-plugin-kit `s3-test-server`)
 s3s-fs = { version = "0.17.0", default-features = false } # tests: its file-system backend
 object_store = { version = "0.14.2", default-features = false } # the file plugins' object stores (S3, GCS, Azure; features per backend in the kit)
@@ -120,7 +125,15 @@ jiff = "0.2.45"
 croner = { version = "4.0.3", default-features = false, features = ["jiff"] }
 
 # storage
-sqlx = { version = "0.9.0", features = ["runtime-tokio", "sqlite", "chrono", "derive"] }
+# The server's SQLite and Postgres pools (its `managed` core; deadpool-postgres builds on it too).
+deadpool = { version = "0.13.1", default-features = false, features = ["managed", "rt_tokio_1"] }
+# The server's Postgres stores (main DB, node queues): the client, its pool
+# and TLS through our rustls (ring) config.
+tokio-postgres = { version = "0.7.19", default-features = false, features = ["runtime", "with-chrono-0_4"] }
+deadpool-postgres = { version = "0.15.0", default-features = false, features = ["rt_tokio_1"] }
+tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["ring"] }
+mysql_async = { version = "0.37.1", default-features = false, features = ["default-rustls-ring"] } # the SQL plugins' MySQL / MariaDB back-end (rustls on ring); the kit adds `binlog` for the change stream
+postgres-protocol = "0.6.13" # the SQL CDC source's replication connection (tokio-postgres has none)
 rust-embed = { version = "8.13.0", features = ["debug-embed", "interpolate-folder-path", "mime-guess"] }
 sha256 = "1.6.0"
 getrandom = "0.4.3"

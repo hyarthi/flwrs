@@ -1,0 +1,4 @@
+name = "the input's fields named like columns are written"
+launch_args = "default_columns.json"
+values = "expected/default_columns.values.json"
+warnings_contain = ["field \"unit\" isn't written"]

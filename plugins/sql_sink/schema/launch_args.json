@@ -1,0 +1,409 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "oneOf": [
+    {
+      "not": {
+        "required": [
+          "statement"
+        ]
+      },
+      "required": [
+        "table"
+      ]
+    },
+    {
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "table"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "op"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "keys"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "columns"
+            ]
+          }
+        }
+      ],
+      "required": [
+        "statement"
+      ]
+    }
+  ],
+  "properties": {
+    "batch_size": {
+      "default": 100,
+      "description": "Events written in one transaction at most (1: each on its own).",
+      "maximum": 10000,
+      "minimum": 1,
+      "title": "Batch size",
+      "type": "integer",
+      "x-flwrs-group": "Batches",
+      "x-flwrs-order": 20
+    },
+    "batch_wait_ms": {
+      "default": 20,
+      "description": "How long a batch waits for more events before it's written.",
+      "maximum": 60000,
+      "minimum": 0,
+      "title": "Batch wait (ms)",
+      "type": "integer",
+      "x-flwrs-group": "Batches",
+      "x-flwrs-order": 21
+    },
+    "columns": {
+      "additionalProperties": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "description": "Column → what goes in it: the event's field (a dot path: reading.value) or @event_id, @trace_id, @origin_node_id, @create_time, @payload (the whole event as JSON). Left empty: each field of the input that's named like a column.",
+      "minProperties": 1,
+      "title": "Columns",
+      "type": "object",
+      "x-flwrs-order": 13
+    },
+    "connection": {
+      "description": "The database: a PostgreSQL, MySQL or MariaDB server (its password is the Password setting, a secret, never part of the URL) or a SQLite file.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "application_name": {
+              "default": "flwrs",
+              "description": "Shown in the server's pg_stat_activity.",
+              "title": "Application name",
+              "type": "string",
+              "x-flwrs-advanced": true
+            },
+            "connect_timeout_ms": {
+              "default": 10000,
+              "minimum": 1,
+              "title": "Connect timeout (ms)",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "max_connections": {
+              "default": 4,
+              "description": "Connections kept open at most.",
+              "maximum": 256,
+              "minimum": 1,
+              "title": "Connections",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "statement_timeout_ms": {
+              "default": 30000,
+              "description": "The longest a statement may run (0: no limit). A statement that runs longer is cancelled by the server and tried again.",
+              "minimum": 0,
+              "title": "Statement timeout (ms)",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "tls": {
+              "default": "verify_full",
+              "description": "verify_full: TLS, the server's certificate checked against the CA upload (else the public roots) and its name. disable: plain TCP, for a server on this machine or a private network.",
+              "enum": [
+                "verify_full",
+                "disable"
+              ],
+              "title": "TLS"
+            },
+            "type": {
+              "const": "postgres"
+            },
+            "url": {
+              "description": "postgres://user@host:5432/database (or libpq's key=value form). Several hosts are tried in order (host1,host2); target_session_attrs=read-write picks the primary.",
+              "minLength": 1,
+              "title": "URL",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "url"
+          ],
+          "title": "PostgreSQL",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "connect_timeout_ms": {
+              "default": 10000,
+              "minimum": 1,
+              "title": "Connect timeout (ms)",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "max_connections": {
+              "default": 4,
+              "description": "Connections kept open at most.",
+              "maximum": 256,
+              "minimum": 1,
+              "title": "Connections",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "statement_timeout_ms": {
+              "default": 30000,
+              "description": "The longest a statement may run (0: no limit): MariaDB's max_statement_time (every statement), MySQL's max_execution_time (SELECTs only). A statement stopped for it is tried again.",
+              "minimum": 0,
+              "title": "Statement timeout (ms)",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "tls": {
+              "default": "verify_full",
+              "description": "verify_full: TLS, the server's certificate checked against the CA upload (else the public roots) and its name. disable: plain TCP, for a server on this machine or a private network.",
+              "enum": [
+                "verify_full",
+                "disable"
+              ],
+              "title": "TLS"
+            },
+            "type": {
+              "const": "mysql"
+            },
+            "url": {
+              "description": "mysql://user@host:3306/database. Connections work in UTC (time_zone '+00:00'): TIMESTAMP columns read and write as UTC, and DATETIMEs are taken as UTC.",
+              "minLength": 1,
+              "pattern": "^mysql://",
+              "title": "URL",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "url"
+          ],
+          "title": "MySQL / MariaDB",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "busy_timeout_ms": {
+              "default": 5000,
+              "description": "How long a statement waits while another connection (or program) holds the file's lock.",
+              "minimum": 0,
+              "title": "Busy timeout (ms)",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "foreign_keys": {
+              "default": true,
+              "description": "Enforce foreign keys on the plugin's connections (SQLite's own default is off).",
+              "title": "Foreign keys",
+              "type": "boolean",
+              "x-flwrs-advanced": true
+            },
+            "max_connections": {
+              "default": 4,
+              "description": "Connections kept open at most (SQLite writes one at a time whatever this is).",
+              "maximum": 64,
+              "minimum": 1,
+              "title": "Connections",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "path": {
+              "description": "The database file on the machine the node runs on, an absolute path. It must exist (the plugin doesn't make databases); other programs may use it at the same time.",
+              "minLength": 1,
+              "title": "File",
+              "type": "string"
+            },
+            "read_only": {
+              "default": false,
+              "description": "Open the file read-only: writes are refused.",
+              "title": "Read-only",
+              "type": "boolean"
+            },
+            "statement_timeout_ms": {
+              "default": 30000,
+              "description": "The longest a statement may run (0: no limit). A statement that runs longer is interrupted and tried again.",
+              "minimum": 0,
+              "title": "Statement timeout (ms)",
+              "type": "integer",
+              "x-flwrs-advanced": true
+            },
+            "type": {
+              "const": "sqlite"
+            }
+          },
+          "required": [
+            "type",
+            "path"
+          ],
+          "title": "SQLite",
+          "type": "object"
+        }
+      ],
+      "title": "Database",
+      "type": "object",
+      "x-flwrs-group": "Database",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 0
+    },
+    "in_schema": {
+      "additionalProperties": false,
+      "description": "The events' fields.",
+      "properties": {
+        "fields": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "fields"
+      ],
+      "title": "Input schema",
+      "type": "object",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 15,
+      "x-flwrs-template": "templates/in_schema.json"
+    },
+    "keys": {
+      "description": "upsert / delete: the columns that find a row (upsert: a unique index's or the primary key's columns).",
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "minItems": 1,
+      "title": "Key columns",
+      "type": "array",
+      "uniqueItems": true,
+      "x-flwrs-order": 12
+    },
+    "on_error": {
+      "default": "nack",
+      "description": "An event the database refuses (a constraint, a bad value): refused (the error catch reports it), or acknowledged and left out with a WARN. The rest of its batch is written. A database that can't be reached is always retried.",
+      "enum": [
+        "nack",
+        "drop"
+      ],
+      "title": "When the database refuses",
+      "x-flwrs-order": 22
+    },
+    "op": {
+      "default": "insert",
+      "description": "insert: a row per event. upsert: a row per event, or the row with the same keys updated. delete: the row with the event's keys removed.",
+      "enum": [
+        "insert",
+        "upsert",
+        "delete"
+      ],
+      "title": "Operation",
+      "x-flwrs-order": 11
+    },
+    "password": {
+      "description": "The database user's password (a server: PostgreSQL, MySQL, MariaDB).",
+      "title": "Password",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-group": "Database",
+      "x-flwrs-launch": {
+        "alias": "SQL_PASSWORD",
+        "via": "env"
+      },
+      "x-flwrs-order": 1
+    },
+    "sql": {
+      "contentMediaType": "application/sql",
+      "description": "Set by the configurator: the statement run per event, made from the settings and checked against the database.",
+      "title": "Statement run",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 30,
+      "x-flwrs-widget": "code"
+    },
+    "statement": {
+      "contentMediaType": "application/sql",
+      "description": "Instead of a table: one SQL statement run per event. :name is the event's field (dot paths too; a missing field is NULL), :@event_id, :@trace_id, :@origin_node_id, :@create_time its metadata, :@payload the whole event as JSON. A parameter whose type the database can't tell needs a cast (:value::float8).",
+      "minLength": 1,
+      "title": "Statement",
+      "type": "string",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 14,
+      "x-flwrs-widget": "code"
+    },
+    "table": {
+      "description": "The table the events are written to (schema.table, or table: found by the search path). Leave it empty to write a statement instead.",
+      "minLength": 1,
+      "title": "Table",
+      "type": "string",
+      "x-flwrs-order": 10
+    },
+    "tls_ca": {
+      "description": "An uploaded PEM file: the CA(s) the server's certificate is checked with (else the public roots). Servers only.",
+      "title": "CA certificate",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Database",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 2
+    },
+    "tls_cert": {
+      "description": "An uploaded PEM file: a client certificate, for a server that asks for one.",
+      "title": "Client certificate",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Database",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 3
+    },
+    "tls_key": {
+      "description": "An uploaded PEM file: the client certificate's key.",
+      "title": "Client key",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Database",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 4
+    }
+  },
+  "required": [
+    "connection",
+    "in_schema"
+  ],
+  "title": "SQL writer settings",
+  "type": "object"
+}

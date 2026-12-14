@@ -1,0 +1,3 @@
+name = "the out schema is the event plus the query's columns"
+launch_args = "lookup.json"
+values = "expected/lookup.values.json"

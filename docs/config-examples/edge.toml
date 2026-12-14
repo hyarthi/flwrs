@@ -1,0 +1,50 @@
+# A small device (a Raspberry Pi class board, an industrial gateway): few
+# cores, little memory, flash storage. Smaller budgets, fewer and bigger
+# writes, stats kept locally, plugins shipped with the server.
+#
+# Every key: docs/configuration.md
+
+[http]
+port = 8080
+# enabled = false            # once configured, run without the API and web UI
+
+[http.auth]
+secret_key_file = "/etc/flwrs/secret-key"
+
+[runtime]
+threads = 2                  # leave the other cores to the plugins
+
+[logging]
+level = "WARN"
+
+[[logging.sinks]]
+sink_type = "SYSLOG"
+
+[stores.sqlite]
+backend = "sqlite"
+dir = "/var/lib/flwrs"
+
+[hub]
+max_inflight_bytes = 67108864        # 64 MiB of queued events at most
+max_event_bytes = 4194304
+
+[director]
+plugin_threads = 1           # each plugin one core, unless its node says otherwise
+memory_soft_inflight_bytes = 16777216
+spill_max_bytes = 1073741824
+spill_min_free_bytes = 268435456
+nodes_dir = "/var/lib/flwrs/nodes"
+files_dir = "/var/lib/flwrs/files"
+
+[plugins]
+dir = "/var/lib/flwrs/plugins"
+install_dir = "/opt/flwrs/plugins"   # the packages that come with the device
+
+[[telemetry.file]]
+format = "sqlite"
+dir = "/var/lib/flwrs/telemetry"
+interval_ms = 30000
+flush_interval_ms = 300000   # write every 5 minutes: easier on flash
+partition = "1d"
+max_files = 14
+max_bytes = 134217728

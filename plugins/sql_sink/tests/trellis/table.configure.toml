@@ -1,0 +1,3 @@
+name = "table mode makes an upsert"
+launch_args = "table.json"
+values = "expected/table.values.json"

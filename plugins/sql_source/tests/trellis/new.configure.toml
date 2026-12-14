@@ -1,0 +1,3 @@
+name = "the out schema is the query's columns"
+launch_args = "new.json"
+values = "expected/new.values.json"

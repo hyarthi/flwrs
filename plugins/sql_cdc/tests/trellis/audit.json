@@ -1,0 +1,6 @@
+{
+  "connection": {"type": "postgres", "url": "${pg}", "tls": "disable"},
+  "publication": "trellis_cdc_audit",
+  "tables": ["trellis_cdc_audit.t"],
+  "slot": "trellis_cdc_audit"
+}

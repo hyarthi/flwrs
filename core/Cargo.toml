@@ -19,7 +19,9 @@ flexi_logger.workspace = true
 clap.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-sqlx.workspace = true
+rusqlite.workspace = true
+deadpool.workspace = true
+serde_json.workspace = true
 rust-embed.workspace = true
 sha256.workspace = true
 thiserror.workspace = true
@@ -28,6 +30,20 @@ tower-service.workspace = true
 tower-layer.workspace = true
 async-trait.workspace = true
 utoipa.workspace = true # config sections' schemas (the server page's forms)
+tokio-postgres = { workspace = true, optional = true }
+deadpool-postgres = { workspace = true, optional = true }
+tokio-postgres-rustls = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
+mysql_async = { workspace = true, optional = true, features = ["chrono"] }
+
+[features]
+# Postgres stores (`backend = "postgres"`): the main DB and node queues on a
+# Postgres server. Without it such a store is refused when a feature opens it.
+postgres = ["dep:tokio-postgres", "dep:deadpool-postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:webpki-roots"]
+# MySQL / MariaDB stores (`backend = "mysql"`): the same, on mysql_async
+# (rustls on ring).
+mysql = ["dep:mysql_async", "dep:rustls"]
 
 # syslog is a Unix facility (the crate doesn't build elsewhere).
 [target.'cfg(unix)'.dependencies]
@@ -35,6 +51,7 @@ syslog.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+ulid.workspace = true
 
 [lib]
 # No doc examples to run: rustdoc would still take seconds per crate.

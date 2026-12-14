@@ -1,0 +1,3 @@
+name = "MySQL / MariaDB: the out schema has the listed tables' columns"
+launch_args = "mysql_changes.json"
+values = "expected/mysql_changes.values.json"

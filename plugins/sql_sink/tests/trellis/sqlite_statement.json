@@ -1,0 +1,6 @@
+{
+  "connection": {"type": "sqlite", "path": "${sqlite}"},
+  "statement": "INSERT INTO log (event_id, body) VALUES (:@event_id, json(:@payload))",
+  "batch_size": 10,
+  "in_schema": {"fields": [{"key": "device", "type": "STRING"}, {"key": "value", "type": "F64"}]}
+}

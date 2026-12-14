@@ -1,0 +1,11 @@
+{
+  "connection": {"type": "mysql", "url": "${mysql}", "tls": "disable"},
+  "query": "SELECT name, site, threshold, :value > threshold AS `over` FROM devices WHERE id = :device",
+  "row_schema": {"fields": [
+    {"key": "name", "type": "STRING"},
+    {"key": "site", "type": "STRING"},
+    {"key": "threshold", "type": "F64"},
+    {"key": "over", "type": "BOOL"}
+  ]},
+  "in_schema": {"fields": [{"key": "device", "type": "STRING"}, {"key": "value", "type": "F64"}]}
+}
