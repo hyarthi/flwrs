@@ -50,6 +50,8 @@ mod tests {
             launch: None,
             executable: "bin/plugin".into(),
             platforms: None,
+            targets: None,
+            probes: vec![],
             launch_args_schema: None,
             launch_args_style: LaunchArgsStyle::Flags,
             payload_schemas: PayloadSchemas {

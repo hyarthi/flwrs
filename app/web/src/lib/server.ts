@@ -26,6 +26,8 @@ export interface ServerInfo {
   stores: { name: string; backend: string }[];
   /** `[director] queue_store`: where spill and durable queues keep events by default. */
   queue_store: string;
+  /** This instance's id in cluster mode (`[cluster]`); null otherwise. */
+  instance_id: string | null;
 }
 
 export interface Problem {

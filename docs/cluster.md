@@ -1,0 +1,393 @@
+# Clusters
+
+A flwrs cluster is several servers (instances) working as one, on a shared
+database server: Postgres, or MySQL / MariaDB. It's for data centres: more
+capacity than one machine, and scenes that keep running when an instance
+goes away. A single server (the default) needs none of it.
+
+**Status: in progress.** What works today is listed under
+[What's there](#whats-there): scenes are spread over the instances and move
+when one dies, but some of what makes that safe and smooth is still to come
+(see [Not yet](#not-yet)).
+
+## Builds
+
+Cluster mode is in builds with the `cluster` cargo feature: the `cluster`
+flavour and the default `full` one (which is `cluster` for now). The
+`single` flavour (`full` without cluster mode), `edge` and barebones builds
+don't have it, and refuse to start with it turned on.
+
+## Turning it on
+
+Every instance runs with the same config (see
+[`config-examples/cluster.toml`](config-examples/cluster.toml)) and its own
+id and address:
+
+```toml
+[cluster]
+enabled = true
+# instance_id = "flwrs-0"   # or FLWRS_INSTANCE_ID, which wins
+secret_file = "/run/secrets/flwrs-cluster"   # or FLWRS_CLUSTER_SECRET
+
+[cluster.internal]
+port = 7402                  # UDP, open between instances
+# advertise = "10.0.3.17"    # or FLWRS_CLUSTER_ADVERTISE, e.g. a pod's IP
+
+[cluster.files]              # where every instance finds uploaded files and plugin packages
+type = "s3"                  # or "local" (a folder every instance mounts), "gcs", "azure"
+bucket = "flwrs"
+access_key_id = "…"
+secret_file = "/run/secrets/flwrs-s3"
+```
+
+- **An instance id is required**, from `[cluster] instance_id` or the
+  `FLWRS_INSTANCE_ID` environment variable (e.g. a Kubernetes pod's name).
+  There's no default: host names aren't reliably unique in containers.
+- **A cluster secret is required**, the same on every instance (16 bytes or
+  more): instances sign the notices they send each other with it.
+- **Instances reach each other** on `[cluster.internal]` (UDP, port 7402 by
+  default) at the address they advertise.
+- **Shared files are required** (`[cluster.files]`): a folder every
+  instance mounts (NFS, a cloud file share), or an S3, GCS or Azure
+  bucket, set up as the file plugins' `location`. Files uploaded to nodes
+  and plugin packages live there; see
+  [how a cluster is laid out](#how-a-cluster-is-laid-out).
+- **Every store must be shared.** The main database (`[db.main]`), the
+  cluster's own database (`[db.cluster]`, in the main database's store: it
+  may name that store, never another) and node queues (`[director] queue_store`) must be on a Postgres or
+  MySQL / MariaDB store; a SQLite store is refused at start-up, and a scene
+  or node whose queues name one doesn't load (`check` says why). SQLite has
+  no redundancy, so an instance that goes away would take its data with it.
+- The web UI's server page shows the config but doesn't edit it in cluster
+  mode, whatever `[http] config_edit` says: a cluster's configs come from
+  where it's deployed from (a ConfigMap, a secret store), and are usually
+  read-only there. Restarts from the page still work.
+- Telemetry files (`[[telemetry.file]]`, the SQLite format included) stay
+  allowed: each instance writes its own, on its own disk; they aren't
+  state the cluster shares.
+
+Every key: [configuration](configuration.md#cluster).
+
+## How a cluster is laid out
+
+A cluster has more moving parts than a single server, and each part keeps
+a different kind of state. Knowing which is which tells you what to back
+up, what each machine's disk must hold, and what happens when a part goes
+away.
+
+```
+                       clients (web UI, REST) ─▶ load balancer
+                                                    │ any instance takes any request
+              ┌─────────────────────────────────────┼──────────────────────────────┐
+              ▼                                     ▼                              ▼
+       ┌─────────────┐   UDP notices (7402)  ┌─────────────┐                ┌─────────────┐
+       │ instance A  │◀─────────────────────▶│ instance B  │◀──────────────▶│ instance C  │
+       │ hub, plugins│                       │ hub, plugins│                │ hub, plugins│
+       │ local disk  │                       │ local disk  │                │ local disk  │
+       └──────┬──────┘                       └──────┬──────┘                └──────┬──────┘
+              │ SQL                                 │                              │
+              ├───────────────────────▶  database server (Postgres / MySQL / MariaDB):
+              │                          main DB, cluster DB, node queues
+              └───────────────────────▶  shared store ([cluster.files]: S3 / GCS / Azure / a mount):
+                                         uploads/, packages/
+```
+
+**What's shared** (the cluster's state; back these up):
+
+| Where | What |
+|---|---|
+| Main database (`[db.main]`) | Scenes, their graphs and drafts, the plugin registry, which files are uploaded to which node, uploaded probes. |
+| Cluster database (`[db.cluster]`, same store) | Instances, leases, the change counters, issues. Rebuilt by the instances; nothing to restore. |
+| Queue store (`[director] queue_store`) | Spill and durable node queues. |
+| Shared store (`[cluster.files]`) | `uploads/`: files uploaded to nodes, by content hash. `packages/`: plugin packages, each file once by hash (`packages/blobs/`) and a list of files per package version (`packages/index/`). |
+
+**What each instance keeps on its own disk** (none of it needs a backup: it's
+fetched again or made again):
+
+| Folder | What | How big |
+|---|---|---|
+| `<[plugins] dir>/.shared` | Copies of the shared plugin packages this instance uses: the files every machine needs and the one target that fits this machine (a multi-platform package's other targets stay in the store). | At most `[cluster.files] max_package_cache_bytes` (10 GiB), unless more is in use at once (a WARN says so). |
+| `[director] files_dir` | Copies of the uploaded files (models, certificates, keys, samples) this instance's nodes, configurators and downloads use. | At most `[cluster.files] max_upload_cache_bytes` (10 GiB), unless more is in use at once. |
+| `[director] nodes_dir` | Running nodes' working folders: links into the package copies, their `config/` files, and whatever the plugins write there. | Per plugin: what it keeps in its folder (some keep their progress there, e.g. the file and SQL sources). |
+| `[plugins] dir` (the rest) | Staging of uploads being installed; with `share_packages = false`, the installed packages themselves. | A package's unpacked size while installing. |
+| Logs, `[[telemetry.file]]` | This instance's own. | As configured. |
+
+Every instance must reach the database server (SQL), the shared store
+(HTTPS for an object store, or the mount), and every other instance on
+`[cluster.internal]` (UDP). Its plugins connect to its own hub, as on a
+single server (remote plugins: to whichever instance runs their scene).
+
+**When the shared store doesn't answer:** uploads, plugin installs and
+upgrades fail (503) and can be retried. Whatever an instance has already
+fetched keeps working; a node whose package or files it lacks doesn't
+start (the scene shows "couldn't fetch …"), and pre-flight checks report it
+as retryable. Nothing is lost: everything in the store was written before
+the row naming it.
+
+### Shared plugin packages
+
+With `[cluster.files] share_packages = true` (the default):
+
+- **Installing.** The instance that takes the upload checks it as a single
+  server does (it unpacks it, validates it, runs its probes and, on an
+  upgrade, the nodes' configurators), then writes it to the shared store:
+  each file once (a file already there from another version isn't written
+  again), then the package's file list, then the registry row. The row
+  names the package's place in the store, so every instance sees the same
+  version.
+- **Fetching.** An instance fetches a package when it needs one: before
+  starting a scene's local nodes, before running a configurator, a
+  pre-flight check or a describe, before serving a plugin's files (icon,
+  docs, editor files, a remote definition), and to run plugins' probes
+  (only the probes). It takes the files every machine needs and the target
+  that fits its own machine, checks each against its hash, and keeps them
+  in `<[plugins] dir>/.shared`. Until scenes are placed on instances, every
+  instance runs every enabled scene, so in practice each fetches the
+  packages of every enabled scene's local nodes.
+- **Upgrades and targets.** An upgrade is a new entry in the store; running
+  nodes move to it when their scene reloads, as on a single server.
+  Uploading another target of the same version (a merge) makes a new entry
+  too, of the same archive: running nodes keep running on the copy they
+  have.
+- **The cache.** An instance drops its copy of a version no longer
+  installed, and beyond `max_package_cache_bytes` the least recently used
+  copies, never one that a running node or a configurator uses. A dropped
+  copy is fetched again when it's needed.
+- **Garbage.** The assigner deletes package versions no row names, and the
+  files no remaining version lists, every ten minutes, once they're older
+  than `grace`.
+- `[plugins] install_dir` bundles work as on a single server, on every
+  instance that has the folder: the first instance installs a package, the
+  others find it installed. One instance having the folder is enough.
+
+With `share_packages = false`, each instance keeps its own installs in its
+`[plugins] dir`, as a single server does, and you install every package on
+every instance yourself (the same `[plugins] install_dir` on each is the
+simplest way). A package uploaded through one instance's API is on that
+instance only: the others list the plugin (the registry is shared) but log
+that its files are missing, and its nodes fail to start there. Packages
+already in the shared store stay there, and every instance still fetches
+them. A package installed while sharing was off stays on the instance that
+installed it until it's upgraded or installed again with sharing on.
+
+## How instances work together
+
+The database is the cluster's single source of truth; instances never vote
+among themselves.
+
+- **Membership.** At start-up an instance joins: it writes its row (its id,
+  a new *incarnation* per start, its addresses, labels and what it is) and
+  then a heartbeat every `lease_renew_every`. An instance is alive while its
+  heartbeat is younger than `lease_ttl`. At a graceful stop (SIGTERM, Ctrl+C,
+  a restart) it leaves: it frees its leases and is listed as `left` at once.
+  Rows of instances gone for a day are pruned.
+- **An id held by another live instance.** A newcomer whose id another
+  live incarnation holds **waits**: it isn't ready, logs an ERROR (once a
+  minute), records a `duplicate_id` issue and tries again, until the other
+  stops. If an instance's id is taken anyway (its heartbeats were late for
+  a whole lease), it drops everything it held, records `replaced`, and
+  joins again as a new incarnation.
+- **Leases.** Work that must run on one instance at a time is held by a
+  lease: a row naming its holder until an expiry on the *database's* clock,
+  renewed every `lease_renew_every`. Each new holder gets a higher *epoch*
+  (a fencing token). An instance takes a lease as gone a little before the
+  database does (a fifth of `lease_ttl`, at most 2 s, counted from when it
+  sent the renewal), so it stops before another can start; a renewal that
+  fails or doesn't answer in time loses the lease by that deadline.
+- **The assigner.** One instance holds the `cluster/assigner` lease: it
+  decides where scenes run ([Where scenes run](#where-scenes-run)). When it
+  dies, another takes the lease once it expires.
+- **Noticing changes.** Every change others should notice (a join, a leave,
+  a lease changing hands) bumps a change counter in the same transaction.
+  The instance that made it sends a signed UDP notice to every live member,
+  which then re-reads the tables. Notices are only triggers: one lost or
+  forged costs at most an extra read, and every instance reads the counter
+  every `check_every` anyway. No database notifications are used, so
+  connection poolers such as PgBouncer in front of the database are fine.
+- **The change feed.** Every write to the main database also bumps a
+  counter per topic in the cluster database, in the same transaction:
+  `scenes` (scenes, their graphs, drafts and uploads), `plugins` (the
+  registry) and `probes` (uploaded probes); the change counter moves with
+  it, and the instance announces it as above. Instances read the counters
+  with the members, and when one moved, what shows its topic is brought up
+  to date as it is for the instance's own changes: the web UI's live
+  scenes list and scene views, scenes' checks, tunnels' schemas, the probes
+  that run. That's why `[db.cluster]` must be in the main database's store
+  (the counters are written by the main database's transactions).
+- **Shared files.** A file uploaded to a node (or returned by a
+  configurator, or brought by an imported scene) is written to
+  `[cluster.files]` under `uploads/`, by its content's SHA-256, before the
+  row naming it is committed; so any instance that sees the row finds the
+  file. Each instance's `[director] files_dir` is a cache: before a scene's
+  nodes start, a configurator or pre-flight check runs, an export is
+  written or a file is downloaded, the instance fetches what it lacks
+  (resuming a partial fetch, and refusing a file whose content doesn't
+  match its name). The assigner deletes shared files no row names (live
+  nodes, drafts, undo history) every ten minutes, once they're older than
+  `grace` (1 hour by default), so an upload between its file and its row is
+  never lost.
+- **The upload cache.** An instance drops its copies of files no node has
+  any more, and beyond `max_upload_cache_bytes` the least recently used,
+  never one a scene running here uses or one used in the last ten minutes
+  (an upload being saved, a configurator run, a download). A dropped copy
+  is fetched again when it's needed. On a single server `files_dir` is the
+  only copy, and nothing is trimmed.
+- **Shared packages.** Plugin packages are kept in the same store, and
+  fetched by the instances that need them; see
+  [shared plugin packages](#shared-plugin-packages).
+- **Changes on two instances at once.** Writes to the main database are
+  taken one at a time across the cluster, as on a single server. A change
+  prepared from what an instance read before writing (a node saved with
+  its configurator's results, a batch, a draft submitted, rebased or
+  resolved, a plugin upgrade checked against its nodes, a target merged
+  into a shared package) is refused with a 409 asking to try again when
+  that changed in between on another instance, never applied over it. Two
+  edits to the same draft row from two instances at once: the later one
+  wins.
+- **Enabling and submitting.** On a single server, enabling a scene or
+  submitting a draft to a running one runs its nodes' pre-flight checks
+  first, and a submit with retryable problems waits (`WAITING`) before
+  anything is committed. In a cluster the scene may run on another
+  instance, so these checks there would say nothing about it: a submit is
+  committed once the draft passes its check, which in a cluster also asks
+  whether a live instance can run the scene (a problem when none can; see
+  [Where scenes run](#where-scenes-run)). The pre-flight checks then run
+  where the scene runs: the scene waits (`WAITING`, a running one keeping
+  its previous graph meanwhile) or fails there, as a single server's
+  director does after a start.
+- **Losing the database.** An instance that can't reach the cluster database
+  stays live (`/api/health/live` 200) but isn't ready (503): it can't know
+  the cluster's state. Its leases lapse at their deadlines, so its work
+  stops (its scenes too); once the database answers again, it records the
+  outage as a `database_unreachable` issue and carries on.
+
+## Where scenes run
+
+Each enabled scene runs whole on one instance: all its local nodes as
+processes there, its queues fed and drained there. The assigner decides
+which, writes it down (the cluster database's `assignments`), and the
+instance named takes the scene's lease (`scene/<id>`) before it starts it.
+Every other instance leaves the scene alone: its status there is
+`STOPPED`, with `placement` naming the instance that runs it.
+
+- **What an instance must have.** The assigner picks among live, active
+  instances that can run every one of the scene's local nodes:
+  - a target of each node's plugin that the instance meets (plugins with
+    `targets`, manifest version 3: its os, architecture, libraries,
+    accelerators, … as its capabilities say);
+  - every device a node claims (`x-flwrs-device`, `x-flwrs-resource` of
+    type device), declared by the instance (`[capabilities] devices`, or
+    found by a probe): a scene reading `/dev/video0` runs where that camera
+    is;
+  - the labels the scene requires. A scene says where it may run with a
+    `placement` group in its settings (packing; `spread` is refused):
+
+    ```json
+    {"id": "site", "family": "placement",
+     "policy": {"strategy": "pack", "required": true, "labels": {"site": "plant-2"}}}
+    ```
+
+    An instance has the labels of `[cluster] labels` and
+    `[capabilities] labels` (and those its probes find). With `required`
+    false the labels are a preference: an instance that has them is picked
+    over one that doesn't.
+- **Scenes joined by tunnels** (a tunnel sink and its sources share a
+  broadcast id) run on one instance, so they're placed together, needing
+  what all of them need.
+- **Staying put.** A scene stays where it runs while that instance is live
+  and still has what the scene needs; nothing is moved to balance load. A
+  new instance gets newly enabled scenes and those that must move.
+- **Spreading.** A scene to place goes to the fitting instance that has
+  the most of its preferred labels, then runs the fewest scenes, then the
+  fewest nodes (larger scenes are placed first).
+- **Nowhere to run.** A scene no live instance can run is assigned nowhere:
+  its `placement` says why (what each instance lacks), its check lists it
+  as a problem (so it can't be enabled while that holds), and it starts as
+  soon as an instance that fits joins or gets what was missing.
+- **Moving.** When a scene must move (its instance died, left or no longer
+  fits, or it was disabled), its old instance stops it and only then
+  releases its lease; the new one starts it once it gets the lease. If the
+  old instance died, that's when its lease expires (`lease_ttl`). So two
+  instances never run a scene at once, unless one keeps running it past
+  its lease (an instance cut off from the database stops its scenes when
+  its leases lapse).
+- **Changes.** A change to a scene made on any instance reloads it on the
+  instance that runs it (the change feed), as on a single server: only the
+  nodes that changed restart.
+- **Stopping an instance.** A graceful stop (SIGTERM, Ctrl+C) stops its
+  scenes, releasing each lease as its scene stops, so the others take them
+  over at once; a killed instance's scenes wait for their leases to expire.
+- **On a single server** a scene's `placement` group checks this server's
+  labels: a required label it hasn't is a problem of the scene's check.
+
+## Seeing the cluster
+
+- `GET /api/cluster/instances` (with the API's auth): every instance (live,
+  dead and left ones, until pruned) with its addresses, labels, heartbeat
+  age, capabilities (what its machine offers, as
+  `GET /api/server/capabilities` shows it on the instance itself, with its
+  server version and build features; kept up to date as its probes run)
+  and open issues; who holds the assigner lease; where each enabled scene
+  is assigned (`assignments`: the instance, or none and the `problem`) and
+  who holds its lease now (`scene_leases`); the instance's view of itself
+  (`self`: `starting`, `waiting`, `active`, …, and how many scenes it
+  runs).
+- `GET /api/scenes/by-id/{id}/status` on any instance: `placement` (the
+  instance running the scene, or why none can, and whether it's this one);
+  the rest of the status is this instance's.
+- `GET /api/cluster/issues?open=true&limit=100`: what instances ran into,
+  newest first, one row per instance and kind while open, counted:
+  `duplicate_id`, `replaced`, `database_unreachable` (recorded once it
+  answered again), `lease_lost`, `gossip_refused` (datagrams on the internal
+  channel not signed with the cluster's secret, e.g. an instance with
+  another secret), `plugin_unrunnable` (installed plugins none of whose
+  targets this instance meets; open while that holds, resolved when a
+  fitting target is installed or a probe finds what was missing).
+- Telemetry (`[telemetry]`): `flwrs.cluster.member.up`,
+  `flwrs.cluster.members`, `flwrs.cluster.assigner`, and counters of
+  membership and assigner changes, failed renewals, lost leases, database
+  errors and refused datagrams.
+
+## What's there
+
+- Cluster mode as a setting, with the checks above.
+- The cluster database, `[db.cluster]`: its own migrations (so a single
+  server never gets its tables), run at start-up one instance at a time.
+- Membership, leases, the assigner role, change notices, the change feed
+  and issues, as above.
+- Scenes placed on instances, by what they need, and moved when an
+  instance dies, leaves or stops fitting ([Where scenes run](#where-scenes-run)).
+- Shared files and shared plugin packages, as above: uploads and installed
+  plugins are on every instance.
+- Health probes on every server, clustered or not, without auth:
+  `GET /api/health/live` (the process answers) and `GET /api/health/ready`
+  (the main database and the director answer, and in cluster mode the
+  cluster database and the instance's membership; 503 names the failed
+  checks). Point a load balancer's or Kubernetes' probes at them.
+- `GET /api/server/info` names the instance (`instance_id`).
+- Each instance's capabilities in its row, which the assigner places
+  scenes by. Probes uploaded through the API
+  (`[capabilities] allow_probe_upload`) live in the shared main database,
+  so every instance runs them. A plugin package none of whose targets this
+  instance meets is installed anyway, with a warning: another instance may
+  run it ([plugin packages](plugin-spec.md#21-targets-a-build-per-machine)).
+  Its nodes can be added to scenes, which then run on an instance that
+  meets one of its targets; the scene's check lists it as a problem (so the
+  scene can't be enabled) when no live instance does.
+
+## Not yet
+
+- **Remote plugins** connect to one hub, the one their node names; a scene
+  with remote nodes runs only usefully on the instance they connect to.
+  Sending a remote plugin to the instance that runs its scene is to come.
+- **Queues after a move.** A durable queue's events are in the shared
+  store, where the scene's new instance finds them as a restarted server
+  does (not yet tested across instances); but an instance
+  that lost a scene's lease without noticing (cut off, stalled) isn't yet
+  stopped from writing to its queues meanwhile.
+- **Draining** an instance (moving its scenes away before maintenance,
+  without stopping it) has no API yet: stop it gracefully instead.
+- **Reservations** of remote locations (a bucket prefix) are checked per
+  instance, not across the cluster.
+- **Balancing:** scenes stay where they are; a new instance only gets new
+  and moved scenes.

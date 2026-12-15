@@ -10,12 +10,12 @@ use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use std::str;
 
-/// `[db.<name>]`: a database (only `main` so far).
+/// `[db.<name>]`: a database (`main`; `cluster` in cluster mode).
 #[derive(Deserialize, Serialize, Default, Clone, Debug, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DbConfig {
     /// The store holding this database (`[stores.<name>]`; default `sqlite`,
-    /// the built-in one).
+    /// the built-in one; for `cluster`, the main database's store).
     pub(crate) store: Option<String>,
     /// For file stores: the SQLite file (default `<name>.db`; relative to the
     /// store's `dir`); parent folders are created.

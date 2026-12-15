@@ -90,9 +90,11 @@ pub(crate) struct SceneRequest {
     /// Omitted = none. Changing them on an enabled scene reloads it.
     #[serde(default)]
     pub defaults: SceneDefaults,
-    /// The scene's groups, replacing the ones it has. Omitted = kept. Only
-    /// `resources` groups are accepted: a scene has no use for `placement`
-    /// or `execution` policies, and refuses them.
+    /// The scene's groups, replacing the ones it has. Omitted = kept.
+    /// `resources` groups, and `placement` groups that pack (their `labels`:
+    /// where the scene may run, `required` or preferred); `spread` and
+    /// `execution` policies are refused (a scene runs whole on one machine,
+    /// each node its own process).
     #[serde(default)]
     #[schema(value_type = Option<Vec<SceneGroup>>)]
     pub groups: Option<Vec<Group>>,

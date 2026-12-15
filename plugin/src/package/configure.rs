@@ -43,7 +43,7 @@
 use super::launch::{
     ConfigContent, LaunchPlan, LaunchSpec, Via, check_file_name, validate_launch_args,
 };
-use super::manifest::Manifest;
+use super::manifest::{Fit, Manifest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -134,6 +134,9 @@ impl<T> OneOrMany<T> {
 pub struct Invocation<'a> {
     /// The installed (or unpacked) package: the configurator's path is relative to it.
     pub package_dir: &'a Path,
+    /// Which of the package's programs this machine runs (manifest version
+    /// 3's target; [`Fit::Anywhere`] without targets).
+    pub fit: Fit,
     /// Runs this program instead of the manifest's (e.g. one cargo built for a test).
     pub executable: Option<&'a Path>,
     pub manifest: &'a Manifest,
@@ -469,7 +472,11 @@ fn run_program(
 ) -> Result<(ExitStatus, String), RunFailure> {
     let executable = match inv.executable {
         Some(program) => program.to_path_buf(),
-        None => inv.package_dir.join(executable),
+        None => inv.package_dir.join(
+            inv.manifest
+                .configurator_path(&inv.fit)
+                .unwrap_or_else(|| executable.to_string()),
+        ),
     };
     // It runs in the temporary folder: a relative path (e.g. a server whose
     // plugins folder is configured relative to its working directory) would
@@ -1111,6 +1118,7 @@ mod tests {
             };
             configure(&Invocation {
                 package_dir: self.dir.path(),
+                fit: Fit::Anywhere,
                 executable: None,
                 manifest: &self.manifest,
                 spec: &spec,
@@ -1216,6 +1224,7 @@ mod tests {
             json!({"spec": "x", "token": "hunter2", "doc": "doc.yaml", "out_schema": {"stale": 1}});
         let inv = Invocation {
             package_dir: f.dir.path(),
+            fit: Fit::Anywhere,
             executable: None,
             manifest: &f.manifest,
             spec: &spec,
@@ -1281,6 +1290,7 @@ mod tests {
         let started = Instant::now();
         let e = configure(&Invocation {
             package_dir: f.dir.path(),
+            fit: Fit::Anywhere,
             executable: None,
             manifest: &f.manifest,
             spec: &spec,
@@ -1306,6 +1316,7 @@ mod tests {
         };
         preflight(&Invocation {
             package_dir: f.dir.path(),
+            fit: Fit::Anywhere,
             executable: None,
             manifest: &f.manifest,
             spec: &spec,
@@ -1356,6 +1367,7 @@ mod tests {
         };
         describe(&Invocation {
             package_dir: f.dir.path(),
+            fit: Fit::Anywhere,
             executable: None,
             manifest: &f.manifest,
             spec: &spec,
@@ -1455,6 +1467,7 @@ mod tests {
         let (spec, _) = LaunchSpec::new(&f.manifest, Some(&f.schema));
         let r = preflight(&Invocation {
             package_dir: f.dir.path(),
+            fit: Fit::Anywhere,
             executable: None,
             manifest: &f.manifest,
             spec: &spec,
@@ -1478,6 +1491,7 @@ mod tests {
         let (spec, _) = LaunchSpec::new(&f.manifest, Some(&f.schema));
         let inv = Invocation {
             package_dir: f.dir.path(),
+            fit: Fit::Anywhere,
             executable: None,
             manifest: &f.manifest,
             spec: &spec,
@@ -1497,6 +1511,7 @@ mod tests {
         let r = preflight_cancellable(
             &Invocation {
                 package_dir: f.dir.path(),
+                fit: Fit::Anywhere,
                 executable: None,
                 manifest: &f.manifest,
                 spec: &spec,
@@ -1536,14 +1551,14 @@ mod tests {
         let mut m = f.manifest.clone();
         m.manifest_version = 1;
         assert!(
-            m.validate(&crate::package::current_platform())
+            m.validate()
                 .iter()
                 .any(|e| e.contains("configurator needs manifest_version 2"))
         );
         assert!(
             f.manifest
                 .file_references()
-                .contains(&("configurator.executable", "bin/configure"))
+                .contains(&("configurator.executable".into(), "bin/configure".into()))
         );
     }
 }

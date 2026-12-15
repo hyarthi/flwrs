@@ -82,6 +82,24 @@ pub enum Database {
     Mysql(mysql::Database),
 }
 
+impl Database {
+    /// Checks that the database answers (a trivial query).
+    pub async fn ping(&self) -> Result<(), StoreError> {
+        match self {
+            Database::SQLite(db) => Ok(db.pool.ping().await?),
+            #[cfg(feature = "postgres")]
+            Database::Postgres(db) => crate::postgres::ping(&db.pool).await,
+            #[cfg(feature = "mysql")]
+            Database::Mysql(db) => db.pool.ping().await,
+        }
+    }
+}
+
+/// The store `[db.<name>]` names, if it names one.
+pub fn configured_store(name: &str) -> Option<String> {
+    sqlite::DbConfig::read(name).store
+}
+
 /// Opens the database configured under `[db.<name>]` in the store it names
 /// (`store`, default the built-in one) and migrates it up to `schema_version`
 /// (default: the latest migration). Migrating is the database's set-up: other
@@ -91,8 +109,22 @@ pub async fn build_db(
     migrations: Migrations,
     schema_version: Option<Version>,
 ) -> Result<Database, DbError> {
+    build_db_or(name, BUILT_IN, migrations, schema_version).await
+}
+
+/// Like [`build_db`], with `default_store` for a `[db.<name>]` that names no
+/// store (e.g. the cluster DB defaults to the main DB's store).
+pub async fn build_db_or(
+    name: &str,
+    default_store: &str,
+    migrations: Migrations,
+    schema_version: Option<Version>,
+) -> Result<Database, DbError> {
     let config = sqlite::DbConfig::read(name);
-    let store_name = config.store.clone().unwrap_or_else(|| BUILT_IN.to_string());
+    let store_name = config
+        .store
+        .clone()
+        .unwrap_or_else(|| default_store.to_string());
     let store = stores().get(&store_name)?;
     let (up, down) = migrations.take(&store_name, store.backend())?;
     match store {

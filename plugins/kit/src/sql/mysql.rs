@@ -1,5 +1,5 @@
 //! MySQL and MariaDB (feature `sql-mysql`): mysql_async connections in its
-//! pool, TLS through rustls (ring), statements prepared to describe them
+//! pool, TLS through rustls (aws-lc-rs), statements prepared to describe them
 //! (the server types every column, expressions too; parameters it
 //! doesn't type, so they're bound by their values' own types), values in
 //! the binary protocol.
@@ -93,7 +93,7 @@ impl Mysql {
     /// plugin starts while its database is down; its events wait).
     pub fn new(config: &MysqlConfig, credentials: &Credentials) -> Result<Self, SqlError> {
         // mysql_async's TLS asks rustls for the process' provider.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let url = Opts::from_url(&config.url)
             .map_err(|e| SqlError::permanent(format!("connection.url: {e}")))?;
         let label = format!(

@@ -1,5 +1,5 @@
 //! The replication connection on the wire: connecting (each host of the URL
-//! in turn, TLS through rustls on ring), the startup with
+//! in turn, TLS through rustls on aws-lc-rs), the startup with
 //! `replication=database`, authentication (SCRAM-SHA-256, MD5, plain), and
 //! the backend's messages framed by hand (tokio-postgres has no replication
 //! protocol, and postgres-protocol's parser doesn't know CopyBoth).

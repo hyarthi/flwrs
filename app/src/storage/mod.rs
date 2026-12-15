@@ -17,6 +17,7 @@ use crate::modules::scene::service::{EdgeRow, ListFilters, NodeRow, NodeUpload, 
 use async_trait::async_trait;
 use chrono::Local;
 use flwrs_types::groups::Group;
+use std::sync::OnceLock;
 
 pub(crate) use flwrs_core::store::StoreError;
 
@@ -126,8 +127,17 @@ pub(crate) struct RunNotes {
 #[async_trait]
 pub(crate) trait MainStore: Send + Sync {
     /// A connection (each call stands alone, unless in a transaction from
-    /// [`Ops::begin`]).
-    async fn conn(&self) -> Result<Box<dyn Ops>, StoreError>;
+    /// [`Ops::begin`]) whose writes count as changes to every [`Topic`].
+    async fn conn(&self) -> Result<Box<dyn Ops>, StoreError> {
+        self.conn_on(Topic::All).await
+    }
+
+    /// A connection whose write transactions count as changes to `topic`
+    /// in cluster mode's change feed.
+    async fn conn_on(&self, topic: Topic) -> Result<Box<dyn Ops>, StoreError>;
+
+    /// Checks that the database answers (readiness).
+    async fn ping(&self) -> Result<(), StoreError>;
 
     /// Tests run raw SQL against the database (setting up odd states).
     #[cfg(test)]
@@ -303,13 +313,78 @@ fn postgres_form(
 /// A connection to the main database: every entity's operations.
 #[async_trait]
 pub(crate) trait Ops:
-    SceneOps + GraphOps + UploadOps + DraftOps + HistoryOps + NotesOps + PluginOps + Send
+    SceneOps + GraphOps + UploadOps + DraftOps + HistoryOps + NotesOps + PluginOps + ProbeOps + Send
 {
     /// A write transaction on this connection: its changes apply together at
     /// [`WriteTx::commit`], or not at all if it's dropped. It takes the
     /// database's write lock up front, so writers wait for each other rather
     /// than fail.
     async fn begin(&mut self) -> Result<Box<dyn WriteTx + '_>, StoreError>;
+}
+
+/// What a connection's writes change, for cluster mode's change feed: the
+/// other instances re-read what they show of a topic when it moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Topic {
+    /// Scenes, their graphs, drafts and uploads.
+    Scenes,
+    /// The plugin registry.
+    Plugins,
+    /// Uploaded probes.
+    Probes,
+    /// Every topic (a connection that may write anything).
+    All,
+}
+
+#[cfg_attr(
+    not(feature = "cluster"),
+    allow(dead_code, reason = "cluster mode's change feed")
+)]
+impl Topic {
+    /// The topics' names in the feed (`All` stands for all of them).
+    pub(crate) const NAMES: [&str; 3] = ["scenes", "plugins", "probes"];
+
+    pub(crate) fn names(self) -> &'static [&'static str] {
+        match self {
+            Topic::Scenes => &Self::NAMES[0..1],
+            Topic::Plugins => &Self::NAMES[1..2],
+            Topic::Probes => &Self::NAMES[2..3],
+            Topic::All => &Self::NAMES,
+        }
+    }
+}
+
+/// Cluster mode's change feed: the statement every outermost write
+/// transaction of a shared main database runs just before it commits (it
+/// bumps the cluster schema's counters, so a change and its notice commit
+/// together), and what to call once it has (the cluster runtime then tells
+/// the other instances). Set once, at start-up, before anything writes.
+#[cfg_attr(
+    not(any(feature = "postgres", feature = "mysql")),
+    allow(dead_code, reason = "the shared backends run it")
+)]
+pub(crate) struct Feed {
+    /// The bump for a topic's transactions.
+    pub bump: fn(Topic) -> &'static str,
+    pub committed: fn(),
+}
+
+static FEED: OnceLock<Feed> = OnceLock::new();
+
+#[cfg_attr(
+    not(feature = "cluster"),
+    allow(dead_code, reason = "cluster mode sets it")
+)]
+pub(crate) fn set_feed(feed: Feed) {
+    let _ = FEED.set(feed);
+}
+
+#[cfg_attr(
+    not(any(feature = "postgres", feature = "mysql")),
+    allow(dead_code, reason = "the shared backends run it")
+)]
+pub(crate) fn feed() -> Option<&'static Feed> {
+    FEED.get()
 }
 
 /// A write transaction.
@@ -726,6 +801,42 @@ pub(crate) trait NotesOps: Send {
 
     /// Drops the notes of nodes that are in neither the live graph nor a draft.
     async fn forget_run_notes(&mut self) -> Result<(), StoreError>;
+}
+
+/// A probe uploaded through the API (a row of `probes`, without its content).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProbeRow {
+    pub name: String,
+    /// Run only on this OS / architecture.
+    pub os: Option<String>,
+    pub arch: Option<String>,
+    pub sha256: String,
+    pub size: i64,
+    pub create_time: chrono::DateTime<chrono::Local>,
+    pub update_time: chrono::DateTime<chrono::Local>,
+}
+
+/// A probe to store.
+pub(crate) struct NewProbe<'a> {
+    pub name: &'a str,
+    pub os: Option<&'a str>,
+    pub arch: Option<&'a str>,
+    pub content: &'a [u8],
+    pub sha256: &'a str,
+}
+
+/// Probes uploaded through the API.
+#[async_trait]
+pub(crate) trait ProbeOps: Send {
+    async fn list_probes(&mut self) -> Result<Vec<ProbeRow>, StoreError>;
+
+    /// A probe and its content (`NotFound` if there's none by that name).
+    async fn get_probe(&mut self, name: &str) -> Result<(ProbeRow, Vec<u8>), StoreError>;
+
+    /// Adds a probe, or replaces the one of that name.
+    async fn put_probe(&mut self, p: &NewProbe<'_>) -> Result<ProbeRow, StoreError>;
+
+    async fn delete_probe(&mut self, name: &str) -> Result<u64, StoreError>;
 }
 
 #[async_trait]

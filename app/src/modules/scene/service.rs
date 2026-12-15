@@ -12,7 +12,7 @@ mod transfer;
 pub(crate) mod tunnels;
 #[cfg(test)]
 mod tunnels_tests;
-mod uploads;
+pub(crate) mod uploads;
 
 pub(crate) use uploads::{NodeFiles, NodeUpload, stored_name};
 
@@ -29,12 +29,13 @@ use crate::modules::plugin::service::{
 use crate::modules::reservations::{self, Declared, ResourceType, Scope};
 use crate::modules::scene::graph;
 use crate::modules::scene::groups::{self as scene_groups, Member, NodeDevice, NodeThreads, Split};
+use crate::modules::scene::placement::{Needs, Selector, nowhere};
 pub(crate) use crate::storage::Store;
-use crate::storage::{EdgeValues, MainStore, NodeValues, Ops, StoreError};
+use crate::storage::{EdgeValues, MainStore, NodeValues, Ops, StoreError, Topic};
 use chrono::Local;
 use flwrs_plugin::package::configure::{self, Configured};
 use flwrs_plugin::schema::payload::SchemaDefinition;
-use flwrs_types::groups::Group;
+use flwrs_types::groups::{self, Group};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use thiserror::Error;
@@ -483,6 +484,15 @@ impl Service {
         self.lock.subscribe()
     }
 
+    /// Another instance changed scenes (cluster mode's change feed).
+    #[cfg_attr(
+        not(feature = "cluster"),
+        allow(dead_code, reason = "cluster mode's change feed")
+    )]
+    pub(crate) fn changed_elsewhere(&self) {
+        self.lock.bump();
+    }
+
     /// The director this service reports to.
     pub(crate) fn director(&self) -> &DirectorHandle {
         &self.director
@@ -494,7 +504,7 @@ impl Service {
     }
 
     async fn conn(&self) -> Result<Conn, ServiceError> {
-        Ok(self.db.conn().await?)
+        Ok(self.db.conn_on(Topic::Scenes).await?)
     }
 
     // ----- scenes -----
@@ -509,9 +519,11 @@ impl Service {
         let mut conn = self.conn().await?;
         let id = Ulid::generate().to_string();
         let groups = input.groups.clone().unwrap_or_default();
-        let scene = conn
+        let mut tx = conn.begin().await?;
+        let scene = tx
             .create_scene(&id, &name, max_hops, &input.defaults, &groups)
             .await?;
+        tx.commit().await?;
         log::debug!("Scene service: created scene [{}]", scene.id);
         self.lock.bump();
         Ok(scene)
@@ -535,6 +547,7 @@ impl Service {
                 .await?;
         }
         let mut tx = conn.begin().await?;
+        unchanged_since(&mut *tx, &before).await?;
         let scene = tx
             .update_scene(id, &name, max_hops, &input.defaults, groups)
             .await
@@ -560,8 +573,10 @@ impl Service {
     pub(crate) async fn delete_scene(&self, id: &str) -> Result<(), ServiceError> {
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
-        conn.get_scene(id).await.map_err(not_found("scene"))?;
-        conn.delete_scene(id).await?;
+        let mut tx = conn.begin().await?;
+        tx.get_scene(id).await.map_err(not_found("scene"))?;
+        tx.delete_scene(id).await?;
+        tx.commit().await?;
         // Its nodes' uploads went with them (cascade); so do unused files.
         self.collect_garbage(&mut *conn).await?;
         // A reload of a scene that's gone stops it (if it runs) and removes
@@ -609,6 +624,7 @@ impl Service {
             }
         }
         let mut tx = conn.begin().await?;
+        unchanged_since(&mut *tx, &scene).await?;
         let scene = tx.set_scene_enabled(id, enabled).await?;
         if !enabled {
             // A disabled scene takes its draft as it is: no check to wait for.
@@ -667,6 +683,23 @@ impl Service {
         let mut conn = self.conn().await?;
         conn.get_scene(id).await.map_err(not_found("scene"))?;
         self.check_nodes(&mut *conn, id).await
+    }
+
+    /// Why a local node of `plugin` couldn't run where scenes run, for a
+    /// package with targets: on a single server, this machine; in a
+    /// cluster, when no live instance meets a target, or the assigner (which
+    /// runs every scene for now) doesn't. Packages without targets were
+    /// checked against `platforms` when they were installed.
+    fn runnable_problem(&self, plugin: &crate::modules::plugin::service::Plugin) -> Option<String> {
+        let manifest = plugin.parsed_manifest()?;
+        if manifest.targets.is_none() || manifest.is_remote_only() {
+            return None;
+        }
+        runnable_problem(
+            &manifest,
+            &self.plugins.host_capabilities(),
+            crate::modules::cluster::placement(),
+        )
     }
 
     /// Where a scene's local nodes listen: (label, setting, address), from
@@ -911,7 +944,88 @@ impl Service {
                 .or_default()
                 .push(declared);
         }
+        let needs = self.needs_in(conn, store, scene_id, groups).await?;
+        check.problems.extend(placement_problem(
+            &needs,
+            &self.plugins.host_capabilities(),
+            crate::modules::cluster::placement(),
+        ));
         Ok(())
+    }
+
+    /// What the scene (live, or its draft) needs of the machine that runs
+    /// it (`placement.rs`).
+    pub(crate) async fn needs_in(
+        &self,
+        conn: &mut (impl Ops + ?Sized),
+        store: Store,
+        scene_id: &str,
+        groups: &[Group],
+    ) -> Result<Needs, ServiceError> {
+        let mut needs = Needs {
+            scene_id: scene_id.to_string(),
+            ..Needs::default()
+        };
+        for g in groups {
+            if let groups::Policy::Placement(p) = &g.policy
+                && !p.labels.is_empty()
+            {
+                needs.selectors.push(Selector {
+                    group: g.id.clone(),
+                    labels: p.labels.clone(),
+                    required: p.required,
+                });
+            }
+        }
+        let (declared, _) = self.declared_resources(conn, store, scene_id).await?;
+        for (_, _, d) in declared {
+            if d.resource.resource_type == ResourceType::Device {
+                needs.devices.insert((
+                    d.resource.class.clone().unwrap_or_default(),
+                    d.resource.key.clone(),
+                ));
+            }
+        }
+        for row in conn.list_nodes(store, scene_id).await? {
+            let node = Node::try_from(row)?;
+            needs.nodes += 1;
+            if crate::modules::tunnel::is_tunnel(&node.plugin_id) {
+                if let Some(id) = crate::modules::tunnel::broadcast_id(&node.config.launch_args) {
+                    needs.tunnels.insert(id.to_string());
+                }
+                continue;
+            }
+            if node.config.launch == crate::modules::node_config::LaunchMode::Local
+                && !needs.plugins.contains_key(&node.plugin_id)
+                && let Ok(plugin) = self.plugins.get(&node.plugin_id).await
+                && let Some(manifest) = plugin.parsed_manifest()
+            {
+                needs
+                    .plugins
+                    .insert(node.plugin_id.clone(), std::sync::Arc::new(manifest));
+            }
+        }
+        Ok(needs)
+    }
+
+    /// Every enabled scene's needs (the assigner's input).
+    #[cfg_attr(
+        not(feature = "cluster"),
+        allow(dead_code, reason = "cluster mode's assigner")
+    )]
+    pub(crate) async fn placement_needs(&self) -> Result<Vec<Needs>, ServiceError> {
+        let mut conn = self.conn().await?;
+        let mut out = vec![];
+        for id in conn.enabled_scene_ids().await? {
+            let Ok(scene) = conn.get_scene(&id).await else {
+                continue; // deleted meanwhile
+            };
+            out.push(
+                self.needs_in(&mut *conn, Store::Live, &id, &scene.groups)
+                    .await?,
+            );
+        }
+        Ok(out)
     }
 
     /// The scene's check, on its live graph or its draft (with the draft's
@@ -975,6 +1089,11 @@ impl Service {
                     "{label}: configured with plugin {} {version}; this server has {}",
                     plugin.id, plugin.version
                 ));
+            }
+            if node.config.launch == crate::modules::node_config::LaunchMode::Local
+                && let Some(problem) = self.runnable_problem(&plugin)
+            {
+                check.problems.push(format!("{label}: {problem}"));
             }
             check.problems.extend(
                 validate_against_plugin(&node.config, &plugin, defaults)?
@@ -1328,6 +1447,21 @@ impl Service {
         Ok(out)
     }
 
+    /// Every scene's revision and whether it's enabled: what a running
+    /// scene's reload depends on (cluster mode: changes made elsewhere).
+    #[cfg_attr(not(feature = "cluster"), allow(dead_code, reason = "cluster mode"))]
+    pub(crate) async fn scene_versions(
+        &self,
+    ) -> Result<HashMap<String, (i64, bool)>, ServiceError> {
+        let mut conn = self.conn().await?;
+        Ok(conn
+            .all_scenes()
+            .await?
+            .into_iter()
+            .map(|s| (s.id, (s.revision, s.enabled)))
+            .collect())
+    }
+
     pub(crate) async fn enabled_scene_ids(&self) -> Result<Vec<String>, ServiceError> {
         let mut conn = self.conn().await?;
         Ok(conn.enabled_scene_ids().await?)
@@ -1506,6 +1640,9 @@ impl Service {
                 .await?;
         }
         let mut tx = conn.begin().await?;
+        if store == Store::Live {
+            unchanged_since(&mut *tx, &scene).await?;
+        }
         let mut row = match existing {
             None => {
                 tx.insert_node(store, scene_id, &id, &prepared.values())
@@ -1762,6 +1899,7 @@ impl Service {
         let mut conn = self.conn().await?;
         let scene = conn.get_scene(scene_id).await.map_err(not_found("scene"))?;
         let mut tx = conn.begin().await?;
+        unchanged_since(&mut *tx, &scene).await?;
         if tx.delete_node(Store::Live, scene_id, id).await? == 0 {
             return Err(ServiceError::NotFound("node"));
         }
@@ -2219,6 +2357,9 @@ impl Service {
             refusal: None,
         };
         let mut tx = conn.begin().await?;
+        if store == Store::Live {
+            unchanged_since(&mut *tx, &scene).await?;
+        }
         let row = tx
             .update_node(store, scene_id, id, &prepared.values())
             .await?;
@@ -2287,6 +2428,7 @@ impl Service {
         let mut conn = self.conn().await?;
         let scene = conn.get_scene(scene_id).await.map_err(not_found("scene"))?;
         let mut tx = conn.begin().await?;
+        unchanged_since(&mut *tx, &scene).await?;
         if tx.delete_edge(Store::Live, scene_id, id).await? == 0 {
             return Err(ServiceError::NotFound("edge"));
         }
@@ -2361,6 +2503,9 @@ impl Service {
             mapping: mapping.as_deref(),
         };
         let mut tx = conn.begin().await?;
+        if store == Store::Live {
+            unchanged_since(&mut *tx, &scene).await?;
+        }
         let written = match id {
             None => {
                 let id = Ulid::generate().to_string();
@@ -2691,6 +2836,90 @@ fn listen_clash(a: &str, b: &str) -> bool {
     }
 }
 
+/// Why a local node of a plugin with targets (`manifest`) couldn't run:
+/// on a single server (or before the cluster was read), when this machine
+/// meets none of them; in a cluster, when no live instance does.
+fn runnable_problem(
+    manifest: &crate::modules::plugin::manifest::Manifest,
+    here: &flwrs_plugin::package::Capabilities,
+    placement: Option<crate::modules::cluster::Placement>,
+) -> Option<String> {
+    use crate::modules::capabilities::fit_on;
+    let id = &manifest.id;
+    let Some(placement) = placement.filter(|p| !p.members.is_empty()) else {
+        return fit_on(manifest, here)
+            .err()
+            .map(|no| format!("this server can't run plugin {id}: {no}"));
+    };
+    if placement
+        .members
+        .iter()
+        .any(|(_, caps)| fit_on(manifest, caps).is_ok())
+    {
+        return None;
+    }
+    let why = fit_on(manifest, here)
+        .err()
+        .map(|no| format!(" (this one: {no})"))
+        .unwrap_or_default();
+    Some(format!(
+        "no live instance of the cluster can run plugin {id}{why}"
+    ))
+}
+
+/// What a write refused by [`unchanged_since`] answers.
+pub(crate) const CHANGED_ELSEWHERE: &str = "the scene changed while this change was being prepared (another request, or another instance of the cluster): try again";
+
+/// Refuses a write prepared from reads of `scene` made before its
+/// transaction when the scene has changed since (its revision, or whether
+/// it's enabled). On one server the service's lock already keeps writers
+/// apart; in a cluster another instance may have committed meanwhile. Called
+/// first in the write transaction, whose lock every instance's writers take
+/// (`BEGIN IMMEDIATE`, the Postgres / MySQL write lock), so the comparison
+/// is exact.
+pub(super) async fn unchanged_since(
+    tx: &mut (impl Ops + ?Sized),
+    scene: &Scene,
+) -> Result<(), ServiceError> {
+    let now = tx.get_scene(&scene.id).await.map_err(not_found("scene"))?;
+    if now.revision != scene.revision || now.enabled != scene.enabled {
+        return Err(ServiceError::Conflict(CHANGED_ELSEWHERE.into(), vec![]));
+    }
+    Ok(())
+}
+
+/// Where the scene can't run: on a single server, the required labels this
+/// server hasn't (its plugins are checked per node); in a cluster, when no
+/// live instance meets every need at once.
+fn placement_problem(
+    needs: &Needs,
+    here: &flwrs_plugin::package::Capabilities,
+    placement: Option<crate::modules::cluster::Placement>,
+) -> Option<String> {
+    match placement.filter(|p| !p.members.is_empty()) {
+        Some(placement) => nowhere(needs, &placement.members),
+        None => {
+            let unmet: Vec<String> = needs
+                .selectors
+                .iter()
+                .filter(|s| s.required)
+                .filter(|s| !s.labels.iter().all(|(k, v)| here.labels.get(k) == Some(v)))
+                .map(|s| {
+                    let labels: Vec<String> =
+                        s.labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                    format!("{} (group {})", labels.join(", "), s.group)
+                })
+                .collect();
+            (!unmet.is_empty()).then(|| {
+                format!(
+                    "this server hasn't the labels the scene requires: {} ([capabilities] labels)",
+                    unmet.join("; ")
+                )
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -2700,6 +2929,33 @@ pub(crate) mod tests {
     };
     use serde_json::json;
     use tokio::sync::mpsc;
+
+    /// A write prepared before another one committed (in a cluster: on
+    /// another instance) is refused, not applied over it.
+    #[tokio::test]
+    async fn writes_prepared_on_a_stale_scene_are_refused() {
+        let f = fixture().await;
+        let scene = f.scene().await;
+        let mut conn = f.service.conn().await.unwrap();
+        let mut tx = conn.begin().await.unwrap();
+        unchanged_since(&mut *tx, &scene).await.unwrap();
+        // Committed elsewhere meanwhile.
+        tx.bump_revision(&scene.id).await.unwrap();
+        let err = unchanged_since(&mut *tx, &scene).await.unwrap_err();
+        assert!(
+            matches!(&err, ServiceError::Conflict(m, _) if m == CHANGED_ELSEWHERE),
+            "{err:?}"
+        );
+        tx.commit().await.unwrap();
+        drop(conn);
+        // The service's own writes, which read again, go through.
+        let renamed = f
+            .service
+            .update_scene(&scene.id, &SceneInput::named("renamed"))
+            .await
+            .unwrap();
+        assert_eq!(renamed.revision, scene.revision + 2);
+    }
 
     pub(crate) struct Fixture {
         /// Keeps the temp dir and the plugin registry alive for the test.
@@ -2744,6 +3000,99 @@ pub(crate) mod tests {
             service,
             director: tokio::sync::Mutex::new(rx),
         }
+    }
+
+    #[test]
+    fn in_a_cluster_some_live_instance_must_run_it() {
+        use crate::modules::cluster::Placement;
+        use flwrs_plugin::package::Capabilities;
+        let manifest: crate::modules::plugin::manifest::Manifest = serde_json::from_value(json!({
+            "manifest_version": 3, "id": "gpu", "name": "G", "version": "1.0.0", "type": "SOURCE",
+            "executable": "run", "payload_schemas": {"out": "o.json"},
+            "targets": [{"key": "cuda", "dir": "t", "requires": {"accelerators": {"cuda": "12"}}}]
+        }))
+        .unwrap();
+        let plain = Capabilities::of_platform("linux", "x86_64");
+        let mut gpu = plain.clone();
+        gpu.accelerators.insert("cuda".into(), "12.4".into());
+        let placement = |members: &[(&str, &Capabilities)]| {
+            Some(Placement {
+                members: members
+                    .iter()
+                    .map(|(id, caps)| (id.to_string(), (*caps).clone()))
+                    .collect(),
+            })
+        };
+        // Another instance could: fine, whatever this one (or the assigner) is.
+        assert_eq!(
+            runnable_problem(&manifest, &plain, placement(&[("a", &plain), ("b", &gpu)])),
+            None
+        );
+        // Nobody can.
+        let p = runnable_problem(&manifest, &plain, placement(&[("a", &plain)])).unwrap();
+        assert!(
+            p.starts_with("no live instance") && p.contains("this one"),
+            "{p}"
+        );
+        // Not read yet / a single server: this machine.
+        assert!(runnable_problem(&manifest, &gpu, None).is_none());
+        assert!(
+            runnable_problem(&manifest, &plain, placement(&[]))
+                .unwrap()
+                .starts_with("this server can't run")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plugin_with_no_target_here_is_a_problem() {
+        let f = fixture().await;
+        let db = f.plugins.service.db().raw();
+        for (id, os) in [("far", "otheros"), ("near", "testos")] {
+            let manifest = format!(
+                r#"{{"manifest_version":3,"id":"{id}","name":"T","version":"1.0.0","type":"SOURCE","executable":"run","payload_schemas":{{"out":"o.json"}},"targets":[{{"key":"only","dir":"t","requires":{{"os":"{os}"}}}}]}}"#
+            );
+            db.execute(
+                "INSERT INTO plugins (id, name, version, \"type\", manifest, install_path, archive_sha256) VALUES (?1, ?1, '1.0.0', 'SOURCE', ?2, '/nonexistent', 'x')",
+                flwrs_core::sqlite::args![id, manifest],
+            )
+            .await
+            .unwrap();
+        }
+        let s = f.scene().await;
+        // Nodes can be set up; the check says it can't run here.
+        let far = f.node(&s.id, "far", json!({})).await;
+        f.node(&s.id, "near", json!({})).await;
+        let check = f.service.check(&s.id).await.unwrap();
+        let unrunnable: Vec<_> = check
+            .problems
+            .iter()
+            .filter(|p| p.contains("can't run plugin"))
+            .collect();
+        assert_eq!(unrunnable.len(), 1, "{check:?}");
+        assert!(
+            unrunnable[0].starts_with(&format!("node {}", far.id))
+                && unrunnable[0].contains("os otheros"),
+            "{unrunnable:?}"
+        );
+        assert!(f.service.set_enabled(&s.id, true).await.is_err());
+        // A remote node of it is fine.
+        db.execute(
+            "UPDATE scene_nodes SET config = ?1 WHERE id = ?2",
+            flwrs_core::sqlite::args![
+                r#"{"launch":"remote","token":"a-long-enough-token"}"#,
+                &far.id
+            ],
+        )
+        .await
+        .unwrap();
+        let check = f.service.check(&s.id).await.unwrap();
+        assert!(
+            !check
+                .problems
+                .iter()
+                .any(|p| p.contains("can't run plugin")),
+            "{check:?}"
+        );
     }
 
     /// Registers a SOURCE (`test-source`), a TRANSFORM (`test-transform`) and
@@ -2827,6 +3176,7 @@ pub(crate) mod tests {
                     } => format!("inject {scene_id} {node_id}"),
                     DirectorCommand::Overview { .. } => "overview".to_string(),
                     DirectorCommand::Snapshot { .. } => "snapshot".to_string(),
+                    DirectorCommand::Ping { .. } => "ping".to_string(),
                 });
             }
             out

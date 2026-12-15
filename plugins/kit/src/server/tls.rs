@@ -1,4 +1,4 @@
-//! The server's TLS (rustls with ring): its certificate and key, ALPN for
+//! The server's TLS (rustls with aws-lc-rs): its certificate and key, ALPN for
 //! HTTP/2 and HTTP/1.1, and optionally client certificates checked against a
 //! client CA (mTLS).
 
@@ -72,7 +72,7 @@ fn certs(path: &Path, what: &str) -> Result<Vec<CertificateDer<'static>>, String
 }
 
 pub fn server_config(files: &TlsFiles) -> Result<Arc<ServerConfig>, Vec<String>> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut problems = vec![];
     let chain = certs(files.cert, "tls_cert")
         .map_err(|e| problems.push(e))

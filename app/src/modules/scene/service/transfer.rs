@@ -102,7 +102,13 @@ impl Service {
                 if include_secrets || !secret_uploads.contains(&upload.name) {
                     let stored = upload.stored_name();
                     if !files.iter().any(|(n, _)| *n == stored) {
-                        let path = self.files.files_dir.join(&stored);
+                        let path = crate::modules::shared_files::ensure(
+                            &self.files.files_dir,
+                            &upload.name,
+                            &upload.sha256,
+                        )
+                        .await
+                        .map_err(ServiceError::Unknown)?;
                         files.push((stored, path));
                     }
                 }
@@ -326,6 +332,12 @@ impl Service {
                     }
                     files.insert(upload.sha256.clone(), stored.clone());
                 }
+                crate::modules::shared_files::publish(
+                    &stored,
+                    &stored_name(&upload.name, &upload.sha256),
+                )
+                .await
+                .map_err(ServiceError::Unknown)?;
                 let size = i64::try_from(upload.size).unwrap_or(i64::MAX);
                 tx.put_upload(Store::Live, &id, &upload.name, &upload.sha256, size)
                     .await?;

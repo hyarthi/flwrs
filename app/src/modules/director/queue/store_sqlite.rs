@@ -670,4 +670,24 @@ mod tests {
             .unwrap();
         assert!(err.contains("[director] queue_store"), "{err}");
     }
+
+    /// Cluster mode: SQLite stores exist but no queue may use them, and none
+    /// is the default.
+    #[test]
+    fn shared_only_refuses_sqlite_stores() {
+        let stores = stores("[pg]\nbackend = \"postgres\"\nurl = \"postgres://db/flwrs\"");
+        let queues = QueueStores::shared_only(&stores, &settings("pg")).unwrap();
+        let names: Vec<&str> = queues.all().map(|b| b.name()).collect();
+        assert_eq!(names, ["pg"], "no backend for the SQLite store");
+        assert!(queues.get("pg").is_ok());
+        let err = queues.get("sqlite").err().unwrap().to_string();
+        assert!(err.contains("is a SQLite store: cluster mode"), "{err}");
+        let err = QueueStores::shared_only(&stores, &settings("sqlite"))
+            .err()
+            .unwrap();
+        assert!(
+            err.starts_with("[director] queue_store: store \"sqlite\" is a SQLite store"),
+            "{err}"
+        );
+    }
 }

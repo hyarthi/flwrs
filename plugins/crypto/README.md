@@ -2,7 +2,7 @@
 
 A transform that runs **steps** on payload fields: hashes and checksums, HMAC signatures (signing, and verifying webhooks), authenticated encryption, compression, and the text encodings of bytes (hex, base64). Steps run in order; each sees the payload as the steps before it left it, so one node can, for example, verify a signature, decompress the body and hash it.
 
-Only modern algorithms: SHA-2, HMAC-SHA-2, AES-256-GCM and ChaCha20-Poly1305 (from `ring`). There's no MD5, SHA-1 or AES-CBC.
+Only modern algorithms: SHA-2, HMAC-SHA-2, AES-256-GCM and ChaCha20-Poly1305 (from `aws-lc-rs`). There's no MD5, SHA-1 or AES-CBC.
 
 The node's payload schemas come from its **configurator**: `in_schema` (default: one BYTES field, `data`) plus each step's output field. Every step's input is checked against the payload at that step when the node is saved.
 

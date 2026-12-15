@@ -77,6 +77,35 @@ impl Engine {
         let mut workers: HashMap<String, mpsc::UnboundedSender<DirectorCommand>> = HashMap::new();
         let mut tasks = JoinSet::new();
 
+        // Cluster mode: only the scenes this instance owns run here.
+        if let Some(owned) = crate::modules::cluster::ownership() {
+            let mut owner = Owner::new(owned, engine.scenes).await;
+            for scene_id in owner.start() {
+                dispatch(&engine, &mut workers, &mut tasks, reload(scene_id));
+            }
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    command = commands.recv() => match command {
+                        Some(command) => dispatch(&engine, &mut workers, &mut tasks, command),
+                        None => break,
+                    },
+                    ids = owner.next() => match ids {
+                        Some(ids) => {
+                            for scene_id in ids {
+                                dispatch(&engine, &mut workers, &mut tasks, reload(scene_id));
+                            }
+                        }
+                        None => break,
+                    },
+                }
+            }
+            log::info!("Director: stopping this instance's scenes");
+            drop(workers);
+            tasks.join_all().await;
+            return;
+        }
+
         match engine.scenes.enabled_scene_ids().await {
             Ok(ids) => {
                 log::info!("Director: starting {} enabled scenes", ids.len());
@@ -105,6 +134,99 @@ impl Engine {
         drop(workers); // each worker stops its scene when its channel closes
         tasks.join_all().await;
         log::debug!("Director: stopped");
+    }
+}
+
+fn reload(scene_id: String) -> DirectorCommand {
+    DirectorCommand::Reload {
+        scene_id,
+        done: None,
+    }
+}
+
+/// Cluster mode: which scenes to reload as ownership and scenes change.
+struct Owner {
+    owned: watch::Receiver<std::collections::BTreeMap<String, i64>>,
+    held: std::collections::BTreeMap<String, i64>,
+    changes: watch::Receiver<u64>,
+    scenes: &'static SceneService,
+    /// Each scene's (revision, enabled), as last read.
+    known: HashMap<String, (i64, bool)>,
+}
+
+impl Owner {
+    async fn new(
+        owned: watch::Receiver<std::collections::BTreeMap<String, i64>>,
+        scenes: &'static SceneService,
+    ) -> Self {
+        let mut owner = Self {
+            owned,
+            held: Default::default(),
+            changes: scenes.changes(),
+            scenes,
+            known: HashMap::new(),
+        };
+        owner.known = owner.versions().await.unwrap_or_default();
+        owner
+    }
+
+    async fn versions(&self) -> Option<HashMap<String, (i64, bool)>> {
+        match self.scenes.scene_versions().await {
+            Ok(v) => Some(v),
+            Err(e) => {
+                log::warn!("Director: couldn't read the scenes' revisions: {e}");
+                None
+            }
+        }
+    }
+
+    /// The scenes owned at the start.
+    fn start(&mut self) -> Vec<String> {
+        self.held = self.owned.borrow_and_update().clone();
+        if !self.held.is_empty() {
+            log::info!(
+                "Director: starting the {} scene(s) this instance owns",
+                self.held.len()
+            );
+        }
+        self.held.keys().cloned().collect()
+    }
+
+    /// The next scenes to reload: taken, given up (stopped by the reload),
+    /// or changed elsewhere while owned. `None` once ownership is gone.
+    async fn next(&mut self) -> Option<Vec<String>> {
+        loop {
+            tokio::select! {
+                r = self.owned.changed() => {
+                    r.ok()?;
+                    let now = self.owned.borrow_and_update().clone();
+                    let ids: Vec<String> = now
+                        .iter()
+                        .filter(|(id, epoch)| self.held.get(*id) != Some(epoch))
+                        .map(|(id, _)| id.clone())
+                        .chain(self.held.keys().filter(|id| !now.contains_key(*id)).cloned())
+                        .collect();
+                    self.held = now;
+                    if !ids.is_empty() {
+                        return Some(ids);
+                    }
+                }
+                r = self.changes.changed() => {
+                    r.ok()?;
+                    let Some(now) = self.versions().await else { continue };
+                    let ids: Vec<String> = self
+                        .held
+                        .keys()
+                        .filter(|id| now.get(*id) != self.known.get(*id))
+                        .cloned()
+                        .collect();
+                    self.known = now;
+                    if !ids.is_empty() {
+                        return Some(ids);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -204,7 +326,15 @@ fn dispatch(
     tasks: &mut JoinSet<()>,
     command: DirectorCommand,
 ) {
+    let command = match command {
+        DirectorCommand::Ping { reply } => {
+            let _ = reply.send(());
+            return;
+        }
+        other => other,
+    };
     let scene_id = match &command {
+        DirectorCommand::Ping { .. } => unreachable!("answered above"),
         DirectorCommand::Reload { scene_id, .. }
         | DirectorCommand::Stop { scene_id, .. }
         | DirectorCommand::Status { scene_id, .. }
@@ -379,7 +509,9 @@ async fn scene_worker(
                     let _ = done.send(Ok(()));
                 }
             }
-            DirectorCommand::Overview { .. } | DirectorCommand::Snapshot { .. } => {} // answered by the engine
+            DirectorCommand::Overview { .. }
+            | DirectorCommand::Snapshot { .. }
+            | DirectorCommand::Ping { .. } => {} // answered by the engine
             DirectorCommand::Inject {
                 node_id,
                 what,
@@ -458,6 +590,7 @@ async fn scene_worker(
     if let Some(scene) = running {
         scene.stop().await;
     }
+    crate::modules::cluster::scene_stopped(&scene_id);
 }
 
 /// A node has failed for good. A critical one stops the scene (`FAILED`,
@@ -680,12 +813,28 @@ async fn gather(
     StatsSnapshot {
         overview,
         scenes: statuses,
+        cluster: crate::modules::cluster::stats(),
     }
 }
 
-/// Reads the scene to run. A scene that's disabled, gone or unreadable is
-/// stopped here, and `Err` holds the load's result.
+/// Reads the scene to run. A scene that's disabled, gone, unreadable or (in
+/// cluster mode) another instance's is stopped here, and `Err` holds the
+/// load's result.
 async fn load(
+    engine: &Engine,
+    scene_id: &str,
+    running: &mut Option<RunningScene>,
+    errors: &mut Vec<String>,
+) -> Result<SceneSnapshot, Result<(), DirectorError>> {
+    let loaded = read(engine, scene_id, running, errors).await;
+    if loaded.is_err() && running.is_none() {
+        // Cluster mode: its lease may go.
+        crate::modules::cluster::scene_stopped(scene_id);
+    }
+    loaded
+}
+
+async fn read(
     engine: &Engine,
     scene_id: &str,
     running: &mut Option<RunningScene>,
@@ -693,7 +842,28 @@ async fn load(
 ) -> Result<SceneSnapshot, Result<(), DirectorError>> {
     errors.clear();
     match engine.scenes.snapshot(scene_id).await {
-        Ok(snapshot) if snapshot.scene.enabled => Ok(snapshot),
+        Ok(snapshot) if snapshot.scene.enabled && !crate::modules::cluster::owns(scene_id) => {
+            if let Some(scene) = running.take() {
+                log::info!(
+                    "Director: scene [{scene_id}] isn't this instance's to run; stopping it"
+                );
+                scene.stop().await;
+            }
+            Err(Ok(()))
+        }
+        Ok(snapshot) if snapshot.scene.enabled => {
+            // Its nodes' files, from the shared store in a cluster.
+            if let Err(e) =
+                crate::modules::shared_files::ensure_snapshot(&engine.ctx.files_dir, &snapshot)
+                    .await
+            {
+                let message = format!("couldn't fetch its nodes' files: {e}");
+                log::error!("Director: scene [{scene_id}] {message}");
+                *errors = vec![message.clone()];
+                return Err(Err(DirectorError::Failed(message)));
+            }
+            Ok(snapshot)
+        }
         Ok(_) => {
             log::debug!("Director: scene [{scene_id}] is disabled; not running it");
             if let Some(scene) = running.take() {
@@ -745,6 +915,31 @@ async fn apply(
     errors: &mut Vec<String>,
     failed_update: &mut Option<FailedUpdate>,
 ) -> Result<(), DirectorError> {
+    // Its local nodes' packages, from the shared store in a cluster.
+    let packages = match crate::modules::shared_packages::ensure_snapshot(snapshot).await {
+        Ok(pins) => pins,
+        Err(e) => {
+            let message = format!("couldn't fetch its plugins' packages: {e}");
+            log::error!("Director: scene [{scene_id}] {message}");
+            *errors = vec![message.clone()];
+            return Err(DirectorError::Failed(message));
+        }
+    };
+    // Its nodes' uploads (fetched by `load`), kept here while it runs.
+    let uploads = match crate::modules::shared_files::ensure_snapshot(
+        &engine.ctx.files_dir,
+        snapshot,
+    )
+    .await
+    {
+        Ok(pins) => pins,
+        Err(e) => {
+            let message = format!("couldn't fetch its nodes' files: {e}");
+            log::error!("Director: scene [{scene_id}] {message}");
+            *errors = vec![message.clone()];
+            return Err(DirectorError::Failed(message));
+        }
+    };
     let result = match running.as_mut() {
         Some(scene) => match scene.reload(snapshot, &engine.ctx).await {
             Ok(_) => Ok(()),
@@ -786,5 +981,8 @@ async fn apply(
         *errors = problems;
         DirectorError::Failed(errors.join("; "))
     })?;
+    if let Some(scene) = running.as_mut() {
+        scene.hold_files(packages, uploads);
+    }
     Ok(())
 }

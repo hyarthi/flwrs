@@ -576,10 +576,17 @@ impl NodeSpec {
                         )),
                     }
                 }
-                let install_dir = std::path::absolute(Path::new(&plugin.install_path))
-                    .unwrap_or_else(|_| PathBuf::from(&plugin.install_path));
+                let install_dir = plugin.dir();
+                let install_dir = std::path::absolute(&install_dir).unwrap_or(install_dir);
+                let fit = match crate::modules::capabilities::fit(&manifest) {
+                    Ok(fit) => fit,
+                    Err(no) => {
+                        errors.push(format!("this server can't run the plugin: {no}"));
+                        flwrs_plugin::package::Fit::Anywhere
+                    }
+                };
                 Launch::Local(Box::new(LocalLaunch {
-                    program: install_dir.join(&manifest.executable),
+                    program: install_dir.join(manifest.executable_path(&fit)),
                     workdir: Workdir {
                         dir,
                         install_dir,

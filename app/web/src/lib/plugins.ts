@@ -6,6 +6,36 @@
 import { api, ApiError } from './api';
 import type { NodeType, SchemaField } from './sceneView';
 
+export interface TargetInfo {
+  key: string;
+  dir: string;
+  /** What a machine needs: os, arch, libc, cpu_features, libraries, accelerators, labels. */
+  requires: Record<string, unknown>;
+  executable: string | null;
+  configurator: string | null;
+  /** What this server lacks for it; empty: it could run it. */
+  unmet: string[];
+}
+
+/** A target's requirements as short text ("linux x86_64, glibc ≥ 2.35, cuda ≥ 12"). */
+export function describeRequires(r: Record<string, unknown>): string {
+  const parts: string[] = [];
+  const platform = [r.os, r.arch].filter((v) => typeof v === 'string').join(' ');
+  if (platform) parts.push(platform);
+  const libc = r.libc as { name: string; min?: string } | undefined;
+  if (libc) parts.push(libc.min ? `${libc.name} ≥ ${libc.min}` : libc.name);
+  for (const f of (r.cpu_features as string[] | undefined) ?? []) parts.push(f);
+  for (const key of ['libraries', 'accelerators'] as const) {
+    for (const [name, min] of Object.entries((r[key] as Record<string, string> | undefined) ?? {})) {
+      parts.push(min === '*' ? name : `${name} ≥ ${min}`);
+    }
+  }
+  for (const [k, v] of Object.entries((r.labels as Record<string, string> | undefined) ?? {})) {
+    parts.push(`${k}=${v}`);
+  }
+  return parts.length ? parts.join(', ') : 'any machine';
+}
+
 export interface PluginInfo {
   id: string;
   name: string;
@@ -13,6 +43,10 @@ export interface PluginInfo {
   type: NodeType;
   description: string | null;
   platforms: string[] | null;
+  /** A build per kind of machine (manifest version 3), in order of preference. */
+  targets: TargetInfo[] | null;
+  /** Whether this server runs the plugin's programs, and which target. */
+  runs_here: { runs: boolean; target: string | null; problem: string | null };
   launch_args_style: string;
   has_launch_args_schema: boolean;
   in_schema: unknown;
@@ -71,8 +105,8 @@ export function setTokenPrompt(prompt: ((retry: boolean) => Promise<string | nul
   askToken = prompt;
 }
 
-/** Runs a change, asking for the admin token when the server wants it (again if it was wrong). */
-async function withToken<T>(change: (headers: Record<string, string>) => Promise<T>): Promise<T> {
+/** Runs a change, asking for the admin token when the server wants it (again if it was wrong); plugins and probes share it. */
+export async function withToken<T>(change: (headers: Record<string, string>) => Promise<T>): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try {
       return await change(adminToken ? { 'X-Flwrs-Admin-Token': adminToken } : {});

@@ -36,15 +36,47 @@ pub(crate) struct PackageRef {
     pub dir: PathBuf,
     pub manifest: Manifest,
     pub launch_args_schema: Option<String>,
+    /// The registered plugin it comes from (`None`: an unpacked upload),
+    /// whose package may need fetching first.
+    pub registered: Option<Registered>,
+}
+
+/// What fetching a registered package takes.
+#[derive(Clone, Debug)]
+pub(crate) struct Registered {
+    pub plugin_id: String,
+    pub install_path: String,
+    pub archive_sha256: String,
 }
 
 impl PackageRef {
     pub(crate) fn of(plugin: &Plugin) -> Option<Self> {
         Some(Self {
-            dir: PathBuf::from(&plugin.install_path),
+            dir: plugin.dir(),
             manifest: plugin.parsed_manifest()?,
             launch_args_schema: plugin.launch_args_schema.clone(),
+            registered: Some(Registered {
+                plugin_id: plugin.id.clone(),
+                install_path: plugin.install_path.clone(),
+                archive_sha256: plugin.archive_sha256.clone(),
+            }),
         })
+    }
+
+    /// Its files here (fetched from a cluster's shared store if need be),
+    /// kept while the pin lives.
+    pub(crate) async fn ensure(&self) -> Result<crate::modules::shared_packages::Pin, String> {
+        let Some(r) = &self.registered else {
+            return Ok(crate::modules::shared_packages::Pin::none());
+        };
+        crate::modules::shared_packages::ensure(
+            &r.install_path,
+            &r.plugin_id,
+            &r.archive_sha256,
+            &self.manifest,
+            crate::modules::shared_packages::Scope::Run,
+        )
+        .await
     }
 
     pub(crate) fn has_configurator(&self) -> bool {
@@ -60,13 +92,14 @@ pub(crate) async fn uploads(
     node_id: &str,
 ) -> Result<HashMap<String, PathBuf>, StoreError> {
     let rows = conn.upload_hashes(store, node_id).await?;
-    Ok(rows
-        .into_iter()
-        .map(|(name, sha)| {
-            let path = files_dir.join(stored_name(&name, &sha));
-            (name, path)
-        })
-        .collect())
+    let mut out = HashMap::new();
+    for (name, sha) in rows {
+        let path = crate::modules::shared_files::ensure(files_dir, &name, &sha)
+            .await
+            .map_err(StoreError::Unavailable)?;
+        out.insert(name, path);
+    }
+    Ok(out)
 }
 
 /// Builds the invocation (the plugin's rules) and calls `f` with it.
@@ -92,8 +125,11 @@ fn with_invocation<T>(
     };
     let (spec, _) = LaunchSpec::new(&package.manifest, schema.as_ref());
     let lookup = |name: &str| uploads.get(name).cloned();
+    let fit = crate::modules::capabilities::fit(&package.manifest)
+        .map_err(|no| vec![format!("this server can't run the plugin: {no}")])?;
     f(&Invocation {
         package_dir: &package.dir,
+        fit,
         executable: None,
         manifest: &package.manifest,
         spec: &spec,
@@ -114,6 +150,7 @@ pub(crate) async fn describe(
     uploads: HashMap<String, PathBuf>,
     limits: &Limits,
 ) -> Result<Option<serde_json::Map<String, Value>>, Vec<String>> {
+    let _pin = package.ensure().await.map_err(|e| vec![e])?;
     let (package, launch_args, node_id, limits) = (
         package.clone(),
         launch_args.clone(),
@@ -137,6 +174,7 @@ pub(crate) async fn run(
     uploads: HashMap<String, PathBuf>,
     limits: &Limits,
 ) -> Result<Configured, Vec<String>> {
+    let _pin = package.ensure().await.map_err(|e| vec![e])?;
     let (package, launch_args, node_id, limits) = (
         package.clone(),
         launch_args.clone(),
@@ -230,6 +268,20 @@ pub(crate) async fn run_preflight(
         tasks.spawn(async move {
             let node_id = target.node_id.clone();
             let _permit = permits.acquire_owned().await;
+            // Fetching may fail for a while (the store unreachable).
+            let _pin = match target.package.ensure().await {
+                Ok(pin) => pin,
+                Err(message) => {
+                    let report = PreflightReport {
+                        problems: vec![PreflightProblem {
+                            message,
+                            retryable: true,
+                        }],
+                        warnings: vec![],
+                    };
+                    return (index, node_id, report);
+                }
+            };
             let ran = tokio::task::spawn_blocking(move || {
                 with_invocation(
                     &target.package,
@@ -408,7 +460,7 @@ async fn read_limited(mut answer: reqwest::Response, max: u64) -> Result<Vec<u8>
     Ok(body)
 }
 
-/// The HTTP client for a remote configurator: rustls (ring), the node's CA
+/// The HTTP client for a remote configurator: rustls (aws-lc-rs), the node's CA
 /// upload or the bundled Mozilla roots, its client certificate for mTLS; no
 /// redirects (a redirect could leave the allowed URLs).
 #[cfg(feature = "remote")]
@@ -426,7 +478,7 @@ fn remote_client(
             .cloned()
             .ok_or_else(|| format!("the node's upload {name:?} is missing"))
     };
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = rustls::RootCertStore::empty();
     match &remote.ca {
         Some(name) => {
@@ -496,6 +548,11 @@ pub(crate) async fn store_files(
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("storing {}: {e}", file.name))?;
+        crate::modules::shared_files::publish(
+            &files_dir.join(stored_name(&file.name, &sha)),
+            &stored_name(&file.name, &sha),
+        )
+        .await?;
         conn.put_upload(
             store,
             node_id,

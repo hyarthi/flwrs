@@ -306,6 +306,11 @@ impl Pool {
             .await
     }
 
+    /// Checks that the database answers (a trivial query on a connection).
+    pub async fn ping(&self) -> Result<(), Error> {
+        self.call(|c| c.query_row("SELECT 1", [], |_| Ok(()))).await
+    }
+
     /// Closes the pool: connections in use close when they're given back,
     /// the others now, and nothing new is handed out.
     pub fn close(&self) {

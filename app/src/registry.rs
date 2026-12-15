@@ -8,6 +8,14 @@ pub async fn build_registry() -> ServiceRegistry {
     log::debug!("Registering director service");
     registry.register_service(crate::modules::director::service());
 
+    #[cfg(feature = "cluster")]
+    if let Some(cluster) = crate::modules::cluster::service() {
+        log::debug!("Registering cluster service");
+        registry.register_service(cluster);
+    }
+
+    registry.register_service(crate::modules::capabilities::service());
+
     if let Some(telemetry) = crate::modules::telemetry::service() {
         log::debug!("Registering telemetry service");
         registry.register_service(telemetry);

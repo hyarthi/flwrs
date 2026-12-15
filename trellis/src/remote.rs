@@ -296,7 +296,7 @@ async fn read_limited(mut answer: reqwest::Response, max: u64) -> Result<Vec<u8>
 fn client(endpoint: &RemoteConfigurator, timeout: Duration) -> Result<reqwest::Client, String> {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = rustls::RootCertStore::empty();
     match &endpoint.ca {
         Some(path) => {

@@ -21,8 +21,14 @@ pub(crate) struct PluginInfo {
     #[serde(rename = "type")]
     pub plugin_type: String,
     pub description: Option<String>,
-    /// `<os>-<arch>` targets, or absent if the package runs anywhere.
+    /// `<os>-<arch>` platforms (manifest versions 1 and 2), or absent if the
+    /// package runs anywhere or names `targets`.
     pub platforms: Option<Vec<String>>,
+    /// A build of the programs per kind of machine (manifest version 3), in
+    /// order of preference; absent for packages without targets.
+    pub targets: Option<Vec<TargetInfo>>,
+    /// Whether this server runs the plugin's programs, and which target.
+    pub runs_here: RunsHere,
     /// flags, positional or json.
     pub launch_args_style: String,
     pub has_launch_args_schema: bool,
@@ -50,7 +56,7 @@ pub(crate) struct PluginInfo {
     /// -1 = try forever), `threads` (the plugin decides).
     #[schema(value_type = Object)]
     pub node_defaults: serde_json::Value,
-    /// The manifest's format version (1 or 2).
+    /// The manifest's format version (1 to 3).
     pub manifest_version: u32,
     /// A remote plugin definition (manifest `"launch": "remote"`): nothing
     /// runs on this server, its nodes must be remote.
@@ -80,8 +86,56 @@ impl PluginInfo {
                 color: ui.color.clone(),
                 docs: ui.docs.is_some(),
             });
+        let caps = service.host_capabilities();
+        let targets = manifest
+            .as_ref()
+            .and_then(|m| m.targets.as_ref())
+            .map(|targets| {
+                targets
+                    .iter()
+                    .map(|t| TargetInfo {
+                        key: t.key.clone(),
+                        dir: t.dir.clone(),
+                        requires: serde_json::to_value(&t.requires).unwrap_or_default(),
+                        executable: t.executable.clone(),
+                        configurator: t.configurator.clone(),
+                        unmet: t.requires.unmet(&caps),
+                    })
+                    .collect()
+            });
+        let runs_here = match &manifest {
+            None => RunsHere {
+                runs: false,
+                target: None,
+                problem: Some("its manifest can't be read".into()),
+            },
+            Some(m) if m.is_remote_only() => RunsHere {
+                runs: false,
+                target: None,
+                problem: Some("a remote plugin definition: its nodes run elsewhere".into()),
+            },
+            Some(m) => match m.fit(&caps) {
+                Ok(fit) => RunsHere {
+                    runs: true,
+                    target: match fit {
+                        flwrs_plugin::package::Fit::Target(i) => {
+                            m.targets.as_ref().map(|t| t[i].key.clone())
+                        }
+                        flwrs_plugin::package::Fit::Anywhere => None,
+                    },
+                    problem: None,
+                },
+                Err(no) => RunsHere {
+                    runs: false,
+                    target: None,
+                    problem: Some(no.to_string()),
+                },
+            },
+        };
         Self {
             ui,
+            targets,
+            runs_here,
             configured_fields: manifest
                 .as_ref()
                 .and_then(|m| m.configurator.as_ref())
@@ -124,6 +178,35 @@ impl PluginInfo {
             update_time: plugin.update_time.timestamp_millis(),
         }
     }
+}
+
+/// A target of a multi-target package (manifest `targets[]`).
+#[derive(Serialize, ToSchema)]
+pub(crate) struct TargetInfo {
+    pub key: String,
+    /// Its folder in the package.
+    pub dir: String,
+    /// What a machine needs to run it (the manifest's `requires`).
+    #[schema(value_type = Object)]
+    pub requires: serde_json::Value,
+    /// Its own executable and configurator, relative to `dir`, where they
+    /// differ from the manifest's.
+    pub executable: Option<String>,
+    pub configurator: Option<String>,
+    /// What this server lacks for it; empty: it could run it.
+    pub unmet: Vec<String>,
+}
+
+/// Whether this server runs a plugin's programs.
+#[derive(Serialize, ToSchema)]
+pub(crate) struct RunsHere {
+    /// Its nodes can run here as local nodes.
+    pub runs: bool,
+    /// The target it runs (the first whose requirements this server meets);
+    /// absent for packages without targets.
+    pub target: Option<String>,
+    /// Why it doesn't run here.
+    pub problem: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -249,8 +332,9 @@ async fn get_ui_file(
     if matches {
         return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag)], common).into_response());
     }
+    let _pin = fetch_package(&plugin).await?;
     // The manifest's paths were checked at install (relative, no `..`).
-    let path = std::path::Path::new(&plugin.install_path).join(&relative);
+    let path = plugin.dir().join(&relative);
     let size = tokio::fs::metadata(&path)
         .await
         .map_err(|_| not_found())?
@@ -405,8 +489,9 @@ async fn schema_file(
     if !named.iter().any(|n| n == path) {
         return Err(not_found());
     }
+    let _pin = fetch_package(&plugin).await?;
     // The schema's paths were checked at install (relative, no `..`).
-    let file = std::path::Path::new(&plugin.install_path).join(path);
+    let file = plugin.dir().join(path);
     let size = tokio::fs::metadata(&file)
         .await
         .map_err(|_| not_found())?
@@ -527,6 +612,7 @@ impl From<ServiceError> for ApiError {
                 api_error(StatusCode::UNPROCESSABLE_ENTITY, message, details)
             }
             ServiceError::InUse(nodes) => api_error(StatusCode::CONFLICT, message, nodes),
+            ServiceError::Changed(_) => api_error(StatusCode::CONFLICT, message, vec![]),
             ServiceError::BuiltIn(_) => api_error(
                 StatusCode::CONFLICT,
                 message,
@@ -570,7 +656,16 @@ fn authorize(service: Svc, headers: &HeaderMap, peer: SocketAddr) -> Result<(), 
 /// Remote plugin definitions run nothing on this server, so they don't need
 /// `allow_upload`: only the admin token (or a loopback client).
 fn authorize_admin(service: Svc, headers: &HeaderMap, peer: SocketAddr) -> Result<(), ApiError> {
-    let config = service.config();
+    check_admin(service.config(), headers, peer)
+}
+
+/// The admin token (`[plugins] admin_token`), or a loopback client without
+/// one: the gate of everything that makes this server run new code.
+pub(crate) fn check_admin(
+    config: &crate::modules::plugin::config::PluginsConfig,
+    headers: &HeaderMap,
+    peer: SocketAddr,
+) -> Result<(), ApiError> {
     match &config.admin_token {
         Some(token) => {
             let presented = headers
@@ -939,6 +1034,8 @@ async fn replace_definition(
         PluginInfo,
         PluginUi,
         NodeSchemaSources,
+        TargetInfo,
+        RunsHere,
         PluginSettings,
         UiFile,
         NodeSchemasRequest,
@@ -992,6 +1089,24 @@ impl Api {
             )
             .with_state(service)
     }
+}
+
+/// The plugin's package here, from a cluster's shared store if need be.
+async fn fetch_package(
+    plugin: &super::service::Plugin,
+) -> Result<crate::modules::shared_packages::Pin, ApiError> {
+    crate::modules::shared_packages::ensure_plugin(
+        plugin,
+        crate::modules::shared_packages::Scope::Run,
+    )
+    .await
+    .map_err(|e| {
+        api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "couldn't fetch the plugin's package from the shared store",
+            vec![e],
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1505,6 +1620,49 @@ mod tests {
             .unwrap();
         let (status, _) = call(&f, LOCAL, delete).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn plugins_show_their_targets_and_the_one_that_runs_here() {
+        let f = fixture(|c| c.allow_upload = true).await;
+        let get = |uri: &str| Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let path = f.service.new_upload_path();
+        crate::modules::plugin::service::tests::targets_package(
+            &path,
+            &[
+                ("away", "otheros", "#!/bin/sh\n"),
+                ("here", "testos", "#!/bin/sh\n"),
+            ],
+            "docs",
+        );
+        f.service.install(&path).await.unwrap();
+        let (status, json) = call(&f, REMOTE, get("/plugins/by-id/v3")).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["manifest_version"], 3);
+        assert_eq!(json["targets"][0]["key"], "away");
+        assert_eq!(json["targets"][0]["requires"]["os"], "otheros");
+        assert!(
+            json["targets"][0]["unmet"][0]
+                .as_str()
+                .unwrap()
+                .contains("os otheros"),
+            "{json}"
+        );
+        assert_eq!(json["targets"][1]["unmet"], serde_json::json!([]));
+        assert_eq!(
+            json["runs_here"],
+            serde_json::json!({"runs": true, "target": "here", "problem": null})
+        );
+
+        // Without targets: it runs, no target named.
+        f.service
+            .install(&f.upload("plain", "1.0.0"))
+            .await
+            .unwrap();
+        let (_, json) = call(&f, REMOTE, get("/plugins/by-id/plain")).await;
+        assert_eq!(json["targets"], serde_json::Value::Null);
+        assert_eq!(json["runs_here"]["runs"], true);
+        assert_eq!(json["runs_here"]["target"], serde_json::Value::Null);
     }
 
     #[tokio::test]

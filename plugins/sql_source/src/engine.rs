@@ -317,9 +317,10 @@ impl Engine {
                     let key = Json::Array(key).to_string();
                     let whole = flwrs_types::json::encode(&Value::Array(raw.clone()))
                         .map_err(SourceError::new)?;
-                    let hash = ring::digest::digest(&ring::digest::SHA256, whole.as_bytes())
-                        .as_ref()
-                        .to_vec();
+                    let hash =
+                        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, whole.as_bytes())
+                            .as_ref()
+                            .to_vec();
                     let known = self.state.hash(&key).map_err(SourceError::new)?;
                     if known.as_deref() == Some(hash.as_slice())
                         || flight.seen.iter().any(|(k, h)| *k == key && *h == hash)

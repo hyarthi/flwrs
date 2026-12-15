@@ -20,6 +20,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Before the config is read: a changed config that was never confirmed
     // goes back to the last good one (`modules::server_config`).
     modules::server_config::at_start();
+    // TLS runs on aws-lc-rs everywhere: made the process default, so
+    // libraries that build their own rustls clients pick it whatever
+    // features their dependencies turn on.
+    #[cfg(feature = "remote")]
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     modules::server_config::wait_after_restart();
     let section: RuntimeSection = flwrs_core::config::read_struct(
         flwrs_core::config::main_config(),
@@ -44,10 +49,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // and scene services, and the scene service uses the plugin registry.
     // Auth first: a broken [http.auth] stops the start before anything runs.
     modules::auth::init()?;
+    // Cluster mode before anything opens a store: it refuses SQLite ones.
+    modules::cluster::init().await?;
+    // [capabilities]: a broken section stops the start too.
+    modules::capabilities::settings();
     let hub = modules::hub::init().await?;
     log::info!("Hub bound to {}", hub.local_addr());
     let director = modules::director::init()?;
-    modules::plugin::init(director.clone()).await;
+    let plugins = modules::plugin::init(director.clone()).await;
+    // What this machine offers (probes included), before packages are
+    // installed and scenes start.
+    modules::capabilities::init(&plugins.config().dir).await;
     modules::scene::init(director.clone()).await;
     modules::plugin::install_bundled().await;
 

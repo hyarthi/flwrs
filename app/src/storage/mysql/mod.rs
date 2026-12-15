@@ -13,6 +13,7 @@ mod drafts;
 mod history;
 mod notes;
 mod plugins;
+mod probes;
 mod rows;
 mod scenes;
 
@@ -100,13 +101,18 @@ impl MysqlMain {
 
 #[async_trait]
 impl MainStore for MysqlMain {
-    async fn conn(&self) -> Result<Box<dyn Ops>> {
+    async fn conn_on(&self, topic: Topic) -> Result<Box<dyn Ops>> {
         Ok(Box::new(Handle {
             conn: Slot::Owned(self.pool.get().await?),
             undo: Arc::default(),
+            topic,
             depth: 0,
             done: false,
         }))
+    }
+
+    async fn ping(&self) -> Result<()> {
+        self.pool.ping().await
     }
 
     #[cfg(test)]
@@ -122,6 +128,8 @@ pub(crate) struct Handle<'c> {
     /// Rollbacks of dropped transactions and savepoints, run before the
     /// connection's next statement.
     undo: Arc<parking_lot::Mutex<Vec<String>>>,
+    /// What its write transactions change, for the change feed.
+    topic: Topic,
     depth: u32,
     done: bool,
 }
@@ -177,6 +185,7 @@ macro_rules! my {
 impl Ops for Handle<'_> {
     async fn begin(&mut self) -> Result<Box<dyn WriteTx + '_>> {
         let undo = self.undo.clone();
+        let topic = self.topic;
         let depth = self.depth + 1;
         let c = self.ready().await?;
         if depth == 1 {
@@ -191,6 +200,7 @@ impl Ops for Handle<'_> {
         Ok(Box::new(Handle {
             conn: Slot::Borrowed(c),
             undo,
+            topic,
             depth,
             done: false,
         }))
@@ -200,18 +210,25 @@ impl Ops for Handle<'_> {
 #[async_trait]
 impl WriteTx for Handle<'_> {
     async fn commit(mut self: Box<Self>) -> Result<()> {
-        let depth = self.depth;
+        let (depth, topic) = (self.depth, self.topic);
         if depth == 0 {
             return Ok(());
         }
         let c = self.ready().await?;
+        let feed = (depth == 1).then(super::feed).flatten();
         if depth == 1 {
+            if let Some(feed) = feed {
+                c.query_drop((feed.bump)(topic)).await?;
+            }
             c.query_drop("COMMIT").await?;
         } else {
             c.query_drop(format!("RELEASE SAVEPOINT flwrs_{depth}"))
                 .await?;
         }
         self.done = true;
+        if let Some(feed) = feed {
+            (feed.committed)();
+        }
         Ok(())
     }
 }
@@ -858,5 +875,24 @@ impl PluginOps for Handle<'_> {
 
     async fn enabled_scenes_using(&mut self, plugin_id: &str) -> Result<Vec<String>, StoreError> {
         my!(self, plugins::enabled_scenes_using, plugin_id)
+    }
+}
+
+#[async_trait]
+impl ProbeOps for Handle<'_> {
+    async fn list_probes(&mut self) -> Result<Vec<ProbeRow>, StoreError> {
+        my!(self, probes::list)
+    }
+
+    async fn get_probe(&mut self, name: &str) -> Result<(ProbeRow, Vec<u8>), StoreError> {
+        my!(self, probes::get, name)
+    }
+
+    async fn put_probe(&mut self, p: &NewProbe<'_>) -> Result<ProbeRow, StoreError> {
+        my!(self, probes::put, p)
+    }
+
+    async fn delete_probe(&mut self, name: &str) -> Result<u64, StoreError> {
+        my!(self, probes::delete, name)
     }
 }

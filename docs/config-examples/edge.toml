@@ -40,6 +40,13 @@ files_dir = "/var/lib/flwrs/files"
 dir = "/var/lib/flwrs/plugins"
 install_dir = "/opt/flwrs/plugins"   # the packages that come with the device
 
+[capabilities]               # what plugin packages' targets are matched against, beyond what's detected
+probes_dir = "/opt/flwrs/probes"     # the device's probes (e.g. which cameras are plugged in)
+probe_every = "1m"
+labels = { site = "dock-3" }
+accelerators = { hailo = "4.17" }
+devices = [{ class = "camera", name = "/dev/video0", label = "dock camera" }]
+
 [[telemetry.file]]
 format = "sqlite"
 dir = "/var/lib/flwrs/telemetry"

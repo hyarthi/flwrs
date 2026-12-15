@@ -1,7 +1,8 @@
 <script lang="ts">
   // The server: its build and addresses, its config file (forms or TOML,
   // checked as you go, reviewed as a diff, saved with the key again), and
-  // restarts with confirm-or-revert for a changed config.
+  // restarts with confirm-or-revert for a changed config; this machine's
+  // capabilities and probes.
   import RotateCw from '@lucide/svelte/icons/rotate-cw';
   import Save from '@lucide/svelte/icons/save';
   import Undo from '@lucide/svelte/icons/undo-2';
@@ -11,6 +12,7 @@
   import Modal from '../components/Modal.svelte';
   import CodeEditor from '../components/form/CodeEditor.svelte';
   import ConfigForms from '../components/server/ConfigForms.svelte';
+  import CapabilitiesView from '../components/server/CapabilitiesView.svelte';
   import { ApiError } from '../lib/api';
   import { diffLines, hunks } from '../lib/diff';
   import {
@@ -250,6 +252,7 @@
   const TABS = [
     { id: 'overview', label: 'Overview' },
     { id: 'config', label: 'Configuration' },
+    { id: 'capabilities', label: 'Capabilities' },
   ];
 </script>
 
@@ -315,6 +318,8 @@
     <div>
       <button class="btn" type="button" onclick={() => (restarting = 'ask')}><RotateCw size={16} strokeWidth={1.75} />Restart server…</button>
     </div>
+  {:else if tab === 'capabilities'}
+    <CapabilitiesView />
   {:else if view}
     <div class="config-bar">
       <div class="seg" role="group" aria-label="Edit as">

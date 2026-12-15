@@ -33,6 +33,7 @@
     getPluginSettings,
     getUsage,
     upgradePlugin,
+    describeRequires,
     type PluginInfo,
     type PluginSettings,
     type PluginUse,
@@ -228,7 +229,32 @@
           <dt>Version</dt><dd class="mono">{plugin.version}</dd>
           <dt>Type</dt><dd>{plugin.type.toLowerCase()}</dd>
           <dt>Runs</dt><dd>{plugin.remote_only ? 'elsewhere: a remote plugin definition (nothing runs here; its nodes are remote)' : 'here (local nodes) or elsewhere (remote nodes)'}</dd>
-          {#if !plugin.remote_only}<dt>Platforms</dt><dd>{plugin.platforms?.join(', ') ?? 'any'}</dd>{/if}
+          {#if !plugin.remote_only && !plugin.targets}<dt>Platforms</dt><dd>{plugin.platforms?.join(', ') ?? 'any'}</dd>{/if}
+          {#if !plugin.remote_only}
+            <dt>On this server</dt>
+            <dd>
+              {#if plugin.runs_here.runs}
+                runs{plugin.runs_here.target ? ` target ${plugin.runs_here.target}` : ''}
+              {:else}
+                <span class="problem">doesn’t run: {plugin.runs_here.problem}</span>
+              {/if}
+            </dd>
+          {/if}
+          {#if plugin.targets}
+            <dt>Targets</dt>
+            <dd>
+              <ol class="targets">
+                {#each plugin.targets as t (t.key)}
+                  <li class:chosen={t.key === plugin.runs_here.target}>
+                    <span class="mono">{t.key}</span>
+                    <span class="muted">{describeRequires(t.requires)}</span>
+                    {#if t.key === plugin.runs_here.target}<span class="badge accent">runs here</span>
+                    {:else if t.unmet.length}<span class="muted" title={t.unmet.join('\n')}>not here: {t.unmet[0]}{t.unmet.length > 1 ? ` (+${t.unmet.length - 1})` : ''}</span>{/if}
+                  </li>
+                {/each}
+              </ol>
+            </dd>
+          {/if}
           <dt>Manifest</dt><dd>version {plugin.manifest_version}; launch args as {plugin.launch_args_style}</dd>
           {#if !plugin.remote_only}<dt>Cores</dt><dd>{plugin.takes_threads ? 'takes a core count (nodes’ runtime.threads)' : 'decides by itself'}</dd>{/if}
           <dt>Configurator</dt><dd>{plugin.configured_fields.length ? `sets ${plugin.configured_fields.join(', ')} from the other settings` : 'none'}</dd>
@@ -387,6 +413,22 @@
     color: var(--text-muted);
   }
 
+  .targets {
+    margin: 0;
+    padding-left: 1.25em;
+  }
+  .targets li {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    align-items: baseline;
+  }
+  .targets li.chosen .mono {
+    font-weight: 600;
+  }
+  .problem {
+    color: var(--danger);
+  }
   .overview dd {
     margin: 0;
   }

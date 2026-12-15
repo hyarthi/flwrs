@@ -155,6 +155,16 @@ fn add_defaults(schema: &mut Value, defaults: &Value) {
 }
 
 /// `[http.auth]`'s own rules (key, sizes, durations, origins).
+fn capabilities_extra(value: Option<&toml::Value>) -> Vec<String> {
+    let Some(Ok(config)) = value.map(|v| {
+        v.clone()
+            .try_into::<crate::modules::capabilities::config::CapabilitiesConfig>()
+    }) else {
+        return vec![]; // absent, or reported by `parse`
+    };
+    config.resolve().err().unwrap_or_default()
+}
+
 fn auth_extra(value: Option<&toml::Value>) -> Vec<String> {
     let config: crate::modules::auth::config::AuthConfig = match value {
         None => return vec![],
@@ -184,6 +194,26 @@ fn telemetry_extra(value: Option<&toml::Value>) -> Vec<String> {
         .enumerate()
         .filter_map(|(i, f)| f.resolve().err().map(|e| format!("file[{i}]: {e}")))
         .collect()
+}
+
+/// `[cluster]`: this build has cluster mode, and the instance id (unless
+/// `FLWRS_INSTANCE_ID` gives it) is set and well-formed. The stores are
+/// checked at start, when the server resolves them.
+fn cluster_extra(value: Option<&toml::Value>) -> Vec<String> {
+    let Some(Ok(config)) = value.map(|v| {
+        v.clone()
+            .try_into::<crate::modules::cluster::config::ClusterConfig>()
+    }) else {
+        return vec![];
+    };
+    config
+        .resolve(
+            crate::modules::cluster::config::Env::read(),
+            &[],
+            cfg!(feature = "cluster"),
+        )
+        .err()
+        .unwrap_or_default()
 }
 
 /// `[director]`: the pre-flight retry limits.
@@ -336,6 +366,26 @@ pub(crate) fn sections() -> &'static [Section] {
                 locked: &[],
             },
             Section {
+                key: "db.cluster",
+                title: "Cluster database",
+                summary: "Cluster mode's own database: the store holding it (default: the main database's store) and its schema (Postgres) or database (MySQL / MariaDB). Changed only in the file (locked here).",
+                schema: schema::<flwrs_core::db::DbConfig>,
+                parse: parse::<flwrs_core::db::DbConfig>,
+                extra: none,
+                secrets: &[],
+                locked: &[""],
+            },
+            Section {
+                key: "cluster",
+                title: "Cluster",
+                summary: "Cluster mode and this instance's id. Managed outside this page (in a cluster, configs are usually provided read-only): locked here.",
+                schema: schema::<crate::modules::cluster::config::ClusterConfig>,
+                parse: parse::<crate::modules::cluster::config::ClusterConfig>,
+                extra: cluster_extra,
+                secrets: &["/secret"],
+                locked: &[""],
+            },
+            Section {
                 key: "hub",
                 title: "Hub",
                 summary: "Where plugins connect, and the protocol's limits; [hub.tls] for remote plugins over TLS.",
@@ -374,6 +424,16 @@ pub(crate) fn sections() -> &'static [Section] {
                 extra: none,
                 secrets: &["/admin_token"],
                 locked: &["/admin_token", "/allow_upload", "/dir", "/install_dir"],
+            },
+            Section {
+                key: "capabilities",
+                title: "Capabilities",
+                summary: "What this machine offers beyond what it detects (labels, libraries, accelerators, devices), and the probes that find more; probe uploads are locked here.",
+                schema: schema::<crate::modules::capabilities::config::CapabilitiesConfig>,
+                parse: parse::<crate::modules::capabilities::config::CapabilitiesConfig>,
+                extra: capabilities_extra,
+                secrets: &[],
+                locked: &["/allow_probe_upload", "/probes_dir"],
             },
             Section {
                 key: "telemetry",

@@ -159,18 +159,14 @@ impl Service {
         else {
             return Ok(None);
         };
-        let uploads = node
-            .uploads
-            .iter()
-            .map(|u| {
-                (
-                    u.name.clone(),
-                    self.files
-                        .files_dir
-                        .join(super::uploads::stored_name(&u.name, &u.sha256)),
-                )
-            })
-            .collect();
+        let mut uploads = HashMap::new();
+        for u in &node.uploads {
+            let path =
+                crate::modules::shared_files::ensure(&self.files.files_dir, &u.name, &u.sha256)
+                    .await
+                    .map_err(ServiceError::Unknown)?;
+            uploads.insert(u.name.clone(), path);
+        }
         configurator::describe(
             &package,
             launch_args,
@@ -211,6 +207,11 @@ impl Service {
         running: bool,
         only: Option<&str>,
     ) -> PreflightRun {
+        if let Err(e) =
+            crate::modules::shared_files::ensure_snapshot(&self.files.files_dir, snapshot).await
+        {
+            log::warn!("Scene service: a pre-flight check is missing a file: {e}");
+        }
         let mut targets = configurator::preflight_targets(snapshot, &self.files.files_dir, None);
         if running {
             self.fill_releasing(snapshot, &mut targets);
@@ -277,6 +278,11 @@ impl Service {
     /// pass: the director waits them out. A scene that's already enabled or
     /// fails its check is left to `set_enabled`.
     pub(super) async fn preflight_before_enable(&self, id: &str) -> Result<(), ServiceError> {
+        // In a cluster the scene may run elsewhere: the director checks it
+        // where it runs.
+        if crate::modules::cluster::enabled() {
+            return Ok(());
+        }
         let snapshot = self.snapshot(id).await?;
         if snapshot.scene.enabled
             || configurator::preflight_targets(&snapshot, &self.files.files_dir, None).is_empty()

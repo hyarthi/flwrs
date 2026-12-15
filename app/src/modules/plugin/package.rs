@@ -11,13 +11,13 @@ pub(crate) fn extract_and_validate(
     zip_path: &Path,
     dest: &Path,
     limits: &Limits,
-    platform: &str,
+    host: Option<&flwrs_plugin::package::Capabilities>,
 ) -> Result<Package, PackageError> {
     flwrs_plugin::package::extract_and_validate(
         zip_path,
         dest,
         limits,
-        platform,
+        host,
         &super::manifest::check_runtime_defaults,
     )
 }
@@ -29,7 +29,12 @@ pub(crate) mod tests {
     use std::io::Write;
     use zip::write::SimpleFileOptions;
 
-    pub(crate) const PLATFORM: &str = "test-os-test-arch";
+    pub(crate) const PLATFORM: &str = "testos-testarch";
+
+    /// The machine the tests' packages are built for.
+    pub(crate) fn host() -> flwrs_plugin::package::Capabilities {
+        flwrs_plugin::package::Capabilities::of_platform("testos", "testarch")
+    }
 
     pub(crate) const IN_SCHEMA: &str =
         r#"{"fields": [{"key": "url", "type": "STRING"}, {"key": "body", "type": "BYTES"}]}"#;

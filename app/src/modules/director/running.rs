@@ -190,8 +190,10 @@ struct NodeKey {
     plugin_id: String,
     plugin_version: String,
     /// A re-uploaded package counts as a change even with the same version.
+    /// (Where it's installed isn't part of the key: a target merge into a
+    /// shared package makes a new entry of the same archive, which a
+    /// running node needn't restart for.)
     archive_sha256: String,
-    install_path: String,
     node_type: String,
     config: NodeConfig,
     /// The core count as the plugin is given it, wherever it comes from.
@@ -431,7 +433,6 @@ impl Plan {
                     plugin_id: plugin.id.clone(),
                     plugin_version: plugin.version.clone(),
                     archive_sha256: plugin.archive_sha256.clone(),
-                    install_path: plugin.install_path.clone(),
                     node_type: node.node_type.clone(),
                     config: restart_config(&node.config),
                     threads: match &spec.launch {
@@ -629,6 +630,11 @@ pub(crate) struct RunningScene {
     unwatched: Vec<(String, bool)>,
     /// What nodes hold, server-wide (the hub's).
     reservations: Reservations,
+    /// Its local nodes' packages, kept in this instance's cache of a
+    /// cluster's shared store while the scene runs.
+    packages: Vec<crate::modules::shared_packages::Pin>,
+    /// Its nodes' uploads, kept in this instance's cache likewise.
+    uploads: Vec<crate::modules::shared_files::Pin>,
 }
 
 /// Why a running scene didn't take a new graph.
@@ -1099,6 +1105,18 @@ fn declare(
 }
 
 impl RunningScene {
+    /// Keeps the packages its nodes run from and their uploads (after a
+    /// start or a reload: a node a reload kept runs the same archive and
+    /// files, which these cover).
+    pub(crate) fn hold_files(
+        &mut self,
+        packages: Vec<crate::modules::shared_packages::Pin>,
+        uploads: Vec<crate::modules::shared_files::Pin>,
+    ) {
+        self.packages = packages;
+        self.uploads = uploads;
+    }
+
     /// Checks the graph, then starts every node and the routing. Nothing is
     /// started if any check fails; every problem is returned.
     pub(crate) async fn start(
@@ -1118,6 +1136,8 @@ impl RunningScene {
             scene_id,
             nodes: vec![],
             unwatched: vec![],
+            packages: vec![],
+            uploads: vec![],
         };
         scene.clean_spool(&plan).await;
         scene.apply(plan, ctx, true).await;

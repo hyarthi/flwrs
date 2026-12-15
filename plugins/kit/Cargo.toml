@@ -45,18 +45,18 @@ kv-redis = ["kv", "dep:redis", "dep:rustls"]
 # Relational databases (the SQL source, sink and transform): connection
 # settings, named parameters, rows as payloads; the back-ends by feature.
 sql = ["dep:tokio", "dep:log", "dep:pbjson-types"]
-# Postgres: tokio-postgres in a deadpool pool, TLS by rustls (ring).
+# Postgres: tokio-postgres in a deadpool pool, TLS by rustls (aws-lc-rs).
 sql-postgres = [
     "sql", "dep:tokio-postgres", "dep:deadpool-postgres", "dep:tokio-postgres-rustls",
     "dep:rustls", "dep:webpki-roots", "dep:bytes", "dep:pbjson-types", "dep:jiff",
 ]
 # Postgres logical replication (the SQL CDC source): our own replication
-# connection on postgres-protocol (TLS by rustls on ring, SCRAM) and our own
+# connection on postgres-protocol (TLS by rustls on aws-lc-rs, SCRAM) and our own
 # pgoutput decoder, values in the binary format through `sql-postgres`'s codec.
 sql-cdc = ["sql-postgres", "dep:postgres-protocol", "dep:tokio-rustls"]
 # SQLite: rusqlite on blocking threads; declared column types (column_decltype).
 sql-sqlite = ["sql", "dep:rusqlite", "dep:jiff"]
-# MySQL / MariaDB: mysql_async (rustls on ring).
+# MySQL / MariaDB: mysql_async (rustls on aws-lc-rs).
 sql-mysql = ["sql", "dep:mysql_async", "dep:rustls", "dep:jiff", "dep:ulid", "dep:url"]
 # MySQL / MariaDB change stream: the binary log, through mysql_async's `binlog`.
 sql-mysql-cdc = ["sql-mysql", "mysql_async/binlog", "dep:futures-util"]
@@ -131,7 +131,7 @@ futures-util.workspace = true
 reqwest.workspace = true
 rcgen.workspace = true
 tempfile.workspace = true
-ring.workspace = true # Azurite tests: a container made with a signed request
+aws-lc-rs.workspace = true # Azurite tests: a container made with a signed request
 base64.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]

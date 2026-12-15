@@ -31,11 +31,24 @@ The server refuses a package that has:
 - more entries, more unpacked bytes or a higher compression ratio than the server allows (by default 10 000 entries, 1 GiB, 200:1 for entries over 1 MiB);
 - a manifest that fails the rules below, or a referenced file that's missing.
 
-The executable is made executable when the package is unpacked; other permissions aren't kept. `flwrs-trellis package` builds a package and runs these checks.
+The programs (the executable, the configurator's, the probes', and each target's) are made executable when the package is unpacked; other permissions aren't kept. `flwrs-trellis package` builds a package and runs these checks.
+
+A package built for one platform names it in `platforms`. A package with a build per platform (manifest version 3, [section 2.1](#21-targets-a-build-per-machine)) keeps each build in a folder of its own, and the files every build shares at the root:
+
+```
+script-transform-0.1.0-multi.zip
+├── manifest.json
+├── schema/…, ui/…, README.md                 shared
+├── probes/gpu.sh                             a probe (optional)
+└── targets/
+    ├── linux-x86_64-gnu/bin/flwrs-script-transform
+    ├── linux-aarch64-musl/bin/flwrs-script-transform
+    └── windows-x86_64/bin/flwrs-script-transform.exe
+```
 
 ## 2. The manifest
 
-`manifest.json`, version 2:
+`manifest.json`, version 2 (version 3 adds `targets` and `probes`, [section 2.1](#21-targets-a-build-per-machine)):
 
 ```json
 {
@@ -60,14 +73,16 @@ The executable is made executable when the package is unpacked; other permission
 
 | Field | Required | Meaning |
 |---|---|---|
-| `manifest_version` | yes | `2` (this document). Version 1 manifests are still read: they have no `ui`, no per-node payload schemas, and their launch-args schema's annotations ([section 3](#3-node-settings-the-launch-args-schema)) are ignored. |
+| `manifest_version` | yes | `2`, or `3` for a package with `targets` or `probes` ([section 2.1](#21-targets-a-build-per-machine)); everything else is the same in both. Version 1 manifests are still read: they have no `ui`, no per-node payload schemas, and their launch-args schema's annotations ([section 3](#3-node-settings-the-launch-args-schema)) are ignored. |
 | `id` | yes | `^[a-z0-9][a-z0-9_-]{0,63}$`. Unique on a server. |
 | `name`, `version` | yes | A display name, and a semantic version (`1.2.3`, optionally `-pre` / `+build`). The plugin MUST report this version in `Initialize`. |
 | `type` | yes | `SOURCE`, `SINK` or `TRANSFORM`. |
 | `description` | no | Free text. |
 | `launch` | no | `remote`: a **remote plugin definition** ([section 4.2](#42-remote-plugin-definitions)), a plugin that runs elsewhere and that the server only describes. Absent: the package has an executable, and its nodes may be local or remote. Version 2 only. |
-| `executable` | yes, unless `launch` is `remote` | A path in the package: a native binary, or a script with a shebang. On Windows it needs its extension (`bin/plugin.exe`; `cargo trellis package` adds it for Windows targets). A remote plugin definition has none. |
-| `platforms` | no | `<os>-<arch>` targets (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `windows-x86_64`, …). The upload fails on another platform. Omit it for packages that run anywhere. |
+| `executable` | yes, unless `launch` is `remote` or every target names its own | A path in the package: a native binary, or a script with a shebang. On Windows it needs its extension (`bin/plugin.exe`; `cargo trellis package` adds it for Windows targets). In a package with `targets`, a path inside each target's folder. A remote plugin definition has none. |
+| `platforms` | no | `<os>-<arch>` (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `windows-x86_64`, …): the platforms the package runs on. The upload fails on another platform. Omit it for packages that run anywhere. Versions 1 and 2; version 3 names `targets` instead. |
+| `targets` | no | Version 3: a build of the programs per kind of machine, in order of preference ([section 2.1](#21-targets-a-build-per-machine)). |
+| `probes` | no | Version 3: programs in the package that report what the machine offers, for choosing a target ([section 2.2](#22-probes)). |
 | `launch_args_schema` | no | A JSON Schema (draft 2020-12) of a node's settings. External `$ref`s aren't resolved. |
 | `launch_args_style` | no | `flags` (default; a node's settings are a JSON object) or `positional` (a list of strings, passed as they are; no annotations). |
 | `payload_schemas` | by type | `in` for a SINK, `out` for a SOURCE, both for a TRANSFORM. Each is either a path to a `SchemaDefinition` in proto3 JSON (`{"fields": [{"key": "url", "type": "STRING"}]}`), or `{"from_launch_args": "<JSON pointer>", "default": "<path>"?}`: the node's own schema, from its settings ([section 3.5](#35-per-node-payload-schemas)). The plugin MUST declare exactly the schemas in effect in `Initialize`. |
@@ -76,6 +91,75 @@ The executable is made executable when the package is unpacked; other permission
 | `configurator` | no | `{"executable", "fields"}`: a program in the package that sets some of a node's settings from its others, e.g. an out schema derived from an OpenAPI document ([section 3.6](#36-configured-settings-the-configurator)). A remote plugin definition gives only `fields` (its nodes' endpoints run it, [section 4.1](#41-configuring-a-remote-node)). Version 2 only. |
 | `ui` | no | How a UI presents the plugin: `icon` (an `.svg` or `.png` in the package), `categories` (free tags, 1 to 64 characters, no duplicates), `color` (`#RRGGBB`), `docs` (a Markdown file in the package). |
 | `x-…` | no | Top-level fields starting with `x-` are ignored, with a warning at upload. Any other unknown field is an error. |
+
+### 2.1 Targets: a build per machine
+
+A plugin compiled for each platform (or for a library, an accelerator, a CPU feature) can ship every build in one package. Each **target** is a folder of programs and what a machine needs to run them; the server runs the **first** target its machine meets, so list the fastest or most specific first and the most portable last:
+
+```json
+{
+  "manifest_version": 3,
+  "id": "detector",
+  "executable": "bin/detector",
+  "configurator": { "executable": "bin/detector-config", "fields": ["out_schema"] },
+  "targets": [
+    { "key": "linux-x86_64-cuda", "dir": "targets/linux-x86_64-cuda",
+      "requires": { "os": "linux", "arch": "x86_64", "libc": { "name": "glibc", "min": "2.35" },
+                    "accelerators": { "cuda": "12" } } },
+    { "key": "linux-x86_64", "dir": "targets/linux-x86_64",
+      "requires": { "os": "linux", "arch": "x86_64", "cpu_features": ["avx2"] } },
+    { "key": "windows-x86_64", "dir": "targets/windows-x86_64",
+      "requires": { "os": "windows", "arch": "x86_64" },
+      "executable": "bin/detector.exe", "configurator": "bin/detector-config.exe" }
+  ]
+}
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `key` | yes | `^[a-z0-9][a-z0-9_.-]{0,63}$`, unique in the package. |
+| `dir` | yes | The target's folder, below the package root. Folders of two targets mustn't contain each other, and none may be `config`. |
+| `requires` | no | What a machine needs (below); every key given must hold. Empty: any machine. |
+| `executable` | no | The target's executable, relative to `dir`, when it isn't the manifest's `executable` (e.g. a Windows build's `.exe`). |
+| `configurator` | no | Its configurator's executable, relative to `dir`, when it isn't the manifest's `configurator.executable`. Only with a manifest `configurator`. |
+
+`requires`:
+
+| Key | Meaning |
+|---|---|
+| `os`, `arch` | As Rust names them: `linux`, `macos`, `windows`, `freebsd`, …; `x86_64`, `aarch64`, `arm`, `riscv64`, … |
+| `libc` | `{"name": "glibc" \| "musl", "min": "2.35"?}`: the machine's C library (Linux), and the oldest version that works. |
+| `cpu_features` | Features the CPU must have, as Rust names them: x86_64 `sse4.2`, `popcnt`, `avx`, `avx2`, `fma`, `f16c`, `bmi2`, `avx512f`, `avx512vnni`, …; aarch64 `neon`, `dotprod`, `i8mm`, `bf16`, `sve`, `sve2`, …. |
+| `libraries` | Name → oldest version (`"gstreamer-1.0": "1.20"`), or `"*"` for any. Found by probes or declared by the operator. |
+| `accelerators` | The same, for accelerators (`"cuda": "12"`, `"rocm": "*"`). |
+| `labels` | Key → value the machine must carry (`[capabilities] labels`, `[cluster] labels`, probes). |
+
+Versions compare as dotted numbers, missing parts being 0 (`12` meets `12.0`); a suffix (`2.35+deb12`, `1.22.0-rc1`) is ignored. What a machine offers is the server's **capabilities**: what it finds itself (OS, architecture, libc, CPU features, cores), what its configuration declares, and what probes report ([probes](probes.md); `GET /api/server/capabilities` shows them).
+
+- **Choosing:** the server picks the target when it starts a node, the configurator, or a pre-flight check, so a machine whose capabilities change (a library installed, a probe re-run) picks again at the next start. All programs of a node run from the same target.
+- **Installing:** the server refuses a package with no target it meets, after running the package's own probes ([section 2.2](#22-probes)). In a cluster, other servers may meet a target this one doesn't, so it's a warning there.
+- **Adding targets:** uploading (or upgrading to) the version already installed, both with targets, adds the upload's targets the installed package lacks, after the installed ones: so per-target packages built on different machines can be uploaded one after another. Everything else must be the same (the manifest apart from `targets`, and every file outside the targets' folders), and a target both have must be identical, or the upload is refused; a rebuilt target needs a new version. Nothing a running node uses changes, so nodes keep running. The first upload must still have a target the server meets (single servers).
+- **The node folder** links the package's top-level entries as for any package ([section 5.3](#53-the-node-folder)), `targets/` among them: a program finds its target's files by its own path, and the shared files by relative path from the node folder as usual.
+- **Building:** `flwrs-trellis package --all-targets` builds one package with every target listed in `trellis.toml`, `flwrs-trellis retarget` turns a package built for one platform into a single-target one, and `flwrs-trellis merge` puts per-target packages built on different machines together ([trellis](../trellis/README.md#several-targets-in-one-package)).
+
+### 2.2 Probes
+
+A plugin that needs something the server doesn't detect itself (a library, a driver, a device) can bring a **probe**: a program in the package that prints what it finds, in the format of [probes](probes.md).
+
+```json
+"probes": [
+  { "executable": "probes/cuda.sh", "os": "linux" },
+  { "executable": "probes/cameras.ps1", "os": "windows", "interval_s": 60 }
+]
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `executable` | yes | A path from the package root. `.sh` files run through `sh`, `.ps1` files through PowerShell, anything else as a program. |
+| `os`, `arch` | no | Run it only there. |
+| `interval_s` | no | Run it again this often (≥ 1 s), e.g. for devices that come and go. Else at install and whenever the server's probes run. |
+
+A package's probes run when it's uploaded, before its target is chosen, and then with the server's own probes for as long as the plugin is installed. What they report counts for every plugin, so a probe should report facts about the machine, not decisions about its own plugin. A probe that fails adds nothing (its error is shown with the capabilities); it doesn't stop the install, unless no target fits without it.
 
 ## 3. Node settings: the launch-args schema
 
@@ -338,7 +422,7 @@ Any other status, `errors`, or a file that can't be downloaded refuses the chang
 
 ### 4.2 Remote plugin definitions
 
-A plugin that only ever runs elsewhere doesn't need its program on the server: a **remote plugin definition** describes it, so its nodes can be placed, wired, mapped and checked, and the hub can check its `Initialize`. It's a package whose manifest says `"launch": "remote"` and has no `executable`, `platforms`, `threads` or configurator program (a `configurator` gives only its `fields`); everything else (type, payload schemas, the launch-args schema, `runtime_defaults`, `ui`) is as for any package, with the files it references. Nothing in it runs on the server, and nothing is deployed to the remote side.
+A plugin that only ever runs elsewhere doesn't need its program on the server: a **remote plugin definition** describes it, so its nodes can be placed, wired, mapped and checked, and the hub can check its `Initialize`. It's a package whose manifest says `"launch": "remote"` and has no `executable`, `platforms`, `targets`, `probes`, `threads` or configurator program (a `configurator` gives only its `fields`); everything else (type, payload schemas, the launch-args schema, `runtime_defaults`, `ui`) is as for any package, with the files it references. Nothing in it runs on the server, and nothing is deployed to the remote side.
 
 - Its nodes must be remote (`launch = "remote"`): a local one is refused when saved and listed by the server's check.
 - It's registered like a package (`POST /api/plugins` with a ZIP, which needs `[plugins] allow_upload` as any upload does; `flwrs-trellis package` builds one without a build step) or from JSON, the manifest and its files without a ZIP (`POST /api/plugins/remote`, which the web UI's remote plugin wizard uses). Upgrades and deletes are as for packages; `GET /api/plugins/by-id/{id}/export` gives a registered definition back as a package ZIP, to install on another server.
@@ -352,7 +436,7 @@ A plugin that only ever runs elsewhere doesn't need its program on the server: a
 <install folder>/<executable> --id <instance id> --host <hub host> --port <hub port> --log-level <trace|debug|info|warn|error> [the node's arg and file settings, by name]
 ```
 
-- The executable is started directly (no shell), by its absolute path.
+- The executable is started directly (no shell), by its absolute path: in a package with targets, the chosen target's ([section 2.1](#21-targets-a-build-per-machine)).
 - The bootstrap arguments come first, then the node's settings delivered as arguments, ordered by name.
 - A plugin MUST accept the bootstrap arguments in this long form and SHOULD ignore their order. It MUST NOT expect other arguments from the server than these and its own settings.
 
@@ -401,4 +485,4 @@ These aren't requirements, but plugins that follow them are easier to run.
 
 ## 7. Versions
 
-This document describes manifest version 2. A server reads every manifest version up to the newest it knows, and refuses newer ones outright rather than half-understanding them. Additions that older servers can safely ignore (presentation hints, `x-` fields) don't need a new manifest version.
+This document describes manifest versions 2 and 3 (3 = 2 plus `targets` and `probes`; a package that needs neither should stay at 2, so older servers can install it). A server reads every manifest version up to the newest it knows, and refuses newer ones outright rather than half-understanding them. Additions that older servers can safely ignore (presentation hints, `x-` fields) don't need a new manifest version.

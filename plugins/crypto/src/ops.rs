@@ -1,12 +1,12 @@
 //! The operations on bytes: hashes, HMAC, authenticated encryption,
 //! compression and the text encodings of bytes. No payloads here.
 
+use aws_lc_rs::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::{digest, hmac};
 use base64::Engine as _;
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
-use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
-use ring::rand::{SecureRandom, SystemRandom};
-use ring::{digest, hmac};
 use serde::Deserialize;
 use std::io::{Read, Write};
 
@@ -145,7 +145,7 @@ pub enum HmacAlgorithm {
 }
 
 impl HmacAlgorithm {
-    fn ring(self) -> hmac::Algorithm {
+    fn algorithm(self) -> hmac::Algorithm {
         match self {
             HmacAlgorithm::Sha256 => hmac::HMAC_SHA256,
             HmacAlgorithm::Sha384 => hmac::HMAC_SHA384,
@@ -155,14 +155,14 @@ impl HmacAlgorithm {
 }
 
 pub fn hmac_sign(algorithm: HmacAlgorithm, key: &[u8], message: &[u8]) -> Vec<u8> {
-    let key = hmac::Key::new(algorithm.ring(), key);
+    let key = hmac::Key::new(algorithm.algorithm(), key);
     hmac::sign(&key, message).as_ref().to_vec()
 }
 
 /// Whether `tag` is the message's HMAC under `key` (compared in constant
 /// time).
 pub fn hmac_verify(algorithm: HmacAlgorithm, key: &[u8], message: &[u8], tag: &[u8]) -> bool {
-    let key = hmac::Key::new(algorithm.ring(), key);
+    let key = hmac::Key::new(algorithm.algorithm(), key);
     hmac::verify(&key, message, tag).is_ok()
 }
 
@@ -180,7 +180,7 @@ const NONCE_BYTES: usize = aead::NONCE_LEN;
 const TAG_BYTES: usize = 16;
 
 impl AeadAlgorithm {
-    fn ring(self) -> &'static aead::Algorithm {
+    fn algorithm(self) -> &'static aead::Algorithm {
         match self {
             AeadAlgorithm::Aes256Gcm => &aead::AES_256_GCM,
             AeadAlgorithm::Chacha20Poly1305 => &aead::CHACHA20_POLY1305,
@@ -188,7 +188,7 @@ impl AeadAlgorithm {
     }
 
     fn key(self, key: &[u8]) -> Result<LessSafeKey, String> {
-        UnboundKey::new(self.ring(), key)
+        UnboundKey::new(self.algorithm(), key)
             .map(LessSafeKey::new)
             .map_err(|_| format!("a key must be {AEAD_KEY_BYTES} bytes, not {}", key.len()))
     }

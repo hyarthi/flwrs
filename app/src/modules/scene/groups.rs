@@ -1,9 +1,10 @@
 //! Groups at the scene level: which policies a scene accepts, and how a
 //! `resources` group's shared core budget becomes its members' threads.
 //!
-//! A scene runs on one server and each node is its own process, so only
-//! `resources` groups mean anything here; `placement` and `execution` are
-//! refused rather than ignored. The budget is advisory: it sets how many
+//! A scene runs whole on one machine and each node is its own process, so
+//! `resources` groups and `placement` groups that pack (with labels: where
+//! the scene may run, `scene/placement.rs`) mean something here; `spread`
+//! and `execution` are refused rather than ignored. The budget is advisory: it sets how many
 //! threads each plugin is told to use, and pins nothing to a CPU.
 
 use crate::modules::node_config::{LaunchMode, MAX_THREADS, NodeConfig, RuntimeConfig};
@@ -24,9 +25,12 @@ pub(crate) struct SceneGroup {
     /// Lowercase letters, digits, `_` and `-`, starting with a letter; at
     /// most 64 characters.
     id: String,
-    /// `resources`. `placement` and `execution` are refused at the scene level.
+    /// `resources` or `placement`. `execution` is refused at the scene level.
     family: String,
-    /// For `resources`: `{"limits": {"cpu": <cores>}}`.
+    /// For `resources`: `{"limits": {"cpu": <cores>}}`. For `placement`:
+    /// `{"strategy": "pack", "required": <bool>, "labels": {<label>: <value>}}`:
+    /// the scene runs on a machine with these labels (`required`), or
+    /// prefers one.
     #[schema(value_type = Object)]
     policy: serde_json::Value,
 }
@@ -36,10 +40,22 @@ fn level_problems(groups: &[Group]) -> Vec<String> {
     let mut problems = vec![];
     for g in groups {
         match &g.policy {
-            Policy::Placement(_) => problems.push(format!(
-                "group {}: placement policies aren't supported in a scene: one server runs all its nodes, so there's nowhere else to place them",
-                g.id
-            )),
+            Policy::Placement(p) => {
+                if p.strategy != groups::Strategy::Pack {
+                    problems.push(format!(
+                        "group {}: a scene runs whole on one machine, so its placement groups pack (spread isn't supported)",
+                        g.id
+                    ));
+                }
+                for (k, v) in &p.labels {
+                    if k.is_empty() || k.len() > 128 || v.len() > 256 {
+                        problems.push(format!(
+                            "group {}: label {k:?}: names are 1–128 characters, values at most 256",
+                            g.id
+                        ));
+                    }
+                }
+            }
             Policy::Execution(_) => problems.push(format!(
                 "group {}: execution policies aren't supported in a scene: each node is its own process (they apply inside a plugin's graph)",
                 g.id
@@ -469,18 +485,16 @@ mod tests {
     }
 
     #[test]
-    fn placement_and_execution_are_refused() {
-        let place: Group = serde_json::from_value(
-            json!({"id": "p", "family": "placement", "policy": {"strategy": "pack"}}),
-        )
-        .unwrap();
-        let exec: Group = serde_json::from_value(
-            json!({"id": "e", "family": "execution", "policy": {"threads": 2}}),
-        )
-        .unwrap();
-        let problems = settings_problems(&[place, exec, budget("b", MAX_THREADS + 1)]);
+    fn spread_and_execution_are_refused() {
+        let group = |v: serde_json::Value| -> Group { serde_json::from_value(v).unwrap() };
+        let pack = group(json!({"id": "p", "family": "placement",
+            "policy": {"strategy": "pack", "required": true, "labels": {"site": "plant-2"}}}));
+        let spread =
+            group(json!({"id": "s", "family": "placement", "policy": {"strategy": "spread"}}));
+        let exec = group(json!({"id": "e", "family": "execution", "policy": {"threads": 2}}));
+        let problems = settings_problems(&[pack, spread, exec, budget("b", MAX_THREADS + 1)]);
         assert_eq!(problems.len(), 3, "{problems:?}");
-        assert!(problems[0].contains("one server"));
+        assert!(problems[0].contains("spread isn't supported"));
         assert!(problems[1].contains("its own process"));
         assert!(problems[2].contains("can't exceed"));
     }

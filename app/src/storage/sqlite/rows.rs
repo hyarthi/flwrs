@@ -18,7 +18,7 @@ pub(super) fn all<T>(
     c.prepare_cached(sql)?.query_map(params, f)?.collect()
 }
 
-fn time(r: &Row<'_>, column: &str) -> Result<DateTime<Local>> {
+pub(super) fn time(r: &Row<'_>, column: &str) -> Result<DateTime<Local>> {
     Ok(r.get::<_, SqlTime>(column)?.0)
 }
 

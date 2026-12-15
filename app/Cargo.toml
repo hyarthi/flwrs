@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 flwrs-core.workspace = true
 flwrs-types.workspace = true # value tree, dot paths, Lua sandbox (feature lua via mapping-lua)
+flwrs-plugin-kit = { workspace = true, optional = true } # cluster: shared files on its storage locations
 flwrs-plugin = { workspace = true, features = ["package"] } # payload schema rules, wire framing and messages (shared with the hub); manifest + package checks
 chrono.workspace = true
 jiff.workspace = true # inject repeats: cron patterns in a time zone
@@ -39,7 +40,7 @@ jsonschema.workspace = true
 zip.workspace = true
 sha256.workspace = true
 getrandom.workspace = true # per-launch plugin tokens
-ring.workspace = true # API sessions: the sealed session cookie (HKDF, ChaCha20-Poly1305), key digests
+aws-lc-rs.workspace = true # API sessions: the sealed session cookie (HKDF, ChaCha20-Poly1305), key digests
 base64.workspace = true # session cookies
 fs4.workspace = true # free disk space for the spill guard (cross-platform, safe API)
 reqwest = { workspace = true, optional = true } # OTLP/HTTP export (feature otel); remote configurators (feature remote)
@@ -64,15 +65,26 @@ windows-sys.workspace = true # Ctrl-Break and Job Objects for plugin processes
 junction.workspace = true # node folders: links to the package's folders
 
 [features]
-# Build flavours: `full` (the default: everything), `edge` (mid-range edge
-# devices: everything but data-centre extras and heavy parts; today: no
-# Swagger UI), barebones = `--no-default-features` (low-end devices: no
-# optional feature).
+# Build flavours, each one containing the next: `full` (the default:
+# everything), `cluster` (cluster-enabled, for data centres; the same as
+# `full` for now), `single` (a single instance: everything but clustering),
+# `edge` (mid-range edge devices: everything but data-centre extras and heavy
+# parts; today: no Swagger UI, Postgres or MySQL), barebones =
+# `--no-default-features` (low-end devices: no optional feature).
 default = ["full"]
-full = ["edge", "swagger-ui", "postgres", "mysql"]
+full = ["cluster"]
+# Cluster mode (`[cluster] enabled`): several servers sharing a Postgres or
+# MySQL / MariaDB backbone. The flavour and the feature are one: the cluster
+# code is compiled only here. Shared files (`[cluster.files]`) on the
+# plugin kit's locations: a mounted folder, S3, GCS, Azure.
+cluster = [
+    "single", "dep:flwrs-plugin-kit", "flwrs-plugin-kit/storage-s3", "flwrs-plugin-kit/storage-gcs",
+    "flwrs-plugin-kit/storage-azure",
+]
+single = ["edge", "swagger-ui", "postgres", "mysql"]
 edge = ["mapping-lua", "mapping-template", "mapping-formats", "otel", "telemetry-file", "remote", "web-ui"]
 # Postgres stores (`[stores.<name>] backend = "postgres"`) for the main
-# database and node queues: a data-centre extra, in `full` only.
+# database and node queues: in `single` and up.
 postgres = ["flwrs-core/postgres"]
 # MySQL / MariaDB stores (`[stores.<name>] backend = "mysql"`) for the main
 # DB and node queues.
@@ -117,7 +129,8 @@ protoc-bin-vendored.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] } # paused clocks (cluster runtime tests)
 tower.workspace = true
 http-body-util.workspace = true
 rcgen.workspace = true # test certificates (TLS / mTLS tests)
-flwrs-plugin-kit = { workspace = true, features = ["http"] } # an HTTPS server with client certificates (remote configurator tests)
+flwrs-plugin-kit = { workspace = true, features = ["http", "s3-test-server"] } # an HTTPS server with client certificates (remote configurator tests); an S3 server (shared files)

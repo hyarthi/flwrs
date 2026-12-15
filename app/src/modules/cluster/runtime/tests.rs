@@ -1,0 +1,495 @@
+//! The runtime against an in-memory backbone, on a paused clock.
+
+use super::*;
+use crate::modules::cluster::backbone::{Assignment, Grant, Holder, IssueRow};
+use flwrs_core::store::StoreError;
+use parking_lot::Mutex;
+use std::sync::atomic::AtomicBool;
+
+#[derive(Default)]
+struct Fake {
+    /// Another live incarnation holds the id.
+    held_by: Mutex<Option<String>>,
+    /// Renewals (and acquisitions) never answer.
+    hang_renew: AtomicBool,
+    /// Heartbeats say the id was taken.
+    replaced: AtomicBool,
+    /// Every call fails.
+    down: AtomicBool,
+    version: AtomicU64,
+    /// The change feed (topic → version).
+    feed: Mutex<BTreeMap<String, i64>>,
+    joins: Mutex<Vec<String>>,
+    left: Mutex<Vec<String>>,
+    reports: Mutex<Vec<(String, String)>>,
+    resolved: Mutex<Vec<String>>,
+    /// Capabilities pushed after joining.
+    capabilities: Mutex<Vec<serde_json::Value>>,
+    /// Where the test changes this instance's capabilities.
+    caps_tx: Mutex<Option<tokio::sync::watch::Sender<serde_json::Value>>>,
+    /// The assignments the assigner wrote.
+    assignments: Mutex<Vec<Assignment>>,
+    /// Leases held elsewhere (acquisitions refused).
+    taken: Mutex<BTreeSet<String>>,
+    /// Leases released, in order.
+    released: Mutex<Vec<String>>,
+    /// Where the test opens and closes conditions.
+    conditions_tx: Mutex<Option<tokio::sync::watch::Sender<BTreeMap<String, String>>>>,
+}
+
+impl Fake {
+    fn check(&self) -> Result<(), StoreError> {
+        if self.down.load(Ordering::SeqCst) {
+            Err(StoreError::Unavailable("down".into()))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn bump(&self) -> i64 {
+        self.version.fetch_add(1, Ordering::SeqCst) as i64 + 1
+    }
+
+    fn reported(&self, kind: &str) -> bool {
+        self.reports.lock().iter().any(|(k, _)| k == kind)
+    }
+}
+
+#[async_trait::async_trait]
+impl Backbone for Fake {
+    async fn join(&self, m: &Member, _: Duration) -> Result<Joined, StoreError> {
+        self.check()?;
+        if let Some(incarnation) = self.held_by.lock().clone() {
+            return Ok(Joined::Held {
+                incarnation,
+                heartbeat_age: Duration::from_millis(5),
+            });
+        }
+        self.joins.lock().push(m.incarnation.clone());
+        Ok(Joined::Joined {
+            version: self.bump(),
+        })
+    }
+    async fn heartbeat(&self, _: &str, _: &str) -> Result<bool, StoreError> {
+        self.check()?;
+        Ok(!self.replaced.swap(false, Ordering::SeqCst))
+    }
+    async fn set_capabilities(
+        &self,
+        _: &str,
+        _: &str,
+        caps: &serde_json::Value,
+    ) -> Result<Option<i64>, StoreError> {
+        self.check()?;
+        self.capabilities.lock().push(caps.clone());
+        Ok(Some(self.bump()))
+    }
+    async fn leave(&self, _: &str, inc: &str) -> Result<i64, StoreError> {
+        self.check()?;
+        self.left.lock().push(inc.into());
+        Ok(self.bump())
+    }
+    async fn members(&self, _: Duration) -> Result<Vec<MemberRow>, StoreError> {
+        self.check()?;
+        Ok(vec![])
+    }
+    async fn version(&self) -> Result<i64, StoreError> {
+        self.check()?;
+        Ok(self.version.load(Ordering::SeqCst) as i64)
+    }
+    async fn feed(&self) -> Result<BTreeMap<String, i64>, StoreError> {
+        self.check()?;
+        Ok(self.feed.lock().clone())
+    }
+    async fn acquire(
+        &self,
+        resource: &str,
+        _: &str,
+        _: &str,
+        _: Duration,
+    ) -> Result<Option<Grant>, StoreError> {
+        if self.hang_renew.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        self.check()?;
+        if self.taken.lock().contains(resource) {
+            return Ok(None);
+        }
+        Ok(Some(Grant {
+            epoch: 1,
+            version: Some(self.bump()),
+        }))
+    }
+    async fn renew(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: i64,
+        _: Duration,
+    ) -> Result<bool, StoreError> {
+        if self.hang_renew.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        self.check()?;
+        Ok(true)
+    }
+    async fn release(
+        &self,
+        resource: &str,
+        _: &str,
+        _: &str,
+        _: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        self.check()?;
+        self.released.lock().push(resource.into());
+        Ok(Some(self.bump()))
+    }
+    async fn holders(&self, _: &str) -> Result<Vec<(String, Holder)>, StoreError> {
+        Ok(vec![])
+    }
+    async fn assignments(&self) -> Result<Vec<Assignment>, StoreError> {
+        self.check()?;
+        Ok(self.assignments.lock().clone())
+    }
+    async fn assign(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: i64,
+        set: &[Assignment],
+        remove: &[String],
+    ) -> Result<Option<i64>, StoreError> {
+        self.check()?;
+        let mut rows = self.assignments.lock();
+        rows.retain(|a| {
+            !remove.contains(&a.scene_id) && !set.iter().any(|s| s.scene_id == a.scene_id)
+        });
+        rows.extend(set.iter().cloned());
+        Ok(Some(self.bump()))
+    }
+    async fn holder(&self, _: &str) -> Result<Option<Holder>, StoreError> {
+        self.check()?;
+        Ok(None)
+    }
+    async fn report(&self, _: &str, _: &str, kind: &str, message: &str) -> Result<(), StoreError> {
+        self.check()?;
+        self.reports.lock().push((kind.into(), message.into()));
+        Ok(())
+    }
+    async fn resolve(&self, _: &str, kind: &str) -> Result<(), StoreError> {
+        self.check()?;
+        self.resolved.lock().push(kind.into());
+        Ok(())
+    }
+    async fn issues(&self, _: bool, _: u32) -> Result<Vec<IssueRow>, StoreError> {
+        Ok(vec![])
+    }
+    async fn prune(&self, _: Duration) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+const TTL: Duration = Duration::from_secs(15);
+
+async fn start(fake: Arc<Fake>) -> (Arc<Runtime>, CancellationToken, tokio::task::JoinHandle<()>) {
+    let settings = ClusterSettings {
+        instance_id: "me".into(),
+        secret: b"0123456789abcdef".to_vec(),
+        labels: BTreeMap::new(),
+        lease_ttl: TTL,
+        renew_every: Duration::from_secs(5),
+        check_every: Duration::from_secs(5),
+        internal: "127.0.0.1:0".parse().unwrap(),
+        advertise: "127.0.0.1".into(),
+        files: super::super::config::FilesSettings {
+            location: serde_json::json!({"type": "local", "root": "files"}),
+            secret: None,
+            credentials: None,
+            ca: None,
+            grace: Duration::from_secs(3600),
+            share_packages: true,
+            max_package_cache_bytes: None,
+            max_upload_cache_bytes: None,
+        },
+    };
+    let gossip = Gossip::bind(settings.internal, &settings.secret, "me")
+        .await
+        .unwrap();
+    let (tx, rx) = tokio::sync::watch::channel(serde_json::json!({}));
+    *fake.caps_tx.lock() = Some(tx);
+    let (cond_tx, conditions) = tokio::sync::watch::channel(BTreeMap::new());
+    *fake.conditions_tx.lock() = Some(cond_tx);
+    let rt = Arc::new(Runtime::new(settings, fake, gossip));
+    let stop = CancellationToken::new();
+    let task = tokio::spawn({
+        let (rt, stop) = (rt.clone(), stop.clone());
+        async move { rt.run(serde_json::json!({}), rx, conditions, stop).await }
+    });
+    (rt, stop, task)
+}
+
+/// Lets the paused clock run until `f` holds (at most a minute of it).
+async fn until(what: &str, mut f: impl FnMut() -> bool) {
+    for _ in 0..600 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("never: {what}");
+}
+
+#[test]
+fn the_margin_is_small_against_the_lease() {
+    assert_eq!(margin(Duration::from_secs(15)), Duration::from_secs(2));
+    assert_eq!(margin(Duration::from_secs(3)), Duration::from_millis(600));
+}
+
+#[tokio::test(start_paused = true)]
+async fn joins_takes_the_assigner_role_and_leaves() {
+    let fake = Arc::new(Fake::default());
+    let (rt, stop, task) = start(fake.clone()).await;
+    until("active", || rt.ready()).await;
+    until("assigner", || rt.status().assigner).await;
+    // Renewals keep it far past a lease.
+    tokio::time::sleep(TTL * 3).await;
+    assert!(rt.status().assigner);
+    assert_eq!(rt.counters.leases_lost.load(Ordering::Relaxed), 0);
+    stop.cancel();
+    task.await.unwrap();
+    assert_eq!(rt.status().state, MemberState::Left);
+    assert_eq!(*fake.left.lock(), vec![rt.status().incarnation]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn conditions_are_reported_and_resolved() {
+    let fake = Arc::new(Fake::default());
+    let (rt, stop, task) = start(fake.clone()).await;
+    until("active", || rt.ready()).await;
+    // Joined with none open: a stale one from an earlier run is resolved.
+    until("resolved at start", || {
+        fake.resolved
+            .lock()
+            .iter()
+            .any(|k| k == kind::PLUGIN_UNRUNNABLE)
+    })
+    .await;
+    let set = |open: &[(&str, &str)]| {
+        fake.conditions_tx.lock().as_ref().unwrap().send_replace(
+            open.iter()
+                .map(|(k, m)| (k.to_string(), m.to_string()))
+                .collect(),
+        );
+    };
+    set(&[(kind::PLUGIN_UNRUNNABLE, "can't run cv-source")]);
+    until("reported", || fake.reported(kind::PLUGIN_UNRUNNABLE)).await;
+    // Unchanged: not reported again; down while it closes: resolved later.
+    let unrunnable = || {
+        fake.reports
+            .lock()
+            .iter()
+            .filter(|(k, _)| k == kind::PLUGIN_UNRUNNABLE)
+            .count()
+    };
+    let reports = unrunnable();
+    fake.down.store(true, Ordering::SeqCst);
+    set(&[]);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    fake.down.store(false, Ordering::SeqCst);
+    until("resolved", || {
+        fake.resolved
+            .lock()
+            .iter()
+            .filter(|k| *k == kind::PLUGIN_UNRUNNABLE)
+            .count()
+            == 2
+    })
+    .await;
+    assert_eq!(unrunnable(), reports, "reported once");
+    rt.view(); // the members as read (none in the fake)
+    stop.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn changed_capabilities_are_pushed() {
+    let fake = Arc::new(Fake::default());
+    let (rt, stop, task) = start(fake.clone()).await;
+    until("active", || rt.ready()).await;
+    let before = fake.version.load(Ordering::SeqCst);
+    let caps = serde_json::json!({"labels": {"gpu": "yes"}});
+    fake.caps_tx
+        .lock()
+        .as_ref()
+        .unwrap()
+        .send_replace(caps.clone());
+    until("pushed", || fake.capabilities.lock().last() == Some(&caps)).await;
+    assert!(fake.version.load(Ordering::SeqCst) > before);
+    // Down while it changes: pushed once the database answers.
+    fake.down.store(true, Ordering::SeqCst);
+    let later = serde_json::json!({"labels": {"gpu": "no"}});
+    fake.caps_tx
+        .lock()
+        .as_ref()
+        .unwrap()
+        .send_replace(later.clone());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    fake.down.store(false, Ordering::SeqCst);
+    until("pushed later", || {
+        fake.capabilities.lock().last() == Some(&later)
+    })
+    .await;
+    stop.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hanging_renewal_loses_the_lease_by_its_deadline() {
+    let fake = Arc::new(Fake::default());
+    let (rt, stop, task) = start(fake.clone()).await;
+    until("assigner", || rt.status().assigner).await;
+    fake.hang_renew.store(true, Ordering::SeqCst);
+    let hung = Instant::now();
+    until("lost", || !rt.status().assigner).await;
+    assert!(
+        hung.elapsed() <= TTL - margin(TTL),
+        "dropped by the local deadline, before the database's expiry: {:?}",
+        hung.elapsed()
+    );
+    assert_eq!(rt.counters.leases_lost.load(Ordering::Relaxed), 1);
+    assert!(!rt.ready(), "the database didn't answer");
+    stop.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_id_waits_and_is_reported() {
+    let fake = Arc::new(Fake::default());
+    *fake.held_by.lock() = Some("other".into());
+    let (rt, stop, task) = start(fake.clone()).await;
+    until("waiting", || rt.status().state == MemberState::Waiting).await;
+    assert_eq!(rt.status().waiting_on.as_deref(), Some("other"));
+    assert!(!rt.ready());
+    assert!(fake.reported(kind::DUPLICATE_ID));
+    // The other one stops: this one joins, and the issue is resolved.
+    *fake.held_by.lock() = None;
+    until("active", || rt.ready()).await;
+    assert!(fake.resolved.lock().iter().any(|k| k == kind::DUPLICATE_ID));
+    stop.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replaced_instance_joins_again_as_a_new_incarnation() {
+    let fake = Arc::new(Fake::default());
+    let (rt, stop, task) = start(fake.clone()).await;
+    until("assigner", || rt.status().assigner).await;
+    let first = rt.status().incarnation;
+    fake.replaced.store(true, Ordering::SeqCst);
+    until("rejoined", || fake.joins.lock().len() == 2).await;
+    assert_ne!(rt.status().incarnation, first);
+    assert!(fake.reported(kind::REPLACED));
+    assert_eq!(rt.counters.leases_lost.load(Ordering::Relaxed), 1);
+    stop.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_outage_is_recorded_once_the_database_is_back() {
+    let fake = Arc::new(Fake::default());
+    let (rt, stop, task) = start(fake.clone()).await;
+    until("active", || rt.ready()).await;
+    fake.down.store(true, Ordering::SeqCst);
+    until("not ready", || !rt.ready()).await;
+    assert_eq!(rt.status().state, MemberState::Active, "still a member");
+    until("lease lost", || !rt.status().assigner).await;
+    fake.down.store(false, Ordering::SeqCst);
+    until("ready", || rt.ready()).await;
+    until("recorded", || fake.reported(kind::DATABASE_UNREACHABLE)).await;
+    assert!(
+        fake.resolved
+            .lock()
+            .iter()
+            .any(|k| k == kind::DATABASE_UNREACHABLE)
+    );
+    until("assigner again", || rt.status().assigner).await;
+    stop.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_feed_is_read_and_a_local_commit_reads_it_at_once() {
+    let fake = Arc::new(Fake::default());
+    fake.feed.lock().insert("scenes".into(), 1);
+    let (rt, stop, task) = start(fake.clone()).await;
+    let mut feed = rt.feed();
+    until("active", || rt.ready()).await;
+    until("read", || feed.borrow().get("scenes") == Some(&1)).await;
+    // A commit here: read again well before the next check.
+    fake.feed.lock().insert("scenes".into(), 2);
+    fake.bump();
+    feed.borrow_and_update();
+    rt.committed();
+    tokio::time::timeout(Duration::from_secs(1), feed.changed())
+        .await
+        .expect("read at once")
+        .unwrap();
+    assert_eq!(feed.borrow().get("scenes"), Some(&2));
+    stop.cancel();
+    task.await.unwrap();
+}
+
+fn assign_to(fake: &Fake, scenes: &[(&str, &str)]) {
+    *fake.assignments.lock() = scenes
+        .iter()
+        .map(|(scene, to)| Assignment {
+            scene_id: scene.to_string(),
+            instance_id: Some(to.to_string()),
+            problem: None,
+            assign_time: None,
+        })
+        .collect();
+}
+
+#[tokio::test(start_paused = true)]
+async fn assigned_scenes_are_owned_and_given_up_once_stopped() {
+    let fake = Arc::new(Fake::default());
+    // s2's lease is still held by its previous owner.
+    fake.taken.lock().insert("scene/s2".into());
+    assign_to(&fake, &[("s1", "me"), ("s2", "me"), ("s3", "other")]);
+    let (rt, stop, task) = start(fake.clone()).await;
+    let owned = rt.owned();
+    let ids = || owned.borrow().keys().cloned().collect::<Vec<_>>();
+    until("s1 owned", || ids() == ["s1"]).await;
+    // The previous owner lets go: taken at a later tick.
+    fake.taken.lock().clear();
+    until("s2 owned", || ids() == ["s1", "s2"]).await;
+    assert_eq!(rt.status().scenes, 2);
+    // s1 moves away: no longer owned at once, its lease kept until the
+    // director says it stopped.
+    assign_to(&fake, &[("s1", "other"), ("s2", "me")]);
+    rt.committed();
+    until("s1 given up", || ids() == ["s2"]).await;
+    tokio::time::sleep(TTL).await;
+    assert!(fake.released.lock().is_empty(), "released before stopping");
+    rt.stopped("s1");
+    until("s1 released", || *fake.released.lock() == ["scene/s1"]).await;
+    // A scene stopped while still assigned here (a reload) keeps its lease.
+    rt.stopped("s2");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(*fake.released.lock(), ["scene/s1"]);
+    // Shutting down: nothing owned, the lease released once stopped, then
+    // it leaves.
+    stop.cancel();
+    until("nothing owned", || ids().is_empty()).await;
+    assert!(
+        fake.left.lock().is_empty(),
+        "left before its scenes stopped"
+    );
+    rt.stopped("s2");
+    task.await.unwrap();
+    assert_eq!(*fake.released.lock(), ["scene/s1", "scene/s2"]);
+    assert_eq!(fake.left.lock().len(), 1);
+}

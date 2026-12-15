@@ -5,6 +5,7 @@
 //! server and `flwrs-trellis` share this code, so a package that passes
 //! `flwrs-trellis package` passes the server's upload checks too.
 
+use super::targets::{self, Capabilities, ProbeDecl, Target};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -12,7 +13,7 @@ use std::path::{Component, Path};
 
 pub const MANIFEST_FILE: &str = "manifest.json";
 /// The newest manifest version; every version from 1 up to it is read.
-pub const MANIFEST_VERSION: u32 = 2;
+pub const MANIFEST_VERSION: u32 = 3;
 /// A package can't have a top-level entry with this name: it's the node
 /// folder's `config/` (the files the server provides to a node).
 pub const RESERVED_ENTRY: &str = "config";
@@ -251,13 +252,24 @@ pub struct Manifest {
     /// `remote`: a remote plugin definition (no executable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<PluginLaunch>,
-    /// Path of the executable, relative to the package root (empty for a
-    /// remote plugin definition).
+    /// Path of the executable, relative to the package root, or with
+    /// `targets` to the chosen target's folder (empty for a remote plugin
+    /// definition).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub executable: String,
-    /// `<os>-<arch>` targets the executable runs on; `None` = any.
+    /// `<os>-<arch>` platforms the executable runs on; `None` = any.
+    /// Versions 1 and 2; version 3 packages name `targets` instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platforms: Option<Vec<String>>,
+    /// Builds for different machines (version 3), in order of preference:
+    /// the first one a machine meets is the one it runs. `None` = the
+    /// programs run anywhere (or on `platforms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<Target>>,
+    /// Programs reporting what the plugin needs to know about a machine
+    /// (version 3; see [`super::capabilities`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probes: Vec<ProbeDecl>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_args_schema: Option<String>,
     #[serde(default)]
@@ -284,6 +296,25 @@ pub fn current_platform() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
+/// Where a package's programs come from on a machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fit {
+    /// No targets: the programs are at their paths from the package root.
+    Anywhere,
+    /// The target at this index of `targets`: the first the machine meets.
+    Target(usize),
+}
+
+/// Why a machine can't run a package.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoFit(pub Vec<String>);
+
+impl std::fmt::Display for NoFit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.join("; "))
+    }
+}
+
 impl Manifest {
     /// A remote plugin definition (`"launch": "remote"`): nothing to run here.
     pub fn is_remote_only(&self) -> bool {
@@ -295,7 +326,7 @@ impl Manifest {
     ///
     /// `runtime_defaults` is only checked to be an object here: its keys are
     /// the server's runtime settings, which the server checks itself.
-    pub fn validate(&self, platform: &str) -> Vec<String> {
+    pub fn validate(&self) -> Vec<String> {
         let mut errors = vec![];
         if !(1..=MANIFEST_VERSION).contains(&self.manifest_version) {
             errors.push(format!(
@@ -322,8 +353,9 @@ impl Manifest {
             ));
         }
         let v2 = self.manifest_version >= 2;
+        let v3 = self.manifest_version >= 3;
         for (field, path) in self.file_references() {
-            if let Err(e) = check_relative_path(path) {
+            if let Err(e) = check_relative_path(&path) {
                 errors.push(format!("{field} {path:?}: {e}"));
             }
         }
@@ -334,6 +366,8 @@ impl Manifest {
             for (field, set) in [
                 ("executable", !self.executable.is_empty()),
                 ("platforms", self.platforms.is_some()),
+                ("targets", self.targets.is_some()),
+                ("probes", !self.probes.is_empty()),
                 ("threads", self.threads.is_some()),
                 (
                     "configurator.executable",
@@ -357,7 +391,12 @@ impl Manifest {
                 }
             }
         } else {
-            if self.executable.is_empty() {
+            // Every target may name its own instead.
+            let all_own = self
+                .targets
+                .as_ref()
+                .is_some_and(|t| !t.is_empty() && t.iter().all(|t| t.executable.is_some()));
+            if self.executable.is_empty() && !all_own {
                 errors.push("executable is missing".into());
             }
             if let Some(c) = &self.configurator
@@ -367,14 +406,39 @@ impl Manifest {
             }
         }
         if let Some(platforms) = &self.platforms {
-            if platforms.is_empty() {
+            if v3 {
+                errors.push("platforms: version 3 packages name targets instead".into());
+            } else if platforms.is_empty() {
                 errors.push("platforms is empty (omit it for packages that run anywhere)".into());
-            } else if !platforms.iter().any(|p| p == platform) {
+            }
+        }
+        if let Some(targets) = &self.targets {
+            if !v3 {
+                errors.push("targets needs manifest_version 3".into());
+            }
+            errors.extend(validate_targets(targets));
+            if self.configurator.is_none()
+                && let Some(t) = targets.iter().find(|t| t.configurator.is_some())
+            {
                 errors.push(format!(
-                    "package is built for {} but this hub runs on {platform}",
-                    platforms.join(", ")
+                    "targets: {:?} names a configurator, but the manifest has none",
+                    t.key
                 ));
             }
+        }
+        if !self.probes.is_empty() && !v3 {
+            errors.push("probes needs manifest_version 3".into());
+        }
+        for (i, probe) in self.probes.iter().enumerate() {
+            if probe.interval_s == Some(0) {
+                errors.push(format!("probes[{i}].interval_s must be at least 1"));
+            }
+            let platform = targets::Requires {
+                os: probe.os.clone(),
+                arch: probe.arch.clone(),
+                ..targets::Requires::default()
+            };
+            errors.extend(platform.validate(&format!("probes[{i}]")));
         }
         let (needs_in, needs_out) = match self.plugin_type {
             PluginType::Source => (false, true),
@@ -472,21 +536,123 @@ impl Manifest {
             .collect()
     }
 
-    /// Every path the manifest points to, with the field it comes from.
-    pub fn file_references(&self) -> Vec<(&'static str, &str)> {
-        let mut refs = vec![];
-        if !self.executable.is_empty() {
-            refs.push(("executable", self.executable.as_str()));
+    /// Which of its programs a machine with `caps` runs: the first target
+    /// it meets, or the package's own when it has no targets (versions 1 and
+    /// 2: if `platforms` names the machine's).
+    pub fn fit(&self, caps: &Capabilities) -> Result<Fit, NoFit> {
+        if self.is_remote_only() {
+            return Ok(Fit::Anywhere);
         }
-        if let Some(c) = self
+        if let Some(targets) = &self.targets {
+            let mut reasons = vec![];
+            for (i, target) in targets.iter().enumerate() {
+                let unmet = target.requires.unmet(caps);
+                if unmet.is_empty() {
+                    return Ok(Fit::Target(i));
+                }
+                reasons.push(format!("{}: needs {}", target.key, unmet.join(", ")));
+            }
+            return Err(NoFit(reasons));
+        }
+        let platform = caps.platform();
+        match &self.platforms {
+            Some(platforms) if !platforms.contains(&platform) => Err(NoFit(vec![format!(
+                "package is built for {} but this hub runs on {platform}",
+                platforms.join(", ")
+            )])),
+            _ => Ok(Fit::Anywhere),
+        }
+    }
+
+    /// The folder (from the package root) that a fit's programs are in:
+    /// `""` for the root.
+    pub fn program_dir(&self, fit: &Fit) -> &str {
+        match (fit, &self.targets) {
+            (Fit::Target(i), Some(targets)) => targets.get(*i).map_or("", |t| t.dir.as_str()),
+            _ => "",
+        }
+    }
+
+    /// The target a fit names.
+    pub fn target(&self, fit: &Fit) -> Option<&Target> {
+        match (fit, &self.targets) {
+            (Fit::Target(i), Some(targets)) => targets.get(*i),
+            _ => None,
+        }
+    }
+
+    /// The plugin's executable from the package root, on a machine the fit
+    /// is for: the target's own, or the manifest's in the target's folder.
+    pub fn executable_path(&self, fit: &Fit) -> String {
+        match self.target(fit) {
+            Some(t) => join(&t.dir, t.executable.as_deref().unwrap_or(&self.executable)),
+            None => self.executable.clone(),
+        }
+    }
+
+    /// The configurator's executable from the package root (as
+    /// [`Self::executable_path`]); `None` without one.
+    pub fn configurator_path(&self, fit: &Fit) -> Option<String> {
+        let own = self
             .configurator
             .as_ref()
-            .filter(|c| !c.executable.is_empty())
-        {
-            refs.push(("configurator.executable", c.executable.as_str()));
+            .filter(|c| !c.executable.is_empty())?;
+        Some(match self.target(fit) {
+            Some(t) => join(&t.dir, t.configurator.as_deref().unwrap_or(&own.executable)),
+            None => own.executable.clone(),
+        })
+    }
+
+    /// Every program in the package from its root: each target's (or the
+    /// root's) executable and configurator, and the probes. Extraction makes
+    /// them executable.
+    pub fn programs(&self) -> Vec<String> {
+        let mut programs: Vec<String> = self
+            .file_references()
+            .into_iter()
+            .filter(|(field, _)| is_program_field(field))
+            .map(|(_, p)| p)
+            .collect();
+        programs.dedup();
+        programs
+    }
+
+    /// Every path the manifest points to, from the package root, with the
+    /// field it comes from (programs once per target).
+    pub fn file_references(&self) -> Vec<(String, String)> {
+        let mut refs: Vec<(String, String)> = vec![];
+        let fits: Vec<(Fit, String)> = match &self.targets {
+            Some(targets) => (0..targets.len())
+                .map(|i| (Fit::Target(i), format!(" (target {})", targets[i].key)))
+                .collect(),
+            None => vec![(Fit::Anywhere, String::new())],
+        };
+        for (fit, label) in &fits {
+            if !self.executable.is_empty()
+                || self.target(fit).is_some_and(|t| t.executable.is_some())
+            {
+                refs.push((format!("executable{label}"), self.executable_path(fit)));
+            }
+            if let Some(path) = self.configurator_path(fit) {
+                refs.push((format!("configurator.executable{label}"), path));
+            }
         }
+        for (i, p) in self.probes.iter().enumerate() {
+            refs.push((format!("probes[{i}].executable"), p.executable.clone()));
+        }
+        refs.extend(
+            self.data_references()
+                .into_iter()
+                .map(|(f, p)| (f.to_string(), p.to_string())),
+        );
+        refs
+    }
+
+    /// The files at the package root the manifest names (schemas, UI files).
+    fn data_references(&self) -> Vec<(&'static str, &str)> {
+        let mut refs: Vec<(&'static str, &str)> = vec![];
         if let Some(p) = &self.launch_args_schema {
-            refs.push(("launch_args_schema", p));
+            refs.push(("launch_args_schema", p.as_str()));
         }
         if let Some(p) = self.payload_schemas.input.as_ref().and_then(|s| s.file()) {
             refs.push(("payload_schemas.in", p));
@@ -605,6 +771,85 @@ pub fn check_relative_path(path: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// `dir/path` (`path` alone for the root).
+/// Whether a [`Manifest::file_references`] field names a program (the
+/// executable, the configurator's, a probe).
+pub fn is_program_field(field: &str) -> bool {
+    field.starts_with("executable")
+        || field.starts_with("configurator.executable")
+        || field.starts_with("probes[")
+}
+
+pub fn join(dir: &str, path: &str) -> String {
+    let dir = dir.trim_end_matches('/');
+    if dir.is_empty() || dir == "." {
+        path.to_string()
+    } else {
+        format!("{dir}/{path}")
+    }
+}
+
+fn validate_targets(targets: &[Target]) -> Vec<String> {
+    let mut errors = vec![];
+    if targets.is_empty() {
+        errors.push("targets is empty (omit it for programs that run anywhere)".into());
+    }
+    let mut keys = HashSet::new();
+    let mut dirs: Vec<(&str, Vec<String>)> = vec![];
+    for (i, t) in targets.iter().enumerate() {
+        let at = format!("targets[{i}]");
+        if !targets::is_valid_key(&t.key) {
+            errors.push(format!(
+                "{at}.key {:?} must match ^[a-z0-9][a-z0-9_.-]{{0,63}}$",
+                t.key
+            ));
+        } else if !keys.insert(t.key.as_str()) {
+            errors.push(format!("{at}.key {:?} is used twice", t.key));
+        }
+        match check_relative_path(&t.dir) {
+            Err(e) => errors.push(format!("{at}.dir {:?}: {e}", t.dir)),
+            Ok(()) => {
+                let parts: Vec<String> = Path::new(&t.dir)
+                    .components()
+                    .filter_map(|c| match c {
+                        Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+                        _ => None,
+                    })
+                    .collect();
+                if parts.is_empty() {
+                    errors.push(format!("{at}.dir must be a folder below the package root"));
+                } else if parts[0] == RESERVED_ENTRY {
+                    errors.push(format!(
+                        "{at}.dir: {RESERVED_ENTRY:?} is the node's own folder"
+                    ));
+                } else if let Some((other, _)) = dirs
+                    .iter()
+                    .find(|(_, o)| o.iter().zip(&parts).all(|(a, b)| a == b))
+                {
+                    errors.push(format!(
+                        "{at}.dir {:?} overlaps the folder of target {other:?}",
+                        t.dir
+                    ));
+                } else {
+                    dirs.push((t.key.as_str(), parts));
+                }
+            }
+        }
+        errors.extend(t.requires.validate(&format!("{at}.requires")));
+        for (field, path) in [
+            ("executable", &t.executable),
+            ("configurator", &t.configurator),
+        ] {
+            if let Some(path) = path
+                && let Err(e) = check_relative_path(path)
+            {
+                errors.push(format!("{at}.{field} {path:?}: {e}"));
+            }
+        }
+    }
+    errors
+}
+
 /// Converts a node's `launch_args` into command-line arguments for `style`.
 /// Returns every problem found (e.g. reserved or nested keys) as errors.
 pub fn launch_args_to_argv(
@@ -708,6 +953,8 @@ mod tests {
             launch: None,
             executable: "bin/plugin".into(),
             platforms: None,
+            targets: None,
+            probes: vec![],
             launch_args_schema: None,
             launch_args_style: LaunchArgsStyle::Flags,
             payload_schemas: PayloadSchemas {
@@ -732,13 +979,13 @@ mod tests {
         m.manifest_version = 2;
         m.launch = Some(PluginLaunch::Remote);
         // Still a package's executable: refused.
-        let errors = m.validate("linux-x86_64");
+        let errors = m.validate();
         assert!(
             errors.iter().any(|e| e.starts_with("executable:")),
             "{errors:?}"
         );
         m.executable = String::new();
-        assert!(m.validate("linux-x86_64").is_empty());
+        assert!(m.validate().is_empty());
         assert!(!m.file_references().iter().any(|(f, _)| *f == "executable"));
         // Fields for its nodes' endpoints, but no program.
         m.launch_args_schema = Some("schema/launch_args.json".into());
@@ -748,10 +995,10 @@ mod tests {
             preflight: false,
             describe: false,
         });
-        assert!(m.validate("linux-x86_64").is_empty());
+        assert!(m.validate().is_empty());
         m.configurator.as_mut().unwrap().preflight = true;
         assert!(
-            m.validate("linux-x86_64")
+            m.validate()
                 .iter()
                 .any(|e| e.starts_with("configurator.preflight:"))
         );
@@ -763,7 +1010,7 @@ mod tests {
             name: "GOMAXPROCS".into(),
             value: "{n}".into(),
         });
-        let errors = m.validate("linux-x86_64");
+        let errors = m.validate();
         for field in ["configurator.executable:", "platforms:", "threads:"] {
             assert!(
                 errors.iter().any(|e| e.starts_with(field)),
@@ -771,15 +1018,11 @@ mod tests {
             );
         }
         m.manifest_version = 1;
-        assert!(
-            m.validate("linux-x86_64")
-                .iter()
-                .any(|e| e.contains("launch needs"))
-        );
+        assert!(m.validate().iter().any(|e| e.contains("launch needs")));
         // A package without an executable.
         let mut m = manifest(PluginType::Sink);
         m.executable = String::new();
-        assert_eq!(m.validate("linux-x86_64"), vec!["executable is missing"]);
+        assert_eq!(m.validate(), vec!["executable is missing"]);
         // The JSON form.
         let parsed: Manifest = serde_json::from_value(json!({
             "manifest_version": 2, "id": "far", "name": "Far", "version": "1.0.0",
@@ -787,7 +1030,7 @@ mod tests {
         }))
         .unwrap();
         assert!(parsed.is_remote_only());
-        assert!(parsed.validate("linux-x86_64").is_empty());
+        assert!(parsed.validate().is_empty());
         assert!(
             !serde_json::to_value(&parsed)
                 .unwrap()
@@ -799,31 +1042,26 @@ mod tests {
 
     #[test]
     fn valid_manifest_passes() {
-        assert!(
-            manifest(PluginType::Sink)
-                .validate("linux-x86_64")
-                .is_empty()
-        );
+        assert!(manifest(PluginType::Sink).validate().is_empty());
     }
 
     #[test]
     fn reports_invalid_fields() {
         let mut m = manifest(PluginType::Sink);
-        m.manifest_version = 3;
+        m.manifest_version = 9;
         m.id = "Bad Id".into();
         m.name = " ".into();
         m.version = "1.0".into();
         m.executable = "../escape".into();
         m.platforms = Some(vec!["windows-x86_64".into()]);
         m.runtime_defaults = Some(json!([1]));
-        let errors = m.validate("linux-x86_64");
+        let errors = m.validate();
         for fragment in [
-            "manifest_version 3",
+            "manifest_version 9",
             "id \"Bad Id\"",
             "name is empty",
             "version \"1.0\"",
             "executable \"../escape\": must not contain '..'",
-            "built for windows-x86_64 but this hub runs on linux-x86_64",
             "runtime_defaults must be a JSON object",
         ] {
             assert!(
@@ -831,12 +1069,132 @@ mod tests {
                 "missing {fragment:?} in {errors:?}"
             );
         }
+        assert_eq!(
+            m.fit(&Capabilities::of_platform("linux", "x86_64"))
+                .unwrap_err()
+                .to_string(),
+            "package is built for windows-x86_64 but this hub runs on linux-x86_64"
+        );
+        assert_eq!(
+            m.fit(&Capabilities::of_platform("windows", "x86_64")),
+            Ok(Fit::Anywhere)
+        );
+    }
+
+    fn target(key: &str, dir: &str, requires: Value) -> Target {
+        Target {
+            key: key.into(),
+            dir: dir.into(),
+            requires: serde_json::from_value(requires).unwrap(),
+            executable: None,
+            configurator: None,
+        }
+    }
+
+    #[test]
+    fn version_3_targets() {
+        let mut m = manifest(PluginType::Sink);
+        m.manifest_version = 3;
+        m.configurator = None;
+        m.targets = Some(vec![
+            target(
+                "linux-gnu",
+                "targets/linux-gnu",
+                json!({"os": "linux", "arch": "x86_64", "libc": {"name": "glibc", "min": "2.35"}}),
+            ),
+            target(
+                "linux-musl",
+                "targets/linux-musl",
+                json!({"os": "linux", "arch": "x86_64"}),
+            ),
+        ]);
+        m.probes = vec![ProbeDecl {
+            executable: "probes/gst.sh".into(),
+            os: Some("linux".into()),
+            arch: None,
+            interval_s: None,
+        }];
+        assert!(m.validate().is_empty(), "{:?}", m.validate());
+
+        let mut glibc = Capabilities::of_platform("linux", "x86_64");
+        glibc.libc = Some(targets::Libc {
+            name: "glibc".into(),
+            version: Some("2.36".into()),
+        });
+        assert_eq!(m.fit(&glibc), Ok(Fit::Target(0)), "the first that fits");
+        glibc.libc.as_mut().unwrap().version = Some("2.31".into());
+        let fit = m.fit(&glibc).unwrap();
+        assert_eq!(fit, Fit::Target(1), "an old glibc takes the fallback");
+        assert_eq!(m.program_dir(&fit), "targets/linux-musl");
+        let no = m
+            .fit(&Capabilities::of_platform("macos", "aarch64"))
+            .unwrap_err();
+        assert_eq!(no.0.len(), 2);
+        assert!(no.0[0].starts_with("linux-gnu: needs os linux"), "{no}");
+
+        assert_eq!(
+            m.programs(),
+            [
+                "targets/linux-gnu/bin/plugin",
+                "targets/linux-musl/bin/plugin",
+                "probes/gst.sh"
+            ]
+        );
+        let refs: Vec<String> = m.file_references().into_iter().map(|(_, p)| p).collect();
+        assert!(refs.contains(&"targets/linux-musl/bin/plugin".to_string()));
+        assert!(!refs.contains(&"bin/plugin".to_string()));
+
+        // Their own rules.
+        let mut bad = m.clone();
+        bad.platforms = Some(vec!["linux-x86_64".into()]);
+        bad.targets = Some(vec![
+            target("Linux", "config/x", json!({})),
+            target("b", "targets", json!({"libc": {"name": "bionic"}})),
+            target("c", "targets/c", json!({})),
+            target("c", "", json!({})),
+        ]);
+        bad.probes[0].interval_s = Some(0);
+        let errors = bad.validate();
+        for fragment in [
+            "platforms: version 3 packages name targets instead",
+            "targets[0].key \"Linux\"",
+            "targets[0].dir: \"config\"",
+            "targets[1].requires.libc.name",
+            "targets[2].dir \"targets/c\" overlaps the folder of target \"b\"",
+            "targets[3].key \"c\" is used twice",
+            "targets[3].dir \"\": is empty",
+            "probes[0].interval_s",
+        ] {
+            assert!(
+                errors.iter().any(|e| e.contains(fragment)),
+                "missing {fragment:?} in {errors:?}"
+            );
+        }
+        let mut old = m.clone();
+        old.manifest_version = 2;
+        let errors = old.validate();
+        assert!(errors.contains(&"targets needs manifest_version 3".to_string()));
+        assert!(errors.contains(&"probes needs manifest_version 3".to_string()));
+        let mut remote = m;
+        remote.launch = Some(PluginLaunch::Remote);
+        remote.executable.clear();
+        let errors = remote.validate();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.starts_with("targets: a remote plugin definition"))
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.starts_with("probes: a remote plugin definition"))
+        );
     }
 
     #[test]
     fn payload_schemas_follow_the_type() {
         let mut source = manifest(PluginType::Source);
-        let errors = source.validate("x");
+        let errors = source.validate();
         assert!(
             errors
                 .iter()
@@ -851,17 +1209,17 @@ mod tests {
             input: None,
             output: Some(path("o.json")),
         };
-        assert!(source.validate("x").is_empty());
+        assert!(source.validate().is_empty());
 
         let mut transform = manifest(PluginType::Transform);
         assert!(
             transform
-                .validate("x")
+                .validate()
                 .iter()
                 .any(|e| e.contains("payload_schemas.out is required"))
         );
         transform.payload_schemas.output = Some(path("o.json"));
-        assert!(transform.validate("x").is_empty());
+        assert!(transform.validate().is_empty());
     }
 
     #[test]
@@ -873,7 +1231,7 @@ mod tests {
                           "type": "SINK", "executabel": "a", "payload_schemas": {"in": "i.json"}});
         let m: Manifest = serde_json::from_value(typo).unwrap();
         assert_eq!(
-            m.validate("x"),
+            m.validate(),
             ["unknown field \"executabel\"", "executable is missing"]
         );
         let bad_type = json!({"manifest_version": 1, "id": "a", "name": "A", "version": "1.0.0",
@@ -884,7 +1242,7 @@ mod tests {
                            "type": "SINK", "executable": "a", "payload_schemas": {"in": "i.json"},
                            "x-vendor": {"a": 1}, "executabel": "a"});
         let m: Manifest = serde_json::from_value(extra).unwrap();
-        let errors = m.validate("x");
+        let errors = m.validate();
         assert_eq!(errors, ["unknown field \"executabel\""]);
         assert!(m.warnings()[0].contains("x-vendor"), "{:?}", m.warnings());
         // nested objects stay strict
@@ -906,7 +1264,7 @@ mod tests {
                         "ui": {"icon": "ui/a.svg", "categories": ["Transform", "Scripting"],
                                "color": "#4f7cff", "docs": "README.md"}});
         let m: Manifest = serde_json::from_value(v2).unwrap();
-        assert!(m.validate("x").is_empty(), "{:?}", m.validate("x"));
+        assert!(m.validate().is_empty(), "{:?}", m.validate());
         let refs: Vec<_> = m.file_references().into_iter().map(|(_, p)| p).collect();
         assert_eq!(
             refs,
@@ -925,7 +1283,7 @@ mod tests {
 
         let mut v1 = m.clone();
         v1.manifest_version = 1;
-        let errors = v1.validate("x");
+        let errors = v1.validate();
         assert!(errors.iter().any(|e| e.contains("payload_schemas.in.from_launch_args needs manifest_version 2")));
         assert!(
             errors.iter().any(|e| e == "ui needs manifest_version 2"),
@@ -944,7 +1302,7 @@ mod tests {
             color: Some("blue".into()),
             docs: None,
         });
-        let errors = bad.validate("x");
+        let errors = bad.validate();
         for fragment in [
             "needs a launch_args_schema",
             "must be a JSON pointer",

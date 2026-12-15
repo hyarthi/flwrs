@@ -458,11 +458,11 @@ mod imp {
         }
     }
 
-    /// rustls (ring), the CA file or the bundled Mozilla roots; no redirects.
+    /// rustls (aws-lc-rs), the CA file or the bundled Mozilla roots; no redirects.
     fn client(ca: Option<&std::path::Path>, timeout: Duration) -> Result<reqwest::Client, String> {
         use rustls::pki_types::CertificateDer;
         use rustls::pki_types::pem::PemObject;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut roots = rustls::RootCertStore::empty();
         match ca {
             Some(path) => {

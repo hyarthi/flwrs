@@ -29,6 +29,9 @@ pub struct PackageOptions {
     pub dir: PathBuf,
     /// A Rust target triple to cross-build for.
     pub target: Option<String>,
+    /// Targets of `trellis.toml` `[[targets]]` to build into one manifest
+    /// version 3 package (`targets/<key>/` each); empty: one build.
+    pub targets: Vec<String>,
     /// A flavor from `trellis.toml`.
     pub flavor: Option<String>,
     /// Release build (Rust crates); a debug build otherwise.
@@ -50,6 +53,7 @@ impl PackageOptions {
         Self {
             dir: dir.into(),
             target: None,
+            targets: vec![],
             flavor: None,
             release: true,
             out: None,
@@ -66,6 +70,8 @@ pub struct Packaged {
     pub manifest: Manifest,
     /// The platform written into the manifest (native builds).
     pub platform: Option<String>,
+    /// A multi-target package's targets.
+    pub targets: Vec<String>,
     /// ZIP size in bytes.
     pub size: u64,
     /// Executable size in bytes.
@@ -92,6 +98,7 @@ fn build(
     flavor: Option<&Flavor>,
     manifest: &Manifest,
     manifest_file: &str,
+    key: Option<&str>,
 ) -> Result<Build, String> {
     let dir = &opts.dir;
     let profile = if opts.release { "release" } else { "debug" };
@@ -125,6 +132,9 @@ fn build(
             .env("TRELLIS_FLAVOR", opts.flavor.as_deref().unwrap_or(""));
         if let Some(target) = &opts.target {
             command.env("TRELLIS_TARGET", target);
+        }
+        if let Some(key) = key {
+            command.env("TRELLIS_TARGET_KEY", key);
         }
         let status = command
             .status()
@@ -190,7 +200,7 @@ pub fn build_remote_executable(opts: &PackageOptions) -> Result<PathBuf, String>
         &std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?,
     )
     .map_err(|e| format!("{MANIFEST_FILE}: {e}"))?;
-    Ok(build(opts, &config, None, &manifest, MANIFEST_FILE)?.executable)
+    Ok(build(opts, &config, None, &manifest, MANIFEST_FILE, None)?.executable)
 }
 
 /// Where a remote plugin definition's ZIP goes by default: where the
@@ -223,31 +233,72 @@ fn packed_name(built: &Path, path: &str) -> String {
     }
 }
 
-/// Builds and packages the plugin in `opts.dir`.
-pub fn package(opts: &PackageOptions) -> Result<Packaged, String> {
+/// The plugin's settings and manifest, as `package` reads them.
+struct Source {
+    config: Config,
+    flavor: Option<Flavor>,
+    manifest_file: String,
+    manifest_value: Value,
+    manifest: Manifest,
+}
+
+fn load(opts: &PackageOptions) -> Result<Source, String> {
     let dir = &opts.dir;
     let config = match &opts.config {
         Some(path) => Config::read(path)?,
         None => Config::load(dir)?,
     };
-    let flavor: Option<&Flavor> = match &opts.flavor {
+    let flavor = match &opts.flavor {
         None => None,
         Some(name) => Some(
             config
                 .flavors
                 .get(name)
+                .cloned()
                 .ok_or_else(|| format!("no flavor {name:?} in trellis.toml"))?,
         ),
     };
     let manifest_file = flavor
+        .as_ref()
         .and_then(|f| f.manifest.clone())
         .unwrap_or_else(|| MANIFEST_FILE.to_string());
     let manifest_text = std::fs::read_to_string(dir.join(&manifest_file))
         .map_err(|e| format!("{}: {e}", dir.join(&manifest_file).display()))?;
-    let mut manifest_value: Value =
+    let manifest_value: Value =
         serde_json::from_str(&manifest_text).map_err(|e| format!("{manifest_file}: {e}"))?;
     let manifest: Manifest = serde_json::from_value(manifest_value.clone())
         .map_err(|e| format!("{manifest_file}: {e}"))?;
+    Ok(Source {
+        config,
+        flavor,
+        manifest_file,
+        manifest_value,
+        manifest,
+    })
+}
+
+/// Files in the ZIP: path → (where it comes from, mode).
+type Files = BTreeMap<String, (PathBuf, u32)>;
+
+/// Builds and packages the plugin in `opts.dir`: one build, or with
+/// `opts.targets` one build per target in one manifest version 3 package.
+pub fn package(opts: &PackageOptions) -> Result<Packaged, String> {
+    let source = load(opts)?;
+    if !opts.targets.is_empty() {
+        return package_targets(opts, source);
+    }
+    if source.manifest.targets.is_some() {
+        return package_prebuilt(opts, source);
+    }
+    let dir = &opts.dir;
+    let Source {
+        config,
+        flavor,
+        manifest_file,
+        mut manifest_value,
+        manifest,
+    } = source;
+    let flavor = flavor.as_ref();
     let remote = manifest.is_remote_only();
 
     // Build (a remote plugin definition: nothing to build or pack).
@@ -260,7 +311,7 @@ pub fn package(opts: &PackageOptions) -> Result<Packaged, String> {
             vec![],
         )
     } else {
-        let built = build(opts, &config, flavor, &manifest, &manifest_file)?;
+        let built = build(opts, &config, flavor, &manifest, &manifest_file, None)?;
         (
             Some(built.executable),
             built.platform,
@@ -273,55 +324,307 @@ pub fn package(opts: &PackageOptions) -> Result<Packaged, String> {
         manifest_value["platforms"] = Value::Array(vec![Value::String(platform.clone())]);
     }
 
-    // Files: path in the ZIP → (source, mode).
-    let mut files: BTreeMap<String, (PathBuf, u32)> = BTreeMap::new();
+    let mut files = Files::new();
     if let Some(executable) = &executable {
         let name = packed_name(executable, &manifest.executable);
         manifest_value["executable"] = Value::String(name.clone());
         files.insert(name, (executable.clone(), 0o755));
     }
-    if let Some(c) = manifest
+    if let Some(name) = pack_configurator(dir, &manifest, configurator_built, "", &mut files)? {
+        manifest_value["configurator"]["executable"] = Value::String(name);
+    }
+    if let Some(executable) = &executable {
+        pack_extras(
+            &packed_name(executable, &manifest.executable),
+            &extras,
+            &mut files,
+        )?;
+    }
+    data_files(dir, &config, &manifest, &mut files)?;
+
+    let mut name = base_name(opts, &manifest);
+    if let Some(platform) = &platform {
+        name.push_str(&format!("-{platform}"));
+    }
+    // The server's checks, for the platform the package is for.
+    let check_platform = platform
+        .clone()
+        .or_else(|| manifest.platforms.as_ref().and_then(|p| p.first().cloned()))
+        .unwrap_or_else(current_platform);
+    let (os, arch) = check_platform
+        .split_once('-')
+        .ok_or_else(|| format!("platform {check_platform:?} isn't <os>-<arch>"))?;
+    let host = package::Capabilities::of_platform(os, arch);
+    let out_dir = opts.out.clone().unwrap_or(default_out);
+    let (out, size, manifest) =
+        write_checked(&out_dir, &name, &manifest_value, &files, Some(&host))?;
+    let executable_size = executable
+        .as_ref()
+        .and_then(|e| std::fs::metadata(e).ok())
+        .map_or(0, |m| m.len());
+    Ok(Packaged {
+        path: out,
+        manifest,
+        platform,
+        targets: vec![],
+        size,
+        executable_size,
+    })
+}
+
+/// A manifest that names its targets already (version 3, programs built
+/// elsewhere, e.g. by `go build` per platform): every program packed from
+/// the folder as it is.
+fn package_prebuilt(opts: &PackageOptions, source: Source) -> Result<Packaged, String> {
+    let dir = &opts.dir;
+    let Source {
+        config,
+        manifest_value,
+        manifest,
+        ..
+    } = source;
+    if opts.target.is_some() || config.build.is_some() {
+        return Err(
+            "the manifest names its targets: their programs are packed as they are in the folder, so there's nothing to build (no --target, no [build]); or let trellis build them with [[targets]] in trellis.toml and a manifest without targets"
+                .into(),
+        );
+    }
+    let mut files = Files::new();
+    data_files(dir, &config, &manifest, &mut files)?;
+    for (field, path) in manifest.file_references() {
+        if crate::target::is_program(&field) {
+            files.insert(path.clone(), (dir.join(&path), 0o755));
+        }
+    }
+    let out_dir = opts.out.clone().unwrap_or_else(|| dir.join("dist"));
+    let name = base_name(opts, &manifest);
+    let (out, size, manifest) = write_checked(&out_dir, &name, &manifest_value, &files, None)?;
+    Ok(Packaged {
+        path: out,
+        targets: manifest
+            .targets
+            .iter()
+            .flatten()
+            .map(|t| t.key.clone())
+            .collect(),
+        manifest,
+        platform: None,
+        size,
+        executable_size: 0,
+    })
+}
+
+/// Builds each target of `opts.targets` (`[[targets]]` in `trellis.toml`)
+/// into `targets/<key>/` of one manifest version 3 package.
+fn package_targets(opts: &PackageOptions, source: Source) -> Result<Packaged, String> {
+    let dir = &opts.dir;
+    let Source {
+        config,
+        flavor,
+        manifest_file,
+        mut manifest_value,
+        manifest,
+    } = source;
+    if manifest.is_remote_only() {
+        return Err("a remote plugin definition has no programs to build per target".into());
+    }
+    if manifest.targets.is_some() {
+        return Err(format!(
+            "{manifest_file} names its targets already: trellis writes them from [[targets]]"
+        ));
+    }
+    if opts.target.is_some() {
+        return Err(
+            "--target and --targets don't go together: each target names its triple".into(),
+        );
+    }
+    for key in &opts.targets {
+        if !config.targets.iter().any(|t| &t.key == key) {
+            return Err(format!("no target {key:?} in trellis.toml [[targets]]"));
+        }
+    }
+    let mut files = Files::new();
+    let mut targets = vec![];
+    let mut default_out = None;
+    let mut executable_size = 0;
+    // In [[targets]] order: the order of preference.
+    for t in config
+        .targets
+        .iter()
+        .filter(|t| opts.targets.contains(&t.key))
+    {
+        let target_opts = PackageOptions {
+            target: t.triple.clone(),
+            targets: vec![],
+            ..opts.clone()
+        };
+        let mut target_flavor = flavor.clone().unwrap_or_default();
+        target_flavor.features.extend(t.features.iter().cloned());
+        target_flavor.no_default_features |= t.no_default_features;
+        let mut target_config = config.clone();
+        let mut target_manifest = manifest.clone();
+        if let Some(exe) = &t.executable {
+            match target_config.build.as_mut() {
+                Some(build) => build.executable = exe.clone(),
+                None => target_manifest.executable = exe.clone(),
+            }
+        }
+        let built = build(
+            &target_opts,
+            &target_config,
+            Some(&target_flavor),
+            &target_manifest,
+            &manifest_file,
+            Some(&t.key),
+        )
+        .map_err(|e| format!("target {}: {e}", t.key))?;
+        default_out.get_or_insert(built.default_out.clone());
+        executable_size += std::fs::metadata(&built.executable).map_or(0, |m| m.len());
+
+        let folder = format!("targets/{}", t.key);
+        let mut entry = serde_json::Map::new();
+        entry.insert("key".into(), t.key.clone().into());
+        entry.insert("dir".into(), folder.clone().into());
+        let mut requires = t.requires.clone();
+        let platform = match (&built.platform, &t.triple) {
+            (Some(p), _) => Some(p.clone()),
+            (None, Some(triple)) => Some(platform_of(Some(triple))?),
+            (None, None) => None,
+        };
+        if let Some((os, arch)) = platform.as_deref().and_then(|p| p.split_once('-')) {
+            requires.os.get_or_insert_with(|| os.to_string());
+            requires.arch.get_or_insert_with(|| arch.to_string());
+        }
+        entry.insert(
+            "requires".into(),
+            serde_json::to_value(&requires).map_err(|e| e.to_string())?,
+        );
+        let executable = packed_name(&built.executable, &manifest.executable);
+        if executable != manifest.executable {
+            entry.insert("executable".into(), executable.clone().into());
+        }
+        files.insert(
+            package::manifest::join(&folder, &executable),
+            (built.executable.clone(), 0o755),
+        );
+        if let Some(c) = manifest
+            .configurator
+            .as_ref()
+            .filter(|c| !c.executable.is_empty())
+        {
+            let name = pack_configurator(dir, &manifest, built.configurator, &folder, &mut files)?
+                .unwrap_or_default();
+            if name != c.executable {
+                entry.insert("configurator".into(), name.into());
+            }
+        }
+        let mut extras = Files::new();
+        pack_extras(&executable, &built.extras, &mut extras)?;
+        for (name, file) in extras {
+            files.insert(package::manifest::join(&folder, &name), file);
+        }
+        targets.push(Value::Object(entry));
+    }
+    let map = manifest_value
+        .as_object_mut()
+        .ok_or("the manifest isn't a JSON object")?;
+    map.insert("manifest_version".into(), package::MANIFEST_VERSION.into());
+    map.remove("platforms");
+    map.insert("targets".into(), Value::Array(targets));
+    data_files(dir, &config, &manifest, &mut files)?;
+
+    let mut name = base_name(opts, &manifest);
+    match opts.targets.as_slice() {
+        [one] => name.push_str(&format!("-{one}")),
+        _ => name.push_str("-multi"),
+    }
+    let out_dir = opts
+        .out
+        .clone()
+        .or(default_out)
+        .unwrap_or_else(|| dir.join("dist"));
+    let (out, size, manifest) = write_checked(&out_dir, &name, &manifest_value, &files, None)?;
+    Ok(Packaged {
+        path: out,
+        targets: manifest
+            .targets
+            .iter()
+            .flatten()
+            .map(|t| t.key.clone())
+            .collect(),
+        manifest,
+        platform: None,
+        size,
+        executable_size,
+    })
+}
+
+/// Packs the configurator (built, or from the folder) at its path inside
+/// `folder`; its packed path relative to `folder`.
+fn pack_configurator(
+    dir: &Path,
+    manifest: &Manifest,
+    built: Option<PathBuf>,
+    folder: &str,
+    files: &mut Files,
+) -> Result<Option<String>, String> {
+    let Some(c) = manifest
         .configurator
         .as_ref()
         .filter(|c| !c.executable.is_empty())
-    {
-        let source = configurator_built
-            .clone()
-            .unwrap_or_else(|| dir.join(&c.executable));
-        if !source.is_file() {
+    else {
+        return Ok(None);
+    };
+    let source = built.unwrap_or_else(|| dir.join(&c.executable));
+    if !source.is_file() {
+        return Err(format!(
+            "the configurator {} doesn't exist",
+            source.display()
+        ));
+    }
+    let name = packed_name(&source, &c.executable);
+    files.insert(package::manifest::join(folder, &name), (source, 0o755));
+    Ok(Some(name))
+}
+
+/// A flavor's other binaries, beside the executable (packed at `executable`).
+fn pack_extras(
+    executable: &str,
+    extras: &[(String, PathBuf)],
+    files: &mut Files,
+) -> Result<(), String> {
+    let beside = Path::new(executable)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    for (bin, path) in extras {
+        let name = package::manifest::join(&beside, &packed_name(path, bin));
+        if files.contains_key(&name) || name == executable {
             return Err(format!(
-                "the configurator {} doesn't exist",
-                source.display()
+                "the binary {bin} would replace {name} in the package"
             ));
         }
-        let name = packed_name(&source, &c.executable);
-        manifest_value["configurator"]["executable"] = Value::String(name.clone());
-        files.insert(name, (source, 0o755));
+        files.insert(name, (path.clone(), 0o755));
     }
-    // The flavor's other binaries, beside the executable.
-    if let Some(executable) = &executable {
-        let beside = Path::new(&packed_name(executable, &manifest.executable))
-            .parent()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        for (bin, path) in &extras {
-            let name = packed_name(path, bin);
-            let name = if beside.is_empty() {
-                name
-            } else {
-                format!("{beside}/{name}")
-            };
-            if files.contains_key(&name) {
-                return Err(format!(
-                    "the binary {bin} would replace {name} in the package"
-                ));
-            }
-            files.insert(name, (path.clone(), 0o755));
-        }
-    }
+    Ok(())
+}
+
+/// Every file but the programs: what the manifest and the launch-args
+/// schema name (probes executable), and `[package] include`.
+fn data_files(
+    dir: &Path,
+    config: &Config,
+    manifest: &Manifest,
+    files: &mut Files,
+) -> Result<(), String> {
     for (field, path) in manifest.file_references() {
-        if !matches!(field, "executable" | "configurator.executable") {
-            files.insert(path.to_string(), (dir.join(path), 0o644));
+        if !crate::target::is_program(&field) {
+            let mode = if field.starts_with("probes[") {
+                0o755
+            } else {
+                0o644
+            };
+            files.insert(path.clone(), (dir.join(&path), mode));
         }
     }
     // Files the launch-args schema names (a code field's `definitions`).
@@ -330,7 +633,7 @@ pub fn package(opts: &PackageOptions) -> Result<Packaged, String> {
             .map_err(|e| format!("{schema_path}: {e}"))?;
         let schema: Value =
             serde_json::from_str(&text).map_err(|e| format!("{schema_path}: {e}"))?;
-        let (spec, _) = package::LaunchSpec::new(&manifest, Some(&schema));
+        let (spec, _) = package::LaunchSpec::new(manifest, Some(&schema));
         for (_, path) in spec.file_references() {
             files.insert(path.to_string(), (dir.join(path), 0o644));
         }
@@ -357,12 +660,13 @@ pub fn package(opts: &PackageOptions) -> Result<Packaged, String> {
             files.entry(name).or_insert((path, 0o644));
         }
     }
+    Ok(())
+}
 
-    // Write.
-    let out_dir = opts.out.clone().unwrap_or(default_out);
-    std::fs::create_dir_all(&out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
+/// `<id>-<version>`, and the flavor unless the id already names it
+/// (`http-source-edge`).
+fn base_name(opts: &PackageOptions, manifest: &Manifest) -> String {
     let mut name = format!("{}-{}", manifest.id, manifest.version);
-    // The flavor, unless the id already names it (`http-source-edge`).
     if let Some(flavor) = opts
         .flavor
         .as_ref()
@@ -370,46 +674,54 @@ pub fn package(opts: &PackageOptions) -> Result<Packaged, String> {
     {
         name.push_str(&format!("-{flavor}"));
     }
-    if let Some(platform) = &platform {
-        name.push_str(&format!("-{platform}"));
-    }
+    name
+}
+
+/// Writes `<out_dir>/<name>.zip` and checks it with the server's rules (for
+/// `host`: a package without targets): the path, size and manifest.
+fn write_checked(
+    out_dir: &Path,
+    name: &str,
+    manifest_value: &Value,
+    files: &Files,
+    host: Option<&package::Capabilities>,
+) -> Result<(PathBuf, u64, Manifest), String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
     let out = out_dir.join(format!("{name}.zip"));
     let partial = out_dir.join(format!(".{name}.zip.partial"));
-    let manifest_json = serde_json::to_string_pretty(&manifest_value).map_err(|e| e.to_string())?;
-    if let Err(e) = write_zip(&partial, &manifest_json, &files) {
+    let manifest_json = serde_json::to_string_pretty(manifest_value).map_err(|e| e.to_string())?;
+    let entries: Vec<(String, Content, u32)> = files
+        .iter()
+        .map(|(name, (source, mode))| (name.clone(), Content::File(source.clone()), *mode))
+        .collect();
+    if let Err(e) = write_zip(&partial, &manifest_json, &entries) {
         let _ = std::fs::remove_file(&partial);
         return Err(e);
     }
-
-    // The server's checks, for the platform the package is for.
-    let check_platform = platform
-        .clone()
-        .or_else(|| manifest.platforms.as_ref().and_then(|p| p.first().cloned()))
-        .unwrap_or_else(current_platform);
-    if let Err(e) = package::validate(&partial, &Limits::default(), &check_platform, &|_| vec![]) {
+    let manifest: Manifest =
+        serde_json::from_value(manifest_value.clone()).map_err(|e| e.to_string())?;
+    // A version 3 package's targets name what they need themselves.
+    let host = host.filter(|_| manifest.targets.is_none());
+    if let Err(e) = package::validate(&partial, &Limits::default(), host, &|_| vec![]) {
         let _ = std::fs::remove_file(&partial);
         return Err(e.to_string());
     }
     std::fs::rename(&partial, &out).map_err(|e| format!("{}: {e}", out.display()))?;
     let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
-    let executable_size = executable
-        .as_ref()
-        .and_then(|e| std::fs::metadata(e).ok())
-        .map_or(0, |m| m.len());
-    let manifest: Manifest = serde_json::from_value(manifest_value).map_err(|e| e.to_string())?;
-    Ok(Packaged {
-        path: out,
-        manifest,
-        platform,
-        size,
-        executable_size,
-    })
+    Ok((out, size, manifest))
 }
 
-fn write_zip(
+/// What a ZIP entry holds.
+pub(crate) enum Content {
+    File(PathBuf),
+    Bytes(Vec<u8>),
+}
+
+/// A reproducible ZIP: the manifest first, then `entries` in their order.
+pub(crate) fn write_zip(
     path: &Path,
     manifest_json: &str,
-    files: &BTreeMap<String, (PathBuf, u32)>,
+    entries: &[(String, Content, u32)],
 ) -> Result<(), String> {
     let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut zip = zip::ZipWriter::new(file);
@@ -425,8 +737,13 @@ fn write_zip(
         .map_err(|e| e.to_string())?;
     zip.write_all(manifest_json.as_bytes())
         .map_err(|e| e.to_string())?;
-    for (name, (source, mode)) in files {
-        let data = std::fs::read(source).map_err(|e| format!("{}: {e}", source.display()))?;
+    for (name, content, mode) in entries {
+        let data = match content {
+            Content::File(source) => {
+                std::fs::read(source).map_err(|e| format!("{}: {e}", source.display()))?
+            }
+            Content::Bytes(bytes) => bytes.clone(),
+        };
         zip.start_file(name.as_str(), options(*mode))
             .map_err(|e| e.to_string())?;
         zip.write_all(&data).map_err(|e| e.to_string())?;
@@ -777,6 +1094,275 @@ mod tests {
                 .unwrap()
         );
         assert!(!root.join("dist").exists());
+    }
+
+    /// A script plugin whose `[build]` makes one program per target.
+    #[cfg(unix)]
+    fn multi_target_plugin(root: &Path) {
+        std::fs::create_dir_all(root.join("schema")).unwrap();
+        std::fs::write(
+            root.join("schema/in.json"),
+            r#"{"fields":[{"key":"t","type":"STRING"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("manifest.json"),
+            r#"{"manifest_version":2,"id":"demo","name":"Demo","version":"1.2.3","type":"SINK","executable":"run","payload_schemas":{"in":"schema/in.json"}}"#,
+        )
+        .unwrap();
+        // The Windows build's program is `run.exe`.
+        std::fs::write(
+            root.join("build.sh"),
+            "#!/bin/sh\nset -e\nmkdir -p dist/$TRELLIS_TARGET_KEY\nname=run\n[ \"$TRELLIS_TARGET_KEY\" = win ] && name=run.exe\nprintf '#!/bin/sh\\necho %s\\n' \"$TRELLIS_TARGET_KEY\" > dist/$TRELLIS_TARGET_KEY/$name\nchmod +x dist/$TRELLIS_TARGET_KEY/$name\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("trellis.toml"),
+            r#"[build]
+command = ["sh", "build.sh"]
+executable = "dist/none/run"
+
+[[targets]]
+key = "gnu"
+executable = "dist/gnu/run"
+requires = { os = "linux", arch = "x86_64", libc = { name = "glibc", min = "2.28" } }
+
+[[targets]]
+key = "musl"
+triple = "x86_64-unknown-linux-musl"
+executable = "dist/musl/run"
+
+[[targets]]
+key = "win"
+triple = "x86_64-pc-windows-msvc"
+executable = "dist/win/run.exe"
+"#,
+        )
+        .unwrap();
+    }
+
+    fn entries(zip: &Path) -> BTreeMap<String, u32> {
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(zip).unwrap()).unwrap();
+        (0..archive.len())
+            .map(|i| {
+                let e = archive.by_index(i).unwrap();
+                (
+                    e.name().unwrap().to_string(),
+                    e.unix_mode().unwrap() & 0o777,
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn targets_are_built_into_one_package_and_merge_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        multi_target_plugin(root);
+        let all = ["gnu", "musl", "win"].map(String::from).to_vec();
+        let opts = |targets: &[String], out: &str| PackageOptions {
+            targets: targets.to_vec(),
+            out: Some(root.join(out)),
+            ..PackageOptions::new(root)
+        };
+        let packaged = package(&opts(&all, "all")).unwrap();
+        assert_eq!(packaged.path, root.join("all/demo-1.2.3-multi.zip"));
+        assert_eq!(packaged.targets, all);
+        let m = &packaged.manifest;
+        assert_eq!(m.manifest_version, 3);
+        assert!(m.platforms.is_none());
+        let targets = m.targets.as_ref().unwrap();
+        assert_eq!(targets[0].dir, "targets/gnu");
+        assert_eq!(
+            targets[0].requires.libc.as_ref().unwrap().min.as_deref(),
+            Some("2.28")
+        );
+        assert_eq!(
+            targets[1].requires.os.as_deref(),
+            Some("linux"),
+            "from the triple"
+        );
+        assert_eq!(targets[1].requires.arch.as_deref(), Some("x86_64"));
+        assert_eq!(targets[2].executable.as_deref(), Some("run.exe"));
+        assert_eq!(
+            m.executable_path(&package::Fit::Target(2)),
+            "targets/win/run.exe"
+        );
+        let names = entries(&packaged.path);
+        assert_eq!(names["targets/gnu/run"], 0o755);
+        assert_eq!(names["targets/win/run.exe"], 0o755);
+        assert!(names.contains_key("schema/in.json"));
+        assert!(
+            !names.contains_key("run"),
+            "no program at the root: {names:?}"
+        );
+
+        // One package per target (as separate machines would build them),
+        // merged: the same package.
+        let parts: Vec<PathBuf> = all
+            .iter()
+            .map(|k| package(&opts(std::slice::from_ref(k), k)).unwrap().path)
+            .collect();
+        assert_eq!(parts[0], root.join("gnu/demo-1.2.3-gnu.zip"));
+        let merged = crate::merge::merge(&crate::merge::MergeOptions {
+            packages: parts.clone(),
+            order: vec![],
+            out: Some(root.join("merged")),
+        })
+        .unwrap();
+        assert_eq!(merged.targets, all);
+        assert_eq!(
+            std::fs::read(&merged.path).unwrap(),
+            std::fs::read(&packaged.path).unwrap(),
+            "merging gives the package one run would"
+        );
+        // Another order of preference.
+        let reordered = crate::merge::merge(&crate::merge::MergeOptions {
+            packages: parts.clone(),
+            order: vec!["musl".into()],
+            out: Some(root.join("reordered")),
+        })
+        .unwrap();
+        assert_eq!(reordered.targets, ["musl", "gnu", "win"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn packages_that_differ_beyond_targets_dont_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        multi_target_plugin(root);
+        let build = |key: &str, out: &str| {
+            package(&PackageOptions {
+                targets: vec![key.into()],
+                out: Some(root.join(out)),
+                ..PackageOptions::new(root)
+            })
+            .unwrap()
+            .path
+        };
+        let gnu = build("gnu", "a");
+        let gnu_again = build("gnu", "b");
+        std::fs::write(
+            root.join("schema/in.json"),
+            r#"{"fields":[{"key":"u","type":"STRING"}]}"#,
+        )
+        .unwrap();
+        let musl = build("musl", "c");
+        let merge = |packages: Vec<PathBuf>| {
+            crate::merge::merge(&crate::merge::MergeOptions {
+                packages,
+                order: vec![],
+                out: Some(root.join("out")),
+            })
+        };
+        let err = merge(vec![gnu.clone(), musl]).unwrap_err();
+        assert!(
+            err.contains("files outside the targets differ") && err.contains("schema/in.json"),
+            "{err}"
+        );
+        // The same target twice, identical: fine.
+        merge(vec![gnu.clone(), gnu_again]).unwrap();
+        // A package without targets doesn't merge.
+        let plain = tempfile::tempdir().unwrap();
+        std::fs::write(plain.path().join("run.sh"), "#!/bin/sh\n").unwrap();
+        std::fs::write(
+            plain.path().join("manifest.json"),
+            r#"{"manifest_version":1,"id":"demo","name":"Demo","version":"1.2.3","type":"SOURCE","executable":"run.sh","payload_schemas":{"out":"o.json"}}"#,
+        )
+        .unwrap();
+        std::fs::write(plain.path().join("o.json"), r#"{"fields":[]}"#).unwrap();
+        let plain = package(&PackageOptions::new(plain.path())).unwrap().path;
+        assert!(
+            merge(vec![gnu, plain])
+                .unwrap_err()
+                .contains("has no targets")
+        );
+    }
+
+    /// A manifest naming its targets: their programs (built elsewhere) are
+    /// packed as they are.
+    #[cfg(unix)]
+    #[test]
+    fn prebuilt_targets_are_packed_as_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for t in ["amd64", "arm64"] {
+            std::fs::create_dir_all(root.join(format!("bin/{t}"))).unwrap();
+            std::fs::write(root.join(format!("bin/{t}/plugin")), "#!/bin/sh\n").unwrap();
+        }
+        std::fs::write(root.join("o.json"), r#"{"fields":[]}"#).unwrap();
+        std::fs::write(
+            root.join("manifest.json"),
+            r#"{"manifest_version":3,"id":"go-demo","name":"Go","version":"0.1.0","type":"SOURCE","executable":"plugin","payload_schemas":{"out":"o.json"},
+               "targets":[{"key":"amd64","dir":"bin/amd64","requires":{"arch":"x86_64"}},{"key":"arm64","dir":"bin/arm64","requires":{"arch":"aarch64"}}]}"#,
+        )
+        .unwrap();
+        let packaged = package(&PackageOptions::new(root)).unwrap();
+        assert_eq!(packaged.path, root.join("dist/go-demo-0.1.0.zip"));
+        assert_eq!(packaged.targets, ["amd64", "arm64"]);
+        let names = entries(&packaged.path);
+        assert_eq!(names["bin/arm64/plugin"], 0o755);
+        let err = package(&PackageOptions {
+            target: Some("x86_64-unknown-linux-gnu".into()),
+            ..PackageOptions::new(root)
+        })
+        .unwrap_err();
+        assert!(err.contains("nothing to build"), "{err}");
+    }
+
+    /// Cargo builds each target for its triple (here the host's).
+    #[test]
+    fn rust_targets_are_built_by_cargo() {
+        let host = {
+            let out = Command::new("rustc").arg("-vV").output().unwrap();
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .find_map(|l| l.strip_prefix("host: ").map(str::to_string))
+                .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\nfast = []\n\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("o.json"), r#"{"fields":[]}"#).unwrap();
+        std::fs::write(
+            root.join("manifest.json"),
+            r#"{"manifest_version":2,"id":"demo","name":"Demo","version":"0.1.0","type":"SOURCE","executable":"bin/demo","payload_schemas":{"out":"o.json"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("trellis.toml"),
+            format!("[[targets]]\nkey = \"native\"\ntriple = \"{host}\"\nfeatures = [\"fast\"]\n"),
+        )
+        .unwrap();
+        let packaged = package(&PackageOptions {
+            targets: vec!["native".into()],
+            release: false,
+            out: Some(root.join("out")),
+            target_dir: Some(root.join("target")),
+            ..PackageOptions::new(root)
+        })
+        .unwrap();
+        let t = &packaged.manifest.targets.as_ref().unwrap()[0];
+        let platform = current_platform();
+        let (os, arch) = platform.split_once('-').unwrap();
+        assert_eq!(t.requires.os.as_deref(), Some(os));
+        assert_eq!(t.requires.arch.as_deref(), Some(arch));
+        let exe = packaged.manifest.executable_path(&package::Fit::Target(0));
+        assert!(entries(&packaged.path).contains_key(&exe), "{exe}");
+        // It runs here: the server would pick it.
+        assert_eq!(
+            packaged.manifest.fit(&package::detect()),
+            Ok(package::Fit::Target(0))
+        );
     }
 
     #[test]

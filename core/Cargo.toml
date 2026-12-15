@@ -42,7 +42,7 @@ mysql_async = { workspace = true, optional = true, features = ["chrono"] }
 # Postgres server. Without it such a store is refused when a feature opens it.
 postgres = ["dep:tokio-postgres", "dep:deadpool-postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:webpki-roots"]
 # MySQL / MariaDB stores (`backend = "mysql"`): the same, on mysql_async
-# (rustls on ring).
+# (rustls on aws-lc-rs).
 mysql = ["dep:mysql_async", "dep:rustls"]
 
 # syslog is a Unix facility (the crate doesn't build elsewhere).

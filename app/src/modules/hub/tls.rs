@@ -36,7 +36,7 @@ fn invalid(what: String) -> io::Error {
 }
 
 pub(crate) async fn bind(config: &HubTlsConfig) -> io::Result<TlsListener> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let chain = CertificateDer::pem_file_iter(&config.cert)
         .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
         .map_err(|e| invalid(format!("[hub.tls] cert {}: {e}", config.cert.display())))?;

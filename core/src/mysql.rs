@@ -1,6 +1,6 @@
 //! The server's MySQL / MariaDB connections (feature `mysql`): a pool per
 //! feature using a store (`[stores.<name>] backend = "mysql"`), its
-//! connections in that feature's database, TLS through rustls (ring).
+//! connections in that feature's database, TLS through rustls (aws-lc-rs).
 //!
 //! What Postgres calls a schema is a database in MySQL: each feature keeps
 //! its tables in one of its own (created if missing, `utf8mb4` with binary
@@ -67,6 +67,13 @@ impl Pool {
     /// The database its connections work in.
     pub fn database(&self) -> &str {
         &self.database
+    }
+
+    /// Checks that the server answers (a trivial query on a pooled
+    /// connection).
+    pub async fn ping(&self) -> Result<(), StoreError> {
+        self.get().await?.query_drop("SELECT 1").await?;
+        Ok(())
     }
 
     /// Whether the server is MariaDB (else MySQL).
@@ -150,7 +157,7 @@ pub async fn open(store: &MysqlStore, database: &str) -> Result<Pool, StoreError
 
 /// The connection options of `store`, without a database.
 fn options(store: &MysqlStore) -> Result<OptsBuilder, StoreError> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let url = Opts::from_url(&store.url).map_err(|e| StoreError::other(format!("url: {e}")))?;
     let mut opts = OptsBuilder::from_opts(url)
         .db_name(None::<String>)

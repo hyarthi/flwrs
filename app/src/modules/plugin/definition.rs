@@ -183,7 +183,9 @@ mod tests {
             &zip,
             &out,
             &Default::default(),
-            "linux-x86_64",
+            Some(&flwrs_plugin::package::Capabilities::of_platform(
+                "linux", "x86_64",
+            )),
         )
         .unwrap();
         assert!(package.manifest.is_remote_only());

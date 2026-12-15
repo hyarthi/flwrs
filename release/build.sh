@@ -2,10 +2,15 @@
 # Builds one release flavour for one architecture. Inside the release
 # container (Linux, musl and Windows flavours), or on a Mac (macos).
 #   build.sh <core|cv> <flavour> <x86_64|aarch64> <flwrs checkout> <out> <target>
-# <out>/<what>-<flavour>-<arch>/ gets bin/ (core: the server) and packages/
-# (plugin packages). <target> holds the cargo target folders, kept between
+# <out>/<what>-<flavour>-<arch>/ gets bin/<server flavour>/ (core: the
+# server, once per server flavour in SERVER_FLAVOURS) and packages/ (plugin
+# packages; the same for every server flavour). <target> holds the cargo target folders, kept between
 # builds (one per flavour and architecture: the plugins share it).
 #
+# Server flavours (cargo features of flwrs-app; `full` is `cluster` for now,
+# so it isn't built on its own):
+#   single    one server: no cluster mode
+#   cluster   cluster mode for data centres (docs/cluster.md)
 # Core flavours (the server and every plugin but the CV source; no ONNX
 # Runtime, so few flavours):
 #   linux     glibc 2.28 (zig): Debian 10+, Ubuntu 20.04+, RHEL 8+, Raspberry Pi OS
@@ -23,6 +28,7 @@
 #   macos           ONNX Runtime (CoreML), on a Mac
 set -eu
 what=$1 flavour=$2 arch=$3 src=$4 out=$5 target=$6
+SERVER_FLAVOURS=${SERVER_FLAVOURS:-single cluster}
 here=$(cd "$(dirname "$0")" && pwd)
 
 cv_flavor=
@@ -69,10 +75,15 @@ if [ "$what" = core ]; then
     upper=$(echo "$triple" | tr 'a-z-' 'A-Z_')
     eval "export CARGO_TARGET_${upper}_RUSTFLAGS=\"-C target-feature=+crt-static\"" ;;
   esac
-  log server
-  mkdir -p "$dest/bin"
-  CARGO_TARGET_DIR="$tdir" "$CARGO" build --release -p flwrs-app --target "$triple"
-  cp "$tdir/$triple/release/flwrs-app$exe" "$dest/bin/"
+  # The server flavours differ only in flwrs-app's own features (its
+  # dependencies' are the same), so the second build recompiles just it.
+  for server in $SERVER_FLAVOURS; do
+    log "server ($server)"
+    mkdir -p "$dest/bin/$server"
+    CARGO_TARGET_DIR="$tdir" "$CARGO" build --release -p flwrs-app --target "$triple" \
+      --no-default-features --features "$server"
+    cp "$tdir/$triple/release/flwrs-app$exe" "$dest/bin/$server/"
+  done
   for dir in plugins/*/; do
     p=$(basename "$dir")
     [ -f "$dir/manifest.json" ] && [ -f "$dir/Cargo.toml" ] || continue

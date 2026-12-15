@@ -34,7 +34,7 @@ export const FAMILIES = [
   { id: 'placement', label: 'Placement' },
 ] as const;
 
-/** The families a scene accepts; others can only arrive in an imported file. */
+/** The families edited here; placement groups (where the scene runs) are set through the API and shown read-only. */
 export const SCENE_FAMILIES: readonly string[] = ['resources'];
 
 export const isEditable = (g: Pick<SceneGroup, 'family'>) => SCENE_FAMILIES.includes(g.family);
@@ -243,6 +243,12 @@ export function policySummary(g: SceneGroup): string {
   if (g.family === 'resources') {
     const cpu = (g.policy.limits as { cpu?: number } | undefined)?.cpu;
     return cpu === undefined ? 'no core limit' : `${cpu} ${cpu === 1 ? 'core' : 'cores'}`;
+  }
+  if (g.family === 'placement') {
+    const labels = Object.entries((g.policy.labels as Record<string, string> | undefined) ?? {})
+      .map(([k, v]) => `${k}=${v}`)
+      .join(', ');
+    return labels ? `${g.policy.required ? 'runs only' : 'prefers'} where ${labels}` : 'no labels';
   }
   const parts = Object.entries(g.policy).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`);
   return parts.join(', ') || 'defaults';

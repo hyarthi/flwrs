@@ -97,7 +97,7 @@ impl Pki {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(self.ca.der().clone()).unwrap();
         let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -248,4 +248,47 @@ async fn the_sdk_connects_with_a_client_certificate_from_the_environment() {
     link.shutdown("").await.unwrap();
     assert!(matches!(next(&mut link).await, HubEvent::Exit { .. }));
     child_succeeded(child).await;
+}
+
+/// The hub agrees hybrid post-quantum key exchange (X25519MLKEM768) with a
+/// client on the same provider (as the SDK's), and still takes a client
+/// with classical groups only.
+#[tokio::test]
+async fn key_exchange_is_post_quantum_with_a_classical_fallback() {
+    let pki = Pki::new();
+    let hub = start_hub(pki.hub_config()).await;
+    let tls_addr = hub.hub.tls_addr().expect("a TLS listener");
+    let group = |provider: rustls::crypto::CryptoProvider| {
+        let pki = &pki;
+        async move {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(pki.ca.der().clone()).unwrap();
+            let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let stream = TcpStream::connect(tls_addr).await.unwrap();
+            let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+                .connect(ServerName::try_from("localhost").unwrap(), stream)
+                .await
+                .unwrap();
+            let name = tls
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .unwrap()
+                .name();
+            format!("{name:?}")
+        }
+    };
+    assert_eq!(
+        group(rustls::crypto::aws_lc_rs::default_provider()).await,
+        "X25519MLKEM768"
+    );
+    let classical = rustls::crypto::CryptoProvider {
+        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    };
+    assert_eq!(group(classical).await, "X25519");
 }

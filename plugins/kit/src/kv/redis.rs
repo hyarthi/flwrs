@@ -1,5 +1,5 @@
 //! The Redis backend (Valkey, KeyDB and other compatible servers):
-//! standalone, Sentinel or Cluster, over TCP or TLS (rustls on ring; a CA,
+//! standalone, Sentinel or Cluster, over TCP or TLS (rustls on aws-lc-rs; a CA,
 //! and a client certificate for mTLS, as PEM). A batch is one Lua script
 //! (`batch.lua`, sent by its SHA after the first time), so it's atomic, and
 //! its results are kept under the idempotency key for the window.
@@ -56,8 +56,8 @@ fn error(e: RedisError) -> KvError {
 }
 
 fn install_ring() {
-    // rustls picks the process's provider: ring, as everywhere in flwrs.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // rustls picks the process's provider: aws-lc-rs, as everywhere in flwrs.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 impl RedisKv {

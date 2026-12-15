@@ -52,17 +52,19 @@ async fn build_main_db() -> Result<Database, DbError> {
     build_db("main", migrations()?, None).await
 }
 
+/// A chain's migrations (`suffix`: `.up.sql` or `.down.sql`).
+fn load<E: Embed>(suffix: &str) -> Result<Vec<MigrationDef>, DbError> {
+    E::iter()
+        .filter(|file_name| file_name.ends_with(suffix))
+        .map(|file_name| {
+            let file = E::get(file_name.as_ref()).expect("embedded file listed");
+            MigrationDef::new(file_name.to_string(), file)
+        })
+        .collect()
+}
+
 /// The main DB's embedded migrations, per backend.
 fn migrations() -> Result<Migrations, DbError> {
-    fn load<E: Embed>(suffix: &str) -> Result<Vec<MigrationDef>, DbError> {
-        E::iter()
-            .filter(|file_name| file_name.ends_with(suffix))
-            .map(|file_name| {
-                let file = E::get(file_name.as_ref()).expect("embedded file listed");
-                MigrationDef::new(file_name.to_string(), file)
-            })
-            .collect()
-    }
     Ok(Migrations::default()
         .with(
             "sqlite",
@@ -78,6 +80,33 @@ fn migrations() -> Result<Migrations, DbError> {
             "mysql",
             load::<MysqlMigrations>(".up.sql")?,
             load::<MysqlMigrations>(".down.sql")?,
+        ))
+}
+
+#[cfg(feature = "cluster")]
+#[derive(Embed)]
+#[folder = "resources/migrations/postgres/cluster/"]
+struct PostgresClusterMigrations;
+
+#[cfg(feature = "cluster")]
+#[derive(Embed)]
+#[folder = "resources/migrations/mysql/cluster/"]
+struct MysqlClusterMigrations;
+
+/// The cluster DB's embedded migrations (`[db.cluster]`, cluster mode only):
+/// Postgres and MySQL / MariaDB, no SQLite chain (cluster mode refuses SQLite).
+#[cfg(feature = "cluster")]
+pub(crate) fn cluster_migrations() -> Result<Migrations, DbError> {
+    Ok(Migrations::default()
+        .with(
+            "postgres",
+            load::<PostgresClusterMigrations>(".up.sql")?,
+            load::<PostgresClusterMigrations>(".down.sql")?,
+        )
+        .with(
+            "mysql",
+            load::<MysqlClusterMigrations>(".up.sql")?,
+            load::<MysqlClusterMigrations>(".down.sql")?,
         ))
 }
 

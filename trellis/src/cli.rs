@@ -37,6 +37,13 @@ enum Command {
         /// Cross-build for this Rust target triple.
         #[arg(long)]
         target: Option<String>,
+        /// Build these targets of trellis.toml [[targets]] (comma-separated)
+        /// into one package: manifest version 3, a folder per target.
+        #[arg(long, value_delimiter = ',', conflicts_with_all = ["target", "all_targets"])]
+        targets: Vec<String>,
+        /// Build every target of trellis.toml [[targets]] into one package.
+        #[arg(long, conflicts_with = "target")]
+        all_targets: bool,
         /// A flavor from trellis.toml.
         #[arg(long)]
         flavor: Option<String>,
@@ -48,6 +55,36 @@ enum Command {
         out: Option<PathBuf>,
         #[command(flatten)]
         common: ConfigArg,
+    },
+    /// Merge packages of one plugin version with different targets
+    /// (manifest version 3) into one package with all of them.
+    Merge {
+        /// The packages (ZIPs), the most preferred targets first.
+        #[arg(required = true, num_args = 2..)]
+        packages: Vec<PathBuf>,
+        /// The targets' order (comma-separated keys; the rest follow).
+        #[arg(long, value_delimiter = ',')]
+        order: Vec<String>,
+        /// Where the ZIP goes (default: beside the first package).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Turn a package built for one platform into a single-target package
+    /// (manifest version 3), for `merge`: its programs move into
+    /// targets/<key>/.
+    Retarget {
+        /// The package (ZIP), built for one platform.
+        package: PathBuf,
+        /// The target's key.
+        #[arg(long)]
+        key: String,
+        /// More requirements as JSON, beyond the platform's OS and
+        /// architecture, e.g. '{"libc": {"name": "glibc", "min": "2.28"}}'.
+        #[arg(long)]
+        requires: Option<String>,
+        /// Where the ZIP goes (default: beside the package).
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Check the plugin against the plugin protocol (docs/protocol.md).
     Audit {
@@ -248,13 +285,28 @@ async fn run(command: Command) -> Result<ExitCode, String> {
         Command::Package {
             dir,
             target,
+            targets,
+            all_targets,
             flavor,
             debug,
             out,
             common,
         } => {
+            let targets = if all_targets {
+                let config = match &common.config {
+                    Some(path) => crate::config::Config::read(path)?,
+                    None => crate::config::Config::load(&dir)?,
+                };
+                if config.targets.is_empty() {
+                    return Err("--all-targets: trellis.toml has no [[targets]]".into());
+                }
+                config.targets.into_iter().map(|t| t.key).collect()
+            } else {
+                targets
+            };
             let packaged = package(&PackageOptions {
                 dir,
+                targets,
                 target,
                 flavor,
                 release: !debug,
@@ -263,6 +315,41 @@ async fn run(command: Command) -> Result<ExitCode, String> {
                 target_dir: None,
             })?;
             println!("{}", packaged.path.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Merge {
+            packages,
+            order,
+            out,
+        } => {
+            let merged = crate::merge::merge(&crate::merge::MergeOptions {
+                packages,
+                order,
+                out,
+            })?;
+            println!("{}", merged.path.display());
+            eprintln!("targets: {}", merged.targets.join(", "));
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Retarget {
+            package,
+            key,
+            requires,
+            out,
+        } => {
+            let requires = match requires {
+                Some(text) => {
+                    serde_json::from_str(&text).map_err(|e| format!("--requires: {e}"))?
+                }
+                None => Default::default(),
+            };
+            let r = crate::retarget::retarget(&crate::retarget::RetargetOptions {
+                package,
+                key,
+                requires,
+                out,
+            })?;
+            println!("{}", r.path.display());
             Ok(ExitCode::SUCCESS)
         }
         Command::Audit {
@@ -488,6 +575,7 @@ fn open(plugin: &PluginArgs, default_profile: Profile) -> Result<(Target, Option
             let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
             let packaged = package(&PackageOptions {
                 dir: path.clone(),
+                targets: vec![],
                 target: None,
                 flavor: None,
                 release: matches!(profile, Profile::Release),
@@ -512,6 +600,7 @@ fn open(plugin: &PluginArgs, default_profile: Profile) -> Result<(Target, Option
         None if target.is_remote() && !target.launched_remotely() && buildable => {
             Some(build_remote_executable(&PackageOptions {
                 dir: path.clone(),
+                targets: vec![],
                 target: None,
                 flavor: None,
                 release: matches!(profile, Profile::Release),

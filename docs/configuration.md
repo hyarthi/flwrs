@@ -6,7 +6,7 @@ The web UI's server page shows the same settings as forms, with each value's sou
 
 Sizes are bytes, times with `_ms` milliseconds and with `_s` seconds; durations written as text take `90s`, `30m`, `6h`, `1d`, `2w`.
 
-Contents: [Sample files](#sample-files) · [`[http]`](#http) · [`[http.auth]`](#httpauth) · [`[server]`](#server) · [`[runtime]`](#runtime) · [`[logging]`](#logging) · [Stores](#stores) · [`[db.main]`](#dbmain) · [`[hub]`](#hub) · [`[hub.tls]`](#hubtls) · [`[director]`](#director) · [`[scenes]`](#scenes) · [`[plugins]`](#plugins) · [`[telemetry]`](#telemetry) · [Environment variables](#environment-variables)
+Contents: [Sample files](#sample-files) · [`[http]`](#http) · [`[http.auth]`](#httpauth) · [`[server]`](#server) · [`[runtime]`](#runtime) · [`[logging]`](#logging) · [Stores](#stores) · [`[db.main]`](#dbmain) · [`[cluster]`](#cluster) · [`[db.cluster]`](#dbcluster) · [`[hub]`](#hub) · [`[hub.tls]`](#hubtls) · [`[director]`](#director) · [`[scenes]`](#scenes) · [`[plugins]`](#plugins) · [`[capabilities]`](#capabilities) · [`[telemetry]`](#telemetry) · [Environment variables](#environment-variables)
 
 ## Sample files
 
@@ -22,6 +22,7 @@ Complete configs for common set-ups, in [`config-examples/`](config-examples/). 
 | [`mixed-stores.toml`](config-examples/mixed-stores.toml) | The main database on Postgres, queue files on a fast local disk. |
 | [`remote-plugins.toml`](config-examples/remote-plugins.toml) | Plugins on other machines connecting over TLS (tokens or client certificates), and remote configurator endpoints. |
 | [`telemetry.toml`](config-examples/telemetry.toml) | Stats exported to an OpenTelemetry collector and kept in local files. |
+| [`cluster.toml`](config-examples/cluster.toml) | One instance of a cluster: every store on a shared Postgres server, the instance id and address from the environment, the cluster secret from a file. |
 
 The repository's [`config.dev.toml`](../config.dev.toml) is the development config (`cargo dev`): everything under `./.data/`.
 
@@ -35,7 +36,9 @@ The management API and the web UI.
 | `host` | `"0.0.0.0"` | The address to listen on (`0.0.0.0`: every interface). |
 | `port` | `80` | The port to listen on. |
 | `swagger_ui` | `false` | Serve Swagger UI at `/swagger-ui`, where the build has it (feature `swagger-ui`). The OpenAPI document at `/api-docs/openapi.json` is always served. |
-| `config_edit` | `false` | Let the web UI's server page edit this file. Some keys stay locked even then (below), saving asks for the secret key again, and this key can only be set here. |
+| `config_edit` | `false` | Let the web UI's server page edit this file. Some keys stay locked even then (below), saving asks for the secret key again, and this key can only be set here. Ignored in cluster mode: the page never edits a cluster instance's file. |
+
+Whatever `[http.auth]` says, two probes answer without auth, for load balancers and orchestrators: `GET /api/health/live` (200 while the process answers) and `GET /api/health/ready` (200 when the main database and the director answer, and in cluster mode the cluster database and the instance is a member in good standing (joined, its id not held by another live instance, the cluster database answering its heartbeats), each within 2 s; else 503 naming the failed checks). A cluster instance that loses its database stays live but isn't ready.
 
 ## `[http.auth]`
 
@@ -137,6 +140,61 @@ The main database: scenes, nodes, edges, drafts, the plugin registry. Its migrat
 | `filename` | `"main.db"` | SQLite stores: the file (relative to the store's `dir`); parent folders are created. |
 | `schema` | `"flwrs_main"` | Postgres stores: the schema holding its tables; MySQL / MariaDB stores: the database (created if missing). |
 
+## `[cluster]`
+
+Cluster mode: several servers sharing a Postgres or MySQL / MariaDB server (the backbone). Builds with the `cluster` feature only (the `cluster` and default `full` flavours); a build without it refuses to start with cluster mode on. See [Clusters](cluster.md) for what it does so far. In cluster mode the web UI's server page shows the config but doesn't edit it, whatever `[http] config_edit` says: in a cluster, configs come from where it's deployed from (and are usually read-only there).
+
+| Key | Default | What it does |
+|---|---|---|
+| `enabled` | `false` | Cluster mode. Every store the server uses must then be one every instance shares: the start is refused while `[db.main]`, `[db.cluster]` or `[director] queue_store` names a SQLite store, and SQLite stores can't hold node queues. |
+| `instance_id` | none | This instance's id, unique in the cluster: letters, digits, `.`, `_` and `-`, at most 128 characters. `FLWRS_INSTANCE_ID` overrides it (e.g. set from a pod's name). Required in cluster mode; there's no default, since host names aren't reliably unique in containers. An instance whose id another live instance holds waits (not ready) until that one stops, and says so in its log and the cluster's issues. |
+| `secret` | none | The secret instances sign their messages to each other with: 16 bytes or more, the same on every instance. Prefer `secret_file` or `FLWRS_CLUSTER_SECRET`. Required in cluster mode. |
+| `secret_file` | none | A file holding the secret (surrounding whitespace ignored). |
+| `labels` | `{}` | This instance's labels, `name = "value"` (names: letters, digits, `.`, `_`, `-`, `/`; values: letters, digits, `.`, `_`, `-`; at most 63 characters each). Listed with the instance; placement will use them. |
+| `lease_ttl` | `"15s"` | How long a lease lasts without a renewal, on the database's clock (at least `3s`): roughly how long a dead instance's work waits to be taken over. Each instance takes its leases as gone a little earlier (a fifth of this, at most 2 s), so it stops before another can start. |
+| `lease_renew_every` | `"5s"` | How often leases are renewed and the heartbeat written; at most a third of `lease_ttl`. |
+| `check_every` | `"5s"` | How often the cluster's change counter is read, as a backup for change notices that got lost. |
+
+### `[cluster.internal]`
+
+The channel instances notify each other on: a signed UDP datagram to every member when something changed (a join, a leave, a lease changing hands), so the others re-read the cluster database at once rather than at their next check. Losing notices only delays things until then.
+
+| Key | Default | What it does |
+|---|---|---|
+| `host` | `"0.0.0.0"` | The address to listen on. |
+| `port` | `7402` | The UDP port to listen on (0: a free one). Open it between instances. |
+| `advertise` | none (the `host`, when it's a specific address) | The host the other instances reach this one at (an address or a name; also used for the API and hub addresses the instance lists). `FLWRS_CLUSTER_ADVERTISE` overrides it. Required when `host` is a wildcard. |
+
+### `[cluster.files]`
+
+Where every instance keeps and finds the files uploaded to nodes and, unless `share_packages = false`, the plugin packages (required in cluster mode; [how it works](cluster.md#how-a-cluster-is-laid-out)). A location as the file plugins take it, by `type`, plus a few keys of the server's own. Locked against editing from the web UI, as the rest of `[cluster]`.
+
+| Key | Default | What it does |
+|---|---|---|
+| `type` | required | `local` (a folder every instance mounts: NFS, a cloud file share), `s3` (AWS and S3-compatible stores), `gcs`, `azure`. |
+| `root` | | `local`: the folder (relative to the server's working folder). `follow_links` (false): follow symlinks out of it. |
+| `bucket`, `prefix`, `provider`, `region`, `endpoint`, `account_id`, `path_style`, `access_key_id`, `conditional_writes` | | `s3`: as the file plugins' S3 location (`provider` aws / r2 / b2 / wasabi / spaces / minio / custom fills in the rest). |
+| `bucket`, `prefix`, `endpoint` | | `gcs`: as the file plugins' GCS location. |
+| `account`, `container`, `prefix`, `endpoint`, `auth`, … | | `azure`: as the file plugins' Azure location. |
+| `secret` / `secret_file` | none | S3's secret access key, Azure's account key, SAS token or client secret (`secret_file`: read from a file, trimmed). One or the other. |
+| `credentials_file` | none | `gcs`: a service account's JSON key (none: the machine's identity). |
+| `ca` | none | A PEM file of CAs to trust besides the system's (a private S3 endpoint). |
+| `grace` | `"1h"` | How long a shared file or package version no row names is kept before it's deleted (at least `60s`). |
+| `share_packages` | `true` | Plugin packages are installed into this location, and each instance fetches what it needs ([how](cluster.md#shared-plugin-packages)). `false`: each instance keeps its own installs in `[plugins] dir`, and you install every package on every instance yourself (e.g. the same `[plugins] install_dir` everywhere). Packages already in the location stay there either way. |
+| `max_upload_cache_bytes` | `10737418240` (10 GiB) | The most disk this instance's copies of uploaded files take (in `[director] files_dir`): copies of files no node has any more go, then the least recently used beyond the limit; never a file a running scene uses or one used in the last ten minutes. `0`: no limit. |
+| `max_package_cache_bytes` | `10737418240` (10 GiB) | The most disk this instance's copies of shared packages take (in `<[plugins] dir>/.shared`): beyond it the least recently used go, never one a running node or a configurator uses. `0`: no limit. |
+
+The location must answer at start-up (within 15 s), or the start is refused.
+
+## `[db.cluster]`
+
+Cluster mode's own database (only opened in cluster mode, so a single server never gets its tables): the instances, the leases, the change counters (also the change feed's, which the main database's write transactions bump) and the issues instances report; later the cluster's assignments. Its migrations run at start-up, one instance at a time. Locked against editing from the web UI.
+
+| Key | Default | What it does |
+|---|---|---|
+| `store` | `[db.main]`'s | The store holding it: `[db.main]`'s (a Postgres or MySQL / MariaDB store). Another store is refused at start-up: the main database's transactions write the change feed's counters here. |
+| `schema` | `"flwrs_cluster"` | Postgres stores: the schema holding its tables; MySQL / MariaDB stores: the database (created if missing). |
+
 ## `[hub]`
 
 Where plugins connect. The hub binds its port at start-up, before any plugin is launched, so local plugins are told the actual port.
@@ -221,6 +279,32 @@ The plugin registry. Installing a plugin installs code this server runs, so chan
 | `remote_configurator_urls` | `[]` | URL prefixes that remote nodes' configurator endpoints, and the files they return, may be at. A prefix matches itself and what follows it after a `/` or `?`. Empty: remote configurators are off. |
 | `install_dir` | none | A folder of packages (ZIPs) installed at start-up: a plugin not installed yet is installed, one installed in an older version is upgraded, the rest are left alone. For bundles that ship the server with its plugins. |
 
+## `[capabilities]`
+
+What this server's machine offers, for plugin packages with targets (manifest version 3: the first target whose requirements the machine meets is the one that runs). The server detects the basics itself (OS, architecture, libc and its version, CPU features, cores); this section adds what it can't see, and the probes that find more. `GET /api/server/capabilities` shows the result, where each part came from and every probe's last run; `POST /api/server/capabilities/probe` runs the probes again.
+
+| Key | Default | What it does |
+|---|---|---|
+| `labels` | `{}` | Labels this machine carries (`rack = "r1"`). In cluster mode `[cluster] labels` are added. |
+| `libraries` | `{}` | Libraries it has: name → version, or `"*"` for any. |
+| `accelerators` | `{}` | Accelerators it has: name → version, or `"*"`. |
+| `devices` | `[]` | Devices it has, each `{class, name, label?}` (`{class = "camera", name = "/dev/video0"}`). |
+| `probes_dir` | none | A folder of probes, run at start and whenever probes run: each file is a program that prints what it finds as JSON. `.sh` files run through `sh` (not on Windows), `.ps1` files through PowerShell (Windows only), anything else as a program. Locked on the server page. |
+| `allow_probe_upload` | `false` | Probes may be uploaded through the API (`PUT /api/probes/{name}`, `?os=` / `?arch=` to run them only there). They're kept in the main database, so every server sharing it runs them; that's code running on this server, so it's off by default and needs `[plugins] admin_token` (or a loopback client without one), as plugin uploads do. Deleting a probe needs only the token. Locked on the server page. |
+| `probe_timeout` | `"10s"` | How long a probe may run before it's stopped (a failed run adds nothing). |
+| `probe_every` | none | Run the probes again this often (at least `10s`), e.g. for devices that come and go. Without it they run at start, when plugins or uploaded probes change, and on request; a plugin's own probe may ask for its own interval. |
+| `max_probe_bytes` | `1048576` | Largest uploaded probe. |
+
+Besides the operator's folder and uploads, installed plugins may bring probes of their own (manifest `probes`): they run at install (before the package's target is picked) and whenever probes run. What's known first wins: the machine's own findings, then this section, then the probes (the folder's, plugins', uploads'); a later probe reporting another value for a known key is listed as a clash and ignored. Another server sharing the database picks up a new or deleted upload the next time its probes run.
+
+A probe prints one JSON object on its standard output and exits 0:
+
+```json
+{"version": 1, "capabilities": {"libraries": {"gstreamer-1.0": "1.22.0"}, "accelerators": {"cuda": "12.4"}, "devices": [{"class": "camera", "name": "/dev/video0", "label": "USB camera"}], "labels": {"gpu": "yes"}}, "warnings": []}
+```
+
+It runs with a clean environment (`PATH` kept, `FLWRS_PROBE_FORMAT=1`) in an empty working folder; its output is capped at 1 MiB. How to write one, and two ready-made base probes (`sh` and PowerShell): [probes](probes.md).
+
 ## `[telemetry]`
 
 The server's stats (per node: events, drops, queues, restarts, heartbeats, connections; hub-wide: memory and disk use) exported to a collector or to files. Without an entry, nothing is exported; the status API and the web UI still show the current numbers.
@@ -263,6 +347,9 @@ To local files (builds with the `telemetry-file` feature), one entry per format.
 | Variable | What it does |
 |---|---|
 | `FLWRS_SECRET_KEY` | The API's key, when neither `[http.auth] secret_key` nor `secret_key_file` is set. |
+| `FLWRS_INSTANCE_ID` | This instance's id in cluster mode, over `[cluster] instance_id` (empty = unset). |
+| `FLWRS_CLUSTER_SECRET` | The cluster secret, when neither `[cluster] secret` nor `secret_file` is set. |
+| `FLWRS_CLUSTER_ADVERTISE` | The host other instances reach this one at, over `[cluster.internal] advertise`. |
 | `OTEL_EXPORTER_OTLP_*`, `OTEL_METRIC_EXPORT_INTERVAL`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_SERVICE_NAME` | `[telemetry.otlp]` keys left unset (only when the section is present). |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` | Proxies for the server's outgoing HTTP (OTLP export, remote configurators). The OS proxy settings aren't read. |
 

@@ -19,7 +19,7 @@ use flwrs_plugin::package::configure::{self, Configured, Invocation};
 use flwrs_plugin::package::launch::check_file_name;
 use flwrs_plugin::package::{
     self, CONFIG_DIR, ConfigContent, LaunchSpec, Limits, MANIFEST_FILE, Manifest, SchemaSource,
-    current_platform, validate_launch_args,
+    validate_launch_args,
 };
 use flwrs_plugin::schema::payload::SchemaDefinition;
 use flwrs_plugin::schema::protocol::plugin_type::Enum as PluginType;
@@ -56,6 +56,10 @@ pub struct Target {
     unpacked: Option<Arc<tempfile::TempDir>>,
     /// Runs this instead of the manifest's configurator (e.g. cargo's build).
     configurator_program: Option<PathBuf>,
+    /// The folder of this machine's target in the package (manifest version
+    /// 3), as the server picks it; `""` without targets.
+    /// Which of the package's programs this machine runs.
+    fit: package::Fit,
     /// The configurator's last run (its files are the node's uploads).
     configured: Option<Arc<Configured>>,
     /// The node's folder: the plugin's working directory.
@@ -84,12 +88,23 @@ impl Target {
         };
         let manifest: Manifest = serde_json::from_str(&read(MANIFEST_FILE)?)
             .map_err(|e| format!("{MANIFEST_FILE}: {e}"))?;
-        let mut problems = manifest.validate(&current_platform());
+        let mut problems = manifest.validate();
+        let host = package::detect();
+        let fit = match manifest.targets {
+            None => package::Fit::Anywhere,
+            Some(_) => match manifest.fit(&host) {
+                Ok(fit) => fit,
+                Err(no) => {
+                    problems.push(format!(
+                        "no target of the package runs on this machine: {no}"
+                    ));
+                    package::Fit::Anywhere
+                }
+            },
+        };
         for (field, path) in manifest.file_references() {
             // Executables may come from cargo (`with_executable`, `with_configurator_executable`).
-            if !matches!(field, "executable" | "configurator.executable")
-                && !dir.join(path).is_file()
-            {
+            if !is_program(&field) && !dir.join(&path).is_file() {
                 problems.push(format!("{field} {path:?} is missing"));
             }
         }
@@ -112,7 +127,7 @@ impl Target {
             program: if remote {
                 PathBuf::new()
             } else {
-                cwd.join(&manifest.executable)
+                cwd.join(manifest.executable_path(&fit))
             },
             node: Arc::new(if remote {
                 tempfile::tempdir().map_err(|e| format!("temporary folder: {e}"))?
@@ -133,6 +148,7 @@ impl Target {
             uploads: vec![],
             unpacked: None,
             configurator_program: None,
+            fit,
             configured: None,
             remote: None,
         })
@@ -147,7 +163,7 @@ impl Target {
             zip,
             &dir,
             &Limits::default(),
-            &current_platform(),
+            Some(&package::detect()),
             &|_| vec![],
         )
         .map_err(|e| format!("{}: {e}", zip.display()))?;
@@ -252,6 +268,7 @@ impl Target {
         };
         let inv = Invocation {
             package_dir: &self.cwd,
+            fit: self.fit,
             executable: self.configurator_program.as_deref(),
             manifest: &self.manifest,
             spec: &spec,
@@ -326,6 +343,7 @@ impl Target {
         Ok(configure::preflight_with(
             &Invocation {
                 package_dir: &self.cwd,
+                fit: self.fit,
                 executable: self.configurator_program.as_deref(),
                 manifest: &self.manifest,
                 spec: &spec,
@@ -557,6 +575,12 @@ fn protocol_type(t: package::PluginType) -> PluginType {
         package::PluginType::Sink => PluginType::Sink,
         package::PluginType::Transform => PluginType::Transform,
     }
+}
+
+/// A manifest reference to a program (an executable, a configurator's), which
+/// a build may provide instead of the package folder.
+pub(crate) fn is_program(field: &str) -> bool {
+    package::manifest::is_program_field(field) && !field.starts_with("probes[")
 }
 
 #[cfg(test)]

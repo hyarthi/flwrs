@@ -110,6 +110,8 @@ pub(crate) struct StatsSnapshot {
     pub overview: Overview,
     /// `(scene id, status)`, sorted by id.
     pub scenes: Vec<(String, SceneStatus)>,
+    /// This instance in its cluster, in cluster mode.
+    pub cluster: Option<crate::modules::cluster::ClusterStats>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
@@ -175,6 +177,10 @@ pub(crate) enum DirectorCommand {
     Snapshot {
         reply: oneshot::Sender<StatsSnapshot>,
     },
+    /// Answered at once by the command loop: it runs (readiness).
+    Ping {
+        reply: oneshot::Sender<()>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -229,6 +235,16 @@ impl DirectorHandle {
                 scene_id: scene_id.to_string(),
                 reply,
             })
+            .await
+            .map_err(|_| DirectorError::Unavailable)?;
+        wait.await.map_err(|_| DirectorError::Unavailable)
+    }
+
+    /// Whether the director's command loop answers (readiness).
+    pub(crate) async fn ping(&self) -> Result<(), DirectorError> {
+        let (reply, wait) = oneshot::channel();
+        self.tx
+            .send(DirectorCommand::Ping { reply })
             .await
             .map_err(|_| DirectorError::Unavailable)?;
         wait.await.map_err(|_| DirectorError::Unavailable)

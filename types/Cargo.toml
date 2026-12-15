@@ -21,7 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true # RFC 3339 datetimes
 base64.workspace = true # bytes in JSON, the base64 encodings
-ring.workspace = true # SHA-2 (digest)
+aws-lc-rs.workspace = true # SHA-2 (digest)
 crc32fast.workspace = true # digest's checksums
 twox-hash.workspace = true
 mlua = { workspace = true, optional = true }

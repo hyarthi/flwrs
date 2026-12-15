@@ -37,7 +37,7 @@ serde_json.workspace = true
 rusqlite.workspace = true # the checkpoint file
 parking_lot.workspace = true
 jiff.workspace = true # schedules
-ring.workspace = true # row hashes (emit changes)
+aws-lc-rs.workspace = true # row hashes (emit changes)
 
 [dev-dependencies]
 flwrs-plugin = { workspace = true, features = ["package"] }

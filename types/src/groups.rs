@@ -55,14 +55,19 @@ impl Policy {
     }
 }
 
-/// Where members run relative to each other.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Where members run relative to each other, and where they may run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Placement {
     pub strategy: Strategy,
     /// A rule that must hold; otherwise a preference.
     #[serde(default)]
     pub required: bool,
+    /// Labels the machine running the members must have, each with this
+    /// value (a selector; empty = anywhere). The level says whether it
+    /// takes them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -136,7 +136,13 @@ impl Service {
                 .map_err(io_error)?;
             read_only(&stored);
         }
+        crate::modules::shared_files::publish(&stored, &stored_name(name, &sha256))
+            .await
+            .map_err(ServiceError::Unknown)?;
         let mut tx = conn.begin().await?;
+        if store == Store::Live {
+            unchanged_since(&mut *tx, &scene).await?;
+        }
         let upload = tx
             .put_upload(
                 store,
@@ -349,7 +355,13 @@ impl Service {
                 "upload {name:?} is the key of the node's configurator client certificate; it can't be downloaded"
             )));
         }
-        let path = self.files.files_dir.join(upload.stored_name());
+        let path = crate::modules::shared_files::ensure(
+            &self.files.files_dir,
+            &upload.name,
+            &upload.sha256,
+        )
+        .await
+        .map_err(ServiceError::Unknown)?;
         Ok((upload, path))
     }
 
@@ -408,6 +420,9 @@ impl Service {
             }
         }
         let mut tx = conn.begin().await?;
+        if store == Store::Live {
+            unchanged_since(&mut *tx, &scene).await?;
+        }
         if tx.delete_upload(store, node_id, name).await? == 0 {
             return Err(ServiceError::NotFound("upload"));
         }
@@ -446,6 +461,22 @@ impl Service {
             .map_err(io_error)?;
         log::info!("Scene service: emptied the folder of node [{node_id}]");
         Ok(())
+    }
+
+    /// The stored names of every file a row names (live, drafts, undo
+    /// history): what the shared files keep.
+    #[cfg_attr(
+        not(feature = "cluster"),
+        allow(dead_code, reason = "the shared files' garbage collection")
+    )]
+    pub(crate) async fn stored_files(&self) -> Result<HashSet<String>, ServiceError> {
+        let mut conn = self.conn().await?;
+        Ok(conn
+            .stored_files()
+            .await?
+            .into_iter()
+            .map(|(name, sha)| stored_name(&name, &sha))
+            .collect())
     }
 
     /// Removes stored files no node has any more, and unfinished uploads.

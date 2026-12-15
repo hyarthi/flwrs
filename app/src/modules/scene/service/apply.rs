@@ -210,6 +210,8 @@ impl Service {
         target: &TargetGraph,
     ) -> Result<Applied, ServiceError> {
         let id = &scene.id;
+        // The target was made from reads before the transaction.
+        unchanged_since(&mut *tx, scene).await?;
         let duplicates = tunnels::duplicate_ids(&mut *tx).await?;
         if scene.name != target.name
             || scene.max_hops != target.max_hops

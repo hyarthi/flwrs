@@ -34,6 +34,23 @@ How the plugin is built depends on what its folder contains:
 - **Neither**: the manifest's executable goes in as it is, e.g. a script.
 - **A remote plugin definition** (`"launch": "remote"` in the manifest: a plugin that runs elsewhere, which the server only describes): nothing is built. The package holds the manifest and its files, without an executable or a platform (`<id>-<version>.zip`), and the server takes it like any package. It goes where the folder's builds go: `<cargo target dir>/plugins/` in a Rust crate (without `[build]`), `dist/` otherwise.
 
+### Several targets in one package
+
+A plugin built per platform (Rust, Go, C, …) can ship one package with a program per target (manifest version 3): the server runs the first target whose `requires` its machine meets. List the targets in `trellis.toml` as `[[targets]]`, in order of preference, and build some or all of them:
+
+```sh
+flwrs-trellis package path/to/plugin --all-targets                 # → <id>-<version>-multi.zip
+flwrs-trellis package path/to/plugin --targets linux-gnu           # → <id>-<version>-linux-gnu.zip
+flwrs-trellis merge a-linux-gnu.zip a-linux-musl.zip [--order linux-gnu,linux-musl] [--out dist/]
+flwrs-trellis retarget a-0.1.0-linux-x86_64.zip --key linux-gnu [--requires '{"libc":{"name":"glibc","min":"2.28"}}'] [--out dir/]
+```
+
+Each target is built on its own (a Rust crate with `--target <triple>` and its features; a `[build]` command with `TRELLIS_TARGET` and `TRELLIS_TARGET_KEY` set, its `executable` the target's) and packed into `targets/<key>/`; the files every target shares stay at the root. The packed manifest becomes version 3: `platforms` goes, `targets` lists each target's `key`, `dir` and `requires` (its `os` and `arch` filled in from the triple when not given), and its own `executable` / `configurator` where those differ from the manifest's (a Windows build's `.exe`). `merge` puts per-target packages of one version together (e.g. built on different machines): they must be the same apart from their targets (the manifest without `targets`, and every file outside the targets' folders), and a target found in several must be identical in each. Merging every target's package gives the same bytes as building them all at once. A server does the same when a package of the installed version brings other targets ([plugin spec](../docs/plugin-spec.md#21-targets-a-build-per-machine)), so per-target packages can also be uploaded one after another.
+
+A manifest that already names its `targets` (programs built by other tools, in their folders) is packed as it is: nothing is built.
+
+`retarget` turns a package built for one platform (`package --target <triple>`: manifest `platforms` with one entry) into a single-target package that `merge` takes: its programs (the executable, the configurator, and any other executable file but probes) move into `targets/<key>/`, the rest stays at the root, and the target requires the platform's `os` and `arch` plus what `--requires` adds. The manifest's program names lose a `.exe`, which a Windows target then names itself, so Windows builds merge with the others. flwrs' own releases make their multi-platform plugin bundle this way, from the per-platform builds.
+
 The package holds the manifest, the executable (mode 0755), the files the manifest references, the files its launch-args schema names (a code field's `definitions`, a field's `x-flwrs-template`, a graph setting's catalog), and the `[package] include` patterns. It's reproducible: the same input gives the same bytes.
 
 ## `audit`
@@ -267,6 +284,13 @@ features = []
 no_default_features = true
 manifest = "manifest.edge.json"
 binaries = []                    # Rust crates: more of its binaries, built and packed beside the executable
+
+[[targets]]                      # flwrs-trellis package --targets <key>,… / --all-targets (in order of preference)
+key = "linux-gnu"
+triple = "x86_64-unknown-linux-gnu"   # cargo --target; a [build] command gets TRELLIS_TARGET (+ TRELLIS_TARGET_KEY)
+requires = { libc = { name = "glibc", min = "2.28" } }   # os / arch from the triple
+features = []                    # added to the flavor's; no_default_features = false
+executable = "dist/linux-gnu/plugin"   # with [build]: what it built for this target
 
 [uploads]                        # files uploaded to the node, for "source": "upload" launch args
 "model.onnx" = "tests/model.onnx"

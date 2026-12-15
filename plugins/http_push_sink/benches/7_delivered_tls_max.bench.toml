@@ -1,4 +1,4 @@
-# TLS (rustls, ring): one SSE subscriber takes each event; compare with 1_delivered_max for the encryption overhead.
+# TLS (rustls, aws-lc-rs): one SSE subscriber takes each event; compare with 1_delivered_max for the encryption overhead.
 name = "delivered, 1 subscriber, TLS, max load"
 launch_args = "delivered_tls.json"
 payloads = ["payloads/small.json"]

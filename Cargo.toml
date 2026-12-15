@@ -112,7 +112,7 @@ rusqlite = { version = "0.44.0", features = ["bundled"] }
 s3s = { version = "0.17.0", default-features = false } # tests: an S3 server in the test process (flwrs-plugin-kit `s3-test-server`)
 s3s-fs = { version = "0.17.0", default-features = false } # tests: its file-system backend
 object_store = { version = "0.14.2", default-features = false } # the file plugins' object stores (S3, GCS, Azure; features per backend in the kit)
-redis = { version = "1.8.4", default-features = false, features = ["script", "cluster", "sentinel", "tls-rustls"] } # the kv plugin's Redis backend (sync; rustls on ring)
+redis = { version = "1.8.4", default-features = false, features = ["script", "cluster", "sentinel", "tls-rustls"] } # the kv plugin's Redis backend (sync; rustls on aws-lc-rs)
 glob = "0.3.4" # trellis: test/bench file lists and package include/exclude patterns
 # The serial source: text lines decoded by a pattern with named groups (already in the tree).
 memchr = "2.8.3" # serial framing: SIMD searches for sync and delimiter bytes
@@ -128,16 +128,16 @@ croner = { version = "4.0.3", default-features = false, features = ["jiff"] }
 # The server's SQLite and Postgres pools (its `managed` core; deadpool-postgres builds on it too).
 deadpool = { version = "0.13.1", default-features = false, features = ["managed", "rt_tokio_1"] }
 # The server's Postgres stores (main DB, node queues): the client, its pool
-# and TLS through our rustls (ring) config.
+# and TLS through our rustls (aws-lc-rs) config.
 tokio-postgres = { version = "0.7.19", default-features = false, features = ["runtime", "with-chrono-0_4"] }
 deadpool-postgres = { version = "0.15.0", default-features = false, features = ["rt_tokio_1"] }
-tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["ring"] }
-mysql_async = { version = "0.37.1", default-features = false, features = ["default-rustls-ring"] } # the SQL plugins' MySQL / MariaDB back-end (rustls on ring); the kit adds `binlog` for the change stream
+tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["aws-lc-rs"] }
+mysql_async = { version = "0.37.1", default-features = false, features = ["default-rustls"] } # the SQL plugins' MySQL / MariaDB back-end (rustls on aws-lc-rs); the kit adds `binlog` for the change stream
 postgres-protocol = "0.6.13" # the SQL CDC source's replication connection (tokio-postgres has none)
 rust-embed = { version = "8.13.0", features = ["debug-embed", "interpolate-folder-path", "mime-guess"] }
 sha256 = "1.6.0"
 getrandom = "0.4.3"
-ring = "0.17.14" # web UI / API sessions: HKDF + ChaCha20-Poly1305 (already in the tree through rustls)
+aws-lc-rs = "1.19.0" # the one crypto library: rustls' provider everywhere, and hashes, HMAC, HKDF, AEAD, randomness
 fs4 = "1.1.0"
 flate2 = "1.1.10"
 # Lua 5.4 for edge mappings, compiled from vendored C sources (needs a C compiler for the target).
@@ -175,14 +175,16 @@ prost-build = "0.14.4"
 protoc-bin-vendored = "3.3.0"
 bytes = "1.12.1"
 
-# TLS for remote plugins (ring: cross-compiles without cmake)
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
-# MQTT plugins: the client with rustls but no crypto provider of its own (the plugins pass a ring config, so no aws-lc / cmake); the broker only for tests
+# TLS everywhere, on aws-lc-rs (aws-lc-sys builds with a C compiler alone:
+# no cmake, no bindgen); hybrid post-quantum key exchange (X25519MLKEM768)
+# first, classical groups for peers without it
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
+# MQTT plugins: the client with rustls but no crypto provider of its own (the plugins pass our aws-lc-rs config); the broker only for tests
 rumqttc = { version = "0.25.1", default-features = false, features = ["use-rustls-no-provider"] }
 rumqttd = { version = "0.20.0", default-features = false }
 webpki-roots = "1.0.12"
-# WebSocket sink: rustls through our own ring config (no aws-lc), no default connector
+# WebSocket sink: rustls through our own aws-lc-rs config, no default connector
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "__rustls-tls"] }
 # HTTP source: OpenAPI 3.1 (without preserve-order: it would switch serde_json's maps to insertion order workspace-wide), YAML specs
 oas3 = { version = "0.22.0", default-features = false }
@@ -212,8 +214,8 @@ enumset = "1.1.13"
 x509-parser = "0.18.1"
 
 # Computer vision (cv source): ONNX Runtime (pinned: a release candidate, its
-# API moves between them; the build downloads the runtime, over rustls with
-# ring, so no native TLS) and tract (pure Rust, for devices ONNX Runtime
+# API moves between them; the build downloads the runtime, over rustls, so
+# no native TLS) and tract (pure Rust, for devices ONNX Runtime
 # doesn't support).
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls", "copy-dylibs", "api-31"] }
 tract-onnx = "0.23.10"
@@ -227,7 +229,7 @@ cc = "1.11.0"
 # trellis bench: latency histograms and process sampling
 hdrhistogram = { version = "7.6.0", default-features = false }
 sysinfo = { version = "0.40.3", default-features = false, features = ["system"] }
-rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 tower = { version = "0.5.3", features = ["util"] }
 http-body-util = "0.1.5"
 # The plugins' HTTP server core (plugins/kit): HTTP/1.1 + HTTP/2 (+ h2c) on our own accept loop

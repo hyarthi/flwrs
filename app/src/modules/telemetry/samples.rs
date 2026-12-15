@@ -76,6 +76,15 @@ metrics! {
     HUB_QUEUED_MEMORY_LIMIT = "flwrs.hub.queued_memory.limit", Gauge, "By", "The hub-wide queue budget";
     SPILL_MEMORY = "flwrs.spill.memory.usage", Gauge, "By", "Memory used by spilling queues";
     SPILL_DISK = "flwrs.spill.disk.usage", Gauge, "By", "Bytes in spool files";
+    CLUSTER_UP = "flwrs.cluster.member.up", Gauge, "1", "1 if this instance is a cluster member in good standing (joined, the cluster database answers), else 0";
+    CLUSTER_MEMBERS = "flwrs.cluster.members", Gauge, "{instance}", "Live cluster members this instance sees (itself included)";
+    CLUSTER_ASSIGNER = "flwrs.cluster.assigner", Gauge, "1", "1 if this instance holds the assigner lease, else 0";
+    CLUSTER_MEMBERSHIP_CHANGES = "flwrs.cluster.membership.changes", Counter, "{change}", "Changes to the set of live members this instance saw";
+    CLUSTER_ASSIGNER_CHANGES = "flwrs.cluster.assigner.changes", Counter, "{change}", "Changes of the assigner lease's holder this instance saw";
+    CLUSTER_RENEWAL_FAILURES = "flwrs.cluster.lease.renewal_failures", Counter, "{renewal}", "Lease renewals that failed or didn't answer in time";
+    CLUSTER_LEASES_LOST = "flwrs.cluster.leases.lost", Counter, "{lease}", "Leases this instance lost (not renewed in time, refused, replaced)";
+    CLUSTER_BACKBONE_ERRORS = "flwrs.cluster.backbone.errors", Counter, "{error}", "Calls to the cluster database that failed or didn't answer in time";
+    CLUSTER_GOSSIP_REFUSED = "flwrs.cluster.gossip.refused", Counter, "{datagram}", "Datagrams on the internal channel not signed with the cluster's secret";
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -178,6 +187,17 @@ pub(crate) fn from_snapshot(snapshot: &StatsSnapshot, time: SystemTime) -> Sampl
                 }
             }
         }
+    }
+    if let Some(c) = &snapshot.cluster {
+        push(CLUSTER_UP, vec![], u64::from(c.ready));
+        push(CLUSTER_MEMBERS, vec![], c.members_alive);
+        push(CLUSTER_ASSIGNER, vec![], u64::from(c.assigner));
+        push(CLUSTER_MEMBERSHIP_CHANGES, vec![], c.membership_changes);
+        push(CLUSTER_ASSIGNER_CHANGES, vec![], c.assigner_changes);
+        push(CLUSTER_RENEWAL_FAILURES, vec![], c.renewal_failures);
+        push(CLUSTER_LEASES_LOST, vec![], c.leases_lost);
+        push(CLUSTER_BACKBONE_ERRORS, vec![], c.backbone_errors);
+        push(CLUSTER_GOSSIP_REFUSED, vec![], c.gossip_refused);
     }
     // Only nodes whose plugin answered a ping have a round trip.
     for (labels, rtt) in rtts {
@@ -284,6 +304,7 @@ mod tests {
                     failed_update: None,
                 },
             )],
+            cluster: None,
         };
         let samples = from_snapshot(&snapshot, SystemTime::UNIX_EPOCH).samples;
         let value = |name: &str| {
@@ -325,5 +346,27 @@ mod tests {
         assert_eq!(value("flwrs.hub.connections.pending").unwrap().1, 2.0);
         assert_eq!(value("flwrs.hub.connections.refused_busy").unwrap().1, 3.0);
         assert_eq!(value("flwrs.hub.handshakes.failed").unwrap().1, 4.0);
+        assert!(value("flwrs.cluster.members").is_none(), "not clustered");
+
+        let mut snapshot = snapshot;
+        snapshot.cluster = Some(crate::modules::cluster::ClusterStats {
+            ready: true,
+            assigner: true,
+            members_alive: 3,
+            leases_lost: 1,
+            ..Default::default()
+        });
+        let samples = from_snapshot(&snapshot, SystemTime::UNIX_EPOCH).samples;
+        let value = |name: &str| {
+            samples
+                .iter()
+                .find(|s| s.metric.name == name)
+                .map(|s| (s.labels.clone(), s.value))
+        };
+        assert_eq!(value("flwrs.cluster.members"), Some((vec![], 3.0)));
+        assert_eq!(value("flwrs.cluster.member.up").unwrap().1, 1.0);
+        assert_eq!(value("flwrs.cluster.assigner").unwrap().1, 1.0);
+        assert_eq!(value("flwrs.cluster.leases.lost").unwrap().1, 1.0);
+        assert_eq!(value("flwrs.cluster.gossip.refused").unwrap().1, 0.0);
     }
 }

@@ -1,4 +1,4 @@
-//! The TLS client configuration (rustls with ring): the broker's
+//! The TLS client configuration (rustls with aws-lc-rs): the broker's
 //! certificate checked against an uploaded CA or the bundled Mozilla roots,
 //! an optional client certificate (mTLS), and a development-only switch that
 //! skips verification.
@@ -19,7 +19,7 @@ pub struct TlsFiles<'a> {
 }
 
 pub fn client_config(files: &TlsFiles) -> Result<Arc<ClientConfig>, Vec<String>> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut problems = vec![];
     let mut roots = RootCertStore::empty();
     match files.ca {

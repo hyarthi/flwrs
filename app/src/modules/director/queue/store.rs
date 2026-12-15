@@ -221,6 +221,9 @@ impl QueueBackend for Unsupported {
 #[derive(Clone)]
 pub(crate) struct QueueStores {
     by_name: Arc<BTreeMap<String, Arc<dyn QueueBackend>>>,
+    /// Stores that exist but queues may not use, with why (SQLite stores in
+    /// cluster mode).
+    refused: Arc<BTreeMap<String, String>>,
     default_store: String,
 }
 
@@ -228,10 +231,38 @@ impl QueueStores {
     /// A backend per configured store. Two file stores that would share a
     /// spool folder are refused (each collects the other's files otherwise).
     pub(crate) fn new(stores: &Stores, settings: &QueueStoreSettings) -> Result<Self, String> {
+        Self::build(stores, settings, false)
+    }
+
+    /// Like [`new`](Self::new), but only stores every instance of a cluster
+    /// shares: a SQLite store is refused to any queue that names it (a
+    /// `check` problem; the scene doesn't load), and can't be the default.
+    pub(crate) fn shared_only(
+        stores: &Stores,
+        settings: &QueueStoreSettings,
+    ) -> Result<Self, String> {
+        Self::build(stores, settings, true)
+    }
+
+    fn build(
+        stores: &Stores,
+        settings: &QueueStoreSettings,
+        shared_only: bool,
+    ) -> Result<Self, String> {
         let mut by_name: BTreeMap<String, Arc<dyn QueueBackend>> = BTreeMap::new();
+        let mut refused = BTreeMap::new();
         let mut roots: HashMap<std::path::PathBuf, String> = HashMap::new();
         for (name, config) in stores.iter() {
             let backend: Arc<dyn QueueBackend> = match config {
+                StoreConfig::Sqlite(_) if shared_only => {
+                    refused.insert(
+                        name.to_string(),
+                        format!(
+                            "store \"{name}\" is a SQLite store: cluster mode needs stores every instance shares (Postgres, MySQL / MariaDB)"
+                        ),
+                    );
+                    continue;
+                }
                 StoreConfig::Sqlite(sqlite) => {
                     let root = sqlite.resolve(&settings.spool_dir);
                     if let Some(other) = roots.insert(root.clone(), name.to_string()) {
@@ -275,8 +306,12 @@ impl QueueStores {
         stores
             .get(&settings.default_store)
             .map_err(|e| format!("[director] queue_store: {e}"))?;
+        if let Some(why) = refused.get(&settings.default_store) {
+            return Err(format!("[director] queue_store: {why}"));
+        }
         Ok(Self {
             by_name: Arc::new(by_name),
+            refused: Arc::new(refused),
             default_store: settings.default_store.clone(),
         })
     }
@@ -308,6 +343,7 @@ impl QueueStores {
                     .map(|b| (b.name().to_string(), b))
                     .collect(),
             ),
+            refused: Arc::default(),
             default_store,
         }
     }
@@ -319,6 +355,9 @@ impl QueueStores {
 
     /// The backend of the store called `name`.
     pub(crate) fn get(&self, name: &str) -> Result<Arc<dyn QueueBackend>, StoreError> {
+        if let Some(why) = self.refused.get(name) {
+            return Err(StoreError::Refused(why.clone()));
+        }
         self.by_name
             .get(name)
             .cloned()

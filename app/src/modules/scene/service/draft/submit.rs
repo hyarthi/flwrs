@@ -8,6 +8,12 @@
 //! unchanged and live hasn't moved on. Every draft edit clears the mark
 //! (`query::touch`), and the task, which watches the service's changes, then
 //! stops and kills a running check.
+//!
+//! In cluster mode a submit doesn't wait: it's committed once the draft
+//! passes its check, which also places it (some live instance must be able
+//! to run each local node's plugin), and the director runs the pre-flight
+//! checks where the scene runs (its `WAITING` state, the old graph kept
+//! meanwhile).
 
 use super::*;
 use crate::modules::configurator::{self, PreflightTarget};
@@ -124,7 +130,14 @@ impl Service {
         let scene = self.get_scene(scene_id).await?;
         // A new submit replaces a wait, and an earlier verdict.
         self.clear_submit(scene_id).await?;
-        if scene.enabled && !disable && check.problems.is_empty() {
+        // In a cluster the scene may run on any instance: the check above
+        // placed it (a plugin no live instance can run is a problem), and
+        // the runtime pre-flight is the director's, wherever it runs.
+        if scene.enabled
+            && !disable
+            && check.problems.is_empty()
+            && !crate::modules::cluster::enabled()
+        {
             let (snapshot, targets) = self.submit_targets(&draft).await?;
             if !targets.is_empty() {
                 let retry = self.preflight_retry.for_scene(&scene.defaults);
@@ -165,6 +178,9 @@ impl Service {
         let targets = if ids.is_empty() {
             vec![]
         } else {
+            crate::modules::shared_files::ensure_snapshot(&self.files.files_dir, &snapshot)
+                .await
+                .map_err(ServiceError::Unknown)?;
             configurator::preflight_targets(&snapshot, &self.files.files_dir, Some(&ids))
         };
         Ok((snapshot, targets))
@@ -199,7 +215,9 @@ impl Service {
                     vec![],
                 ));
             }
-            conn.mark_waiting(scene_id, &id).await?;
+            let mut tx = conn.begin().await?;
+            tx.mark_waiting(scene_id, &id).await?;
+            tx.commit().await?;
             let replaced = self.submit_waits.lock().insert(
                 scene_id.to_string(),
                 SubmitWait {
@@ -391,7 +409,9 @@ impl Service {
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
         let text = serde_json::to_string(issues).expect("issues serialize");
-        conn.set_wait_problems(scene_id, id, &text).await?;
+        let mut tx = conn.begin().await?;
+        tx.set_wait_problems(scene_id, id, &text).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -407,7 +427,9 @@ impl Service {
             let _guard = self.lock.lock().await;
             let mut conn = self.conn().await?;
             let text = serde_json::to_string(issues).expect("issues serialize");
-            conn.mark_failed(scene_id, id, &text, message).await?;
+            let mut tx = conn.begin().await?;
+            tx.mark_failed(scene_id, id, &text, message).await?;
+            tx.commit().await?;
             Ok(())
         }
         .await;
@@ -426,7 +448,10 @@ impl Service {
         }
         let _guard = self.lock.lock_read().await;
         let mut conn = self.conn().await?;
-        if conn.clear_submit(scene_id).await? > 0 {
+        let mut tx = conn.begin().await?;
+        let cleared = tx.clear_submit(scene_id).await?;
+        tx.commit().await?;
+        if cleared > 0 {
             self.lock.bump();
         }
         Ok(())
@@ -435,7 +460,9 @@ impl Service {
     /// At start-up: no wait survives a restart. Live never changed.
     pub(crate) async fn fail_stale_submits(&self) -> Result<(), ServiceError> {
         let mut conn = self.conn().await?;
-        let failed = conn.fail_all_waiting(RESTARTED).await?;
+        let mut tx = conn.begin().await?;
+        let failed = tx.fail_all_waiting(RESTARTED).await?;
+        tx.commit().await?;
         if failed > 0 {
             log::warn!("Scene service: {failed} draft submit(s) were waiting at the last stop");
         }
@@ -530,6 +557,7 @@ impl Service {
                 .collect(),
         };
         let mut tx = conn.begin().await?;
+        super::draft_unchanged_since(&mut *tx, scene_id, update_time).await?;
         let applied = self.apply_graph(&mut *tx, &scene, &target).await?;
         tx.delete_draft(scene_id).await?;
         if disable {

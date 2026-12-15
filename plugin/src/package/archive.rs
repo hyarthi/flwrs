@@ -4,6 +4,7 @@
 
 use super::launch::LaunchSpec;
 use super::manifest::{MANIFEST_FILE, Manifest, RESERVED_ENTRY};
+use super::targets::Capabilities;
 use crate::schema::rules;
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -74,17 +75,18 @@ fn invalid(msg: impl Into<String>) -> PackageError {
 }
 
 /// Validates the ZIP at `zip_path` without extracting it: everything the
-/// server checks at upload for a hub running on `platform`.
+/// server checks at upload. With `host`, the package must also have programs
+/// that machine runs (see [`Manifest::fit`]).
 pub fn validate(
     zip_path: &Path,
     limits: &Limits,
-    platform: &str,
+    host: Option<&Capabilities>,
     extra: ExtraCheck,
 ) -> Result<Package, PackageError> {
     let mut archive = ZipArchive::new(File::open(zip_path)?)
         .map_err(|e| invalid(format!("not a valid ZIP archive: {e}")))?;
     let entries = inspect_entries(&mut archive, limits)?;
-    read_package(&mut archive, &entries, platform, extra)
+    read_package(&mut archive, &entries, host, extra)
 }
 
 /// Validates the ZIP at `zip_path` and, if it's valid, extracts it into `dest`
@@ -93,18 +95,15 @@ pub fn extract_and_validate(
     zip_path: &Path,
     dest: &Path,
     limits: &Limits,
-    platform: &str,
+    host: Option<&Capabilities>,
     extra: ExtraCheck,
 ) -> Result<Package, PackageError> {
     let mut archive = ZipArchive::new(File::open(zip_path)?)
         .map_err(|e| invalid(format!("not a valid ZIP archive: {e}")))?;
     let entries = inspect_entries(&mut archive, limits)?;
-    let package = read_package(&mut archive, &entries, platform, extra)?;
-    let mut executables = vec![package.manifest.executable.as_str()];
-    if let Some(c) = &package.manifest.configurator {
-        executables.push(c.executable.as_str());
-    }
-    executables.retain(|e| !e.is_empty()); // a remote plugin definition
+    let package = read_package(&mut archive, &entries, host, extra)?;
+    let programs = package.manifest.programs();
+    let executables: Vec<&str> = programs.iter().map(String::as_str).collect();
     extract(&mut archive, &entries, dest, limits, &executables)?;
     Ok(package)
 }
@@ -217,7 +216,7 @@ fn inspect_entries(
 fn read_package(
     archive: &mut ZipArchive<File>,
     entries: &[Entry],
-    platform: &str,
+    host: Option<&Capabilities>,
     extra: ExtraCheck,
 ) -> Result<Package, PackageError> {
     let find = |path: &str| -> Option<&Entry> {
@@ -237,7 +236,16 @@ fn read_package(
     let manifest: Manifest = serde_json::from_value(manifest_value.clone())
         .map_err(|e| invalid(format!("{MANIFEST_FILE}: {e}")))?;
 
-    let mut errors = manifest.validate(platform);
+    let mut errors = manifest.validate();
+    if errors.is_empty()
+        && let Some(host) = host
+        && let Err(no) = manifest.fit(host)
+    {
+        errors.push(match &manifest.targets {
+            Some(_) => format!("no target of the package runs on this machine: {no}"),
+            None => no.to_string(),
+        });
+    }
     let mut warnings = manifest.warnings();
     errors.extend(extra(&manifest));
     if entries
@@ -249,7 +257,7 @@ fn read_package(
         ));
     }
     for (field, path) in manifest.file_references() {
-        match find(path) {
+        match find(&path) {
             Some(e) if !e.is_dir => {}
             Some(_) => errors.push(format!("{field} {path:?} is a directory, not a file")),
             None => errors.push(format!("{field} {path:?} is missing from the package")),
@@ -454,7 +462,11 @@ mod tests {
     use std::io::Write;
     use zip::write::SimpleFileOptions;
 
-    const PLATFORM: &str = "test-os-test-arch";
+    const PLATFORM: &str = "testos-testarch";
+
+    fn host() -> Capabilities {
+        Capabilities::of_platform("testos", "testarch")
+    }
 
     fn no_extra(_: &Manifest) -> Vec<String> {
         vec![]
@@ -527,7 +539,7 @@ mod tests {
             &zip_path,
             &dir.path().join("out"),
             &limits(),
-            PLATFORM,
+            Some(&host()),
             &no_extra,
         );
         (dir, result)
@@ -556,7 +568,7 @@ mod tests {
         valid_package(&zip_path, "test-sink", "1.0.0");
         let out = dir.path().join("out");
         let package =
-            extract_and_validate(&zip_path, &out, &limits(), PLATFORM, &no_extra).unwrap();
+            extract_and_validate(&zip_path, &out, &limits(), Some(&host()), &no_extra).unwrap();
         assert_eq!(package.manifest.id, "test-sink");
         assert!(package.launch_args_schema.is_some() && package.in_schema.is_some());
         assert!(package.out_schema.is_none());
@@ -577,7 +589,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let zip_path = dir.path().join("p.zip");
         valid_package(&zip_path, "test-sink", "1.0.0");
-        let package = validate(&zip_path, &limits(), PLATFORM, &no_extra).unwrap();
+        let package = validate(&zip_path, &limits(), Some(&host()), &no_extra).unwrap();
         assert_eq!(package.manifest.id, "test-sink");
         assert_eq!(
             std::fs::read_dir(dir.path()).unwrap().count(),
@@ -586,11 +598,74 @@ mod tests {
         );
 
         let extra = |m: &Manifest| vec![format!("extra check saw {}", m.id)];
-        let err = validate(&zip_path, &limits(), PLATFORM, &extra).unwrap_err();
+        let err = validate(&zip_path, &limits(), Some(&host()), &extra).unwrap_err();
         assert!(
             err.to_string().contains("extra check saw test-sink"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn version_3_targets_are_checked_and_extracted() {
+        let manifest = r#"{"manifest_version": 3, "id": "multi", "name": "Multi", "version": "1.0.0",
+            "type": "SINK", "executable": "run", "payload_schemas": {"in": "schema/in.json"},
+            "targets": [
+                {"key": "other", "dir": "targets/other", "requires": {"os": "elsewhere"}},
+                {"key": "here", "dir": "targets/here", "requires": {"os": "testos"}}],
+            "probes": [{"executable": "probes/find.sh"}]}"#;
+        let items = [
+            Item::File("manifest.json", manifest.as_bytes()),
+            Item::File("targets/other/run", b"#!/bin/sh\n"),
+            Item::File("targets/here/run", b"#!/bin/sh\n"),
+            Item::File("probes/find.sh", b"echo {}\n"),
+            Item::File("schema/in.json", IN_SCHEMA.as_bytes()),
+        ];
+        let (dir, r) = run(&items);
+        let package = r.unwrap();
+        assert_eq!(
+            package.manifest.fit(&host()),
+            Ok(super::super::Fit::Target(1))
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for program in ["targets/other/run", "targets/here/run", "probes/find.sh"] {
+                let mode = fs::metadata(dir.path().join("out").join(program))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o111, 0o111, "{program} is executable");
+            }
+        }
+        // A target's program must be there; a host it doesn't fit is named.
+        let (_d, r) = run(&items[..1]
+            .iter()
+            .chain(&items[2..])
+            .map(|i| match i {
+                Item::File(n, d) => Item::File(n, d),
+                _ => unreachable!(),
+            })
+            .collect::<Vec<_>>());
+        let errors = errors_of(r);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("executable (target other) \"targets/other/run\" is missing")),
+            "{errors:?}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("p.zip");
+        build_zip(&zip_path, &items);
+        let elsewhere = Capabilities::of_platform("macos", "aarch64");
+        let err = validate(&zip_path, &limits(), Some(&elsewhere), &no_extra).unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "no target of the package runs on this machine: other: needs os elsewhere"
+            ),
+            "{err}"
+        );
+        // Without a host, only the package itself is checked.
+        validate(&zip_path, &limits(), None, &no_extra).unwrap();
     }
 
     #[test]
@@ -658,7 +733,7 @@ mod tests {
             &zip_path,
             &dir.path().join("out"),
             &small,
-            PLATFORM,
+            Some(&host()),
             &no_extra,
         )
         .unwrap_err();
@@ -688,7 +763,7 @@ mod tests {
             &zip_path,
             &dir.path().join("out"),
             &small,
-            PLATFORM,
+            Some(&host()),
             &no_extra,
         )
         .unwrap_err();
@@ -705,7 +780,7 @@ mod tests {
             &zip_path,
             &dir.path().join("out"),
             &limits(),
-            "linux-x86_64",
+            Some(&Capabilities::of_platform("linux", "x86_64")),
             &no_extra,
         )
         .unwrap_err();

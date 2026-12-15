@@ -7,6 +7,7 @@ mod drafts;
 mod history;
 mod notes;
 mod plugins;
+mod probes;
 mod rows;
 mod scenes;
 
@@ -26,8 +27,13 @@ impl SqliteMain {
 
 #[async_trait]
 impl MainStore for SqliteMain {
-    async fn conn(&self) -> Result<Box<dyn Ops>, StoreError> {
+    /// SQLite is never shared: no change feed.
+    async fn conn_on(&self, _topic: Topic) -> Result<Box<dyn Ops>, StoreError> {
         Ok(Box::new(Handle::Conn(self.pool.get().await?)))
+    }
+
+    async fn ping(&self) -> Result<(), StoreError> {
+        Ok(self.pool.ping().await?)
     }
 
     #[cfg(test)]
@@ -742,5 +748,25 @@ impl PluginOps for Handle<'_> {
 
     async fn enabled_scenes_using(&mut self, plugin_id: &str) -> Result<Vec<String>, StoreError> {
         run!(self, plugins::enabled_scenes_using, (&plugin_id))
+    }
+}
+
+#[async_trait]
+impl ProbeOps for Handle<'_> {
+    async fn list_probes(&mut self) -> Result<Vec<ProbeRow>, StoreError> {
+        run!(self, probes::list, ())
+    }
+
+    async fn get_probe(&mut self, name: &str) -> Result<(ProbeRow, Vec<u8>), StoreError> {
+        run!(self, probes::get, (&name))
+    }
+
+    async fn put_probe(&mut self, p: &NewProbe<'_>) -> Result<ProbeRow, StoreError> {
+        let p = probes::OwnedProbe::from(p);
+        Ok(self.c().call(move |c| probes::put(c, &p)).await?)
+    }
+
+    async fn delete_probe(&mut self, name: &str) -> Result<u64, StoreError> {
+        run!(self, probes::delete, (&name))
     }
 }

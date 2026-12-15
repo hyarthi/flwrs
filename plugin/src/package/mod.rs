@@ -8,20 +8,25 @@
 //! what a valid package is.
 
 pub mod archive;
+pub mod capabilities;
 pub mod configure;
 pub mod graph;
 pub mod launch;
 pub mod manifest;
+pub mod merge;
+pub mod targets;
 
 pub use archive::{ExtraCheck, Limits, Package, PackageError, extract_and_validate, validate};
+pub use capabilities::{ProbeReport, Probed, detect, run_probe};
 pub use launch::{
     CONFIG_DIR, CodeField, ConfigContent, ConfigFile, LaunchField, LaunchPlan, LaunchSpec,
     ListenField, ResourceClaim, ResourceField, ResourceType, SchemaReport, Via,
     off_platform_values, validate_launch_args,
 };
 pub use manifest::{
-    Configurator, FromLaunchArgs, LaunchArgsStyle, MANIFEST_FILE, MANIFEST_VERSION, Manifest,
-    PayloadSchemas, PluginType, RESERVED_ARGS, RESERVED_ENTRY, SchemaSource, Threads, ThreadsVia,
-    Ui, check_relative_path, current_platform, is_semver, is_valid_id, launch_args_to_argv,
-    parse_pointer,
+    Configurator, Fit, FromLaunchArgs, LaunchArgsStyle, MANIFEST_FILE, MANIFEST_VERSION, Manifest,
+    NoFit, PayloadSchemas, PluginType, RESERVED_ARGS, RESERVED_ENTRY, SchemaSource, Threads,
+    ThreadsVia, Ui, check_relative_path, current_platform, is_semver, is_valid_id,
+    launch_args_to_argv, parse_pointer,
 };
+pub use targets::{Capabilities, Device, Libc, ProbeDecl, Requires, Target};

@@ -1,7 +1,7 @@
 //! The server's Postgres connections (feature `postgres`): a pool per
 //! feature using a store (`[stores.<name>] backend = "postgres"`), its
 //! connections set to that feature's schema (`search_path`), TLS through
-//! rustls (ring).
+//! rustls (aws-lc-rs).
 //!
 //! Each feature keeps its tables in its own schema, so features (and
 //! servers) can share a database. Writes that must not interleave take
@@ -84,9 +84,22 @@ pub async fn open(store: &PostgresStore, schema: &str) -> Result<Pool, StoreErro
         .await?
         .is_some();
     if !exists {
-        client
+        // `IF NOT EXISTS` doesn't cover two servers creating it at once
+        // (both pass the check; the second fails on the catalog's unique
+        // index): that one finds it made.
+        if let Err(e) = client
             .batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"))
-            .await?;
+            .await
+        {
+            let raced = e.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION)
+                && client
+                    .query_opt("SELECT 1 FROM pg_namespace WHERE nspname = $1", &[&schema])
+                    .await?
+                    .is_some();
+            if !raced {
+                return Err(e.into());
+            }
+        }
     }
     Ok(pool)
 }
@@ -122,7 +135,7 @@ fn tls_config(store: &PostgresStore) -> Result<rustls::ClientConfig, StoreError>
         None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
     }
     let builder = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
+        rustls::crypto::aws_lc_rs::default_provider().into(),
     )
     .with_safe_default_protocol_versions()
     .map_err(|e| StoreError::other(e.to_string()))?
@@ -143,6 +156,12 @@ fn tls_config(store: &PostgresStore) -> Result<rustls::ClientConfig, StoreError>
             "client_cert and client_key go together".to_string(),
         )),
     }
+}
+
+/// Checks that the server answers (a trivial query on a pooled connection).
+pub async fn ping(pool: &Pool) -> Result<(), StoreError> {
+    pool.get().await?.simple_query("SELECT 1").await?;
+    Ok(())
 }
 
 /// Tests: the server `FLWRS_TEST_POSTGRES` names (a URL; `tls` off unless

@@ -1,5 +1,5 @@
 //! Postgres (feature `sql-postgres`): tokio-postgres connections in a
-//! deadpool pool, TLS through rustls (ring), statements described before
+//! deadpool pool, TLS through rustls (aws-lc-rs), statements described before
 //! they run (their parameters' and columns' types, from the server), and
 //! values in the binary format both ways ([`codec`]).
 
@@ -418,7 +418,7 @@ pub(crate) fn tls_config(credentials: &Credentials) -> Result<rustls::ClientConf
         None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
     }
     let builder = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
+        rustls::crypto::aws_lc_rs::default_provider().into(),
     )
     .with_safe_default_protocol_versions()
     .map_err(|e| SqlError::permanent(e.to_string()))?

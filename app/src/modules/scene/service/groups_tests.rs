@@ -17,7 +17,7 @@ fn budget(id: &str, cpu: u32) -> Group {
 }
 
 fn placement(id: &str) -> Group {
-    group(json!({"id": id, "family": "placement", "policy": {"strategy": "pack"}}))
+    group(json!({"id": id, "family": "placement", "policy": {"strategy": "spread"}}))
 }
 
 fn input(name: &str, groups: Option<Vec<Group>>) -> SceneInput {
@@ -111,7 +111,36 @@ async fn settings_keep_refuse_and_guard_groups() {
         .update_scene(&s.id, &input("x", Some(vec![placement("p")])))
         .await
         .unwrap_err();
-    assert!(details(refused).contains("one server"));
+    assert!(details(refused).contains("spread isn't supported"));
+
+    // A packing group with labels says where the scene may run: a required
+    // label this server hasn't is a problem of the check.
+    let site = |required: bool| {
+        group(json!({"id": "site", "family": "placement",
+            "policy": {"strategy": "pack", "required": required, "labels": {"site": "plant-2"}}}))
+    };
+    f.service
+        .update_scene(&s.id, &input("x", Some(vec![site(true)])))
+        .await
+        .unwrap();
+    let check = f.service.check(&s.id).await.unwrap();
+    assert!(
+        check
+            .problems
+            .iter()
+            .any(|p| p.contains("hasn't the labels the scene requires: site=plant-2 (group site)")),
+        "{:?}",
+        check.problems
+    );
+    f.service
+        .update_scene(&s.id, &input("x", Some(vec![site(false)])))
+        .await
+        .unwrap();
+    assert!(f.service.check(&s.id).await.unwrap().problems.is_empty());
+    f.service
+        .update_scene(&s.id, &input("x", Some(s.groups.clone())))
+        .await
+        .unwrap();
 
     // A group with members can't go; a membership must name a group.
     f.node(&s.id, "test-threaded", json!({"groups": ["vision"]}))
@@ -428,7 +457,7 @@ async fn groups_travel_in_scene_files() {
             .check
             .problems
             .iter()
-            .any(|p| p.contains("placement policies")),
+            .any(|p| p.contains("spread isn't supported")),
         "{:?}",
         imported.check.problems
     );

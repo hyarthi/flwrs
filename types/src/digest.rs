@@ -2,10 +2,10 @@
 //! edge mappings (copy rules, templates) and the Lua sandbox's `hash`,
 //! `base64` and `hex` libraries.
 
+use aws_lc_rs::digest;
 use base64::Engine as _;
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
-use ring::digest;
 use serde::{Deserialize, Serialize};
 
 /// A hash or checksum.

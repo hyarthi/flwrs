@@ -1,12 +1,14 @@
 use super::config::PluginsConfig;
-use super::manifest::{self, Manifest};
+use super::manifest::Manifest;
 use super::node_rules::NodeRules;
 use super::package::{self, Limits, Package, PackageError};
 use crate::modules::changes::ChangeLock;
 use crate::modules::director::DirectorHandle;
 use crate::modules::scene::service::Store;
-use crate::storage::{MainStore, Ops, StoreError};
+use crate::modules::shared_packages::Scope;
+use crate::storage::{MainStore, Ops, StoreError, Topic};
 use chrono::Local;
+use flwrs_plugin::package::merge;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use ulid::Ulid;
@@ -33,6 +35,17 @@ impl Plugin {
     pub(crate) fn parsed_manifest(&self) -> Option<Manifest> {
         serde_json::from_str(&self.manifest).ok()
     }
+
+    /// The folder its files are read and run from here (a shared package's
+    /// cache folder: `shared_packages::ensure_plugin` fills it first).
+    pub(crate) fn dir(&self) -> PathBuf {
+        crate::modules::shared_packages::local_dir(&self.install_path)
+    }
+
+    /// Whether the package is kept in a cluster's shared store.
+    pub(crate) fn is_shared(&self) -> bool {
+        crate::modules::shared_packages::shared_key(&self.install_path).is_some()
+    }
 }
 
 #[derive(Clone)]
@@ -51,7 +64,7 @@ pub(crate) struct NewPlugin {
 }
 
 impl NewPlugin {
-    fn from_package(p: Package, install_path: &Path, archive_sha256: String) -> Self {
+    fn from_package(p: Package, install_path: String, archive_sha256: String) -> Self {
         Self {
             id: p.manifest.id.clone(),
             name: p.manifest.name.clone(),
@@ -62,7 +75,7 @@ impl NewPlugin {
             launch_args_schema: p.launch_args_schema,
             in_schema: p.in_schema,
             out_schema: p.out_schema,
-            install_path: install_path.to_string_lossy().into_owned(),
+            install_path,
             archive_sha256,
         }
     }
@@ -88,7 +101,14 @@ pub(crate) enum ServiceError {
     Internal(String),
     #[error("plugin {0:?} is built into the server")]
     BuiltIn(String),
+    /// What the change was checked against changed meanwhile (in a cluster:
+    /// on another instance): try again.
+    #[error("{0}")]
+    Changed(String),
 }
+
+/// An upgrade refused because the nodes it was checked against changed.
+const NODES_CHANGED: &str = "the plugin's nodes changed while the upgrade was being checked (another request, or another instance of the cluster): try again";
 
 impl From<StoreError> for ServiceError {
     fn from(error: StoreError) -> Self {
@@ -99,6 +119,11 @@ impl From<StoreError> for ServiceError {
             other => ServiceError::Store(other),
         }
     }
+}
+
+/// The shared store didn't take or give a package.
+fn shared_store(error: String) -> ServiceError {
+    ServiceError::Store(StoreError::Unavailable(error))
 }
 
 impl From<PackageError> for ServiceError {
@@ -115,7 +140,9 @@ impl From<PackageError> for ServiceError {
 pub(crate) struct Service {
     db: &'static dyn MainStore,
     config: PluginsConfig,
-    platform: String,
+    /// Another machine than this one (tests): a package must have programs
+    /// it runs. None = this machine's capabilities as they are now.
+    host: Option<flwrs_plugin::package::Capabilities>,
     /// Told to reload enabled scenes after a plugin upgrade.
     director: DirectorHandle,
     /// Serializes registry changes, so folder swaps and DB writes never interleave.
@@ -163,19 +190,21 @@ impl Service {
         config: PluginsConfig,
         director: DirectorHandle,
     ) -> Self {
-        Self::with_platform(db, config, manifest::current_platform(), director)
+        let mut service = Self::with_host(db, config, Default::default(), director);
+        service.host = None;
+        service
     }
 
-    pub(crate) fn with_platform(
+    pub(crate) fn with_host(
         db: &'static dyn MainStore,
         config: PluginsConfig,
-        platform: String,
+        host: flwrs_plugin::package::Capabilities,
         director: DirectorHandle,
     ) -> Self {
         Self {
             db,
             config,
-            platform,
+            host: Some(host),
             director,
             lock: ChangeLock::new(),
             configure_env: std::sync::OnceLock::new(),
@@ -184,6 +213,13 @@ impl Service {
     }
 
     /// Where uploads are and a configurator's limits; set once at start-up.
+    /// What this machine offers: the live capabilities (tests fix them).
+    pub(crate) fn host_capabilities(&self) -> flwrs_plugin::package::Capabilities {
+        self.host
+            .clone()
+            .unwrap_or_else(crate::modules::capabilities::host)
+    }
+
     pub(crate) fn set_configure_env(&self, env: crate::modules::configurator::Env) {
         let _ = self.configure_env.set(env);
     }
@@ -280,6 +316,15 @@ impl Service {
         self.lock.subscribe()
     }
 
+    /// Another instance changed the registry (cluster mode's change feed).
+    #[cfg_attr(
+        not(feature = "cluster"),
+        allow(dead_code, reason = "cluster mode's change feed")
+    )]
+    pub(crate) fn changed_elsewhere(&self) {
+        self.lock.bump();
+    }
+
     pub(crate) async fn get(&self, id: &str) -> Result<Plugin, ServiceError> {
         if let Some(builtin) = crate::modules::builtin::builtin(id) {
             return Ok(builtin);
@@ -299,6 +344,10 @@ impl Service {
     /// definition: its manifest) are present on disk.
     pub(crate) fn is_installed(&self, plugin: &Plugin) -> bool {
         if crate::modules::builtin::is_builtin(&plugin.id) {
+            return true;
+        }
+        // Fetched from the shared store when something needs it.
+        if plugin.is_shared() {
             return true;
         }
         plugin.parsed_manifest().is_some_and(|m| {
@@ -350,7 +399,10 @@ impl Service {
         if !plugin.parsed_manifest().is_some_and(|m| m.is_remote_only()) {
             return Err(ServiceError::NotFound);
         }
-        let dir = PathBuf::from(&plugin.install_path);
+        let _pin = crate::modules::shared_packages::ensure_plugin(&plugin, Scope::Run)
+            .await
+            .map_err(shared_store)?;
+        let dir = plugin.dir();
         tokio::task::spawn_blocking(move || super::definition::Definition::read(&dir))
             .await
             .map_err(|e| ServiceError::Internal(e.to_string()))?
@@ -405,6 +457,9 @@ impl Service {
         let plugins = self.list().await?;
         let mut broken = vec![];
         for plugin in &plugins {
+            if plugin.is_shared() {
+                continue; // fetched when needed; the cache trims itself
+            }
             self.remove_old_versions(plugin).await;
             if !self.is_installed(plugin) {
                 log::error!(
@@ -439,14 +494,47 @@ impl Service {
     pub(crate) async fn install(&self, upload: &Path) -> Result<Plugin, ServiceError> {
         let _upload_cleanup = Cleanup(Some(upload.to_path_buf()));
         let _guard = self.lock.lock().await;
-        let (package, staged, sha) = self.unpack(upload).await?;
+        let (mut package, staged, sha) = self.unpack(upload).await?;
         let mut staged_cleanup = Cleanup(Some(staged.clone()));
 
         let id = package.manifest.id.clone();
         match self.get(&id).await {
+            // The same version with other targets: they're added.
+            Ok(existing) if self.merges(&existing, &package) => {
+                return self.merge_targets(existing, package, &staged).await;
+            }
             Ok(_) => return Err(ServiceError::AlreadyExists(id)),
             Err(ServiceError::NotFound) => {}
             Err(e) => return Err(e),
+        }
+        self.check_fit(&mut package, &staged).await?;
+        if crate::modules::shared_packages::sharing() {
+            // Into the shared store; every instance fetches it from there.
+            let install_path = crate::modules::shared_packages::publish(
+                &staged,
+                &id,
+                &package.manifest.version,
+                &sha,
+            )
+            .await
+            .map_err(shared_store)?;
+            let new = NewPlugin::from_package(package, install_path, sha);
+            let plugin = match self.conn().await?.insert_plugin(&new).await {
+                Ok(p) => p,
+                Err(e) => {
+                    return Err(match ServiceError::from(e) {
+                        ServiceError::AlreadyExists(_) => ServiceError::AlreadyExists(id),
+                        other => other,
+                    });
+                }
+            };
+            log::info!(
+                "Plugin registry: installed [{}] {} ({}) in the shared store",
+                plugin.id,
+                plugin.version,
+                plugin.plugin_type
+            );
+            return Ok(plugin);
         }
         let folder = self.plugin_dir(&id);
         if folder.exists() {
@@ -464,9 +552,10 @@ impl Service {
         tokio::fs::rename(&staged, &target).await?;
         staged_cleanup.disarm();
 
-        let new = NewPlugin::from_package(package, &target, sha);
+        let new = NewPlugin::from_package(package, target.to_string_lossy().into_owned(), sha);
         let mut conn = self.conn().await?;
-        let plugin = match conn.insert_plugin(&new).await {
+        let mut tx = conn.begin().await?;
+        let plugin = match tx.insert_plugin(&new).await {
             Ok(p) => p,
             Err(e) => {
                 return Err(match ServiceError::from(e) {
@@ -475,6 +564,7 @@ impl Service {
                 });
             }
         };
+        tx.commit().await?;
         installed_cleanup.disarm();
         log::info!(
             "Plugin registry: installed [{}] {} ({})",
@@ -495,8 +585,12 @@ impl Service {
             return Err(ServiceError::BuiltIn(id.into()));
         }
         let existing = self.get(id).await?;
-        let (package, staged, sha) = self.unpack(upload).await?;
+        let (mut package, staged, sha) = self.unpack(upload).await?;
         let _staged_cleanup = Cleanup(Some(staged.clone()));
+        if self.merges(&existing, &package) {
+            return self.merge_targets(existing, package, &staged).await;
+        }
+        self.check_fit(&mut package, &staged).await?;
 
         let mut errors = vec![];
         if package.manifest.id != id {
@@ -515,42 +609,78 @@ impl Service {
         if !errors.is_empty() {
             return Err(ServiceError::InvalidPackage(errors));
         }
-        let reconfigured = self.check_nodes_against(&package, &staged).await?;
+        let (reconfigured, checked) = self.check_nodes_against(&package, &staged).await?;
 
-        // A new version goes into its own folder; the old one stays until
-        // the next start (running nodes may still use it). The same version
-        // again swaps folders: current → trash, staged → current. Undo on failure.
+        // Shared: a new version (or the same one again) is a new entry in
+        // the shared store, written before the row; nothing local changes.
+        let shared = match crate::modules::shared_packages::sharing() {
+            true => Some(
+                crate::modules::shared_packages::publish(
+                    &staged,
+                    id,
+                    &package.manifest.version,
+                    &sha,
+                )
+                .await
+                .map_err(shared_store)?,
+            ),
+            false => None,
+        };
+        // Local: a new version goes into its own folder; the old one stays
+        // until the next start (running nodes may still use it). The same
+        // version again swaps folders: current → trash, staged → current.
+        // Undo on failure.
         let target = self.install_dir(id, &package.manifest.version);
-        let same_folder = Path::new(&existing.install_path) == target;
-        if !same_folder && target.exists() {
-            tokio::fs::remove_dir_all(&target).await?; // a leftover
-        }
-        tokio::fs::create_dir_all(self.plugin_dir(id)).await?;
         let parked = self.trash_dir().join(format!("{id}-{}", Ulid::generate()));
-        let had_folder = same_folder && target.exists();
-        if had_folder {
-            tokio::fs::rename(&target, &parked).await?;
-        }
-        if let Err(e) = tokio::fs::rename(&staged, &target).await {
-            if had_folder {
-                let _ = tokio::fs::rename(&parked, &target).await;
+        let mut had_folder = false;
+        if shared.is_none() {
+            let same_folder = Path::new(&existing.install_path) == target;
+            if !same_folder && target.exists() {
+                tokio::fs::remove_dir_all(&target).await?; // a leftover
             }
-            return Err(e.into());
-        }
-        let new = NewPlugin::from_package(package, &target, sha);
-        let mut conn = self.conn().await?;
-        let plugin = match conn.update_plugin_package(&new).await {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = tokio::fs::remove_dir_all(&target).await;
+            tokio::fs::create_dir_all(self.plugin_dir(id)).await?;
+            had_folder = same_folder && target.exists();
+            if had_folder {
+                tokio::fs::rename(&target, &parked).await?;
+            }
+            if let Err(e) = tokio::fs::rename(&staged, &target).await {
                 if had_folder {
                     let _ = tokio::fs::rename(&parked, &target).await;
                 }
                 return Err(e.into());
             }
+        }
+        let install_path = shared
+            .clone()
+            .unwrap_or_else(|| target.to_string_lossy().into_owned());
+        let new = NewPlugin::from_package(package, install_path, sha);
+        let mut conn = self.conn().await?;
+        // The package and the nodes following it, in one transaction.
+        let mut tx = conn.begin().await?;
+        let updated = async {
+            // The nodes checked above, before the transaction: refused when
+            // one changed meanwhile (in a cluster: on another instance).
+            let mut now = tx.nodes_using(&new.id).await?;
+            now.sort();
+            if now != checked {
+                return Err(ServiceError::Changed(NODES_CHANGED.into()));
+            }
+            Ok(tx.update_plugin_package(&new).await?)
+        }
+        .await;
+        let plugin = match updated {
+            Ok(p) => p,
+            Err(e) => {
+                if shared.is_none() {
+                    let _ = tokio::fs::remove_dir_all(&target).await;
+                }
+                if had_folder {
+                    let _ = tokio::fs::rename(&parked, &target).await;
+                }
+                return Err(e);
+            }
         };
         // The nodes now follow the new version (and its configurator's results).
-        let mut tx = conn.begin().await?;
         tx.set_nodes_plugin_version(&plugin.id, &plugin.version)
             .await?;
         if let Some(env) = self.configure_env.get() {
@@ -657,30 +787,237 @@ impl Service {
         }
     }
 
+    /// Whether an upload is added to the installed package rather than
+    /// replacing it: the same id and version, both with targets.
+    fn merges(&self, existing: &Plugin, package: &Package) -> bool {
+        existing
+            .parsed_manifest()
+            .is_some_and(|m| merge::mergeable(&m, &package.manifest))
+    }
+
+    /// Adds the targets of an upload (unpacked at `staged`) that the
+    /// installed package of the same version lacks. Everything else must be
+    /// the same (`flwrs_plugin::package::merge`), and a target both have must
+    /// be identical, so nothing a node runs changes: the new targets' folders
+    /// are moved into the installed folder and the manifest is rewritten, in
+    /// place. The archive hash stays, so running nodes keep running; enabled
+    /// scenes using the plugin are reloaded, for nodes that had no target here.
+    async fn merge_targets(
+        &self,
+        existing: Plugin,
+        mut package: Package,
+        staged: &Path,
+    ) -> Result<Plugin, ServiceError> {
+        let installed = PathBuf::from(&existing.install_path);
+        let installed_manifest: serde_json::Value = serde_json::from_str(&existing.manifest)
+            .map_err(|e| ServiceError::Internal(format!("the installed manifest: {e}")))?;
+        let upload_manifest: serde_json::Value = serde_json::from_str(&package.manifest_json)
+            .map_err(|e| ServiceError::Internal(format!("the uploaded manifest: {e}")))?;
+        let (a, b) = (installed.clone(), staged.to_path_buf());
+        let shared = existing.is_shared();
+        let (local_files, upload_files) = tokio::task::spawn_blocking(move || {
+            let local = if shared { None } else { Some(listing(&a)?) };
+            Ok::<_, std::io::Error>((local, listing(&b)?))
+        })
+        .await
+        .map_err(|e| ServiceError::Internal(format!("listing task failed: {e}")))??;
+        let installed_files = match local_files {
+            Some(files) => files,
+            // The shared store's index has every file's hash.
+            None => crate::modules::shared_packages::listing(&existing.install_path)
+                .await
+                .map_err(shared_store)?,
+        };
+        let plan = merge::plan(
+            &[
+                merge::Input {
+                    name: format!("the installed package ({})", existing.version),
+                    manifest: installed_manifest,
+                    files: installed_files,
+                },
+                merge::Input {
+                    name: "the upload".into(),
+                    manifest: upload_manifest,
+                    files: upload_files,
+                },
+            ],
+            &[],
+        )
+        .map_err(ServiceError::InvalidPackage)?;
+        let added: Vec<merge::Planned> = plan.from_input(1).cloned().collect();
+        if added.is_empty() {
+            log::info!(
+                "Plugin registry: [{}] {} already has every target of the upload",
+                existing.id,
+                existing.version
+            );
+            return Ok(existing);
+        }
+        package.manifest = serde_json::from_value(plan.manifest.clone())
+            .map_err(|e| ServiceError::Internal(format!("the merged manifest: {e}")))?;
+        package.manifest_json = plan.manifest.to_string();
+        // Its probes are shared files: they run from the upload's folder.
+        self.check_fit(&mut package, staged).await?;
+        for warning in &package.warnings {
+            log::warn!("Plugin registry: [{}]: {warning}", existing.id);
+        }
+
+        if shared {
+            // A new entry in the shared store: the installed files, the
+            // added targets' and the merged manifest.
+            let pretty = serde_json::to_vec_pretty(&plan.manifest)
+                .map_err(|e| ServiceError::Internal(e.to_string()))?;
+            let dirs: Vec<String> = added.iter().map(|t| t.dir.clone()).collect();
+            let install_path = crate::modules::shared_packages::publish_merge(
+                &existing.install_path,
+                staged,
+                &dirs,
+                pretty,
+            )
+            .await
+            .map_err(shared_store)?;
+            let new =
+                NewPlugin::from_package(package, install_path, existing.archive_sha256.clone());
+            // Merged into what was read above: refused if another merge or
+            // upgrade (in a cluster: on another instance) got there first.
+            let mut conn = self.conn().await?;
+            let mut tx = conn.begin().await?;
+            let now = tx.get_plugin(&existing.id).await?;
+            if now.install_path != existing.install_path || now.version != existing.version {
+                return Err(ServiceError::Changed(format!(
+                    "plugin {} changed while the upload was being merged into it (another request, or another instance of the cluster): try again",
+                    existing.id
+                )));
+            }
+            let plugin = tx.update_plugin_package(&new).await?;
+            tx.commit().await?;
+            return self.merged(plugin, &added).await;
+        }
+        // Into place: the new targets' folders, then the manifest. Undone
+        // if anything fails.
+        let manifest_file = installed.join(flwrs_plugin::package::MANIFEST_FILE);
+        let old_manifest = tokio::fs::read(&manifest_file).await?;
+        let mut moved: Vec<PathBuf> = vec![];
+        let result: Result<Plugin, ServiceError> = async {
+            for t in &added {
+                let (from, to) = (staged.join(&t.dir), installed.join(&t.dir));
+                if to.exists() {
+                    tokio::fs::remove_dir_all(&to).await?; // a leftover
+                }
+                if let Some(parent) = to.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                tokio::fs::rename(&from, &to).await?;
+                moved.push(to);
+            }
+            let pretty = serde_json::to_vec_pretty(&plan.manifest)
+                .map_err(|e| ServiceError::Internal(e.to_string()))?;
+            let new_file = installed.join(format!("{}.new", flwrs_plugin::package::MANIFEST_FILE));
+            tokio::fs::write(&new_file, pretty).await?;
+            tokio::fs::rename(&new_file, &manifest_file).await?;
+            let new = NewPlugin::from_package(
+                package,
+                existing.install_path.clone(),
+                existing.archive_sha256.clone(),
+            );
+            Ok(self.conn().await?.update_plugin_package(&new).await?)
+        }
+        .await;
+        let plugin = match result {
+            Ok(plugin) => plugin,
+            Err(e) => {
+                let _ = tokio::fs::write(&manifest_file, &old_manifest).await;
+                for dir in &moved {
+                    let _ = tokio::fs::remove_dir_all(dir).await;
+                }
+                return Err(e);
+            }
+        };
+        self.merged(plugin, &added).await
+    }
+
+    /// After a target merge: enabled scenes using the plugin are reloaded
+    /// (for nodes that had no target here).
+    async fn merged(
+        &self,
+        plugin: Plugin,
+        added: &[merge::Planned],
+    ) -> Result<Plugin, ServiceError> {
+        let scenes = self.conn().await?.enabled_scenes_using(&plugin.id).await?;
+        for scene_id in &scenes {
+            self.director.request_reload(scene_id);
+        }
+        log::info!(
+            "Plugin registry: added target(s) {} to [{}] {}",
+            added
+                .iter()
+                .map(|t| t.key.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            plugin.id,
+            plugin.version
+        );
+        Ok(plugin)
+    }
+
     /// Hashes and unpacks the upload into a fresh staging folder. Runs on a
-    /// blocking thread (ZIP handling and hashing are synchronous).
+    /// blocking thread (ZIP handling and hashing are synchronous). Whether
+    /// this machine runs it is the caller's check (`check_fit`).
     async fn unpack(&self, upload: &Path) -> Result<(Package, PathBuf, String), ServiceError> {
         let staged = self.staging_dir().join(Ulid::generate().to_string());
-        let (upload, dest, limits, platform) = (
-            upload.to_path_buf(),
-            staged.clone(),
-            self.limits(),
-            self.platform.clone(),
-        );
-        let result =
-            tokio::task::spawn_blocking(move || -> Result<(Package, String), ServiceError> {
-                let sha = sha256::try_digest(upload.as_path())?;
-                let package = package::extract_and_validate(&upload, &dest, &limits, &platform)?;
-                Ok((package, sha))
-            })
-            .await
-            .map_err(|e| ServiceError::Internal(format!("unpack task failed: {e}")))?;
+        let (upload_path, dest, limits) = (upload.to_path_buf(), staged.clone(), self.limits());
+        let result = async {
+            let (package, sha) =
+                tokio::task::spawn_blocking(move || -> Result<(Package, String), ServiceError> {
+                    let sha = sha256::try_digest(upload_path.as_path())?;
+                    let package =
+                        package::extract_and_validate(&upload_path, &dest, &limits, None)?;
+                    Ok((package, sha))
+                })
+                .await
+                .map_err(|e| ServiceError::Internal(format!("unpack task failed: {e}")))??;
+            Ok((package, sha))
+        }
+        .await;
         match result {
             Ok((package, sha)) => Ok((package, staged, sha)),
             Err(e) => {
                 let _ = tokio::fs::remove_dir_all(&staged).await;
                 Err(e)
             }
+        }
+    }
+
+    /// Whether this machine runs the package: its capabilities, with the
+    /// package's own probes run on top (from where it's staged). In a cluster
+    /// another instance may be the one that runs it, so a misfit is a
+    /// warning there.
+    async fn check_fit(&self, package: &mut Package, staged: &Path) -> Result<(), ServiceError> {
+        let manifest = &package.manifest;
+        let caps = match &self.host {
+            Some(host) => host.clone(),
+            None if manifest.probes.is_empty() => crate::modules::capabilities::host(),
+            None => {
+                let (caps, warnings) =
+                    crate::modules::capabilities::with_package_probes(manifest, staged).await;
+                package.warnings.extend(warnings);
+                caps
+            }
+        };
+        let Err(no) = package.manifest.fit(&caps) else {
+            return Ok(());
+        };
+        let message = match &package.manifest.targets {
+            Some(_) => format!("no target of the package runs on this machine: {no}"),
+            None => no.to_string(),
+        };
+        if crate::modules::cluster::enabled() {
+            package
+                .warnings
+                .push(format!("this instance can't run the plugin: {message}"));
+            Ok(())
+        } else {
+            Err(ServiceError::InvalidPackage(vec![message]))
         }
     }
 
@@ -695,17 +1032,19 @@ impl Service {
         &self,
         package: &Package,
         staged: &Path,
-    ) -> Result<Vec<Reconfigured>, ServiceError> {
+    ) -> Result<(Vec<Reconfigured>, Vec<(String, String)>), ServiceError> {
         let mut conn = self.conn().await?;
-        let nodes = conn.nodes_using(&package.manifest.id).await?;
+        let mut nodes = conn.nodes_using(&package.manifest.id).await?;
+        nodes.sort();
         if nodes.is_empty() {
-            return Ok(vec![]);
+            return Ok((vec![], nodes));
         }
         let configurator = package.manifest.configurator.is_some().then(|| {
             crate::modules::configurator::PackageRef {
                 dir: staged.to_path_buf(),
                 manifest: package.manifest.clone(),
                 launch_args_schema: package.launch_args_schema.clone(),
+                registered: None,
             }
         });
         let mut reconfigured = vec![];
@@ -717,7 +1056,7 @@ impl Service {
         )
         .map_err(ServiceError::Internal)?;
         let mut problems = vec![];
-        for (node_id, config) in nodes {
+        for (node_id, config) in nodes.clone() {
             let mut config: serde_json::Value = serde_json::from_str(&config).unwrap_or_default();
             let mut args = config
                 .get("launch_args")
@@ -823,7 +1162,7 @@ impl Service {
             problems.extend(errors.into_iter().map(|e| format!("node {node_id}: {e}")));
         }
         if problems.is_empty() {
-            Ok(reconfigured)
+            Ok((reconfigured, nodes))
         } else {
             Err(ServiceError::IncompatibleNodes(problems))
         }
@@ -853,14 +1192,42 @@ impl Service {
     }
 
     async fn conn(&self) -> Result<Box<dyn Ops>, ServiceError> {
-        Ok(self.db.conn().await?)
+        Ok(self.db.conn_on(Topic::Plugins).await?)
     }
+}
+
+/// A package folder's files (path → SHA-256), the manifest left out.
+fn listing(root: &Path) -> std::io::Result<merge::Listing> {
+    let mut files = merge::Listing::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                stack.push(path);
+            } else if kind.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .map_err(std::io::Error::other)?
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if rel != flwrs_plugin::package::MANIFEST_FILE {
+                    files.insert(rel, sha256::try_digest(path.as_path())?);
+                }
+            }
+        }
+    }
+    Ok(files)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::modules::plugin::package::tests::{PLATFORM, valid_package};
+    use crate::modules::plugin::package::tests::valid_package;
 
     pub(crate) struct Fixture {
         pub dir: tempfile::TempDir,
@@ -879,10 +1246,10 @@ pub(crate) mod tests {
         };
         config(&mut cfg);
         let (director, rx) = DirectorHandle::channel();
-        let service: &'static Service = Box::leak(Box::new(Service::with_platform(
+        let service: &'static Service = Box::leak(Box::new(Service::with_host(
             db,
             cfg,
-            PLATFORM.to_string(),
+            crate::modules::plugin::package::tests::host(),
             director,
         )));
         service.prepare_dirs().await.unwrap();
@@ -925,6 +1292,105 @@ pub(crate) mod tests {
             .await
             .unwrap();
         }
+    }
+
+    /// A version 3 package of plugin `v3` 1.0.0 with these targets
+    /// (key, os, its program's contents) and a readme.
+    pub(crate) fn targets_package(path: &Path, targets: &[(&str, &str, &str)], readme: &str) {
+        use crate::modules::plugin::package::tests::{IN_SCHEMA, Item, build_zip};
+        let entries: Vec<String> = targets
+            .iter()
+            .map(|(key, os, _)| {
+                format!(
+                    r#"{{"key": "{key}", "dir": "targets/{key}", "requires": {{"os": "{os}", "arch": "testarch"}}}}"#
+                )
+            })
+            .collect();
+        let manifest = format!(
+            r#"{{"manifest_version": 3, "id": "v3", "name": "Targets", "version": "1.0.0", "type": "SINK",
+                "executable": "bin/run", "payload_schemas": {{"in": "schema/in.json"}},
+                "targets": [{}]}}"#,
+            entries.join(", ")
+        );
+        let programs: Vec<(String, &str)> = targets
+            .iter()
+            .map(|(key, _, program)| (format!("targets/{key}/bin/run"), *program))
+            .collect();
+        let mut items = vec![
+            Item::File("manifest.json", manifest.as_bytes()),
+            Item::File("schema/in.json", IN_SCHEMA.as_bytes()),
+            Item::File("README.md", readme.as_bytes()),
+        ];
+        for (name, program) in &programs {
+            items.push(Item::File(name, program.as_bytes()));
+        }
+        build_zip(path, &items);
+    }
+
+    #[tokio::test]
+    async fn same_version_uploads_add_their_targets() {
+        let f = fixture(|_| {}).await;
+        let upload = |targets: &[(&str, &str, &str)], readme: &str| {
+            let path = f.service.new_upload_path();
+            targets_package(&path, targets, readme);
+            path
+        };
+        let here = ("here", "testos", "#!/bin/sh\necho here\n");
+        let away = ("away", "otheros", "#!/bin/sh\necho away\n");
+        let first = f.service.install(&upload(&[here], "docs")).await.unwrap();
+
+        // Another target of the same version: added, by install or upgrade.
+        let merged = f.service.install(&upload(&[away], "docs")).await.unwrap();
+        let manifest = merged.parsed_manifest().unwrap();
+        let keys: Vec<_> = manifest
+            .targets
+            .iter()
+            .flatten()
+            .map(|t| t.key.as_str())
+            .collect();
+        assert_eq!(keys, ["here", "away"], "the installed ones first");
+        assert_eq!(merged.install_path, first.install_path, "in place");
+        assert_eq!(
+            merged.archive_sha256, first.archive_sha256,
+            "nodes keep running"
+        );
+        let installed = Path::new(&merged.install_path);
+        assert!(installed.join("targets/away/bin/run").is_file());
+        let on_disk: Manifest =
+            serde_json::from_slice(&std::fs::read(installed.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(on_disk.targets, manifest.targets);
+        // Both again: nothing new.
+        let again = f
+            .service
+            .upgrade("v3", &upload(&[here, away], "docs"))
+            .await
+            .unwrap();
+        assert_eq!(again.manifest, merged.manifest);
+
+        // A target that differs, or shared files that do: refused, nothing changed.
+        let changed = ("away", "otheros", "#!/bin/sh\necho rebuilt\n");
+        let err = f.service.upgrade("v3", &upload(&[changed], "docs")).await;
+        let Err(ServiceError::InvalidPackage(problems)) = err else {
+            panic!("{err:?}")
+        };
+        assert!(
+            problems.join(" ").contains("target \"away\" differs"),
+            "{problems:?}"
+        );
+        let third = ("third", "thirdos", "#!/bin/sh\n");
+        let err = f.service.install(&upload(&[third], "other docs")).await;
+        let Err(ServiceError::InvalidPackage(problems)) = err else {
+            panic!("{err:?}")
+        };
+        assert!(problems.join(" ").contains("README.md"), "{problems:?}");
+        assert!(!installed.join("targets/third").exists());
+        assert_eq!(f.service.get("v3").await.unwrap().manifest, merged.manifest);
+        // No leftovers in staging.
+        assert_eq!(
+            std::fs::read_dir(f.service.staging_dir()).unwrap().count(),
+            0
+        );
     }
 
     #[tokio::test]

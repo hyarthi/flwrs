@@ -558,9 +558,11 @@ impl Service {
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
         self.scene_row(&mut *conn, scene_id).await?;
-        if conn.delete_draft(scene_id).await? == 0 {
+        let mut tx = conn.begin().await?;
+        if tx.delete_draft(scene_id).await? == 0 {
             return Err(no_draft());
         }
+        tx.commit().await?;
         self.collect_garbage(&mut *conn).await?;
         Ok(())
     }
@@ -784,6 +786,8 @@ impl Service {
             return Ok(report);
         }
         let mut tx = conn.begin().await?;
+        unchanged_since(&mut *tx, &scene).await?;
+        draft_unchanged_since(&mut *tx, scene_id, draft.update_time).await?;
 
         // Settings.
         let live_settings =
@@ -1032,6 +1036,8 @@ impl Service {
                 ));
             }
             let mut tx = conn.begin().await?;
+            unchanged_since(&mut *tx, &scene).await?;
+            draft_unchanged_since(&mut *tx, scene_id, draft.update_time).await?;
             match &target {
                 Target::Settings => {
                     if draft.conflict.is_none() {
@@ -1194,4 +1200,22 @@ async fn take_live_edge(
         Err(StoreError::Unique(_)) => Ok(false),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Refuses a draft write prepared from a read of the draft made before its
+/// transaction when the draft changed since (as [`unchanged_since`] does
+/// for live).
+pub(super) async fn draft_unchanged_since(
+    tx: &mut (impl Ops + ?Sized),
+    scene_id: &str,
+    update_time: chrono::DateTime<chrono::Local>,
+) -> Result<(), ServiceError> {
+    let now = tx.get_draft(scene_id).await?.ok_or_else(no_draft)?;
+    if now.update_time != update_time {
+        return Err(ServiceError::Conflict(
+            "the draft changed while this change was being prepared (another request, or another instance of the cluster): try again".into(),
+            vec![],
+        ));
+    }
+    Ok(())
 }

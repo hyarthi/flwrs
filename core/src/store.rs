@@ -214,6 +214,10 @@ pub enum StoreError {
     /// A feature names a store `[stores]` doesn't define.
     #[error("unknown store \"{0}\" (not in [stores])")]
     UnknownStore(String),
+    /// The store exists, but this server may not use it for this (e.g. a
+    /// SQLite store in cluster mode); the message says why.
+    #[error("{0}")]
+    Refused(String),
     /// Anything else.
     #[error("{0}")]
     Other(Box<dyn std::error::Error + Send + Sync>),

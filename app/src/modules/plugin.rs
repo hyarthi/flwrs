@@ -23,6 +23,7 @@ pub(crate) async fn init(director: DirectorHandle) -> &'static Service {
     SERVICE
         .get_or_init(|| async {
             let config = config::PluginsConfig::read();
+            crate::modules::shared_packages::set_plugins_dir(&config.dir);
             let service = Service::new(main_db().await, config, director);
             if let Err(e) = service.prepare_dirs().await {
                 log::error!(
@@ -44,6 +45,15 @@ pub(crate) async fn init(director: DirectorHandle) -> &'static Service {
 /// configurators; a package that fails is logged and skipped.
 pub(crate) async fn install_bundled() {
     bundled::install_from_dir(service()).await;
+}
+
+/// The plugin service, if [`init`] has run.
+#[cfg_attr(
+    not(feature = "cluster"),
+    allow(dead_code, reason = "cluster mode's shared packages")
+)]
+pub(crate) fn try_service() -> Option<&'static Service> {
+    SERVICE.get()
 }
 
 /// The plugin service. Panics if [`init`] hasn't run.

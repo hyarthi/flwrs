@@ -1,4 +1,4 @@
-//! The session cookie: claims sealed with ChaCha20-Poly1305 (`ring`), under a
+//! The session cookie: claims sealed with ChaCha20-Poly1305 (`aws-lc-rs`), under a
 //! key derived from the secret key with HKDF-SHA256. The cookie can't be read
 //! or changed without the secret key, and a new secret key makes every
 //! existing cookie fail to open (everyone is logged out).
@@ -7,11 +7,11 @@
 //! tag (16 bytes)`; the plaintext is the claims as JSON. Nonces are random
 //! (96 bits), which is safe for any realistic number of logins.
 
+use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use aws_lc_rs::hkdf;
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
-use ring::hkdf;
-use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 const SALT: &[u8] = b"flwrs session cookie";

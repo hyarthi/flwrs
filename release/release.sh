@@ -7,7 +7,8 @@
 # volumes flwrs-release-{src,target,cargo,cache} kept between runs.
 # SHA256SUMS is signed with minisign (the key in $FLWRS_MINISIGN_KEY, default
 # ~/.minisign/minisign.key; it must match release/minisign.pub); --no-sign
-# skips it (test builds).
+# skips it (test builds). SERVER_FLAVOURS (default "single cluster") picks
+# the server flavours core builds make.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
@@ -76,7 +77,7 @@ for b in $builds; do
         -v "$root:/flwrs:ro" -v "$out:/out" \
         -v flwrs-release-src:/src -v flwrs-release-target:/target \
         -v flwrs-release-cargo:/usr/local/cargo/registry -v flwrs-release-cache:/root/.cache \
-        -e CARGO_BUILD_JOBS="$jobs" \
+        -e CARGO_BUILD_JOBS="$jobs" -e SERVER_FLAVOURS="${SERVER_FLAVOURS:-single cluster}" \
         "$image" sh -c "rsync -a --delete --from0 --files-from=/out/sources.list /flwrs/ /src/ \
           && sh /src/release/build.sh $what $flavour $arch /src /out/builds /target" ;;
   esac
@@ -93,7 +94,10 @@ if [ -n "$need_image" ]; then
      && (cd app/web && npm ci --silent >/dev/null) && node release/web-licenses.mjs app/web >/out/notices/web.txt"
 fi
 
-sh "$here/bundle.sh" "$root" "$out"
+# trellis for this machine: the multi-target plugin bundle (bundle.sh).
+echo "== trellis (host)"
+cargo build --release -q -p flwrs-trellis --manifest-path "$root/Cargo.toml" --target-dir "$root/target/release-host"
+TRELLIS="$root/target/release-host/release/flwrs-trellis" sh "$here/bundle.sh" "$root" "$out"
 
 if [ -n "$sign" ]; then
   echo "== signing SHA256SUMS"

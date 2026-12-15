@@ -348,10 +348,10 @@ pub(crate) fn check(text: &str) -> Vec<Problem> {
             problems.push(problem(None, format!("unknown section [{key}]")));
         } else if key == "db" {
             for name in value.as_table().into_iter().flat_map(|t| t.keys()) {
-                if name != "main" {
+                if name != "main" && name != "cluster" {
                     problems.push(problem(
                         Some("db.main"),
-                        format!("[db.{name}]: only [db.main] is used"),
+                        format!("[db.{name}]: only [db.main] and [db.cluster] are used"),
                     ));
                 }
             }
@@ -526,6 +526,14 @@ mod tests {
             let problems: Vec<_> = check(&text)
                 .into_iter()
                 .filter(|p| !p.message.starts_with("secret_key_file "))
+                .filter(|p| !p.message.contains("[cluster] secret_file "))
+                .filter(|p| !p.message.contains("[cluster.files] secret_file "))
+                // A build without cluster mode says so about the cluster
+                // sample, rightly.
+                .filter(|p| {
+                    cfg!(feature = "cluster")
+                        || !p.message.contains("this build has no cluster mode")
+                })
                 .collect();
             assert!(problems.is_empty(), "{}: {problems:#?}", path.display());
         }
@@ -553,7 +561,7 @@ mod tests {
         for expected in [
             "None: unknown section [nope]",
             "Some(\"http\"): unknown key \"prot\"",
-            "Some(\"db.main\"): [db.other]: only [db.main] is used",
+            "Some(\"db.main\"): [db.other]: only [db.main] and [db.cluster] are used",
             "Some(\"server\"): confirm_timeout_s must be at least 30",
         ] {
             assert!(

@@ -17,6 +17,13 @@
 //! manifest = "manifest.edge.json"
 //! binaries = []                   # more binaries of the crate, packed beside the executable
 //!
+//! [[targets]]                     # trellis package --targets <key>,… / --all-targets:
+//! key = "linux-x86_64-gnu"        # one manifest version 3 package, a folder per target
+//! triple = "x86_64-unknown-linux-gnu"   # cargo --target (`[build]`: TRELLIS_TARGET)
+//! requires = { libc = { name = "glibc", min = "2.28" } }   # os / arch from the triple
+//! features = []                   # added to the flavor's
+//! executable = "dist/linux/plugin"   # `[build]`: what it built for this target
+//!
 //! [uploads]                       # files uploaded to the node (manifest v2)
 //! "model.onnx" = "tests/model.onnx"
 //!
@@ -47,6 +54,9 @@ pub struct Config {
     pub build: Option<Build>,
     pub package: PackageSection,
     pub flavors: BTreeMap<String, Flavor>,
+    /// Targets of a multi-target (manifest version 3) package, in order of
+    /// preference: a machine runs the first it meets.
+    pub targets: Vec<TargetSection>,
     /// Files uploaded to the node, by name (paths relative to this file), for
     /// `"source": "upload"` launch args. Used by audit, test and bench.
     pub uploads: BTreeMap<String, String>,
@@ -89,6 +99,30 @@ pub struct Flavor {
     /// More binaries of the crate (Rust crates), built with the plugin and
     /// packed beside its executable, e.g. a helper the plugin runs.
     pub binaries: Vec<String>,
+}
+
+/// A target of a multi-target package (`[[targets]]`).
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct TargetSection {
+    /// Its key in the manifest (`targets[].key`), and its folder
+    /// `targets/<key>/` in the package.
+    pub key: String,
+    /// The Rust target triple it's built for (`cargo build --target`; a
+    /// `[build]` command gets it as `TRELLIS_TARGET`). None: the host.
+    pub triple: Option<String>,
+    /// What a machine needs to run it (the manifest's `requires`); `os` and
+    /// `arch` default to the triple's.
+    #[serde(default)]
+    pub requires: flwrs_plugin::package::Requires,
+    /// Cargo features added to the flavor's (Rust crates).
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub no_default_features: bool,
+    /// With `[build]`: the executable it built for this target, relative to
+    /// the plugin folder (default `[build] executable`, rebuilt per target).
+    pub executable: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]

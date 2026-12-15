@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use utoipa::{OpenApi, ToSchema};
 
 /// The build's optional features that are on.
-fn features() -> Vec<&'static str> {
+pub(crate) fn features() -> Vec<&'static str> {
     let mut out = vec![];
     for (on, name) in [
         (cfg!(feature = "web-ui"), "web-ui"),
@@ -23,6 +23,9 @@ fn features() -> Vec<&'static str> {
         (cfg!(feature = "telemetry-file"), "telemetry-file"),
         (cfg!(feature = "remote"), "remote"),
         (cfg!(feature = "swagger-ui"), "swagger-ui"),
+        (cfg!(feature = "postgres"), "postgres"),
+        (cfg!(feature = "mysql"), "mysql"),
+        (cfg!(feature = "cluster"), "cluster"),
     ] {
         if on {
             out.push(name);
@@ -44,7 +47,7 @@ pub(crate) struct ServerInfo {
     pub start_time: i64,
     /// The config file (absolute where it can be resolved).
     pub config_path: String,
-    /// `[http] config_edit`: the page may change the file.
+    /// `[http] config_edit`, and not in cluster mode: the page may change the file.
     pub config_edit: bool,
     /// Why the page can't write the file, if it can't.
     pub read_only_reason: Option<String>,
@@ -69,6 +72,8 @@ pub(crate) struct ServerInfo {
     /// `[director] queue_store`: the store node queues use unless a node or
     /// scene says otherwise.
     pub queue_store: String,
+    /// This instance's id in cluster mode (`[cluster]`); null otherwise.
+    pub instance_id: Option<String>,
 }
 
 /// A store (`[stores.<name>]`).
@@ -96,8 +101,12 @@ async fn info() -> Json<ServerInfo> {
             .unwrap_or_else(|_| path.to_path_buf())
             .display()
             .to_string(),
-        config_edit: http.config_edit(),
-        read_only_reason: super::read_only_reason(),
+        config_edit: http.config_edit() && !crate::modules::cluster::enabled(),
+        read_only_reason: if crate::modules::cluster::enabled() {
+            Some(CLUSTER_READ_ONLY.into())
+        } else {
+            super::read_only_reason()
+        },
         restart_needed: super::current_text().is_ok_and(|t| t != super::startup_text()),
         restart_mode: format!("{:?}", super::restart_mode()).to_lowercase(),
         confirm_deadline: super::pending_deadline(),
@@ -115,6 +124,7 @@ async fn info() -> Json<ServerInfo> {
             })
             .collect(),
         queue_store: director.queue_store,
+        instance_id: crate::modules::cluster::instance_id().map(str::to_string),
     })
 }
 
@@ -162,7 +172,15 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
     api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), vec![])
 }
 
+/// Why the page can't edit the file in cluster mode: every instance has its
+/// own copy, so a cluster's config is managed where it's deployed from.
+const CLUSTER_READ_ONLY: &str =
+    "cluster mode: the config is managed where the cluster is deployed from, not on this page";
+
 fn editable_reason() -> Option<String> {
+    if crate::modules::cluster::enabled() {
+        return Some(CLUSTER_READ_ONLY.into());
+    }
     if !flwrs_core::http::ServerConfig::read().config_edit() {
         return Some("editing is off: set [http] config_edit = true in the file".into());
     }
@@ -350,7 +368,7 @@ fn step_up(peer: SocketAddr, key: Option<&str>) -> Result<(), ApiError> {
 }
 
 #[utoipa::path(put, path = "/config", operation_id = "save-server-config", summary = "Save the config file",
-    description = "Needs `[http] config_edit = true` and a writable file, the secret key again (step-up), no problems, and no changed locked keys (`[http.auth]`, `[http] config_edit`, `[plugins] admin_token` / `allow_upload` / `dir`). Written to `<config>.new`, synced, the old file kept as `<config>.bak`, then renamed. Applies on the next restart.",
+    description = "Needs `[http] config_edit = true` (and no cluster mode) and a writable file, the secret key again (step-up), no problems, and no changed locked keys (`[http.auth]`, `[http] config_edit`, `[plugins] admin_token` / `allow_upload` / `dir`). Written to `<config>.new`, synced, the old file kept as `<config>.bak`, then renamed. Applies on the next restart.",
     request_body = SaveRequest,
     responses((status = 200, description = "Saved", body = SaveResponse), (status = 401, description = "Step-up needed", body = ErrorBody),
         (status = 403, description = "Editing is off, the file is read-only, or a locked key changed", body = ErrorBody),

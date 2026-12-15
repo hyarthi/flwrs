@@ -1,7 +1,7 @@
 //! The HTTP server core for flwrs' HTTP and WebSocket plugins: a plugin hands
 //! over an axum [`Router`] and gets
 //!
-//! - its own accept loop: TLS (rustls / ring, ALPN `h2` + `http/1.1`),
+//! - its own accept loop: TLS (rustls / aws-lc-rs, ALPN `h2` + `http/1.1`),
 //!   optional client certificates, HTTP/1.1 and HTTP/2 (h2c behind a flag),
 //!   upgrades (WebSockets), at most `max_connections` at once;
 //! - per request: [`ConnInfo`] (remote address, client certificate) and,

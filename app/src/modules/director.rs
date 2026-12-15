@@ -26,7 +26,13 @@ static DIRECTOR: OnceLock<(DirectorHandle, service::Service)> = OnceLock::new();
 /// from the config (`[director] queue_store`, `[stores]`).
 pub(crate) fn init() -> Result<&'static DirectorHandle, String> {
     let config = config::DirectorConfig::read();
-    let stores = queue::QueueStores::new(
+    // Cluster mode: only stores every instance shares.
+    let build = if crate::modules::cluster::enabled() {
+        queue::QueueStores::shared_only
+    } else {
+        queue::QueueStores::new
+    };
+    let stores = build(
         flwrs_core::store::stores(),
         &queue::store::QueueStoreSettings {
             default_store: config.queue_store.clone(),

@@ -1,4 +1,4 @@
-# wss (rustls, ring): 32 connections send JSON readings back to back (tests/bench.rs); compare with 1_typed_max for the encryption overhead.
+# wss (rustls, aws-lc-rs): 32 connections send JSON readings back to back (tests/bench.rs); compare with 1_typed_max for the encryption overhead.
 name = "typed (AsyncAPI), TLS, max load"
 launch_args = "typed_tls.json"
 credit_window = 64

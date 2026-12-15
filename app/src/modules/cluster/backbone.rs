@@ -1,0 +1,662 @@
+//! The backbone: what the cluster keeps in its database (`[db.cluster]`),
+//! behind a backend-neutral trait. Membership (`instances`), leases with
+//! epochs, the change counter, and instances' issues. Every time is the
+//! database's (`now()`), never an instance's clock; durations go in as
+//! milliseconds and ages come back as milliseconds.
+//!
+//! The rules every backend keeps (checked by the conformance tests below,
+//! run on each database the test variables name):
+//! - An instance id is held by one incarnation at a time: joining waits
+//!   while another incarnation's heartbeat is fresh (`Joined::Held`).
+//! - A lease is free, or held by one incarnation of one instance until its
+//!   expiry. Taking it from nobody or after expiry raises the epoch; renewing
+//!   keeps it. A renewal fails once the lease expired, or once the holder's
+//!   instance row belongs to another incarnation (it was replaced).
+//! - The change counter goes up with every change others should notice
+//!   (joins, leaves, lease owners); it's returned so the change can be
+//!   announced.
+
+pub(crate) mod mysql;
+pub(crate) mod postgres;
+
+use async_trait::async_trait;
+use flwrs_core::store::StoreError;
+use serde::Serialize;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// An instance as it joins.
+#[derive(Debug, Clone)]
+pub(crate) struct Member {
+    pub id: String,
+    pub incarnation: String,
+    /// JSON objects.
+    pub addresses: serde_json::Value,
+    pub labels: serde_json::Value,
+    pub capabilities: serde_json::Value,
+}
+
+/// How a join went.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Joined {
+    /// The id is this incarnation's now; the change counter's new value.
+    Joined { version: i64 },
+    /// Another incarnation holds the id and its heartbeat is fresh.
+    Held {
+        incarnation: String,
+        heartbeat_age: Duration,
+    },
+}
+
+/// An instance's row.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub(crate) struct MemberRow {
+    pub id: String,
+    pub incarnation: String,
+    /// `joining`, `active`, `draining` or `left`.
+    pub state: String,
+    /// Not left, and its heartbeat younger than a lease.
+    pub alive: bool,
+    #[schema(value_type = Object)]
+    pub addresses: serde_json::Value,
+    #[schema(value_type = Object)]
+    pub labels: serde_json::Value,
+    #[schema(value_type = Object)]
+    pub capabilities: serde_json::Value,
+    /// RFC 3339, UTC.
+    pub join_time: String,
+    pub heartbeat_time: String,
+    /// How long ago its last heartbeat was, on the database's clock.
+    pub heartbeat_age_ms: i64,
+}
+
+/// A lease granted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Grant {
+    pub epoch: i64,
+    /// The change counter's new value when the owner changed (a fresh
+    /// grant), `None` for a renewal of one already held.
+    pub version: Option<i64>,
+}
+
+/// Who holds a lease now.
+#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
+pub(crate) struct Holder {
+    pub owner: String,
+    pub incarnation: String,
+    pub epoch: i64,
+    pub expire_in_ms: i64,
+}
+
+/// Where a scene runs, as the assigner decided: `instance_id`, or nowhere
+/// (`problem` says why).
+#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
+pub(crate) struct Assignment {
+    pub scene_id: String,
+    pub instance_id: Option<String>,
+    pub problem: Option<String>,
+    /// When it got this instance (RFC 3339, UTC); `None` in what's written.
+    pub assign_time: Option<String>,
+}
+
+/// An issue an instance reported.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub(crate) struct IssueRow {
+    pub instance_id: String,
+    pub incarnation: String,
+    pub kind: String,
+    pub message: String,
+    pub first_time: String,
+    pub last_time: String,
+    pub count: i64,
+    /// Null while open.
+    pub resolve_time: Option<String>,
+}
+
+#[async_trait]
+pub(crate) trait Backbone: Send + Sync {
+    /// Takes the instance id for `member.incarnation` (marked active,
+    /// heartbeat now), unless another incarnation's heartbeat is younger
+    /// than `ttl`.
+    async fn join(&self, member: &Member, ttl: Duration) -> Result<Joined, StoreError>;
+
+    /// Refreshes the heartbeat: `false` when the id belongs to another
+    /// incarnation now (or left).
+    async fn heartbeat(&self, id: &str, incarnation: &str) -> Result<bool, StoreError>;
+
+    /// Replaces what this incarnation's row says it can do: the counter's new
+    /// value, or `None` when the row isn't this incarnation's (any more).
+    async fn set_capabilities(
+        &self,
+        id: &str,
+        incarnation: &str,
+        capabilities: &serde_json::Value,
+    ) -> Result<Option<i64>, StoreError>;
+
+    /// Marks the instance left and frees its leases; the counter's new value.
+    async fn leave(&self, id: &str, incarnation: &str) -> Result<i64, StoreError>;
+
+    /// Every instance (left ones too, until pruned), by id.
+    async fn members(&self, ttl: Duration) -> Result<Vec<MemberRow>, StoreError>;
+
+    /// The change counter.
+    async fn version(&self) -> Result<i64, StoreError>;
+
+    /// The change feed: each topic's counter (bumped by the main database's
+    /// write transactions; see `feed_bump`).
+    async fn feed(&self) -> Result<std::collections::BTreeMap<String, i64>, StoreError>;
+
+    /// Takes `resource` for `ttl` (or renews it if this incarnation holds
+    /// it): `None` while someone else does, or when the instance's row
+    /// isn't this incarnation's.
+    async fn acquire(
+        &self,
+        resource: &str,
+        id: &str,
+        incarnation: &str,
+        ttl: Duration,
+    ) -> Result<Option<Grant>, StoreError>;
+
+    /// Extends a held lease: `false` when it's no longer held as `epoch`.
+    async fn renew(
+        &self,
+        resource: &str,
+        id: &str,
+        incarnation: &str,
+        epoch: i64,
+        ttl: Duration,
+    ) -> Result<bool, StoreError>;
+
+    /// Frees a held lease: the counter's new value, `None` if it wasn't held.
+    // For leases given up while running (scenes handed over); leaving frees
+    // every lease at once, so nothing calls it yet but the tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    async fn release(
+        &self,
+        resource: &str,
+        id: &str,
+        incarnation: &str,
+        epoch: i64,
+    ) -> Result<Option<i64>, StoreError>;
+
+    /// The lease's holder, if it's held and not expired.
+    async fn holder(&self, resource: &str) -> Result<Option<Holder>, StoreError>;
+
+    /// Every held, unexpired lease whose resource starts with `prefix`, by
+    /// resource.
+    async fn holders(&self, prefix: &str) -> Result<Vec<(String, Holder)>, StoreError>;
+
+    /// Every assignment, by scene id.
+    async fn assignments(&self) -> Result<Vec<Assignment>, StoreError>;
+
+    /// Writes the assigner's decisions in one transaction: `set` upserted (a
+    /// row's `assign_time` moves only when its instance changes), `remove`
+    /// deleted. Only while `id` / `incarnation` holds lease `lease` as
+    /// `epoch`, unexpired (`None` otherwise: another instance assigns now).
+    /// The counter's new value.
+    async fn assign(
+        &self,
+        lease: &str,
+        id: &str,
+        incarnation: &str,
+        epoch: i64,
+        set: &[Assignment],
+        remove: &[String],
+    ) -> Result<Option<i64>, StoreError>;
+
+    /// Records an issue: the instance's open one of `kind` counted again
+    /// (with this message), else a new one.
+    async fn report(
+        &self,
+        id: &str,
+        incarnation: &str,
+        kind: &str,
+        message: &str,
+    ) -> Result<(), StoreError>;
+
+    /// Closes the instance's open issue of `kind`, if any.
+    async fn resolve(&self, id: &str, kind: &str) -> Result<(), StoreError>;
+
+    /// The latest issues (open only, or all), newest first.
+    async fn issues(&self, open_only: bool, limit: u32) -> Result<Vec<IssueRow>, StoreError>;
+
+    /// Deletes instances not heard of for `keep` (left or dead) and issues
+    /// resolved longer ago.
+    async fn prune(&self, keep: Duration) -> Result<(), StoreError>;
+}
+
+/// The backbone over the cluster database.
+pub(crate) fn of(db: &flwrs_core::db::Database) -> Result<Arc<dyn Backbone>, StoreError> {
+    match db {
+        flwrs_core::db::Database::Postgres(db) => {
+            Ok(Arc::new(postgres::PostgresBackbone::new(db.pool.clone())))
+        }
+        flwrs_core::db::Database::Mysql(db) => {
+            Ok(Arc::new(mysql::MysqlBackbone::new(db.pool.clone())))
+        }
+        flwrs_core::db::Database::SQLite(_) => Err(StoreError::Refused(
+            "the cluster database can't be SQLite".into(),
+        )),
+    }
+}
+
+/// Milliseconds, for the database.
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+/// A JSON column's text as a value (`{}` if it doesn't parse).
+fn json(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    //! The conformance suite: every backbone keeps the rules above.
+
+    use super::*;
+    use serde_json::json;
+
+    /// Leases and heartbeats short enough for tests (the database's clock).
+    pub(crate) const TTL: Duration = Duration::from_millis(600);
+
+    /// A fresh cluster database on each server the test variables name.
+    pub(crate) async fn backbones() -> Vec<(&'static str, Arc<dyn Backbone>)> {
+        let mut out: Vec<(&'static str, Arc<dyn Backbone>)> = vec![];
+        let name = || format!("test_{}", ulid::Ulid::generate().to_string().to_lowercase());
+        if let Some(store) = flwrs_core::postgres::test_store() {
+            let db = flwrs_core::db::build_db_in_postgres(
+                "cluster",
+                &store,
+                &name(),
+                crate::db::cluster_migrations().unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+            out.push(("postgres", of(&db).unwrap()));
+        }
+        for (label, var) in [
+            ("mysql", "FLWRS_TEST_MYSQL"),
+            ("mariadb", "FLWRS_TEST_MARIADB"),
+        ] {
+            if let Some(store) = flwrs_core::mysql::test_store_from(var) {
+                let db = flwrs_core::db::build_db_in_mysql(
+                    "cluster",
+                    &store,
+                    &name(),
+                    crate::db::cluster_migrations().unwrap(),
+                    None,
+                )
+                .await
+                .unwrap();
+                out.push((label, of(&db).unwrap()));
+            }
+        }
+        if out.is_empty() {
+            eprintln!("skipped: none of FLWRS_TEST_POSTGRES / _MYSQL / _MARIADB is set");
+        }
+        out
+    }
+
+    pub(crate) fn member(id: &str, incarnation: &str) -> Member {
+        Member {
+            id: id.into(),
+            incarnation: incarnation.into(),
+            addresses: json!({"internal": "127.0.0.1:1"}),
+            labels: json!({"zone": "a"}),
+            capabilities: json!({"os": "test"}),
+        }
+    }
+
+    /// Polls `f` until it's true, within a few leases.
+    async fn eventually<F, Fut>(what: &str, mut f: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        let deadline = tokio::time::Instant::now() + TTL * 10;
+        while !f().await {
+            assert!(tokio::time::Instant::now() < deadline, "never: {what}");
+            tokio::time::sleep(TTL / 10).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn membership() {
+        for (label, b) in backbones().await {
+            let v0 = b.version().await.unwrap();
+            let Joined::Joined { version } = b.join(&member("a", "a1"), TTL).await.unwrap() else {
+                panic!("{label}: first join");
+            };
+            assert!(version > v0, "{label}: a join is a change");
+            // Another incarnation waits while a1 is alive.
+            match b.join(&member("a", "a2"), TTL).await.unwrap() {
+                Joined::Held { incarnation, .. } => assert_eq!(incarnation, "a1", "{label}"),
+                other => panic!("{label}: {other:?}"),
+            }
+            assert!(b.heartbeat("a", "a1").await.unwrap(), "{label}");
+            assert!(!b.heartbeat("a", "a2").await.unwrap(), "{label}: not a2's");
+            // Capabilities change: a change others notice; only a1's row.
+            let before = b.version().await.unwrap();
+            let caps = json!({"os": "test", "labels": {"gpu": "yes"}});
+            let changed = b.set_capabilities("a", "a1", &caps).await.unwrap();
+            assert!(changed.is_some_and(|v| v > before), "{label}");
+            assert_eq!(
+                b.set_capabilities("a", "a2", &json!({})).await.unwrap(),
+                None,
+                "{label}"
+            );
+            assert_eq!(
+                b.members(TTL).await.unwrap()[0].capabilities,
+                caps,
+                "{label}"
+            );
+            let members = b.members(TTL).await.unwrap();
+            assert_eq!(members.len(), 1, "{label}");
+            assert!(members[0].alive, "{label}");
+            assert_eq!(members[0].labels, json!({"zone": "a"}), "{label}");
+            assert_eq!(members[0].state, "active", "{label}");
+            // a1 goes silent: a2 gets the id once its heartbeat is stale,
+            // and a1's heartbeats then fail.
+            eventually("a2 joins", || async {
+                matches!(
+                    b.join(&member("a", "a2"), TTL).await.unwrap(),
+                    Joined::Joined { .. }
+                )
+            })
+            .await;
+            assert!(!b.heartbeat("a", "a1").await.unwrap(), "{label}: replaced");
+            // Leaving.
+            let before = b.version().await.unwrap();
+            assert!(b.leave("a", "a2").await.unwrap() > before, "{label}");
+            let members = b.members(TTL).await.unwrap();
+            assert_eq!(members[0].state, "left", "{label}");
+            assert!(!members[0].alive, "{label}");
+            assert!(!b.heartbeat("a", "a2").await.unwrap(), "{label}: left");
+            // A left id is free at once.
+            assert!(
+                matches!(
+                    b.join(&member("a", "a3"), TTL).await.unwrap(),
+                    Joined::Joined { .. }
+                ),
+                "{label}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn leases_have_epochs() {
+        for (label, b) in backbones().await {
+            for (id, inc) in [("a", "a1"), ("b", "b1")] {
+                b.join(&member(id, inc), TTL * 20).await.unwrap();
+            }
+            let long = TTL * 20;
+            let g = b.acquire("r", "a", "a1", TTL).await.unwrap().unwrap();
+            assert_eq!(g.epoch, 1, "{label}");
+            assert!(g.version.is_some(), "{label}: a new owner is a change");
+            assert_eq!(
+                b.acquire("r", "b", "b1", long).await.unwrap(),
+                None,
+                "{label}"
+            );
+            let again = b.acquire("r", "a", "a1", TTL).await.unwrap().unwrap();
+            assert_eq!((again.epoch, again.version), (1, None), "{label}: kept");
+            assert!(b.renew("r", "a", "a1", 1, TTL).await.unwrap(), "{label}");
+            assert!(
+                !b.renew("r", "a", "a1", 2, TTL).await.unwrap(),
+                "{label}: wrong epoch"
+            );
+            assert!(
+                !b.renew("r", "b", "b1", 1, TTL).await.unwrap(),
+                "{label}: not b's"
+            );
+            let holder = b.holder("r").await.unwrap().unwrap();
+            assert_eq!((holder.owner.as_str(), holder.epoch), ("a", 1), "{label}");
+            // a stops renewing: b takes it after expiry, with a new epoch,
+            // and a can't renew any more.
+            eventually("b takes r", || async {
+                b.acquire("r", "b", "b1", long).await.unwrap().is_some()
+            })
+            .await;
+            assert_eq!(b.holder("r").await.unwrap().unwrap().epoch, 2, "{label}");
+            assert!(
+                !b.renew("r", "a", "a1", 1, TTL).await.unwrap(),
+                "{label}: expired"
+            );
+            // Release frees it at once.
+            assert_eq!(b.release("r", "a", "a1", 1).await.unwrap(), None, "{label}");
+            assert!(
+                b.release("r", "b", "b1", 2).await.unwrap().is_some(),
+                "{label}"
+            );
+            assert_eq!(b.holder("r").await.unwrap(), None, "{label}");
+            let g = b.acquire("r", "a", "a1", long).await.unwrap().unwrap();
+            assert_eq!(g.epoch, 3, "{label}");
+            // Leaving frees every lease of the incarnation.
+            b.leave("a", "a1").await.unwrap();
+            assert_eq!(b.holder("r").await.unwrap(), None, "{label}");
+            assert_eq!(
+                b.acquire("r", "a", "a1", long).await.unwrap(),
+                None,
+                "{label}: a left instance can't take leases"
+            );
+        }
+    }
+
+    /// Assignments are written only by the assigner lease's holder, at its
+    /// current epoch; a row's time stays while its instance does.
+    #[tokio::test]
+    async fn assignments_are_fenced_by_the_assigner_lease() {
+        for (label, b) in backbones().await {
+            let long = TTL * 20;
+            for (id, inc) in [("a", "a1"), ("b", "b1")] {
+                b.join(&member(id, inc), long).await.unwrap();
+            }
+            let row = |scene: &str, to: Option<&str>, problem: Option<&str>| Assignment {
+                scene_id: scene.into(),
+                instance_id: to.map(str::to_string),
+                problem: problem.map(str::to_string),
+                assign_time: None,
+            };
+            let set = [row("s1", Some("a"), None), row("s2", None, Some("nowhere"))];
+            // Without the lease: refused.
+            assert_eq!(
+                b.assign("cluster/assigner", "a", "a1", 1, &set, &[])
+                    .await
+                    .unwrap(),
+                None,
+                "{label}"
+            );
+            let g = b
+                .acquire("cluster/assigner", "a", "a1", long)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                b.assign("cluster/assigner", "a", "a1", g.epoch + 1, &set, &[])
+                    .await
+                    .unwrap(),
+                None,
+                "{label}: a stale or wrong epoch"
+            );
+            assert_eq!(
+                b.assign("cluster/assigner", "b", "b1", g.epoch, &set, &[])
+                    .await
+                    .unwrap(),
+                None,
+                "{label}: not b's"
+            );
+            let before = b.version().await.unwrap();
+            let v = b
+                .assign("cluster/assigner", "a", "a1", g.epoch, &set, &[])
+                .await
+                .unwrap();
+            assert!(v.is_some_and(|v| v > before), "{label}: a change");
+            let rows = b.assignments().await.unwrap();
+            let ids: Vec<_> = rows
+                .iter()
+                .map(|r| {
+                    (
+                        r.scene_id.as_str(),
+                        r.instance_id.as_deref(),
+                        r.problem.as_deref(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                ids,
+                [("s1", Some("a"), None), ("s2", None, Some("nowhere"))],
+                "{label}"
+            );
+            let time = rows[0].assign_time.clone();
+            assert!(time.is_some(), "{label}");
+            // Same instance, new problem text: the time stays; a move, a new one.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            b.assign(
+                "cluster/assigner",
+                "a",
+                "a1",
+                g.epoch,
+                &[row("s1", Some("a"), Some("x"))],
+                &[],
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                b.assignments().await.unwrap()[0].assign_time,
+                time,
+                "{label}"
+            );
+            b.assign(
+                "cluster/assigner",
+                "a",
+                "a1",
+                g.epoch,
+                &[row("s1", Some("b"), None)],
+                &["s2".into()],
+            )
+            .await
+            .unwrap();
+            let rows = b.assignments().await.unwrap();
+            assert_eq!(rows.len(), 1, "{label}: s2 removed");
+            assert_eq!(rows[0].instance_id.as_deref(), Some("b"), "{label}");
+            assert_ne!(rows[0].assign_time, time, "{label}: moved");
+            // Holders by prefix.
+            b.acquire("scene/s1", "b", "b1", long)
+                .await
+                .unwrap()
+                .unwrap();
+            b.acquire("scenes-not", "b", "b1", long)
+                .await
+                .unwrap()
+                .unwrap();
+            let held = b.holders("scene/").await.unwrap();
+            assert_eq!(held.len(), 1, "{label}: {held:?}");
+            assert_eq!(
+                (held[0].0.as_str(), held[0].1.owner.as_str()),
+                ("scene/s1", "b"),
+                "{label}"
+            );
+        }
+    }
+
+    /// A replaced incarnation can't renew what it held, even before expiry.
+    #[tokio::test]
+    async fn a_replaced_incarnation_loses_its_leases() {
+        for (label, b) in backbones().await {
+            b.join(&member("a", "a1"), TTL).await.unwrap();
+            let g = b.acquire("r", "a", "a1", TTL * 50).await.unwrap().unwrap();
+            eventually("a2 replaces a1", || async {
+                matches!(
+                    b.join(&member("a", "a2"), TTL).await.unwrap(),
+                    Joined::Joined { .. }
+                )
+            })
+            .await;
+            assert!(
+                !b.renew("r", "a", "a1", g.epoch, TTL).await.unwrap(),
+                "{label}"
+            );
+        }
+    }
+
+    /// Contenders racing for a free lease: exactly one wins.
+    #[tokio::test]
+    async fn one_contender_wins() {
+        for (label, b) in backbones().await {
+            let ids: Vec<String> = (0..6).map(|i| format!("i{i}")).collect();
+            for id in &ids {
+                b.join(&member(id, &format!("{id}-1")), TTL * 50)
+                    .await
+                    .unwrap();
+            }
+            let tries = ids.iter().map(|id| {
+                let b = b.clone();
+                let id = id.clone();
+                tokio::spawn(async move {
+                    b.acquire("race", &id, &format!("{id}-1"), TTL * 50)
+                        .await
+                        .unwrap()
+                })
+            });
+            let wins = futures_util::future::join_all(tries)
+                .await
+                .into_iter()
+                .filter(|g| g.as_ref().unwrap().is_some())
+                .count();
+            assert_eq!(wins, 1, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn issues_are_counted_and_resolved() {
+        for (label, b) in backbones().await {
+            b.report("a", "a1", "duplicate_id", "waiting")
+                .await
+                .unwrap();
+            b.report("a", "a1", "duplicate_id", "still waiting")
+                .await
+                .unwrap();
+            b.report("b", "b1", "database_unreachable", "down")
+                .await
+                .unwrap();
+            let open = b.issues(true, 10).await.unwrap();
+            assert_eq!(open.len(), 2, "{label}");
+            let a = open.iter().find(|i| i.instance_id == "a").unwrap();
+            assert_eq!(
+                (a.count, a.message.as_str()),
+                (2, "still waiting"),
+                "{label}"
+            );
+            assert_eq!(a.resolve_time, None, "{label}");
+            b.resolve("a", "duplicate_id").await.unwrap();
+            assert_eq!(b.issues(true, 10).await.unwrap().len(), 1, "{label}");
+            let all = b.issues(false, 10).await.unwrap();
+            assert_eq!(all.len(), 2, "{label}");
+            assert!(
+                all.iter()
+                    .any(|i| i.instance_id == "a" && i.resolve_time.is_some())
+            );
+            // A new occurrence after resolving opens a new issue.
+            b.report("a", "a1", "duplicate_id", "again").await.unwrap();
+            assert_eq!(b.issues(false, 10).await.unwrap().len(), 3, "{label}");
+            // Pruning keeps what's recent.
+            b.prune(Duration::from_secs(3600)).await.unwrap();
+            assert_eq!(b.issues(false, 10).await.unwrap().len(), 3, "{label}");
+            b.join(&member("gone", "g1"), TTL).await.unwrap();
+            b.leave("gone", "g1").await.unwrap();
+            tokio::time::sleep(TTL).await;
+            b.prune(TTL / 2).await.unwrap();
+            assert!(
+                b.members(TTL).await.unwrap().iter().all(|m| m.id != "gone"),
+                "{label}"
+            );
+            assert_eq!(
+                b.issues(false, 10).await.unwrap().len(),
+                2,
+                "{label}: resolved pruned"
+            );
+        }
+    }
+}

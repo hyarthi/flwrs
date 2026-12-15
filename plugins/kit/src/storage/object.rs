@@ -1247,8 +1247,11 @@ mod tests {
             "PUT{}\nx-ms-date:{date}\nx-ms-version:{version}\n/{AZURITE_ACCOUNT}/{AZURITE_ACCOUNT}/{name}\nrestype:container",
             "\n".repeat(11)
         );
-        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &b64.decode(AZURITE_KEY).unwrap());
-        let signature = b64.encode(ring::hmac::sign(&key, to_sign.as_bytes()).as_ref());
+        let key = aws_lc_rs::hmac::Key::new(
+            aws_lc_rs::hmac::HMAC_SHA256,
+            &b64.decode(AZURITE_KEY).unwrap(),
+        );
+        let signature = b64.encode(aws_lc_rs::hmac::sign(&key, to_sign.as_bytes()).as_ref());
         let made = reqwest::Client::new()
             .put(format!("{endpoint}/{name}?restype=container"))
             .header("x-ms-date", date)

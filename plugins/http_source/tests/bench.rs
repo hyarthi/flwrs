@@ -262,7 +262,7 @@ impl Tls {
 
     /// A client config offering `alpn` (e.g. `h2`, `http/1.1`).
     fn client(&self, alpn: &[&str]) -> Arc<rustls::ClientConfig> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

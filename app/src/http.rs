@@ -1,6 +1,8 @@
 use crate::modules::api_error::{ApiError, api_error};
 use crate::modules::auth::api::SecuritySchemes;
-use crate::modules::{auth, director, hub, lua_api, plugin, scene, server_config, status_api};
+use crate::modules::{
+    auth, director, health, hub, lua_api, plugin, scene, server_config, status_api,
+};
 use axum::Router;
 use axum::http::StatusCode;
 use flwrs_core::http::{HttpServer, ServerConfig};
@@ -17,7 +19,8 @@ static HTTP_SERVER: LazyLock<HttpServer> = LazyLock::new(|| {
 });
 
 /// The management API (under `/api`): everything behind the auth guard, but
-/// for the public auth routes (login, logout, providers).
+/// for the public auth routes (login, logout, providers) and the health
+/// probes.
 fn api(auth: &'static auth::Auth, stopping: CancellationToken) -> Router {
     let live = scene::api_live::LiveState {
         scenes: scene::service(),
@@ -45,10 +48,18 @@ fn api(auth: &'static auth::Auth, stopping: CancellationToken) -> Router {
         .merge(status_api::Api::build_router(director::handle()))
         .merge(lua_api::router())
         .merge(server_config::api::router())
-        .merge(auth::api::Api::protected_router())
-        .fallback(api_not_found);
+        .merge(crate::modules::capabilities::api::router(
+            crate::modules::capabilities::api::ProbesState::of_server(),
+        ))
+        .merge(auth::api::Api::protected_router());
+    #[cfg(feature = "cluster")]
+    let protected = protected.merge(crate::modules::cluster::api::router(
+        crate::modules::cluster::api::ClusterState::of_server(),
+    ));
+    let protected = protected.fallback(api_not_found);
     auth.protect(protected)
         .merge(auth::api::Api::public_router(auth))
+        .merge(health::router(&health::Server))
 }
 
 /// Unknown API paths answer with the API's error shape (not the web UI).
@@ -72,8 +83,7 @@ fn docs(ui: bool) -> Router {
     #[cfg(feature = "swagger-ui")]
     if ui {
         return Router::new().merge(
-            utoipa_swagger_ui::SwaggerUi::new("/swagger-ui")
-                .url("/api-docs/openapi.json", OpenApiSpec::openapi()),
+            utoipa_swagger_ui::SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", spec()),
         );
     }
     #[cfg(not(feature = "swagger-ui"))]
@@ -82,7 +92,7 @@ fn docs(ui: bool) -> Router {
             "[http] swagger_ui: this build has no Swagger UI (feature swagger-ui); the OpenAPI document is still served"
         );
     }
-    let spec = OpenApiSpec::openapi();
+    let spec = spec();
     Router::new().route(
         "/api-docs/openapi.json",
         axum::routing::get(move || {
@@ -90,6 +100,15 @@ fn docs(ui: bool) -> Router {
             async move { axum::Json(spec) }
         }),
     )
+}
+
+/// The OpenAPI document: the sections every build has, and the cluster's in
+/// builds with it.
+fn spec() -> utoipa::openapi::OpenApi {
+    let spec = OpenApiSpec::openapi();
+    #[cfg(feature = "cluster")]
+    let spec = spec.nest("/api/cluster", crate::modules::cluster::api::Api::openapi());
+    spec
 }
 
 pub fn server() -> &'static HttpServer {
@@ -101,6 +120,7 @@ pub fn server() -> &'static HttpServer {
     modifiers(&SecuritySchemes),
     nest(
         (path = "/api/auth", api = auth::api::Api),
+        (path = "/api/health", api = health::Api),
         (path = "/api/scenes", api = scene::api::Api),
         (path = "/api/scenes", api = scene::api_stream::Api),
         (path = "/api/scenes", api = scene::api_scene_stream::Api),
@@ -115,6 +135,8 @@ pub fn server() -> &'static HttpServer {
         (path = "/api/status", api = scene::api_stream::StatusApi),
         (path = "/api/lua", api = lua_api::Api),
         (path = "/api/server", api = server_config::api::Api),
+        (path = "/api/server", api = crate::modules::capabilities::api::CapabilitiesApi),
+        (path = "/api/probes", api = crate::modules::capabilities::api::ProbesApi),
     )
 )]
 struct OpenApiSpec;

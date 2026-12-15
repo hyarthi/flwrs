@@ -13,7 +13,8 @@ shift
 case "${RELEASE_BUILD:-cargo}" in
   cargo) exec "$real" build "$@" ;;
   xwin)
-    # (aarch64: the image's clang shim, release/clang-shim.sh, lets ring build.)
+    # (aarch64: the image's clang shim, release/clang-shim.sh, lets ring build;
+    # only the MQTT plugins still bring it, through rumqttc.)
     exec "$real" xwin build "$@" ;;
   zigbuild)
     # The image's cross gcc settings (for the plain cargo builds) would win

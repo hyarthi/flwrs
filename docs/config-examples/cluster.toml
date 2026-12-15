@@ -1,0 +1,55 @@
+# One instance of a cluster (docs/cluster.md): every instance runs this same
+# file, with its own id and address from the environment (FLWRS_INSTANCE_ID
+# and FLWRS_CLUSTER_ADVERTISE, e.g. set from a Kubernetes pod's name and IP,
+# override the ones below). Cluster mode needs a build with the `cluster`
+# feature (the default `full` build has it) and stores every instance
+# shares: here a Postgres server (MySQL / MariaDB works the same).
+#
+# Every key: docs/configuration.md
+
+[http]
+port = 8080
+
+[http.auth]
+secret_key_file = "/run/secrets/flwrs-key"
+
+[stores.pg]
+backend = "postgres"
+url = "postgres://flwrs@db.example.com:5432/flwrs"
+password_file = "/run/secrets/flwrs-pg"
+tls = "verify_full"
+ca = "/etc/flwrs/pg-ca.pem"
+
+[db.main]
+store = "pg"
+schema = "flwrs_main"
+
+[db.cluster]                 # always in the main database's store
+schema = "flwrs_cluster"
+
+[director]
+queue_store = "pg"
+queue_schema = "flwrs_queues"
+
+[cluster]
+enabled = true
+instance_id = "flwrs-0"      # FLWRS_INSTANCE_ID wins: set it per instance
+secret_file = "/run/secrets/flwrs-cluster"   # the same on every instance (or FLWRS_CLUSTER_SECRET)
+labels = { zone = "a" }
+# lease_ttl = "15s"; lease_renew_every = "5s"; check_every = "5s"
+
+[cluster.internal]           # UDP: change notices between instances
+port = 7402
+advertise = "flwrs-0.flwrs.svc"  # how the others reach this one; FLWRS_CLUSTER_ADVERTISE wins
+
+[cluster.files]              # uploaded files and plugin packages, shared by every instance (required)
+type = "s3"                  # or "local" (root: a folder every instance mounts), "gcs", "azure"
+provider = "aws"
+region = "eu-central-1"
+bucket = "flwrs-files"
+access_key_id = "AKIA…"
+secret_file = "/run/secrets/flwrs-files"
+# grace = "1h"               # unused files kept this long before they're deleted
+# share_packages = true      # false: every instance keeps its own plugin installs
+# max_package_cache_bytes = 10737418240   # this instance's copies of shared packages (0 = no limit)
+# max_upload_cache_bytes = 10737418240    # this instance's copies of uploaded files (0 = no limit)

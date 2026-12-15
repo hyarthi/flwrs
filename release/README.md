@@ -11,7 +11,14 @@ Linux, musl and Windows builds run in a container (`Containerfile`, with podman 
 
 ## Flavours
 
-**Core** (the server, `full` features, and every plugin except the CV plugins):
+**Core** (the server, and every plugin except the CV plugins). The server is built in each **server flavour** (cargo features of `flwrs-app`; the plugins are the same for both):
+
+| Server flavour | What it is |
+|---|---|
+| `single` | One server, no cluster mode: everything else `full` has (the web UI, Lua and templates in mappings, remote plugins, telemetry, Postgres and MySQL stores, Swagger UI). |
+| `cluster` | `single` plus cluster mode, for data centres ([`docs/cluster.md`](../docs/cluster.md)). `full` (the cargo default) is the same build for now, so it isn't released separately. |
+
+Its platform flavours:
 
 | Flavour | Builds | Runs on |
 |---|---|---|
@@ -31,16 +38,20 @@ Linux, musl and Windows builds run in a container (`Containerfile`, with podman 
 | `windows` | ONNX Runtime (CPU, DirectML) | Windows 10+ with the Visual C++ Redistributable (2015–2022); Media Foundation (Windows "N" editions: the Media Feature Pack) |
 | `macos` | ONNX Runtime (CPU, CoreML) | macOS on Apple silicon |
 
-Hardware: [`docs/system-requirements.md`](../docs/system-requirements.md). Each for `x86_64` and `aarch64`, except macOS (`aarch64` only: ONNX Runtime has no Intel Mac build). Not built: 32-bit ARM, the BSDs and illumos (build from source; ONNX Runtime has no builds for them, so the CV source there would be `tract` only).
+Hardware: [`docs/system-requirements.md`](../docs/system-requirements.md). Each for `x86_64` and `aarch64`, except macOS (`aarch64` only: ONNX Runtime has no Intel Mac build). Not built: 32-bit ARM, the BSDs and illumos (build from source; ONNX Runtime has no builds for them, so the CV source there would be `tract` only). illumos is best effort: the code is kept compiling for it where we can, so it should work, but it isn't tested and isn't guaranteed.
 
 The CV source's `compat` cargo feature links libstdc++ and libgcc statically and provides glibc 2.38's C23 `strto*` symbols from a C file (`plugins/cv_source/compat/`); it needs `ORT_CXX_STDLIB=` (empty) at build time, which `build.sh` sets.
 
 ## Artefacts
 
-Per core flavour and architecture (`.tar.gz`; `.zip` for Windows):
-- `flwrs-<version>-<flavour>-<arch>`: the server and a starting `config.toml`.
+Per core flavour and architecture (`.tar.gz`; `.zip` for Windows), with `<server>` = `single` or `cluster`:
+- `flwrs-<server>-<version>-<flavour>-<arch>`: the server, a starting `config.toml` (a single server; the cluster ones also carry `cluster.example.toml`) and the base probe for its OS in `probes/` (`base.sh`, or `base.ps1` on Windows; see `docs/probes.md`), to copy into `[capabilities] probes_dir`.
 - `flwrs-plugins-<version>-<flavour>-<arch>`: the plugin packages, to upload in the web UI (or the API).
-- `flwrs-full-<version>-<flavour>-<arch>`: both; the packages in `plugins/` are installed at the first start (`[plugins] install_dir`), and newer ones on later starts.
+- `flwrs-<server>-with-plugins-<version>-<flavour>-<arch>`: both; the packages in `plugins/` are installed at the first start (`[plugins] install_dir`), and newer ones on later starts.
+
+`SERVER_FLAVOURS` (default `single cluster`) limits which server flavours a build makes, e.g. `SERVER_FLAVOURS=single` for a quicker test build (container builds: pass it in `release.sh`'s environment).
+
+Across the core builds (when two or more were made): `flwrs-plugins-<version>-multi.zip`, every plugin as one multi-target package (manifest version 3) holding a program per platform build, which the server picks from by what its machine is ([plugin spec](../docs/plugin-spec.md#21-targets-a-build-per-machine)). For a fleet of mixed machines, or a cluster of them, one upload covers all. Targets, in order of preference: `linux-gnu-<arch>` (the `linux` build; needs glibc 2.28 or later), `linux-musl-<arch>` (the static `nix-musl` build: any Linux, so the fallback, e.g. on Alpine), `windows-<arch>`, `macos-aarch64`. Remote plugin definitions are in it once, as they are. `bundle.sh` makes it with `trellis retarget` and `trellis merge`, from a trellis `release.sh` builds for the machine it runs on (`target/release-host/`). The per-platform `flwrs-plugins-…` archives stay as they are.
 
 Per CV flavour and architecture: `flwrs-cv-source-<version>-<flavour>-<arch>.zip`, the plugin package itself. The glibc Linux ones (`linux`, `linux-bookworm`, `nix-tract`) also carry the GStreamer helper `flwrs-cv-gst` beside the plugin. It links GStreamer dynamically (LGPL; nothing of GStreamer is shipped), against copies of its libraries the image extracts from Debian's packages into `/opt/gst/<arch>` (`build.sh` names them through `SYSTEM_DEPS_*`, so no pkg-config or headers for the target), and runs with whatever GStreamer 1.14+ the host has.
 
@@ -73,6 +84,6 @@ macOS and Windows code signing (Developer ID and notarisation, Authenticode) isn
 - `Containerfile`: the build image (gcc and the other architecture's cross gcc, zig + cargo-zigbuild, clang / lld + cargo-xwin, Node.js, cargo-about).
 - `build.sh`: one build, inside the container or on a Mac.
 - `cargo-wrap.sh`: stands in for cargo (`$CARGO`), so trellis and the server build go through cargo-zigbuild or cargo-xwin.
-- `bundle.sh`: the artefacts and `SHA256SUMS`.
+- `bundle.sh`: the artefacts and `SHA256SUMS` (the multi-target bundle with `$TRELLIS`).
 - `minisign.pub`: the release signing key (public).
 - `config.toml`: the bundles' starting configuration.

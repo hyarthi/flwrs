@@ -88,7 +88,7 @@ fn invalid(what: String) -> io::Error {
 
 impl ClientTls {
     pub(crate) fn new(settings: &TlsSettings, host: &str) -> io::Result<Self> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut roots = rustls::RootCertStore::empty();
         let cas = CertificateDer::pem_file_iter(&settings.ca_file)
             .map_err(|e| invalid(format!("{}: {e}", settings.ca_file.display())))?;

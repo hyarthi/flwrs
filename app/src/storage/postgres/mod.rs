@@ -8,6 +8,7 @@ mod drafts;
 mod history;
 mod notes;
 mod plugins;
+mod probes;
 mod rows;
 mod scenes;
 
@@ -87,8 +88,12 @@ impl PostgresMain {
 
 #[async_trait]
 impl MainStore for PostgresMain {
-    async fn conn(&self) -> Result<Box<dyn Ops>> {
-        Ok(Box::new(Handle::Conn(self.pool.get().await?)))
+    async fn conn_on(&self, topic: Topic) -> Result<Box<dyn Ops>> {
+        Ok(Box::new(Handle::Conn(self.pool.get().await?, topic)))
+    }
+
+    async fn ping(&self) -> Result<()> {
+        flwrs_core::postgres::ping(&self.pool).await
     }
 
     #[cfg(test)]
@@ -97,18 +102,19 @@ impl MainStore for PostgresMain {
     }
 }
 
-/// A pooled connection, or a transaction on one.
+/// A pooled connection, or a transaction on one (`Some`: the outermost, not
+/// a savepoint, with what it changes for the change feed).
 pub(crate) enum Handle<'c> {
-    Conn(Object),
-    Tx(Transaction<'c>),
+    Conn(Object, Topic),
+    Tx(Transaction<'c>, Option<Topic>),
 }
 
 /// Runs a query function on the handle's connection or transaction.
 macro_rules! pg {
     ($self:ident, $f:path $(, $arg:expr)* $(,)?) => {
         match $self {
-            Handle::Conn(c) => $f(&*c $(, $arg)*).await,
-            Handle::Tx(t) => $f(&*t $(, $arg)*).await,
+            Handle::Conn(c, _) => $f(&*c $(, $arg)*).await,
+            Handle::Tx(t, _) => $f(&*t $(, $arg)*).await,
         }
     };
 }
@@ -119,12 +125,13 @@ macro_rules! pg {
 impl Ops for Handle<'_> {
     async fn begin(&mut self) -> Result<Box<dyn WriteTx + '_>> {
         match self {
-            Handle::Conn(c) => {
+            Handle::Conn(c, topic) => {
+                let topic = *topic;
                 let tx = c.transaction().await?;
                 tx.batch_execute(WRITE_LOCK).await?;
-                Ok(Box::new(Handle::Tx(tx)))
+                Ok(Box::new(Handle::Tx(tx, Some(topic))))
             }
-            Handle::Tx(t) => Ok(Box::new(Handle::Tx(t.transaction().await?))),
+            Handle::Tx(t, _) => Ok(Box::new(Handle::Tx(t.transaction().await?, None))),
         }
     }
 }
@@ -133,8 +140,17 @@ impl Ops for Handle<'_> {
 impl WriteTx for Handle<'_> {
     async fn commit(self: Box<Self>) -> Result<()> {
         match *self {
-            Handle::Conn(_) => Ok(()),
-            Handle::Tx(t) => Ok(t.commit().await?),
+            Handle::Conn(..) => Ok(()),
+            Handle::Tx(t, None) => Ok(t.commit().await?),
+            Handle::Tx(t, Some(topic)) => {
+                let Some(feed) = super::feed() else {
+                    return Ok(t.commit().await?);
+                };
+                t.batch_execute((feed.bump)(topic)).await?;
+                t.commit().await?;
+                (feed.committed)();
+                Ok(())
+            }
         }
     }
 }
@@ -781,5 +797,24 @@ impl PluginOps for Handle<'_> {
 
     async fn enabled_scenes_using(&mut self, plugin_id: &str) -> Result<Vec<String>, StoreError> {
         pg!(self, plugins::enabled_scenes_using, plugin_id)
+    }
+}
+
+#[async_trait]
+impl ProbeOps for Handle<'_> {
+    async fn list_probes(&mut self) -> Result<Vec<ProbeRow>, StoreError> {
+        pg!(self, probes::list)
+    }
+
+    async fn get_probe(&mut self, name: &str) -> Result<(ProbeRow, Vec<u8>), StoreError> {
+        pg!(self, probes::get, name)
+    }
+
+    async fn put_probe(&mut self, p: &NewProbe<'_>) -> Result<ProbeRow, StoreError> {
+        pg!(self, probes::put, p)
+    }
+
+    async fn delete_probe(&mut self, name: &str) -> Result<u64, StoreError> {
+        pg!(self, probes::delete, name)
     }
 }

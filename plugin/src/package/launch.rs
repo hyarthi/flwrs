@@ -1689,6 +1689,8 @@ mod tests {
             launch: None,
             executable: "bin/script".into(),
             platforms: None,
+            targets: None,
+            probes: vec![],
             launch_args_schema: Some("schema/launch_args.json".into()),
             launch_args_style: LaunchArgsStyle::Flags,
             payload_schemas: PayloadSchemas {
@@ -1752,7 +1754,7 @@ mod tests {
             m
         };
         let errors = |m: &Manifest| {
-            let mut e = m.validate("any");
+            let mut e = m.validate();
             e.extend(LaunchSpec::new(m, Some(&schema)).1.errors);
             e
         };
@@ -1793,7 +1795,7 @@ mod tests {
         // features aside, nothing about `threads` is refused).
         let mut v1 = with(ThreadsVia::Arg, "cores", "{n}");
         v1.manifest_version = 1;
-        let errors = v1.validate("any");
+        let errors = v1.validate();
         assert!(!errors.iter().any(|e| e.contains("threads")), "{errors:?}");
     }
 
