@@ -17,6 +17,10 @@ pub(crate) enum DirectorError {
     Unavailable,
     #[error("{0}")]
     Failed(String),
+    /// Refused as things stand (cluster mode: another instance runs the
+    /// scene).
+    #[error("{0}")]
+    Conflict(String),
 }
 
 /// Run-time state of a scene, as reported by the director.
@@ -159,7 +163,7 @@ pub(crate) enum DirectorCommand {
     Purge {
         scene_id: String,
         node_id: Option<String>,
-        reply: oneshot::Sender<u64>,
+        reply: oneshot::Sender<Result<u64, DirectorError>>,
     },
     /// Send an event into the running scene as if `node_id` emitted it;
     /// replies once it's routed.
@@ -265,7 +269,7 @@ impl DirectorHandle {
             })
             .await
             .map_err(|_| DirectorError::Unavailable)?;
-        wait.await.map_err(|_| DirectorError::Unavailable)
+        wait.await.map_err(|_| DirectorError::Unavailable)?
     }
 
     /// Injects an event as `node_id`'s into the running scene; returns how

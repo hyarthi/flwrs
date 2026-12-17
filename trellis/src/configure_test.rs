@@ -90,6 +90,9 @@ pub struct ConfigureTestFile {
     /// Pre-flight: the running nodes the change would stop.
     #[serde(default)]
     pub releasing: Vec<ReleasingNode>,
+    /// What a configurator declaring `machines` is told (`[[machines]]`:
+    /// `instance`, `here`, `capabilities`); default: this machine.
+    pub machines: Option<Vec<flwrs_plugin::package::configure::Machine>>,
 }
 
 pub fn is_configure_test(path: &Path) -> bool {
@@ -153,6 +156,9 @@ async fn run(
     let mut target = target.clone();
     for (upload, rel) in &file.uploads {
         target = target.with_upload(upload, dir.join(rel))?;
+    }
+    if let Some(machines) = &file.machines {
+        target = target.with_machines(machines.clone());
     }
     if file.mode == Mode::Preflight {
         if file.values.is_some() || !file.errors_contain.is_empty() {

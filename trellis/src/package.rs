@@ -89,6 +89,8 @@ struct Build {
     configurator: Option<PathBuf>,
     /// The flavor's other binaries (`binaries`), by name.
     extras: Vec<(String, PathBuf)>,
+    /// Probes built from the crate: their index in the manifest's `probes`.
+    probes: Vec<(usize, PathBuf)>,
 }
 
 /// Builds the plugin's executable: `[build]`, cargo, or the manifest's file.
@@ -113,8 +115,42 @@ fn build(
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default()
         });
-    let extras = flavor.map(|f| f.binaries.as_slice()).unwrap_or_default();
-    if !extras.is_empty() && (config.build.is_some() || !dir.join("Cargo.toml").is_file()) {
+    let flavor_extras = flavor.map(|f| f.binaries.as_slice()).unwrap_or_default();
+    // A Rust plugin's probe that isn't a file in its folder is a binary of
+    // the crate, named as the file (a single build: a package's probes are
+    // shared by its targets).
+    let probe_bins: Vec<(usize, String)> =
+        if config.build.is_none() && dir.join("Cargo.toml").is_file() {
+            manifest
+                .probes
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| !dir.join(&p.executable).is_file())
+                .filter_map(|(i, p)| {
+                    Path::new(&p.executable)
+                        .file_stem()
+                        .map(|s| (i, s.to_string_lossy().into_owned()))
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+    if key.is_some()
+        && let Some((i, _)) = probe_bins.first()
+    {
+        return Err(format!(
+            "probes[{i}] {} isn't in the plugin folder: a package with targets shares its probes, so they're packed as files, not built per target",
+            manifest.probes[*i].executable
+        ));
+    }
+    let mut extras: Vec<String> = flavor_extras.to_vec();
+    for (_, bin) in &probe_bins {
+        if !extras.contains(bin) {
+            extras.push(bin.clone());
+        }
+    }
+    let extras = extras.as_slice();
+    if !flavor_extras.is_empty() && (config.build.is_some() || !dir.join("Cargo.toml").is_file()) {
         return Err(
             "a flavor's binaries are binaries of a Rust crate: this plugin isn't one".into(),
         );
@@ -148,6 +184,7 @@ fn build(
             default_out: dir.join("dist"),
             configurator: None,
             extras: vec![],
+            probes: vec![],
         }
     } else if dir.join("Cargo.toml").is_file() {
         let built = cargo_build(dir, opts, flavor, configurator_bin.as_deref(), extras)?;
@@ -157,12 +194,27 @@ fn build(
                 manifest.version, built.version
             ));
         }
+        let probes = probe_bins
+            .iter()
+            .filter_map(|(i, bin)| {
+                built
+                    .extras
+                    .iter()
+                    .find(|(b, _)| b == bin)
+                    .map(|(_, path)| (*i, path.clone()))
+            })
+            .collect();
         Build {
             executable: built.binary,
             platform: Some(platform_of(opts.target.as_deref())?),
             default_out: built.target_dir.join("plugins"),
             configurator: built.configurator,
-            extras: built.extras,
+            extras: built
+                .extras
+                .into_iter()
+                .filter(|(b, _)| flavor_extras.contains(b))
+                .collect(),
+            probes,
         }
     } else if manifest.executable.is_empty() {
         return Err(format!(
@@ -175,6 +227,7 @@ fn build(
             default_out: dir.join("dist"),
             configurator: None,
             extras: vec![],
+            probes: vec![],
         }
     };
     if !built.executable.is_file() {
@@ -302,12 +355,13 @@ pub fn package(opts: &PackageOptions) -> Result<Packaged, String> {
     let remote = manifest.is_remote_only();
 
     // Build (a remote plugin definition: nothing to build or pack).
-    let (executable, platform, default_out, configurator_built, extras) = if remote {
+    let (executable, platform, default_out, configurator_built, extras, probes) = if remote {
         (
             None,
             None,
             remote_default_out(dir, &config, opts)?,
             None,
+            vec![],
             vec![],
         )
     } else {
@@ -318,6 +372,7 @@ pub fn package(opts: &PackageOptions) -> Result<Packaged, String> {
             built.default_out,
             built.configurator,
             built.extras,
+            built.probes,
         )
     };
     if let Some(platform) = &platform {
@@ -340,7 +395,13 @@ pub fn package(opts: &PackageOptions) -> Result<Packaged, String> {
             &mut files,
         )?;
     }
-    data_files(dir, &config, &manifest, &mut files)?;
+    for (i, path) in &probes {
+        let name = packed_name(path, &manifest.probes[*i].executable);
+        manifest_value["probes"][*i]["executable"] = Value::String(name.clone());
+        files.insert(name, (path.clone(), 0o755));
+    }
+    let built_probes: Vec<usize> = probes.iter().map(|(i, _)| *i).collect();
+    data_files(dir, &config, &manifest, &built_probes, &mut files)?;
 
     let mut name = base_name(opts, &manifest);
     if let Some(platform) = &platform {
@@ -390,7 +451,7 @@ fn package_prebuilt(opts: &PackageOptions, source: Source) -> Result<Packaged, S
         );
     }
     let mut files = Files::new();
-    data_files(dir, &config, &manifest, &mut files)?;
+    data_files(dir, &config, &manifest, &[], &mut files)?;
     for (field, path) in manifest.file_references() {
         if crate::target::is_program(&field) {
             files.insert(path.clone(), (dir.join(&path), 0o755));
@@ -531,7 +592,7 @@ fn package_targets(opts: &PackageOptions, source: Source) -> Result<Packaged, St
     map.insert("manifest_version".into(), package::MANIFEST_VERSION.into());
     map.remove("platforms");
     map.insert("targets".into(), Value::Array(targets));
-    data_files(dir, &config, &manifest, &mut files)?;
+    data_files(dir, &config, &manifest, &[], &mut files)?;
 
     let mut name = base_name(opts, &manifest);
     match opts.targets.as_slice() {
@@ -610,15 +671,20 @@ fn pack_extras(
 }
 
 /// Every file but the programs: what the manifest and the launch-args
-/// schema name (probes executable), and `[package] include`.
+/// schema name (probes executable, but those `built_probes`), and
+/// `[package] include`.
 fn data_files(
     dir: &Path,
     config: &Config,
     manifest: &Manifest,
+    built_probes: &[usize],
     files: &mut Files,
 ) -> Result<(), String> {
     for (field, path) in manifest.file_references() {
-        if !crate::target::is_program(&field) {
+        let built = built_probes
+            .iter()
+            .any(|i| field == format!("probes[{i}].executable"));
+        if !crate::target::is_program(&field) && !built {
             let mode = if field.starts_with("probes[") {
                 0o755
             } else {
@@ -1094,6 +1160,54 @@ mod tests {
                 .unwrap()
         );
         assert!(!root.join("dist").exists());
+    }
+
+    /// A Rust plugin's probe that isn't a file of its folder is built from
+    /// the crate and packed, executable, at the manifest's path.
+    #[test]
+    fn a_crate_s_probe_is_built_and_packed() {
+        let krate = tempfile::tempdir().unwrap();
+        let root = krate.path();
+        std::fs::create_dir_all(root.join("src/bin")).unwrap();
+        std::fs::create_dir_all(root.join("schema")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            root.join("src/bin/demo-probe.rs"),
+            "fn main() { println!(\"{{\\\"version\\\":1}}\"); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("schema/in.json"),
+            r#"{"fields":[{"key":"t","type":"STRING"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("manifest.json"),
+            r#"{"manifest_version":3,"id":"demo","name":"Demo","version":"0.1.0","type":"SINK","executable":"bin/demo","payload_schemas":{"in":"schema/in.json"},"probes":[{"executable":"bin/demo-probe"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        let opts = PackageOptions {
+            target_dir: Some(root.join("target")),
+            ..PackageOptions::new(root)
+        };
+        let packaged = package(&opts).unwrap();
+        let found = entries(&packaged.path);
+        let exe = if cfg!(windows) { ".exe" } else { "" };
+        assert_eq!(
+            found.get(&format!("bin/demo-probe{exe}")),
+            Some(&0o755),
+            "{found:?}"
+        );
+        assert_eq!(
+            found.get(&format!("bin/demo{exe}")),
+            Some(&0o755),
+            "{found:?}"
+        );
     }
 
     /// A script plugin whose `[build]` makes one program per target.

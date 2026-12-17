@@ -217,6 +217,12 @@ pub struct Configurator {
     /// settings. Not for a remote plugin definition.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub describe: bool,
+    /// It's told the machines the node may run on (`machines` in every
+    /// request: their capabilities), for warnings and pre-flight problems;
+    /// configured values must not depend on them. Only plugins declaring it
+    /// get them. Not for a remote plugin definition.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub machines: bool,
 }
 
 /// How the plugin is presented in a UI (manifest version 2).
@@ -383,6 +389,10 @@ impl Manifest {
                     "configurator.describe",
                     self.configurator.as_ref().is_some_and(|c| c.describe),
                 ),
+                (
+                    "configurator.machines",
+                    self.configurator.as_ref().is_some_and(|c| c.machines),
+                ),
             ] {
                 if set {
                     errors.push(format!(
@@ -406,8 +416,11 @@ impl Manifest {
             }
         }
         if let Some(platforms) = &self.platforms {
-            if v3 {
-                errors.push("platforms: version 3 packages name targets instead".into());
+            if self.targets.is_some() {
+                errors.push(
+                    "platforms: a package with targets names its platforms in their requires"
+                        .into(),
+                );
             } else if platforms.is_empty() {
                 errors.push("platforms is empty (omit it for packages that run anywhere)".into());
             }
@@ -994,6 +1007,7 @@ mod tests {
             fields: vec!["out_schema".into()],
             preflight: false,
             describe: false,
+            machines: false,
         });
         assert!(m.validate().is_empty());
         m.configurator.as_mut().unwrap().preflight = true;
@@ -1156,7 +1170,7 @@ mod tests {
         bad.probes[0].interval_s = Some(0);
         let errors = bad.validate();
         for fragment in [
-            "platforms: version 3 packages name targets instead",
+            "platforms: a package with targets names its platforms in their requires",
             "targets[0].key \"Linux\"",
             "targets[0].dir: \"config\"",
             "targets[1].requires.libc.name",

@@ -29,7 +29,7 @@ flwrs-trellis package path/to/plugin --flavor edge --debug --out dist/
 
 How the plugin is built depends on what its folder contains:
 
-- **A Rust crate** (`Cargo.toml`): `cargo build` (release unless `--debug`). The crate's version must equal `manifest.json`'s, and the manifest's `platforms` becomes the build's platform. For a Windows target the executables are packed with `.exe` (in the ZIP and the packed manifest) when the manifest's paths have no extension.
+- **A Rust crate** (`Cargo.toml`): `cargo build` (release unless `--debug`). The crate's version must equal `manifest.json`'s, and the manifest's `platforms` becomes the build's platform. For a Windows target the executables are packed with `.exe` (in the ZIP and the packed manifest) when the manifest's paths have no extension. Other programs the manifest names are binaries of the crate named as their files: the configurator, and a probe (manifest version 3 `probes`) that isn't a file in the folder; a flavor's `binaries` go beside the executable.
 - **A `[build]` section in `trellis.toml`**: its command runs, and its `executable` goes into the package. The command gets `TRELLIS_PROFILE`, `TRELLIS_FLAVOR` and `TRELLIS_TARGET` in its environment.
 - **Neither**: the manifest's executable goes in as it is, e.g. a script.
 - **A remote plugin definition** (`"launch": "remote"` in the manifest: a plugin that runs elsewhere, which the server only describes): nothing is built. The package holds the manifest and its files, without an executable or a platform (`<id>-<version>.zip`), and the server takes it like any package. It goes where the folder's builds go: `<cargo target dir>/plugins/` in a Rust crate (without `[build]`), `dist/` otherwise.
@@ -79,6 +79,7 @@ The cases:
 | `stops-when-rejected` | `SHUTDOWN` instead of `InitializeResponse`: exits, no reconnect |
 | `reconnects` | after a dropped connection: reconnects with the same `Initialize` |
 | `closes-on-violation` | a frame with an unknown framing version closes the connection |
+| `follows-redirect` | a plugin offering `REDIRECT` that's redirected skips a named hub that doesn't answer, connects to the next with the same `Initialize`, and comes back to its own hub once that connection is lost and no named hub answers (passes for plugins without it: the capability is optional, a cluster proxies their connections) |
 | `live-feed` | a plugin offering `LIVE_FEED` sends none while the hub hasn't enabled it |
 | `reservations` | a plugin offering `RESERVATIONS` sends no `RESERVE` / `RELEASE` while the hub hasn't enabled it. In every other case, test and benchmark the fake hub enables it and grants every request |
 | `event-log` | a plugin offering `EVENT_LOG` answers pages in order with `done`, refuses bad queries with an error, and follows until cancelled (passes for plugins without it) |
@@ -215,9 +216,13 @@ retryable = true                             # optional: every problem is retrya
 [[releasing]]                                # optional: running nodes this change stops first
 node_id = "old-camera"
 launch_args = { device = "/dev/video0" }
+
+[[machines]]                                 # optional: what a configurator declaring `machines` is told (default: this machine)
+instance = "flwrs-1"
+capabilities = { os = "linux", arch = "aarch64", cores = 4 }
 ```
 
-In Rust, `Target::with_configurator_executable(env!("CARGO_BIN_EXE_<name>-config"))` runs the configurator cargo built, `Target::configure(&args)` runs it alone, and `Target::preflight(&args)` runs its pre-flight check (`Target::preflight_releasing` also passes `releasing`).
+In Rust, `Target::with_configurator_executable(env!("CARGO_BIN_EXE_<name>-config"))` runs the configurator cargo built, `Target::configure(&args)` runs it alone, and `Target::preflight(&args)` runs its pre-flight check (`Target::preflight_releasing` also passes `releasing`); `Target::with_machines` sets what a configurator declaring `machines` is told.
 
 ## `bench`
 

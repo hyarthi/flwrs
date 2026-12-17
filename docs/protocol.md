@@ -28,6 +28,7 @@ Contents:
 18. [Live feed](#18-live-feed-capability-live_feed)
 19. [Event log](#19-event-log-capability-event_log)
 20. [Reservations](#20-reservations-capability-reservations)
+21. [Redirects](#21-redirects-capability-redirect)
 
 The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
@@ -64,6 +65,8 @@ and its **token**, in the environment variable `FLWRS_TOKEN` (or `--token`). The
 
 - **Local** nodes (the default): the hub starts the plugin as a child process, with a fresh token for each launch. How it's started (working directory, the node's own settings as arguments, environment variables and files, output, stopping) is the launch contract in the [plugin specification](plugin-spec.md#5-launching-a-local-plugin), together with packages and manifests.
 - **Remote** nodes: an operator starts the plugin, possibly on another machine, with the same arguments pointing at the hub's reachable address, and authenticates it with the node's pre-shared token or with a client certificate ([section 14](#14-security)).
+
+`--host` MAY list several hubs, separated by commas (the instances of a cluster; an IPv6 address bare or in brackets), and `--port` then one port for all of them or one per host, in the same order. A plugin that takes lists tries them in turn when it connects or reconnects, starting with the one it reached last and skipping those that don't answer; it waits a backoff delay ([section 6.5](#65-reconnecting)) only once none answered. A rejection by any of them stops it, as by a single hub. The server always passes one host and one port to the plugins it starts; lists are for operators starting remote plugins. A plugin that doesn't take lists needs one hub per start (a load balancer's address, for instance).
 
 In both cases the plugin opens **one TCP connection** to the hub and keeps it for its whole run. Messages flow in both directions on it. If the connection drops, the plugin reconnects ([section 6.5](#65-reconnecting)).
 
@@ -163,7 +166,7 @@ The definitions are in [`plugin/schema/protocol.proto`](../plugin/schema/protoco
 | `Ping`, `Pong` | `nonce` |
 | `LogEvent` | `level`, `message`, `details` |
 | `ErrorEvent` | `message`, `details` |
-| `Shutdown` | `reason` |
+| `Shutdown` | `reason`, `redirect` (`Redirect`: `hubs`, each a `HubAddress`: `host`, `port`) |
 | `Exit` | `code` (`OK`, `INTERRUPTED`, `ERROR`), `message` |
 | `LiveFeed` | `channel`, `media_type`, `data`, `seq`, `capture_time` |
 | `LiveFeedControl` | `channels` |
@@ -198,7 +201,7 @@ The hub may also close a new connection right away, before reading anything, whe
 - `instance_id`, `plugin_version`, `plugin_type` and `token` (empty when the node uses a client certificate instead, [section 14](#14-security));
 - the payload schemas: `in_schema` for sinks and transforms, `out_schema` for sources and transforms ([section 11](#11-payloads-and-schemas));
 - the protocol versions the plugin speaks, `min_protocol_version` ..= `max_protocol_version`. Version 2 is the one described here;
-- the optional `capabilities` it supports (`ACKS`, `CREDITS`, `LIVE_FEED`, `EVENT_LOG`, `RESERVATIONS`), and, for a consumer with `ACKS`, its `max_unacked` window; with `EVENT_LOG`, what its log offers (`event_log`).
+- the optional `capabilities` it supports (`ACKS`, `CREDITS`, `LIVE_FEED`, `EVENT_LOG`, `RESERVATIONS`, `REDIRECT`), and, for a consumer with `ACKS`, its `max_unacked` window; with `EVENT_LOG`, what its log offers (`event_log`).
 
 The hub then checks, in order:
 
@@ -212,7 +215,7 @@ If all pass, the hub answers `InitializeResponse` with the protocol version in u
 
 Between `INITIALIZE` and `INITIALIZE_RESPONSE`, a plugin MAY send `LOG`, `ERROR` and `EXIT`, but MUST NOT send `EVENT`, `ACK`, `NACK`, `PING` or `PONG`. The hub sends nothing but `INITIALIZE_RESPONSE` or `SHUTDOWN` until then, and anything else from it in that time is a protocol violation.
 
-A plugin MUST honour `SHUTDOWN` at any time. When it comes **before** `INITIALIZE_RESPONSE`, the hub has rejected the plugin. The plugin MUST then stop and MUST NOT reconnect: retrying with the same token or declaration would fail again. It MAY send `EXIT` (code `ERROR`), and SHOULD log the `reason` and exit with a non-zero status, so an operator can tell a rejection from a normal stop.
+A plugin MUST honour `SHUTDOWN` at any time. When it comes **before** `INITIALIZE_RESPONSE`, the hub has rejected the plugin, unless it carries a `redirect` to a plugin that offered `REDIRECT`, or comes from a hub such a plugin was redirected to ([section 21](#21-redirects-capability-redirect)). The plugin MUST then stop and MUST NOT reconnect: retrying with the same token or declaration would fail again. It MAY send `EXIT` (code `ERROR`), and SHOULD log the `reason` and exit with a non-zero status, so an operator can tell a rejection from a normal stop.
 
 ### 6.3 Running
 
@@ -535,7 +538,7 @@ Services built for many clients (a database, a key-value server, a message broke
 
 - `granted`: the node holds every resource now.
 - not granted, with `conflicts`: other nodes hold overlapping resources. Each `ReservationConflict` names the resource asked for (`resource`), the overlapping one held (`held`) and its holder (`scene_id`, `node_id`). Nothing was reserved.
-- not granted, with `error`: the hub couldn't take a resource (no type, an empty key, a location that isn't a URL with a host). Nothing was reserved.
+- not granted, with `error`: the hub couldn't take a resource (no type, an empty key, a location that isn't a URL with a host), or couldn't check it (in a cluster, where locations are reserved across instances, the cluster's database didn't answer). Nothing was reserved.
 
 A refusal isn't a protocol violation: the connection stays, and the plugin decides what to do (report an `ErrorEvent`, try again later, wait). A node never conflicts with itself, so asking again for what it holds is granted. A plugin SHOULD reserve a resource before using it, and use it only once granted.
 
@@ -545,3 +548,20 @@ A refusal isn't a protocol violation: the connection stays, and the plugin decid
 
 **Remote plugins.** Devices and paths are on the plugin's own machine, which the hub can't see: the hub grants them to a remote node without recording them, and compares only locations.
 
+## 21. Redirects (capability `REDIRECT`)
+
+A cluster is several servers, each with its own hub, sharing their scenes: each scene runs on one of them. A remote plugin is given one hub address (often a name several of them answer to), which may not be the hub running its node. That hub then either sends the plugin on (a **redirect**) or passes its connection through to the right hub itself (a proxy, invisible to the plugin). `REDIRECT` is optional: a plugin opts into redirects by offering it in `Initialize`; one that doesn't is proxied, and needs nothing from this section. Some clusters proxy every plugin (several hubs behind one address, where a redirect can't name one of them).
+
+**The redirect.** The hub answers `Initialize` with `Shutdown`, before `INITIALIZE_RESPONSE`, whose `redirect` lists the hubs to connect to (`hubs`, in order of preference; each `HubAddress` a `host`, a name or an address, IPv6 without brackets, and a `port`). The hub sends it only to a plugin that offered `REDIRECT`, and only once the plugin's credentials passed the same checks the other hubs will make ([section 6.1](#61-handshake), step 1), so a stranger learns nothing about where nodes run. The hub never enables `REDIRECT` in `InitializeResponse`: it's an offer, with nothing to negotiate after acceptance. A `redirect` in a `Shutdown` after `INITIALIZE_RESPONSE` means nothing and is ignored.
+
+**Not now.** A hub that knows the node and the credentials but has nowhere to send the plugin at the moment (its scene is starting there, or runs nowhere yet) closes the connection without a reply. So does one that would have to proxy a plugin but can't. The plugin treats it as a lost connection and reconnects with backoff ([section 6.5](#65-reconnecting)): it is not a rejection.
+
+**Following it.** A plugin that gets a redirect:
+
+- closes the connection, and connects at once (no backoff) to the first listed hub that answers, skipping those that don't; with the same transport (plain TCP or TLS; over TLS, it checks the hub's certificate against the name it was configured with, or the hub's `host` if none was) and the **same** `Initialize`;
+- keeps the list while it lasts: after a lost connection it tries the list's other hubs first and the one it lost last, dropping each that doesn't answer. Once none is left it goes back to the hub(s) it was given (`--host`), with backoff as in [section 6.5](#65-reconnecting), and is sent on from there to wherever the node runs by then (after a move, or a failover);
+- treats a `Shutdown` without a redirect, before `INITIALIZE_RESPONSE`, from a hub it was redirected to as the end of the redirect, not a rejection: the node may have moved. It forgets the list and reconnects to the hub it was given, with backoff. Only a rejection by that hub stops the plugin ([section 6.2](#62-before-and-after-acceptance));
+- SHOULD cap redirects followed in a row without being accepted (the SDK: 8), then wait a reconnect backoff delay and start again at the hub it was given, so hubs with different views of the cluster can't bounce it back and forth for ever;
+- treats a redirect with no hubs, or a hub without a host or with port 0 or above 65 535, as a protocol violation: it closes the connection and reconnects with backoff.
+
+A redirected connection is a fresh connection in every other way: the handshake, sequence numbers and credit start over.

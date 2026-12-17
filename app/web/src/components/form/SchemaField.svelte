@@ -16,6 +16,7 @@
   import ObjectList from './ObjectList.svelte';
   import type { Scope } from '../../lib/lua/types';
   import { getContext } from 'svelte';
+  import { fallbackOf, unavailable } from '../../lib/requires.svelte';
   import {
     CHOICES_CONTEXT,
     PLATFORM_CONTEXT,
@@ -74,6 +75,14 @@
 
   const platformOf = getContext<(() => string | null) | undefined>(PLATFORM_CONTEXT);
   const kind = $derived(kindOf(schema));
+  // Values needing what no machine has (`x-flwrs-requires`): local nodes
+  // only (a remote node's machine is its own).
+  const localNode = $derived(platformOf?.() != null);
+  function lacking(option: unknown): string | null {
+    return localNode ? unavailable(schema, option) : null;
+  }
+  const fallsBack = $derived(fallbackOf(schema));
+  const chosenLacks = $derived(value === undefined ? null : lacking(value));
   /** A `oneOf` told apart by a `const` field: a choice, then its fields. */
   const variants = $derived(variantsOf(root, schema));
   const hint = $derived(constraintHint(schema));
@@ -362,7 +371,10 @@
           <option value="">{schema.default !== undefined ? `Default (${schema.default})` : '—'}</option>
         {/if}
         {#each schema.enum ?? [] as option (String(option))}
-          <option value={String(option)}>{option}</option>
+          {@const why = lacking(option)}
+          <option value={String(option)} disabled={why !== null && !fallsBack && String(option) !== String(value)} title={why ?? undefined}>
+            {option}{why !== null ? ' (unavailable)' : ''}
+          </option>
         {/each}
       </select>
     {:else if kind === 'integer' || kind === 'number'}
@@ -431,6 +443,11 @@
     {#if schema.description}<span class="hint">{schema.description}</span>{/if}
     {#if hint && !choices}<span class="hint">{hint}</span>{/if}
     {#if defaultHint}<span class="hint">{defaultHint}</span>{/if}
+    {#if chosenLacks}
+      <span class={fallsBack ? 'hint' : 'error'}>
+        {String(value)}: {chosenLacks}{fallsBack ? (typeof fallsBack === 'string' ? ` (with ${fallsBack} on, the plugin runs without it)` : ' (the plugin runs without it)') : ''}
+      </span>
+    {/if}
     {#each errors as e, i (i)}<span class="error">{e}</span>{/each}
   </div>
 {/if}

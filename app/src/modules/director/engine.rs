@@ -7,10 +7,12 @@ use super::handle::{
 };
 use super::inject::InjectError;
 use super::preflight::{WaitEnd, WaitProgress, gave_up_line, preflight_loop};
+use super::queue::store::{LiveQueues, Stored, StoredQueue};
 use super::running::{Context, NodeFailure, ReloadError, RunningScene, nodes_to_start};
 use crate::modules::configurator::{self, PreflightTarget};
 use crate::modules::scene::service::{SceneSnapshot, Service as SceneService, ServiceError};
 use crate::modules::supervisor::{NodeState, workdir};
+use flwrs_core::store::StoreError;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -79,6 +81,7 @@ impl Engine {
 
         // Cluster mode: only the scenes this instance owns run here.
         if let Some(owned) = crate::modules::cluster::ownership() {
+            let housekeeping = tokio::spawn(housekeeping(engine.clone()));
             let mut owner = Owner::new(owned, engine.scenes).await;
             for scene_id in owner.start() {
                 dispatch(&engine, &mut workers, &mut tasks, reload(scene_id));
@@ -100,6 +103,7 @@ impl Engine {
                     },
                 }
             }
+            housekeeping.abort();
             log::info!("Director: stopping this instance's scenes");
             drop(workers);
             tasks.join_all().await;
@@ -133,6 +137,8 @@ impl Engine {
         log::info!("Director: stopping all scenes");
         drop(workers); // each worker stops its scene when its channel closes
         tasks.join_all().await;
+        // Cluster mode: nothing runs here any more, whatever leases remain.
+        crate::modules::cluster::director_stopped();
         log::debug!("Director: stopped");
     }
 }
@@ -230,17 +236,23 @@ impl Owner {
     }
 }
 
-/// Sets up every queue store, then drops what no live queue owns there
-/// (scenes and nodes that are gone). Everything else stays: durable queues
-/// replay it (disabled scenes keep theirs until they run).
+/// Sets up every queue store, then (on a single server) drops what no live
+/// queue owns there (scenes and nodes that are gone). Everything else
+/// stays: durable queues replay it (disabled scenes keep theirs until they
+/// run). In cluster mode other instances use the stores meanwhile, so the
+/// assigner collects them instead ([`collect_queues`]).
 async fn init_queue_stores(engine: &Engine) {
-    let live = match engine.scenes.live_nodes().await {
-        Ok(live) => Some(live),
-        Err(err) => {
-            log::warn!(
-                "Director: can't list the scenes, so queue stores keep their leftovers: {err}"
-            );
-            None
+    let live = if crate::modules::cluster::ownership().is_some() {
+        None
+    } else {
+        match engine.scenes.live_nodes().await {
+            Ok(live) => Some(live),
+            Err(err) => {
+                log::warn!(
+                    "Director: can't list the scenes, so queue stores keep their leftovers: {err}"
+                );
+                None
+            }
         }
     };
     for store in engine.ctx.spill.stores.all() {
@@ -258,8 +270,12 @@ async fn init_queue_stores(engine: &Engine) {
 }
 
 /// Removes the folders of scenes and nodes that no longer exist. A disabled
-/// scene's nodes keep theirs.
+/// scene's nodes keep theirs. In cluster mode (at start, and now and then
+/// after) scenes running here are left alone, and a scene that moved to
+/// another instance a while ago loses its folders here too (what a plugin
+/// kept there is behind the new owner's by then).
 async fn clean_nodes_dir(engine: &Engine) {
+    let cluster = crate::modules::cluster::ownership().is_some();
     let dir = engine.ctx.nodes_dir.clone();
     let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
         return; // not created yet
@@ -270,8 +286,14 @@ async fn clean_nodes_dir(engine: &Engine) {
             continue;
         }
         let scene_id = entry.file_name().to_string_lossy().into_owned();
+        if cluster && crate::modules::cluster::owns(&scene_id) {
+            continue;
+        }
         match engine.scenes.snapshot(&scene_id).await {
             Err(ServiceError::NotFound(_)) => orphans.push((scene_id, None)),
+            Ok(_) if cluster && crate::modules::cluster::moved_away(&scene_id, MOVED_AWAY) => {
+                orphans.push((scene_id, None))
+            }
             Ok(snapshot) => {
                 let Ok(mut nodes) = tokio::fs::read_dir(entry.path()).await else {
                     continue;
@@ -318,6 +340,112 @@ async fn clean_nodes_dir(engine: &Engine) {
     if removed > 0 {
         log::info!("Director: removed {removed} orphaned node folder(s) from {shown}");
     }
+}
+
+/// Cluster mode: how often the housekeeping runs.
+const HOUSEKEEPING_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Cluster mode: how long ago a scene must have moved to another instance
+/// before this one drops its node folders (long past its stop here).
+const MOVED_AWAY: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Cluster mode, now and then: this instance's node folders
+/// ([`clean_nodes_dir`]), and on the assigner the shared queue stores
+/// ([`collect_queues`]).
+async fn housekeeping(engine: Arc<Engine>) {
+    let mut every = tokio::time::interval(HOUSEKEEPING_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    every.tick().await; // the start did both
+    loop {
+        every.tick().await;
+        clean_nodes_dir(&engine).await;
+        if crate::modules::cluster::is_assigner() {
+            collect_queues(&engine).await;
+        }
+    }
+}
+
+/// Cluster mode, on the assigner: drops the stored queues of nodes and
+/// scenes that are gone, the spill queues of scenes no instance holds a
+/// lease on (nothing reads them: an owner starts its spill queues afresh),
+/// the fences of gone scenes, and the lease rows of scenes gone for a day.
+/// Durable queues of existing nodes stay (they're delivered when their
+/// scene runs). What each store keeps is listed first, before the scenes
+/// and leases are read, so a queue opened meanwhile is never picked.
+async fn collect_queues(engine: &Engine) {
+    let mut listed = vec![];
+    for store in engine.ctx.spill.stores.all() {
+        match store.stored().await {
+            Ok(stored) => listed.push((store, stored)),
+            Err(err) => log::warn!(
+                "Director: couldn't list the queues of store {}: {err}",
+                store.name()
+            ),
+        }
+    }
+    let held = match crate::modules::cluster::held_scenes().await {
+        Ok(held) => held,
+        Err(err) => {
+            log::warn!("Director: couldn't read the scene leases; queues not collected: {err}");
+            return;
+        }
+    };
+    let live = match engine.scenes.live_nodes().await {
+        Ok(live) => live,
+        Err(err) => {
+            log::warn!("Director: couldn't list the scenes; queues not collected: {err}");
+            return;
+        }
+    };
+    for (store, stored) in listed {
+        let (queues, fences) = garbage(stored, &live, &held);
+        if queues.is_empty() && fences.is_empty() {
+            continue;
+        }
+        match store.collect(&queues, &fences).await {
+            Ok(events) => log::info!(
+                "Director: store {}: dropped {} unused queue(s) ({events} events) and {} old fence(s)",
+                store.name(),
+                queues.len(),
+                fences.len()
+            ),
+            Err(err) => log::warn!(
+                "Director: couldn't collect the queues of store {}: {err}",
+                store.name()
+            ),
+        }
+    }
+    let scenes = live.into_keys().collect();
+    match crate::modules::cluster::prune_scene_leases(&scenes).await {
+        Ok(0) => {}
+        Ok(n) => log::info!("Director: deleted the leases of {n} scene(s) gone for a day"),
+        Err(err) => log::warn!("Director: couldn't prune old scene leases: {err}"),
+    }
+}
+
+/// What [`collect_queues`] drops of what a store keeps: queues of gone
+/// nodes, spill queues of scenes nobody holds, fences of gone scenes.
+fn garbage(
+    stored: Stored,
+    live: &LiveQueues,
+    held: &std::collections::HashSet<String>,
+) -> (Vec<StoredQueue>, Vec<(String, i64)>) {
+    let queues = stored
+        .queues
+        .into_iter()
+        .filter(|q| {
+            !live
+                .get(&q.scene)
+                .is_some_and(|nodes| nodes.contains(&q.node))
+                || (!q.durable && !held.contains(&q.scene))
+        })
+        .collect();
+    let fences = stored
+        .fences
+        .into_iter()
+        .filter(|(scene, _)| !live.contains_key(scene))
+        .collect();
+    (queues, fences)
 }
 
 fn dispatch(
@@ -541,13 +669,13 @@ async fn scene_worker(
             DirectorCommand::Purge { node_id, reply, .. } => {
                 let purged = match running.as_ref() {
                     Some(scene) => scene.purge(node_id.as_deref()).await,
-                    None => {
-                        let mut purged = 0;
-                        for store in engine.ctx.spill.stores.all() {
-                            purged += store.drop_stored(&scene_id, node_id.as_deref()).await;
+                    None => match purge_stored(&engine, &scene_id, node_id.as_deref()).await {
+                        Ok(purged) => purged,
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                            continue;
                         }
-                        purged
-                    }
+                    },
                 };
                 if purged > 0 {
                     log::info!(
@@ -555,7 +683,7 @@ async fn scene_worker(
                         node_id.map_or(String::new(), |n| format!(" node [{n}]"))
                     );
                 }
-                let _ = reply.send(purged);
+                let _ = reply.send(Ok(purged));
             }
             DirectorCommand::Status { reply, .. } => {
                 let progress = waiting.as_ref().map(|w| w.progress.borrow().clone());
@@ -591,6 +719,42 @@ async fn scene_worker(
         scene.stop().await;
     }
     crate::modules::cluster::scene_stopped(&scene_id);
+}
+
+/// Drops what's stored for a scene that doesn't run here (or one node's).
+/// In cluster mode under the scene's fence ([`cluster::purge_fence`]):
+/// refused while another instance runs it, and never dropping what an
+/// owner taking it over meanwhile adopted.
+///
+/// [`cluster::purge_fence`]: crate::modules::cluster::purge_fence
+async fn purge_stored(
+    engine: &Engine,
+    scene_id: &str,
+    node_id: Option<&str>,
+) -> Result<u64, DirectorError> {
+    use crate::modules::cluster::PurgeRefused;
+    let fence = crate::modules::cluster::purge_fence(scene_id)
+        .await
+        .map_err(|e| match e {
+            PurgeRefused::Elsewhere(m) => DirectorError::Conflict(m),
+            PurgeRefused::Unavailable(m) => DirectorError::Failed(m),
+        })?;
+    let mut purged = 0;
+    for store in engine.ctx.spill.stores.all() {
+        match store.drop_stored(scene_id, node_id, fence).await {
+            Ok(n) => purged += n,
+            Err(err @ StoreError::Fenced(_)) => {
+                return Err(DirectorError::Conflict(format!(
+                    "the scene runs on another instance now ({err}); purge it there"
+                )));
+            }
+            Err(err) => log::warn!(
+                "Director: couldn't drop the stored queues of [{scene_id}] in store {}: {err}",
+                store.name()
+            ),
+        }
+    }
+    Ok(purged)
 }
 
 /// A node has failed for good. A critical one stops the scene (`FAILED`,
@@ -985,4 +1149,51 @@ async fn apply(
         scene.hold_files(packages, uploads);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod garbage_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn gone_nodes_and_spill_queues_nobody_runs_are_garbage() {
+        let q = |id: i64, scene: &str, node: &str, durable: bool| StoredQueue {
+            id,
+            scene: scene.into(),
+            node: node.into(),
+            durable,
+        };
+        let stored = Stored {
+            queues: vec![
+                q(1, "running", "a", true),
+                q(2, "running", "b", false),
+                q(3, "running", "gone", true),
+                q(4, "idle", "a", true),
+                q(5, "idle", "b", false),
+                q(6, "deleted", "a", true),
+            ],
+            fences: vec![
+                ("running".into(), 3),
+                ("idle".into(), 1),
+                ("deleted".into(), 2),
+            ],
+        };
+        let live: LiveQueues = HashMap::from([
+            (
+                "running".to_string(),
+                HashSet::from(["a".into(), "b".into()]),
+            ),
+            ("idle".to_string(), HashSet::from(["a".into(), "b".into()])),
+        ]);
+        let held = HashSet::from(["running".to_string()]);
+        let (queues, fences) = garbage(stored, &live, &held);
+        let ids: Vec<i64> = queues.iter().map(|q| q.id).collect();
+        assert_eq!(
+            ids,
+            [3, 5, 6],
+            "a gone node, an idle scene's spill queue, a gone scene"
+        );
+        assert_eq!(fences, [("deleted".to_string(), 2)]);
+    }
 }

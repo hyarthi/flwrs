@@ -40,6 +40,8 @@ export interface Schema {
   /** A package file an editor fills the empty field with. */
   'x-flwrs-template'?: string;
   'x-flwrs-graph'?: { catalog: string };
+  /** What a value needs of the machine (`lib/requires.svelte.ts`). */
+  'x-flwrs-requires'?: { values?: Record<string, unknown>; set?: unknown; fallback?: boolean | string };
   [key: string]: unknown;
 }
 

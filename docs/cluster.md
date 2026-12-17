@@ -30,7 +30,7 @@ enabled = true
 secret_file = "/run/secrets/flwrs-cluster"   # or FLWRS_CLUSTER_SECRET
 
 [cluster.internal]
-port = 7402                  # UDP, open between instances
+port = 7402                  # UDP and TCP, open between instances
 # advertise = "10.0.3.17"    # or FLWRS_CLUSTER_ADVERTISE, e.g. a pod's IP
 
 [cluster.files]              # where every instance finds uploaded files and plugin packages
@@ -44,9 +44,10 @@ secret_file = "/run/secrets/flwrs-s3"
   `FLWRS_INSTANCE_ID` environment variable (e.g. a Kubernetes pod's name).
   There's no default: host names aren't reliably unique in containers.
 - **A cluster secret is required**, the same on every instance (16 bytes or
-  more): instances sign the notices they send each other with it.
-- **Instances reach each other** on `[cluster.internal]` (UDP, port 7402 by
-  default) at the address they advertise.
+  more): instances sign the notices they send each other with it, and
+  encrypt the plugin connections they pass through to each other.
+- **Instances reach each other** on `[cluster.internal]` (UDP and TCP, port
+  7402 by default) at the address they advertise.
 - **Shared files are required** (`[cluster.files]`): a folder every
   instance mounts (NFS, a cloud file share), or an S3, GCS or Azure
   bucket, set up as the file plugins' `location`. Files uploaded to nodes
@@ -114,8 +115,10 @@ fetched again or made again):
 
 Every instance must reach the database server (SQL), the shared store
 (HTTPS for an object store, or the mount), and every other instance on
-`[cluster.internal]` (UDP). Its plugins connect to its own hub, as on a
-single server (remote plugins: to whichever instance runs their scene).
+`[cluster.internal]` (UDP and TCP). Its plugins connect to its own hub, as
+on a single server. Remote plugins may connect to any instance: one whose
+node runs elsewhere is redirected or passed through there ([remote
+plugins](#remote-plugins)).
 
 **When the shared store doesn't answer:** uploads, plugin installs and
 upgrades fail (503) and can be retried. Whatever an instance has already
@@ -179,7 +182,18 @@ among themselves.
   a new *incarnation* per start, its addresses, labels and what it is) and
   then a heartbeat every `lease_renew_every`. An instance is alive while its
   heartbeat is younger than `lease_ttl`. At a graceful stop (SIGTERM, Ctrl+C,
-  a restart) it leaves: it frees its leases and is listed as `left` at once.
+  a restart) it drains first (below), so its scenes are placed elsewhere
+  while they stop and each starts on its next instance as soon as it has
+  stopped here (waiting at most `[cluster] drain_timeout`, 60 s); then it
+  leaves: it frees what it still holds and is listed as `left` at once.
+- **Draining.** `POST /api/cluster/instances/by-id/{id}/drain`, on any
+  instance, marks one `draining`: it stays in the cluster and serves the
+  API, but the assigner places no scenes on it, so those it runs move to
+  the others, each stopped there first (its queues finished, its plugins
+  shut down as at a stop) and then started by its next instance. Use it
+  before maintenance. `DELETE …/drain` makes it `active` again; scenes that
+  moved stay where they went (placement is sticky), new and moving ones
+  may come back. A restart makes it active too.
   Rows of instances gone for a day are pruned.
 - **An id held by another live instance.** A newcomer whose id another
   live incarnation holds **waits**: it isn't ready, logs an ERROR (once a
@@ -291,14 +305,41 @@ Every other instance leaves the scene alone: its status there is
     `[capabilities] labels` (and those its probes find). With `required`
     false the labels are a preference: an instance that has them is picked
     over one that doesn't.
+  - what its local nodes' settings need (`x-flwrs-requires` in the
+    plugin's launch-args schema, [plugin spec](plugin-spec.md)): the vision
+    source's `"device": "gpu"` runs where a probe found a GPU. A setting
+    whose plugin falls back without it (the vision source's
+    `allow_fallback`) is a preference instead, like a preferred label.
+- **Scenes holding the same device or local path** (reservations:
+  `x-flwrs-device`, `x-flwrs-resource` of type device or path, a file or
+  folder outside the node's own folder) go to different instances: a
+  device or a path is each machine's own, so the assigner doesn't put a
+  scene where a scene it placed already holds an overlapping one. The
+  scene check only warns about such a pair (on a single server it's a
+  problem), unless tunnels join them; a scene with no instance left that
+  doesn't hold one says so in its status' `placement`.
+- **Remote locations** (`x-flwrs-resource` of type location: a bucket
+  prefix, an SFTP folder) are reserved across the cluster: an instance
+  takes a scene's locations in the cluster database (`reservations`)
+  before it starts the scene's nodes, and a plugin's own requests
+  (`RESERVATIONS`) for locations go there too. A location another scene
+  holds on any instance refuses the start (`FAILED`), as on a single
+  server, and the scene check lists two enabled scenes naming overlapping
+  locations as a problem. A reservation counts only while the instance
+  that took it holds the scene's lease, so one left by a dead instance
+  frees itself when the lease runs out; while the cluster database doesn't
+  answer, a scene with locations can't start.
 - **Scenes joined by tunnels** (a tunnel sink and its sources share a
   broadcast id) run on one instance, so they're placed together, needing
-  what all of them need.
+  what all of them need. A scene's check lists it as a problem when it
+  could run somewhere alone but no live instance can run it together
+  with the enabled scenes it shares tunnels with (naming them), so it
+  can't be enabled until that changes.
 - **Staying put.** A scene stays where it runs while that instance is live
   and still has what the scene needs; nothing is moved to balance load. A
   new instance gets newly enabled scenes and those that must move.
 - **Spreading.** A scene to place goes to the fitting instance that has
-  the most of its preferred labels, then runs the fewest scenes, then the
+  the most of its preferred labels and settings' needs, then runs the fewest scenes, then the
   fewest nodes (larger scenes are placed first).
 - **Nowhere to run.** A scene no live instance can run is assigned nowhere:
   its `placement` says why (what each instance lacks), its check lists it
@@ -311,6 +352,39 @@ Every other instance leaves the scene alone: its status there is
   instances never run a scene at once, unless one keeps running it past
   its lease (an instance cut off from the database stops its scenes when
   its leases lapse).
+- **Queues after a move.** Memory and spill queues start empty on the new
+  instance, as after a restart. A durable queue's events are in the shared
+  queue store, and the new instance takes them over: what wasn't acked is
+  delivered again (at least once, as after a restart). An instance that
+  lost a scene's lease without noticing yet (stalled, or cut off from the
+  cluster database but not from the queue store) can't touch the queues
+  meanwhile: each scene's queues are **fenced** by its lease's epoch (the
+  queue store's `scene_fences`). The instance taking a scene over raises
+  the fence to its own lease's epoch before it opens any queue, and every
+  write to a queue (adding events, deleting delivered ones, dropping it)
+  first checks, in its own transaction, that the fence is still the one
+  the queue was opened under. The old instance's writes are then refused
+  (logged as warnings, `fenced`): its producers are told their events
+  weren't taken, and it stops the scene as soon as it sees its lease is
+  gone. (On MySQL / MariaDB a fenced queue's emptied table isn't truncated,
+  since a truncate commits on its own.)
+- **Purging a scene's queues** (`DELETE /api/scenes/by-id/{id}/spool`, or
+  a node's) goes to the instance that runs the scene; another instance
+  answers 409 and names it. While no instance runs it (disabled, or
+  nowhere to run), any instance may purge it, under the same fence: an
+  instance taking the scene over meanwhile keeps what it adopted.
+- **Clean-up.** Queues are kept in shared stores, so a lost instance leaves
+  nothing behind there that nobody cleans: every 10 minutes the assigner
+  drops the stored queues of deleted scenes and nodes, the spill queues of
+  scenes no instance runs (an owner always starts those afresh), the
+  fences of deleted scenes, and the leases of scenes deleted a day ago.
+  Durable queues of existing nodes stay until their scene runs again, as
+  on a single server. What a store keeps is listed before the scenes are
+  read, so a queue opened meanwhile is never dropped. Each instance also
+  drops the node folders of scenes that are gone, and of scenes that moved
+  to another instance at least 10 minutes ago (what a plugin kept there is
+  behind the new owner's by then). On a single server all of this happens
+  at start, as before.
 - **Changes.** A change to a scene made on any instance reloads it on the
   instance that runs it (the change feed), as on a single server: only the
   nodes that changed restart.
@@ -329,9 +403,14 @@ Every other instance leaves the scene alone: its status there is
   server version and build features; kept up to date as its probes run)
   and open issues; who holds the assigner lease; where each enabled scene
   is assigned (`assignments`: the instance, or none and the `problem`) and
-  who holds its lease now (`scene_leases`); the instance's view of itself
-  (`self`: `starting`, `waiting`, `active`, …, and how many scenes it
-  runs).
+  who holds its lease now (`scene_leases`); the remote locations nodes
+  hold (`locations`: scene, node, location, whether the running plugin
+  asked for it, the instance); the instance's view of itself
+  (`self`: `starting`, `waiting`, `active`, `draining`, …, and how many
+  scenes it runs).
+- `POST` / `DELETE /api/cluster/instances/by-id/{id}/drain`: drain an
+  instance or make it active again ([above](#how-instances-work-together));
+  the answer says how many scenes it still holds.
 - `GET /api/scenes/by-id/{id}/status` on any instance: `placement` (the
   instance running the scene, or why none can, and whether it's this one);
   the rest of the status is this instance's.
@@ -356,7 +435,9 @@ Every other instance leaves the scene alone: its status there is
 - Membership, leases, the assigner role, change notices, the change feed
   and issues, as above.
 - Scenes placed on instances, by what they need, and moved when an
-  instance dies, leaves or stops fitting ([Where scenes run](#where-scenes-run)).
+  instance dies, leaves or stops fitting ([Where scenes run](#where-scenes-run)),
+  durable queues taken over and fenced against the previous instance, and
+  what a lost instance leaves in shared stores cleaned up.
 - Shared files and shared plugin packages, as above: uploads and installed
   plugins are on every instance.
 - Health probes on every server, clustered or not, without auth:
@@ -375,19 +456,56 @@ Every other instance leaves the scene alone: its status there is
   meets one of its targets; the scene's check lists it as a problem (so the
   scene can't be enabled) when no live instance does.
 
+## Remote plugins
+
+Every instance has a hub. Give remote plugins an address any instance
+answers at (a DNS name listing them all, a load balancer), one instance's,
+or a list of several (`--host a,b,c`, with one `--port` for all or one per
+host; [protocol](protocol.md#3-processes-and-connections)): a plugin tries
+them in turn, so it gets in while any of them is up. The instance it reaches
+finds where the node's scene runs and, if the plugin offers the
+`REDIRECT` capability ([protocol](protocol.md#21-redirects-capability-redirect);
+every Rust SDK plugin does), sends it there; otherwise it passes the
+plugin's connection through (below). The redirect is for that one
+connection: when it's lost, the plugin starts again at the address(es) it
+was given, and is sent on to wherever the scene runs by then (after a move, or
+a failover).
+
+- Only a plugin whose credentials match its node's (token, TLS, client
+  certificate, as the target instance will check them) is told where it
+  runs; anything else is refused as an unknown instance, as on a single
+  server.
+- An instance publishes where plugins reach its hub: its advertised host
+  and its hub's ports, or `[cluster.remote_plugins] host`, `port`,
+  `tls_port` (a NAT, a node port). A plugin that came over TLS is sent to a
+  TLS listener, one over plain TCP to a plain one.
+- **Instances behind one address** (a Kubernetes ingress or service, a
+  load balancer that doesn't keep a plugin on one instance): a redirect
+  can't name a single instance there. Set `[cluster.remote_plugins]
+  redirect = false` on those instances (in every instance's config, for the
+  whole cluster): no plugin is sent to them, and their nodes' plugins are
+  passed through instead.
+- **Passing through** (a plugin that doesn't follow redirects, or whose
+  node runs on an instance taking none): the instance it reached has
+  checked its credentials (and, over TLS, its client certificate), and
+  opens a connection to the node's instance on its `[cluster.internal]`
+  address (TCP). Both prove they hold the cluster secret, and everything
+  between them is encrypted with keys derived from it and fresh for each
+  connection (ChaCha20-Poly1305). The node's instance takes the other's
+  word for how the plugin connected (TLS, its certificate), and serves it
+  as if it had come straight there. The plugin sees nothing of it; its
+  traffic takes one more hop. If either instance goes away, the
+  plugin's connection drops and it reconnects.
+- A plugin connecting while its scene starts on the instance it reached,
+  or while the scene is placed nowhere, has its connection closed (not
+  refused: it comes back after its backoff).
+- **When the instance a plugin was sent to goes away** (stopped, crashed,
+  drained), the plugin's connection drops or its next one isn't answered:
+  it tries the other hubs the redirect named, then the address it was
+  given, and is sent on to wherever the scene runs by then. A hub it was
+  sent to that no longer runs its node sends it back the same way.
+
 ## Not yet
 
-- **Remote plugins** connect to one hub, the one their node names; a scene
-  with remote nodes runs only usefully on the instance they connect to.
-  Sending a remote plugin to the instance that runs its scene is to come.
-- **Queues after a move.** A durable queue's events are in the shared
-  store, where the scene's new instance finds them as a restarted server
-  does (not yet tested across instances); but an instance
-  that lost a scene's lease without noticing (cut off, stalled) isn't yet
-  stopped from writing to its queues meanwhile.
-- **Draining** an instance (moving its scenes away before maintenance,
-  without stopping it) has no API yet: stop it gracefully instead.
-- **Reservations** of remote locations (a bucket prefix) are checked per
-  instance, not across the cluster.
 - **Balancing:** scenes stay where they are; a new instance only gets new
   and moved scenes.

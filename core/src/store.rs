@@ -218,6 +218,10 @@ pub enum StoreError {
     /// SQLite store in cluster mode); the message says why.
     #[error("{0}")]
     Refused(String),
+    /// A write fenced off: another owner has taken over what it writes to
+    /// (cluster mode: a scene that now runs on another instance).
+    #[error("fenced: {0}")]
+    Fenced(String),
     /// Anything else.
     #[error("{0}")]
     Other(Box<dyn std::error::Error + Send + Sync>),

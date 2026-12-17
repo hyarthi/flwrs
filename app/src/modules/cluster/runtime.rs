@@ -44,9 +44,10 @@ const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 const KEEP: Duration = Duration::from_secs(86_400);
 /// How long leaving may take at shutdown.
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long shutting down waits for the director to stop this instance's
-/// scenes before leaving (which frees their leases).
-const STOP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What the director reports once it has stopped every scene (scene ids
+/// are never empty).
+pub(crate) const ALL_STOPPED: &str = "";
 /// Scenes' leases: `scene/<id>`.
 pub(crate) const SCENE_PREFIX: &str = "scene/";
 
@@ -77,6 +78,8 @@ pub(crate) struct View {
     pub members: Vec<(String, serde_json::Value)>,
     /// Those taking scenes (`active`; not joining or draining).
     pub active: BTreeSet<String>,
+    /// Live members' addresses (`internal`, `api`, `hub`, `hub_tls`), by id.
+    pub addresses: BTreeMap<String, serde_json::Value>,
 }
 
 /// How much earlier than the database an instance takes a lease as gone.
@@ -92,6 +95,8 @@ pub(crate) enum MemberState {
     /// Another live incarnation holds this instance's id.
     Waiting,
     Active,
+    /// Joined, taking no scenes: those it ran move to others.
+    Draining,
     Leaving,
     Left,
 }
@@ -244,7 +249,7 @@ impl Runtime {
     /// Joined, and the cluster database answers.
     pub(crate) fn ready(&self) -> bool {
         let s = self.status.borrow();
-        s.state == MemberState::Active && s.backbone_ok
+        matches!(s.state, MemberState::Active | MemberState::Draining) && s.backbone_ok
     }
 
     /// The internal channel's address (where notices arrive).
@@ -312,9 +317,18 @@ impl Runtime {
                     Err(e) => log::debug!("Cluster: internal channel: {e}"),
                 },
                 _ = sleep_until(next_deadline) => work.expire_leases().await,
-                Some(scene) = stopped.recv() => work.scene_stopped(&scene).await,
+                Some(scene) = stopped.recv() => {
+                    // A stop at shutdown (the director is cancelled with
+                    // this loop): its lease goes now, else `stop_scenes`
+                    // would wait for a report already taken.
+                    if shutdown.is_cancelled() {
+                        work.stopping = true;
+                    }
+                    work.scene_stopped(&scene).await;
+                }
             }
         }
+        work.drain().await;
         work.stop_scenes(&mut stopped).await;
         work.leave().await;
     }
@@ -878,16 +892,38 @@ impl<'a> Work<'a> {
                 .filter(|m| m.alive && m.state == "active")
                 .map(|m| m.id.clone())
                 .collect(),
+            addresses: members
+                .iter()
+                .filter(|m| m.alive)
+                .map(|m| (m.id.clone(), m.addresses.clone()))
+                .collect(),
         };
         self.rt.view.send_if_modified(|had| {
             let moved = *had != view;
             *had = view;
             moved
         });
+        // Its own row: drained (from any instance's API, or at shutdown)
+        // or active again.
+        let draining = members
+            .iter()
+            .find(|m| m.id == me && m.incarnation == self.incarnation)
+            .map(|m| m.state == "draining");
         self.members = members;
-        self.rt
-            .status
-            .send_modify(|s| s.members_alive = alive.len());
+        self.rt.status.send_modify(|s| {
+            s.members_alive = alive.len();
+            match (draining, s.state) {
+                (Some(true), MemberState::Active) => {
+                    log::info!("Cluster: draining: no scenes run here until it's undrained");
+                    s.state = MemberState::Draining;
+                }
+                (Some(false), MemberState::Draining) => {
+                    log::info!("Cluster: active again: scenes may be placed here");
+                    s.state = MemberState::Active;
+                }
+                _ => {}
+            }
+        });
         self.take_scenes().await;
     }
 
@@ -956,6 +992,19 @@ impl<'a> Work<'a> {
     /// The director stopped a scene: its lease is released unless the
     /// scene is (again) this instance's to run.
     async fn scene_stopped(&mut self, scene: &str) {
+        if scene == ALL_STOPPED {
+            // The director has stopped: every scene lease goes.
+            self.stopping = true;
+            let scenes: Vec<String> = self
+                .leases
+                .keys()
+                .filter_map(|r| scene_of(r).map(str::to_string))
+                .collect();
+            for scene in scenes {
+                Box::pin(self.scene_stopped(&scene)).await;
+            }
+            return;
+        }
         if !self.stopping && self.assigned.contains(scene) {
             return;
         }
@@ -975,12 +1024,29 @@ impl<'a> Work<'a> {
         self.publish_owned();
     }
 
+    /// At shutdown: marked draining, so the assigner places its scenes
+    /// elsewhere while they stop here, and their next owners take them as
+    /// each lease goes, not once this instance has left.
+    async fn drain(&mut self) {
+        if !self.joined {
+            return;
+        }
+        let b = self.rt.backbone.clone();
+        let id = self.id().to_string();
+        if let Some(Some(version)) = self.call("set_draining", b.set_draining(&id, true)).await {
+            self.rt
+                .status
+                .send_modify(|s| s.state = MemberState::Draining);
+            self.announce(version).await;
+        }
+    }
+
     /// At shutdown: the director stops this instance's scenes; each lease
     /// is released as its scene stops (leaving frees what's left).
     async fn stop_scenes(&mut self, stopped: &mut tokio::sync::mpsc::UnboundedReceiver<String>) {
         self.stopping = true;
         self.publish_owned();
-        let deadline = Instant::now() + STOP_TIMEOUT;
+        let deadline = Instant::now() + self.rt.settings.drain_timeout;
         while self.leases.keys().any(|r| scene_of(r).is_some()) {
             let renew = Instant::now() + self.rt.settings.renew_every;
             let next = self

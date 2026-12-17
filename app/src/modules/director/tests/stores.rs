@@ -4,7 +4,7 @@
 use super::*;
 use crate::modules::director::queue::QueueStores;
 use crate::modules::director::queue::store::{
-    Durability, LiveQueues, Opened, QueueBackend, QueueId, QueueStoreSettings,
+    Durability, Fence, LiveQueues, Opened, QueueBackend, QueueId, QueueStoreSettings,
 };
 use crate::modules::scene::service::SceneInput;
 use crate::modules::scene::service::ServiceError;
@@ -161,9 +161,10 @@ impl QueueBackend for Recording {
         &self,
         scene: &str,
         durable: &HashSet<String>,
+        fence: Fence,
     ) -> Result<(), StoreError> {
         self.note("prepare_scene".into());
-        self.backend().prepare_scene(scene, durable).await
+        self.backend().prepare_scene(scene, durable, fence).await
     }
 
     async fn open(
@@ -176,9 +177,14 @@ impl QueueBackend for Recording {
         self.backend().open(queue, durability, adopt).await
     }
 
-    async fn drop_stored(&self, scene: &str, node: Option<&str>) -> u64 {
+    async fn drop_stored(
+        &self,
+        scene: &str,
+        node: Option<&str>,
+        fence: Fence,
+    ) -> Result<u64, StoreError> {
         self.note("drop_stored".into());
-        self.backend().drop_stored(scene, node).await
+        self.backend().drop_stored(scene, node, fence).await
     }
 
     async fn scene_stopped(&self, scene: &str) {

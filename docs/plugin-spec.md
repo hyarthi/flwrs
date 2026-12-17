@@ -48,11 +48,11 @@ script-transform-0.1.0-multi.zip
 
 ## 2. The manifest
 
-`manifest.json`, version 2 (version 3 adds `targets` and `probes`, [section 2.1](#21-targets-a-build-per-machine)):
+`manifest.json`, version 3 (the current one; it adds `targets` and `probes` to version 2, [section 2.1](#21-targets-a-build-per-machine)):
 
 ```json
 {
-  "manifest_version": 2,
+  "manifest_version": 3,
   "id": "script-transform",
   "name": "Script",
   "version": "0.1.0",
@@ -73,14 +73,14 @@ script-transform-0.1.0-multi.zip
 
 | Field | Required | Meaning |
 |---|---|---|
-| `manifest_version` | yes | `2`, or `3` for a package with `targets` or `probes` ([section 2.1](#21-targets-a-build-per-machine)); everything else is the same in both. Version 1 manifests are still read: they have no `ui`, no per-node payload schemas, and their launch-args schema's annotations ([section 3](#3-node-settings-the-launch-args-schema)) are ignored. |
+| `manifest_version` | yes | `3`. Version 2 is still read: the same, without `targets` and `probes` ([section 2.1](#21-targets-a-build-per-machine)). Version 1 manifests are still read: they have no `ui`, no per-node payload schemas, and their launch-args schema's annotations ([section 3](#3-node-settings-the-launch-args-schema)) are ignored. |
 | `id` | yes | `^[a-z0-9][a-z0-9_-]{0,63}$`. Unique on a server. |
 | `name`, `version` | yes | A display name, and a semantic version (`1.2.3`, optionally `-pre` / `+build`). The plugin MUST report this version in `Initialize`. |
 | `type` | yes | `SOURCE`, `SINK` or `TRANSFORM`. |
 | `description` | no | Free text. |
 | `launch` | no | `remote`: a **remote plugin definition** ([section 4.2](#42-remote-plugin-definitions)), a plugin that runs elsewhere and that the server only describes. Absent: the package has an executable, and its nodes may be local or remote. Version 2 only. |
 | `executable` | yes, unless `launch` is `remote` or every target names its own | A path in the package: a native binary, or a script with a shebang. On Windows it needs its extension (`bin/plugin.exe`; `cargo trellis package` adds it for Windows targets). In a package with `targets`, a path inside each target's folder. A remote plugin definition has none. |
-| `platforms` | no | `<os>-<arch>` (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `windows-x86_64`, …): the platforms the package runs on. The upload fails on another platform. Omit it for packages that run anywhere. Versions 1 and 2; version 3 names `targets` instead. |
+| `platforms` | no | `<os>-<arch>` (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `windows-x86_64`, …): the platforms the package runs on. The upload fails on another platform. Omit it for packages that run anywhere. Not with `targets`, whose `requires` say where each build runs (a version 3 package with probes but one build names its platform here). |
 | `targets` | no | Version 3: a build of the programs per kind of machine, in order of preference ([section 2.1](#21-targets-a-build-per-machine)). |
 | `probes` | no | Version 3: programs in the package that report what the machine offers, for choosing a target ([section 2.2](#22-probes)). |
 | `launch_args_schema` | no | A JSON Schema (draft 2020-12) of a node's settings. External `$ref`s aren't resolved. |
@@ -88,7 +88,7 @@ script-transform-0.1.0-multi.zip
 | `payload_schemas` | by type | `in` for a SINK, `out` for a SOURCE, both for a TRANSFORM. Each is either a path to a `SchemaDefinition` in proto3 JSON (`{"fields": [{"key": "url", "type": "STRING"}]}`), or `{"from_launch_args": "<JSON pointer>", "default": "<path>"?}`: the node's own schema, from its settings ([section 3.5](#35-per-node-payload-schemas)). The plugin MUST declare exactly the schemas in effect in `Initialize`. |
 | `runtime_defaults` | no | Defaults for the node's runtime settings (timeouts, restarts, queue, delivery, `is_critical_path`); same keys as a node's `config.runtime`. `is_critical_path` says whether a node of this plugin is critical unless the user changes it (default `false`). When a critical node fails for good, the scene goes to `FAILED`. Any other failed node is marked `FAILED` and taken offline: producers stop routing to it, what's queued for it is kept, the scene runs on, and the next reload relaunches it. |
 | `threads` | no | How the plugin takes a **core count**: `{"via": "arg" \| "env", "name", "value"?}`, e.g. `{"via": "arg", "name": "threads"}` (the Rust SDK's `--threads`), `{"via": "env", "name": "GOMAXPROCS"}`, or `{"via": "env", "name": "JAVA_TOOL_OPTIONS", "value": "-XX:ActiveProcessorCount={n}"}` (`value` is a template, default `{n}`). See [section 5.5](#55-the-core-count). A name a launch arg also uses, a bootstrap argument, or an `FLWRS_*` variable is refused. |
-| `configurator` | no | `{"executable", "fields"}`: a program in the package that sets some of a node's settings from its others, e.g. an out schema derived from an OpenAPI document ([section 3.6](#36-configured-settings-the-configurator)). A remote plugin definition gives only `fields` (its nodes' endpoints run it, [section 4.1](#41-configuring-a-remote-node)). Version 2 only. |
+| `configurator` | no | `{"executable", "fields"}`: a program in the package that sets some of a node's settings from its others, e.g. an out schema derived from an OpenAPI document ([section 3.6](#36-configured-settings-the-configurator)). A remote plugin definition gives only `fields` (its nodes' endpoints run it, [section 4.1](#41-configuring-a-remote-node)). Version 2 and later. |
 | `ui` | no | How a UI presents the plugin: `icon` (an `.svg` or `.png` in the package), `categories` (free tags, 1 to 64 characters, no duplicates), `color` (`#RRGGBB`), `docs` (a Markdown file in the package). |
 | `x-…` | no | Top-level fields starting with `x-` are ignored, with a warning at upload. Any other unknown field is an error. |
 
@@ -163,7 +163,7 @@ A package's probes run when it's uploaded, before its target is chosen, and then
 
 ## 3. Node settings: the launch-args schema
 
-A node's settings (`config.launch_args` in the scene API) are a JSON object checked against `launch_args_schema`. In manifest version 2 the schema's **top-level properties** also say how each setting reaches the plugin, and a few keywords mark secrets, code and presentation.
+A node's settings (`config.launch_args` in the scene API) are a JSON object checked against `launch_args_schema`. From manifest version 2 on, the schema's **top-level properties** also say how each setting reaches the plugin, and a few keywords mark secrets, code and presentation.
 
 ```json
 {
@@ -216,9 +216,32 @@ It may also sit on a property of a `$defs` entry (`#/$defs/<name>/properties/<ke
 
 ### 3.4 Presentation hints
 
-On any property, all optional: `x-flwrs-group` (a section name), `x-flwrs-order` (an integer), `x-flwrs-advanced` (collapsed by default), `x-flwrs-widget` (`duration`, `cron`, `file-path` or `code`), `x-flwrs-platforms`, `x-flwrs-template` and `x-flwrs-graph` (below). Standard keywords (`title`, `description`, `default`, `enum`, `minimum`, `format`, …) are used as they are. An unknown `x-flwrs-*` keyword is a warning at upload, and ignored.
+On any property, all optional: `x-flwrs-group` (a section name), `x-flwrs-order` (an integer), `x-flwrs-advanced` (collapsed by default), `x-flwrs-widget` (`duration`, `cron`, `file-path` or `code`), `x-flwrs-platforms`, `x-flwrs-requires`, `x-flwrs-template` and `x-flwrs-graph` (below). Standard keywords (`title`, `description`, `default`, `enum`, `minimum`, `format`, …) are used as they are. An unknown `x-flwrs-*` keyword is a warning at upload, and ignored.
 
 **Platforms:** `x-flwrs-platforms: ["macos", "linux-aarch64"]` on any property, nested ones included, lists the platforms the setting applies to: an OS, or `<os>-<arch>`, in the manifest's notation. An editor hides the setting on other platforms for local nodes (a value already set stays visible, so it can be cleared), and never for remote nodes, which run elsewhere. The server doesn't refuse a value set on another platform, since scenes move between servers: its scene check warns about it, and the plugin decides what it means. A server that doesn't know the keyword warns about it at upload, and ignores it.
+
+**What a value needs:** `x-flwrs-requires` on any property, nested ones included, says what the machine a local node runs on needs for some of the setting's values: an accelerator, a library, a label. Its parts are in the shape of a target's `requires` ([section 2.1](#21-targets-a-build-per-machine)):
+
+```json
+"device": {
+  "enum": ["cpu", "gpu", "npu"],
+  "x-flwrs-requires": {
+    "values": {
+      "gpu": {"accelerators": {"ort-gpu": "*"}},
+      "npu": [{"accelerators": {"ort-npu": "*"}}, {"labels": {"npu": "yes"}}]
+    },
+    "fallback": "allow_fallback"
+  }
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `values` | Value → what it needs: a `requires` object, or a non-empty list of them of which any one will do. A value that isn't a string is matched by its JSON text (`"7"`, `"true"`). |
+| `set` | What any value needs (the setting is used at all). |
+| `fallback` | Whether the plugin still runs without it (a slower path, a warning of its own): `true`, `false` (the default), or the name of a boolean property beside it that says so (unset: that property's `default`; without one, the plugin decides, e.g. from a setting it inherits, so it counts as falling back). |
+
+At least one of `values` and `set`; each `requires` object must ask for something. An unset property counts with its `default`. The server uses it for local nodes only (a remote node's machine is its own): its editor shows the values no machine meets as unavailable, with the reason (no machine: this server, or in a cluster no live instance); its scene check lists a node whose value needs what no machine has as a problem, or with fallback a warning; and in a cluster a value without fallback places the scene on an instance that has what it needs, one with fallback makes such an instance preferred. What a machine has comes from its [capabilities](probes.md): what the server finds, what its configuration declares, and probes, a plugin's own included ([section 2.2](#22-probes)), which is how a plugin reports what only it knows how to find (the vision source's probe lists the devices ONNX Runtime offers as `ort-gpu`, `ort-npu` and `ort-<provider>`).
 
 **Templates:** `x-flwrs-template: "<file in the package>"` on a property names a file that an editor puts in the field while it's empty: a starting point the user edits, such as a sample API document, a script, or the payload schemas a script expects. For a property whose value may be a string the file is that text (UTF-8); for any other (an object, a list, a number) it's the value as JSON, and a package whose JSON template doesn't parse is refused. Give the fields that work together templates that fit each other (a script and the schemas it reads and writes). It's only a suggestion: the server never applies it (a node that leaves the field out gets the schema's `default`, or nothing), and the plugin never sees it unless the user saves it as the field's value. Write it so it works as it is, if it's saved unchanged. The server serves only the files the schema names this way (`GET /api/plugins/by-id/{id}/templates/{path}`), as text. A server that doesn't know the keyword warns about it at upload, and ignores it.
 
@@ -268,7 +291,7 @@ The server serves only the catalogs the schema names (`GET /api/plugins/by-id/{i
 
 **Listen addresses:** `x-flwrs-listen: true` on a top-level string property says its value is an address the plugin listens on, as `host:port` (its `default` is what the plugin binds when a node leaves it out). The server's scene check then warns when two local nodes would bind the same address (the same port, on the same address or a wildcard one: `0.0.0.0`, `::`; port 0 never clashes), within a scene or with the server's other enabled scenes. Only one of them could start listening. A server that doesn't know the keyword warns about it at upload, and ignores it.
 
-**Reserved resources:** `x-flwrs-resource` on a top-level property says the setting names a resource its node uses exclusively while it runs: a device, a file or folder, or a remote location. The server resolves it for each node and keeps a **reservation** per node; no two nodes may hold overlapping resources. The scene check reports a **problem** (enabling is refused) for an overlap within a scene or with the server's other enabled scenes, and the server reserves a scene's resources, all at once, before it starts its nodes: a scene that would overlap another running node doesn't start (state `FAILED`), and an update of a running scene that would doesn't apply (the scene keeps its previous graph). What a node holds is in its status (`NodeReport.reservations`).
+**Reserved resources:** `x-flwrs-resource` on a top-level property says the setting names a resource its node uses exclusively while it runs: a device, a file or folder, or a remote location. The server resolves it for each node and keeps a **reservation** per node; no two nodes may hold overlapping resources. The scene check reports a **problem** (enabling is refused) for an overlap within a scene or with the server's other enabled scenes, and the server reserves a scene's resources, all at once, before it starts its nodes: a scene that would overlap another running node doesn't start (state `FAILED`), and an update of a running scene that would doesn't apply (the scene keeps its previous graph). What a node holds is in its status (`NodeReport.reservations`). In a cluster ([cluster.md](cluster.md#where-scenes-run)) devices and paths are each instance's: scenes holding the same one run on different instances. Locations are reserved across the cluster.
 
 ```json
 "dir":    { "type": "string", "x-flwrs-resource": { "type": "path" } },
@@ -376,6 +399,19 @@ The limits are `[director] preflight_retry` (`max_attempts` 10, `max_wait` `5m`,
 
 **Describe.** A configurator may declare `"describe": true` next to `fields`: a read-only mode for editors, asking what its configured fields would say about the node's uploaded files while the other settings may still be incomplete (a model picked for a node that has no decoder yet). It runs as above with `--mode describe`, `"contract": 3`, `"mode": "describe"`, and only the node's upload settings in `launch_args`. It answers `{"values": {"<configured field>": …}}`, or `{"errors": […]}`; other fields and returned files are refused, and nothing is stored. Only plugins declaring it are run this way (`POST /api/scenes/by-id/{id}/nodes/by-id/{node_id}/describe`), and a remote plugin definition can't declare it.
 
+**Machines.** A configurator may declare `"machines": true` next to `fields`: then every request (each mode) also has `machines`, the machines the node may run on, each with the capabilities the server knows of it ([section 2.1](#21-targets-a-build-per-machine)): what it detects, what its configuration declares, what probes found.
+
+```json
+"machines": [
+  { "instance": "flwrs-0", "here": true,
+    "capabilities": { "os": "linux", "arch": "x86_64", "cores": 16, "accelerators": { "ort-gpu": "1" },
+                      "devices": [{ "class": "camera", "name": "/dev/video0" }] } },
+  { "instance": "flwrs-1", "capabilities": { "os": "linux", "arch": "aarch64", "cores": 4 } }
+]
+```
+
+To configure and describe, they're where scenes run: the server itself, or in a cluster every live instance (`instance`: its id). For a pre-flight check, only the machine the check runs on. `here` marks the machine the configurator runs on. **Configured values must not depend on them**: they're stored and the node may run elsewhere (a cluster moves scenes), so the same settings must configure the same way anywhere. Use them for warnings (a core count no machine has; a device this machine lacks that another declares, where the scene will go) and for pre-flight problems. A configurator that doesn't declare `machines` never gets them, so an older one that refuses unknown request fields keeps working; a remote node's endpoint never gets them, and a remote plugin definition can't declare them.
+
 **Saying where a problem is.** A configurator's error, warning or pre-flight message may start with `[at <JSON pointer>] `, the place in the launch args it's about (`[at /graph/nodes/det] the input isn't linked`). An editor marks that place and leaves the tag out; to everything else it's part of the text. For a graph setting, the pointers it understands are `/<setting>/nodes/<id>` and `/<setting>/links/<index>`.
 
 ## 4. Remote plugins
@@ -438,6 +474,7 @@ A plugin that only ever runs elsewhere doesn't need its program on the server: a
 
 - The executable is started directly (no shell), by its absolute path: in a package with targets, the chosen target's ([section 2.1](#21-targets-a-build-per-machine)).
 - The bootstrap arguments come first, then the node's settings delivered as arguments, ordered by name.
+- The server passes one host and one port. Operators starting a remote plugin may pass lists in both (comma-separated; [protocol, section 3](protocol.md#3-processes-and-connections)), which the SDK's plugins take.
 - A plugin MUST accept the bootstrap arguments in this long form and SHOULD ignore their order. It MUST NOT expect other arguments from the server than these and its own settings.
 
 ### 5.2 The environment

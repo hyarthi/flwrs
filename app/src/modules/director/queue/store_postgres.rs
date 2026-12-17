@@ -20,10 +20,20 @@
 //! queue's merged rows are renumbered after its own. Every operation is
 //! scoped by store name: stores sharing a schema never touch each other's
 //! queues. Spill queues are written with `synchronous_commit = off`.
+//!
+//! In cluster mode queues are fenced ([`Fence`]): `scene_fences` keeps the
+//! highest scene-lease epoch seen per scene; opening a queue or preparing
+//! its scene raises it (or is refused under a lower one), and each write of
+//! a fenced queue first reads it `FOR SHARE` in its transaction, so a raise
+//! waits for writes under way and every later write of the old owner is
+//! refused.
 
 use super::codec::{decode, encode_header};
 use super::index::{LIST_CHUNK, Listing};
-use super::store::{Durability, LiveQueues, Opened, QueueBackend, QueueId, QueueStore, Row};
+use super::store::{
+    Durability, Fence, LiveQueues, Opened, QueueBackend, QueueId, QueueStore, Row, Stored,
+    StoredQueue,
+};
 use crate::modules::director::config::QueueTables;
 use crate::modules::hub::wire::DataEvent;
 use async_trait::async_trait;
@@ -48,6 +58,12 @@ CREATE TABLE IF NOT EXISTS queues (
 ALTER TABLE queues ADD COLUMN IF NOT EXISTS layout TEXT NOT NULL DEFAULT 'shared'
     CHECK (layout IN ('shared', 'per_queue'));
 CREATE INDEX IF NOT EXISTS queues__node_idx ON queues (store, scene_id, node_id);
+CREATE TABLE IF NOT EXISTS scene_fences (
+    store    TEXT   NOT NULL,
+    scene_id TEXT   NOT NULL,
+    epoch    BIGINT NOT NULL,
+    PRIMARY KEY (store, scene_id)
+);
 ";
 
 /// The shared layout's tables: what a role without the right to create
@@ -89,6 +105,71 @@ fn layout_name(tables: QueueTables) -> &'static str {
     match tables {
         QueueTables::PerQueue => "per_queue",
         QueueTables::Shared => "shared",
+    }
+}
+
+/// A fenced queue's scene and the epoch its writes go under.
+#[derive(Clone, Debug)]
+struct FenceKey {
+    store: String,
+    scene: String,
+    epoch: i64,
+}
+
+fn fenced(scene: &str, ours: i64, theirs: Option<i64>) -> StoreError {
+    StoreError::Fenced(match theirs {
+        Some(theirs) => format!(
+            "scene {scene}'s queues are written under lease epoch {theirs} now, this instance's is {ours}: \
+             the scene runs on another instance"
+        ),
+        None if ours < 1 => format!("this instance holds no lease on scene {scene}"),
+        None => format!("scene {scene}'s queues are gone"),
+    })
+}
+
+/// Raises the scene's fence to `epoch` (in the caller's transaction, which
+/// then holds it until it ends), or refuses a lower one.
+async fn claim(
+    c: &impl GenericClient,
+    store: &str,
+    scene: &str,
+    epoch: i64,
+) -> Result<(), StoreError> {
+    if epoch < 1 {
+        return Err(fenced(scene, epoch, None));
+    }
+    let now: i64 = c
+        .query_one(
+            "INSERT INTO scene_fences (store, scene_id, epoch) VALUES ($1, $2, $3) \
+             ON CONFLICT (store, scene_id) DO UPDATE SET epoch = GREATEST(scene_fences.epoch, EXCLUDED.epoch) \
+             RETURNING epoch",
+            &[&store, &scene, &epoch],
+        )
+        .await
+        .map_err(pg)?
+        .get(0);
+    if now == epoch {
+        Ok(())
+    } else {
+        Err(fenced(scene, epoch, Some(now)))
+    }
+}
+
+/// Whether the fence still stands at the key's epoch; read `FOR SHARE`, so
+/// it can't be raised before the caller's transaction ends.
+async fn check(c: &impl GenericClient, key: &FenceKey) -> Result<(), StoreError> {
+    let now: Option<i64> = c
+        .query_opt(
+            "SELECT epoch FROM scene_fences WHERE store = $1 AND scene_id = $2 FOR SHARE",
+            &[&key.store, &key.scene],
+        )
+        .await
+        .map_err(pg)?
+        .map(|r| r.get(0));
+    if now == Some(key.epoch) {
+        Ok(())
+    } else {
+        Err(fenced(&key.scene, key.epoch, now))
     }
 }
 
@@ -235,9 +316,13 @@ impl PostgresQueues {
         &self,
         filter: &str,
         params: &[&(dyn ToSql + Sync)],
+        claim_first: Option<(&str, i64)>,
     ) -> Result<u64, StoreError> {
         let mut client = self.pool().await?.get().await.map_err(pg)?;
         let tx = client.transaction().await.map_err(pg)?;
+        if let Some((scene, epoch)) = claim_first {
+            claim(&tx, &self.name, scene, epoch).await?;
+        }
         let places: Vec<Place> = tx
             .query(
                 &format!(
@@ -266,6 +351,7 @@ impl PostgresQueues {
             .query_one(
                 "SELECT to_regclass('queue_seq') IS NOT NULL \
                      AND to_regclass('durable_events') IS NOT NULL AND to_regclass('spill_events') IS NOT NULL \
+                     AND to_regclass('scene_fences') IS NOT NULL \
                      AND EXISTS (SELECT 1 FROM information_schema.columns \
                          WHERE table_schema = current_schema() AND table_name = 'queues' AND column_name = 'layout')",
                 &[],
@@ -322,8 +408,28 @@ impl QueueBackend for PostgresQueues {
             .drop_where(
                 "(scene_id, node_id) NOT IN (SELECT * FROM unnest($2::text[], $3::text[]))",
                 &[&self.name, &scenes, &nodes],
+                None,
             )
             .await;
+        // Fences of scenes that are gone.
+        let live: Vec<&String> = live.keys().collect();
+        let fences = async {
+            let client = self.pool().await?.get().await.map_err(pg)?;
+            client
+                .execute(
+                    "DELETE FROM scene_fences WHERE store = $1 AND NOT (scene_id = ANY($2))",
+                    &[&self.name, &live],
+                )
+                .await
+                .map_err(pg)
+        }
+        .await;
+        if let Err(err) = fences {
+            log::debug!(
+                "Queues in store \"{}\": couldn't drop old fences: {err}",
+                self.name
+            );
+        }
         match dropped {
             Ok(n) if n > 0 => log::info!(
                 "Queues in store \"{}\": removed {n} orphaned events",
@@ -341,11 +447,13 @@ impl QueueBackend for PostgresQueues {
         &self,
         scene: &str,
         durable: &HashSet<String>,
+        fence: Fence,
     ) -> Result<(), StoreError> {
         let keep: Vec<&String> = durable.iter().collect();
         self.drop_where(
             "scene_id = $2 AND NOT (node_id = ANY($3) AND durable)",
             &[&self.name, &scene, &keep],
+            fence.map(|epoch| (scene, epoch)),
         )
         .await?;
         Ok(())
@@ -363,6 +471,9 @@ impl QueueBackend for PostgresQueues {
         let pool = self.pool().await?.clone();
         let mut client = pool.get().await.map_err(pg)?;
         let tx = client.transaction().await.map_err(pg)?;
+        if let Some(epoch) = queue.fence {
+            claim(&tx, &self.name, &queue.scene, epoch).await?;
+        }
         let existing: Vec<Place> = if adopt {
             tx.query(
                 "SELECT id, durable, layout FROM queues \
@@ -442,24 +553,89 @@ impl QueueBackend for PostgresQueues {
             rows: u64::try_from(rows).unwrap_or(0),
             bytes: u64::try_from(bytes).unwrap_or(0),
             max_seq,
-            store: Box::new(PostgresQueue::new(pool, place, describe)),
+            store: Box::new(PostgresQueue::new(
+                pool,
+                place,
+                describe,
+                queue.fence.map(|epoch| FenceKey {
+                    store: self.name.clone(),
+                    scene: queue.scene.clone(),
+                    epoch,
+                }),
+            )),
         })
     }
 
-    async fn drop_stored(&self, scene: &str, node: Option<&str>) -> u64 {
-        let dropped = self
-            .drop_where(
-                "scene_id = $2 AND ($3::text IS NULL OR node_id = $3)",
-                &[&self.name, &scene, &node],
+    async fn drop_stored(
+        &self,
+        scene: &str,
+        node: Option<&str>,
+        fence: Fence,
+    ) -> Result<u64, StoreError> {
+        self.drop_where(
+            "scene_id = $2 AND ($3::text IS NULL OR node_id = $3)",
+            &[&self.name, &scene, &node],
+            fence.map(|epoch| (scene, epoch)),
+        )
+        .await
+    }
+
+    async fn stored(&self) -> Result<Stored, StoreError> {
+        let client = self.pool().await?.get().await.map_err(pg)?;
+        let queues = client
+            .query(
+                "SELECT id, scene_id, node_id, durable FROM queues WHERE store = $1 ORDER BY id",
+                &[&self.name],
             )
-            .await;
-        dropped.unwrap_or_else(|err| {
-            log::warn!(
-                "Queues in store \"{}\": couldn't drop {scene}'s: {err}",
-                self.name
-            );
+            .await
+            .map_err(pg)?
+            .iter()
+            .map(|r| StoredQueue {
+                id: r.get(0),
+                scene: r.get(1),
+                node: r.get(2),
+                durable: r.get(3),
+            })
+            .collect();
+        let fences = client
+            .query(
+                "SELECT scene_id, epoch FROM scene_fences WHERE store = $1",
+                &[&self.name],
+            )
+            .await
+            .map_err(pg)?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        Ok(Stored { queues, fences })
+    }
+
+    async fn collect(
+        &self,
+        queues: &[StoredQueue],
+        fences: &[(String, i64)],
+    ) -> Result<u64, StoreError> {
+        let ids: Vec<i64> = queues.iter().map(|q| q.id).collect();
+        let dropped = if ids.is_empty() {
             0
-        })
+        } else {
+            self.drop_where("id = ANY($2)", &[&self.name, &ids], None)
+                .await?
+        };
+        if !fences.is_empty() {
+            let (scenes, epochs): (Vec<&str>, Vec<i64>) =
+                fences.iter().map(|(s, e)| (s.as_str(), *e)).unzip();
+            let client = self.pool().await?.get().await.map_err(pg)?;
+            client
+                .execute(
+                    "DELETE FROM scene_fences f USING unnest($2::text[], $3::bigint[]) AS g(scene_id, epoch) \
+                     WHERE f.store = $1 AND f.scene_id = g.scene_id AND f.epoch = g.epoch",
+                    &[&self.name, &scenes, &epochs],
+                )
+                .await
+                .map_err(pg)?;
+        }
+        Ok(dropped)
     }
 
     async fn scene_stopped(&self, _scene: &str) {
@@ -467,10 +643,20 @@ impl QueueBackend for PostgresQueues {
     }
 
     async fn remove_scene(&self, scene: &str) {
-        if let Err(err) = self
-            .drop_where("scene_id = $2", &[&self.name, &scene])
-            .await
-        {
+        let removed = async {
+            self.drop_where("scene_id = $2", &[&self.name, &scene], None)
+                .await?;
+            let client = self.pool().await?.get().await.map_err(pg)?;
+            client
+                .execute(
+                    "DELETE FROM scene_fences WHERE store = $1 AND scene_id = $2",
+                    &[&self.name, &scene],
+                )
+                .await
+                .map_err(pg)
+        }
+        .await;
+        if let Err(err) = removed {
             log::warn!(
                 "Queues in store \"{}\": couldn't remove {scene}'s: {err}",
                 self.name
@@ -489,6 +675,10 @@ impl QueueBackend for PostgresQueues {
 struct PostgresQueue {
     pool: Pool,
     place: Place,
+    /// Cluster mode: checked by every write.
+    fence: Option<FenceKey>,
+    /// Refused once: every later write is too, without asking.
+    fenced_off: std::sync::atomic::AtomicBool,
     describe: String,
     insert: String,
     read_range: String,
@@ -498,7 +688,7 @@ struct PostgresQueue {
 }
 
 impl PostgresQueue {
-    fn new(pool: Pool, place: Place, describe: String) -> Self {
+    fn new(pool: Pool, place: Place, describe: String, fence: Option<FenceKey>) -> Self {
         let (table, scope) = (place.table(), place.scope());
         let (columns, prefix) = place.insert();
         Self {
@@ -520,7 +710,42 @@ impl PostgresQueue {
             describe: format!("{describe} ({table})"),
             pool,
             place,
+            fence,
+            fenced_off: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Before a write, in its transaction: the fence still stands (nothing
+    /// to check without one).
+    async fn check_fence(&self, c: &impl GenericClient) -> Result<(), StoreError> {
+        let Some(key) = &self.fence else {
+            return Ok(());
+        };
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.fenced_off.load(Relaxed) {
+            return Err(fenced(&key.scene, key.epoch, None));
+        }
+        let checked = check(c, key).await;
+        if let Err(StoreError::Fenced(_)) = &checked {
+            self.fenced_off.store(true, Relaxed);
+        }
+        checked
+    }
+
+    /// Runs one statement as a write: alone without a fence, else in a
+    /// transaction after the fence's check.
+    async fn write(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<(), StoreError> {
+        let mut client = self.pool.get().await.map_err(pg)?;
+        if self.fence.is_none() {
+            let statement = client.prepare_cached(sql).await.map_err(pg)?;
+            client.execute(&statement, params).await.map_err(pg)?;
+            return Ok(());
+        }
+        let tx = client.transaction().await.map_err(pg)?;
+        self.check_fence(&tx).await?;
+        let statement = tx.prepare_cached(sql).await.map_err(pg)?;
+        tx.execute(&statement, params).await.map_err(pg)?;
+        tx.commit().await.map_err(pg)
     }
 }
 
@@ -542,6 +767,7 @@ impl QueueStore for PostgresQueue {
         let bodies: Vec<&[u8]> = batch.iter().map(|(e, _)| &e.body[..]).collect();
         let mut client = self.pool.get().await.map_err(pg)?;
         let tx = client.transaction().await.map_err(pg)?;
+        self.check_fence(&tx).await?;
         if !self.place.durable {
             // Overflow only: no need to wait for the flush.
             tx.batch_execute("SET LOCAL synchronous_commit = off")
@@ -621,23 +847,14 @@ impl QueueStore for PostgresQueue {
     }
 
     async fn delete_through(&self, last: i64) -> Result<(), StoreError> {
-        let client = self.pool.get().await.map_err(pg)?;
-        let statement = client
-            .prepare_cached(&self.delete_through)
-            .await
-            .map_err(pg)?;
-        client.execute(&statement, &[&last]).await.map_err(pg)?;
-        Ok(())
+        self.write(&self.delete_through, &[&last]).await
     }
 
     async fn delete(&self, seqs: &[i64]) -> Result<(), StoreError> {
         if seqs.is_empty() {
             return Ok(());
         }
-        let client = self.pool.get().await.map_err(pg)?;
-        let statement = client.prepare_cached(&self.delete).await.map_err(pg)?;
-        client.execute(&statement, &[&seqs]).await.map_err(pg)?;
-        Ok(())
+        self.write(&self.delete, &[&seqs]).await
     }
 
     async fn compact(&self) {
@@ -652,6 +869,7 @@ impl QueueStore for PostgresQueue {
         let truncated = async {
             let mut client = self.pool.get().await.map_err(pg)?;
             let tx = client.transaction().await.map_err(pg)?;
+            self.check_fence(&tx).await?;
             let size: i64 = tx
                 .query_one(&format!("SELECT pg_total_relation_size('{table}')"), &[])
                 .await
@@ -677,6 +895,7 @@ impl QueueStore for PostgresQueue {
         let dropped = async {
             let mut client = self.pool.get().await.map_err(pg)?;
             let tx = client.transaction().await.map_err(pg)?;
+            self.check_fence(&tx).await?;
             self.place.drop(&tx).await?;
             tx.commit().await.map_err(pg)
         }
@@ -706,6 +925,7 @@ mod tests {
         QueueId {
             scene: scene.into(),
             node: node.into(),
+            fence: None,
         }
     }
 
@@ -802,7 +1022,7 @@ mod tests {
                 opened.store.close(true).await;
             }
             assert_eq!(
-                q.drop_stored("s", None).await,
+                q.drop_stored("s", None, None).await.unwrap(),
                 0,
                 "closed with destroy: gone"
             );
@@ -859,7 +1079,7 @@ mod tests {
         assert_eq!(queue_tables(&q).await.len(), 1);
         drop(client);
         one.store.close(false).await;
-        assert_eq!(q.drop_stored("s", None).await, 0);
+        assert_eq!(q.drop_stored("s", None, None).await.unwrap(), 0);
         assert!(queue_tables(&q).await.is_empty());
     }
 
@@ -949,6 +1169,30 @@ mod tests {
             if tables == QueueTables::PerQueue {
                 assert_eq!(queue_tables(&q).await.len(), 1, "merged tables dropped");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn writes_of_a_previous_owner_are_fenced() {
+        for tables in LAYOUTS {
+            let schema = fresh_schema();
+            let Some(old) = backend("s", &schema, tables).await else {
+                return;
+            };
+            let new = backend("s", &schema, tables).await.unwrap();
+            super::super::store::check_fencing(&old, &new).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn collection_drops_only_what_was_listed() {
+        for tables in LAYOUTS {
+            let schema = fresh_schema();
+            let Some(old) = backend("s", &schema, tables).await else {
+                return;
+            };
+            let new = backend("s", &schema, tables).await.unwrap();
+            super::super::store::check_collecting(&old, &new).await;
         }
     }
 
@@ -1057,22 +1301,36 @@ mod tests {
 
             // b's garbage collection and prepare don't touch a's queues.
             b.collect_garbage(&HashMap::new()).await;
-            b.prepare_scene("scene", &HashSet::new()).await.unwrap();
+            b.prepare_scene("scene", &HashSet::new(), None)
+                .await
+                .unwrap();
             let live: LiveQueues =
                 HashMap::from([("scene".to_string(), HashSet::from(["n".to_string()]))]);
             a.collect_garbage(&live).await;
-            assert_eq!(a.drop_stored("old-scene", None).await, 0, "collected");
-            assert_eq!(a.drop_stored("scene", Some("gone")).await, 0, "collected");
             assert_eq!(
-                b.drop_stored("scene", None).await,
+                a.drop_stored("old-scene", None, None).await.unwrap(),
+                0,
+                "collected"
+            );
+            assert_eq!(
+                a.drop_stored("scene", Some("gone"), None).await.unwrap(),
+                0,
+                "collected"
+            );
+            assert_eq!(
+                b.drop_stored("scene", None, None).await.unwrap(),
                 0,
                 "b's own prepare dropped it"
             );
             // A durable node's queue survives its scene's prepare.
-            a.prepare_scene("scene", &HashSet::from(["n".to_string()]))
+            a.prepare_scene("scene", &HashSet::from(["n".to_string()]), None)
                 .await
                 .unwrap();
-            assert_eq!(a.drop_stored("scene", Some("n")).await, 2, "{tables:?}");
+            assert_eq!(
+                a.drop_stored("scene", Some("n"), None).await.unwrap(),
+                2,
+                "{tables:?}"
+            );
             assert!(queue_tables(&a).await.is_empty(), "{tables:?}");
         }
     }

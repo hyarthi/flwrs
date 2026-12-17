@@ -13,6 +13,37 @@ mod tests;
 #[cfg(feature = "tract")]
 mod tract;
 
+/// What ONNX Runtime offers this machine, as a probe report's
+/// accelerators (`docs/probes.md`): `ort-gpu` / `ort-npu` (how many
+/// devices), `ort-<provider>` (`ort-coreml`, `ort-cuda`, …: how many devices
+/// it offers; the CPU provider isn't listed). The names `x-flwrs-requires`
+/// in the launch-args schema asks for. Without the `ort` feature, nothing.
+pub fn ort_accelerators() -> Result<std::collections::BTreeMap<String, String>, String> {
+    #[cfg(feature = "ort")]
+    {
+        let mut counts = std::collections::BTreeMap::<String, u32>::new();
+        for (ty, ep, _) in onnxruntime::devices()? {
+            if ty == "cpu" && ep == "CPUExecutionProvider" {
+                continue;
+            }
+            if ty == "gpu" || ty == "npu" {
+                *counts.entry(format!("ort-{ty}")).or_default() += 1;
+            }
+            if !ep.is_empty() && ep != "CPUExecutionProvider" {
+                *counts
+                    .entry(format!("ort-{}", onnxruntime::provider_short(&ep)))
+                    .or_default() += 1;
+            }
+        }
+        Ok(counts
+            .into_iter()
+            .map(|(k, n)| (k, n.to_string()))
+            .collect())
+    }
+    #[cfg(not(feature = "ort"))]
+    Ok(Default::default())
+}
+
 /// A loaded model.
 pub trait Session: Send {
     /// The model's input tensor names, in order.

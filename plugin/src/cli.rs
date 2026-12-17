@@ -35,7 +35,7 @@
 //! let schemas: Schemas = flwrs_plugin::cli::read_json(&path)?;
 //! ```
 
-use crate::plugin::core::{BOOTSTRAP_ARGS, ConnectionConfig};
+use crate::plugin::core::{BOOTSTRAP_ARGS, ConnectionConfig, HubPorts};
 use crate::schema::protocol::log_level::Enum as LogLevel;
 use serde::de::DeserializeOwned;
 use std::path::Path;
@@ -61,13 +61,14 @@ pub struct Bootstrap {
     #[arg(long)]
     pub id: String,
 
-    /// Hostname or IP address of the hub
+    /// Hostname or IP address of the hub; several separated by commas (a
+    /// cluster's hubs, tried in turn)
     #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
 
-    /// Port of the hub
+    /// Port of the hub: one for every host, or one per host (commas)
     #[arg(long)]
-    pub port: u16,
+    pub port: HubPorts,
 
     /// Log level: trace, debug, info, warn or error (anything else: info)
     #[arg(long, default_value = "info")]
@@ -115,7 +116,8 @@ impl Bootstrap {
     /// How to reach the hub: host, port and `--token` (the runner falls back
     /// to `FLWRS_TOKEN`; TLS comes from the `FLWRS_TLS_*` variables).
     pub fn connection(&self) -> ConnectionConfig {
-        ConnectionConfig::new(self.host.clone(), self.port).with_token(self.token.clone())
+        ConnectionConfig::with_ports(self.host.clone(), self.port.clone())
+            .with_token(self.token.clone())
     }
 }
 
@@ -152,11 +154,38 @@ mod tests {
         assert_eq!(args.bootstrap.log_level(), LogLevel::Debug);
         assert_eq!(args.bootstrap.token, None);
         let connection = args.bootstrap.connection();
-        assert_eq!(
-            (connection.host.as_str(), connection.port),
-            ("10.0.0.1", 7400)
-        );
+        assert_eq!(connection.hubs().unwrap(), [("10.0.0.1".into(), 7400)]);
         assert_eq!(args.extra.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn several_hubs() {
+        let hubs = |host: &str, port: &str| {
+            Args::try_parse_from(["plugin", "--id", "n", "--host", host, "--port", port])
+                .map_err(|e| e.to_string())
+                .and_then(|a| a.bootstrap.connection().hubs())
+        };
+        assert_eq!(
+            hubs("a.example, b.example,[fd00::1]", "7400").unwrap(),
+            [
+                ("a.example".into(), 7400),
+                ("b.example".into(), 7400),
+                ("fd00::1".into(), 7400)
+            ]
+        );
+        assert_eq!(
+            hubs("10.0.0.1,10.0.0.2", "30400,30401").unwrap(),
+            [("10.0.0.1".into(), 30400), ("10.0.0.2".into(), 30401)]
+        );
+        assert_eq!(hubs("::1", "7400").unwrap(), [("::1".into(), 7400)]);
+        assert!(
+            hubs("a,b,c", "1,2")
+                .unwrap_err()
+                .contains("3 hosts and 2 ports")
+        );
+        assert!(hubs("a,,b", "1").unwrap_err().contains("empty"));
+        assert!(hubs("a", "x").is_err());
+        assert!(hubs("a", "0").is_err());
     }
 
     #[test]

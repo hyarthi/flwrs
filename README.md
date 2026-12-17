@@ -367,6 +367,9 @@ CREATE TABLE queues (
     scene_id TEXT NOT NULL, node_id TEXT NOT NULL, durable BOOLEAN NOT NULL,
     layout TEXT NOT NULL DEFAULT 'shared' CHECK (layout IN ('shared', 'per_queue')));
 CREATE INDEX queues__node_idx ON queues (store, scene_id, node_id);
+CREATE TABLE scene_fences (
+    store TEXT NOT NULL, scene_id TEXT NOT NULL, epoch BIGINT NOT NULL,
+    PRIMARY KEY (store, scene_id));
 CREATE TABLE durable_events (
     queue_id BIGINT NOT NULL REFERENCES queues (id) ON DELETE CASCADE,
     seq BIGINT NOT NULL DEFAULT nextval('queue_seq'), enqueue_time BIGINT NOT NULL,
@@ -396,6 +399,9 @@ CREATE TABLE queues (
     KEY queues__node_idx (store, scene_id, node_id)) ENGINE = InnoDB;
 CREATE TABLE queue_seq (id TINYINT NOT NULL PRIMARY KEY, next BIGINT NOT NULL) ENGINE = InnoDB;
 INSERT INTO queue_seq (id, next) VALUES (1, 0);
+CREATE TABLE scene_fences (
+    store VARCHAR(255) NOT NULL, scene_id VARCHAR(255) NOT NULL, epoch BIGINT NOT NULL,
+    PRIMARY KEY (store, scene_id)) ENGINE = InnoDB;
 CREATE TABLE durable_events (
     queue_id BIGINT NOT NULL, seq BIGINT NOT NULL, enqueue_time BIGINT NOT NULL,
     size BIGINT NOT NULL, header LONGBLOB NOT NULL, event LONGBLOB NOT NULL,
@@ -604,7 +610,7 @@ Plugins are installed into the server as **packages**: a ZIP with `manifest.json
 
 ```json
 {
-  "manifest_version": 2,
+  "manifest_version": 3,
   "id": "ticker",
   "name": "Ticker",
   "version": "0.0.1",

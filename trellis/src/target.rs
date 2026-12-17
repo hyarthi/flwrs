@@ -56,6 +56,8 @@ pub struct Target {
     unpacked: Option<Arc<tempfile::TempDir>>,
     /// Runs this instead of the manifest's configurator (e.g. cargo's build).
     configurator_program: Option<PathBuf>,
+    /// What a configurator declaring `machines` is told (none: this machine).
+    machines: Option<Vec<configure::Machine>>,
     /// The folder of this machine's target in the package (manifest version
     /// 3), as the server picks it; `""` without targets.
     /// Which of the package's programs this machine runs.
@@ -102,9 +104,13 @@ impl Target {
                 }
             },
         };
+        let crate_dir = dir.join("Cargo.toml").is_file();
         for (field, path) in manifest.file_references() {
-            // Executables may come from cargo (`with_executable`, `with_configurator_executable`).
-            if !is_program(&field) && !dir.join(&path).is_file() {
+            // Executables may come from cargo (`with_executable`,
+            // `with_configurator_executable`); so may a Rust plugin's probes
+            // (packaging builds them).
+            let built_probe = crate_dir && field.starts_with("probes[");
+            if !is_program(&field) && !built_probe && !dir.join(&path).is_file() {
                 problems.push(format!("{field} {path:?} is missing"));
             }
         }
@@ -148,6 +154,7 @@ impl Target {
             uploads: vec![],
             unpacked: None,
             configurator_program: None,
+            machines: None,
             fit,
             configured: None,
             remote: None,
@@ -221,6 +228,24 @@ impl Target {
         self
     }
 
+    /// The machines a configurator declaring `machines` is told the node
+    /// may run on (default: this machine, as a single server tells it).
+    pub fn with_machines(mut self, machines: Vec<configure::Machine>) -> Self {
+        self.machines = Some(machines);
+        self
+    }
+
+    /// [`Target::with_machines`], or this machine.
+    fn machines(&self) -> Vec<configure::Machine> {
+        self.machines.clone().unwrap_or_else(|| {
+            vec![configure::Machine {
+                instance: None,
+                here: true,
+                capabilities: flwrs_plugin::package::detect(),
+            }]
+        })
+    }
+
     /// The configured fields' values from the configurator's last run (in
     /// [`Target::with_launch_args`]).
     pub fn configured_values(&self) -> Option<&serde_json::Map<String, Value>> {
@@ -266,6 +291,7 @@ impl Target {
                 .find(|(n, _)| n == name)
                 .map(|(_, p)| p.clone())
         };
+        let machines = self.machines();
         let inv = Invocation {
             package_dir: &self.cwd,
             fit: self.fit,
@@ -277,6 +303,7 @@ impl Target {
             uploads: &uploads,
             node_id: self.instance_id(),
             limits: &configure::Limits::default(),
+            machines: &machines,
         };
         // A remote node's configurator is its endpoint (unless a program is
         // given to run in its place).
@@ -352,6 +379,7 @@ impl Target {
                 uploads: &uploads,
                 node_id: self.instance_id(),
                 limits: &configure::Limits::default(),
+                machines: &self.machines(),
             },
             releasing,
             &std::sync::atomic::AtomicBool::new(false),

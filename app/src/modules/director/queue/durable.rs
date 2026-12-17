@@ -460,7 +460,8 @@ async fn run(core: Arc<DurableCore>) {
             Some(opened.store)
         }
         Err(err) => {
-            log::error!(
+            log::log!(
+                super::store::failure_level(&err),
                 "Spool {}: couldn't open the durable queue ({}): {err}; \
                  every event is refused until the queue is purged",
                 s.queue,
@@ -619,7 +620,8 @@ async fn write(core: &DurableCore, store: &Store, guard_log: &RateLimit) -> bool
                 }
             }
             Err(err) => {
-                log::error!(
+                log::log!(
+                    super::store::failure_level(&err),
                     "Spool {}: couldn't write {} durable events (their producers are told): {err}",
                     store.describe(),
                     batch.len()
@@ -801,7 +803,8 @@ async fn delete(core: &DurableCore, store: &Store) -> bool {
             core.room.notify_waiters();
         }
         Err(err) => {
-            log::error!(
+            log::log!(
+                super::store::failure_level(&err),
                 "Spool {}: couldn't delete delivered events (they may be delivered again): {err}",
                 store.describe()
             );
@@ -857,10 +860,17 @@ async fn purge(
     if let Some(old) = old {
         old.close(true).await;
     }
-    if unopened {
-        s.store
-            .drop_stored(&s.queue.scene, Some(&s.queue.node))
-            .await;
+    if unopened
+        && let Err(err) = s
+            .store
+            .drop_stored(&s.queue.scene, Some(&s.queue.node), s.queue.fence)
+            .await
+    {
+        log::log!(
+            super::store::failure_level(&err),
+            "Spool: couldn't drop node {}'s stored queue: {err}",
+            s.queue.node
+        );
     }
     let fresh = match s.store.open(&s.queue, Durability::Durable, false).await {
         Ok(opened) => {
@@ -933,6 +943,7 @@ mod tests {
                 queue: QueueId {
                     scene: "scene".into(),
                     node: "node".into(),
+                    fence: None,
                 },
                 shared: shared.clone(),
                 adopt,
@@ -1173,6 +1184,7 @@ mod tests {
                 queue: QueueId {
                     scene: "scene".into(),
                     node: "node".into(),
+                    fence: None,
                 },
                 shared: shared.clone(),
                 adopt: true,
@@ -1272,6 +1284,7 @@ mod tests {
                 queue: QueueId {
                     scene: "scene".into(),
                     node: "node".into(),
+                    fence: None,
                 },
                 shared: shared.clone(),
                 adopt,
@@ -1499,6 +1512,7 @@ mod tests {
                 queue: QueueId {
                     scene: "scene".into(),
                     node: "node".into(),
+                    fence: None,
                 },
                 shared: shared.clone(),
                 adopt: false,

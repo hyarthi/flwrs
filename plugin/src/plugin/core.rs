@@ -172,7 +172,11 @@ impl InitializeRequest {
             PluginType::Source => (None, Some(self.out_schema.into())),
             _ => (Some(self.in_schema.into()), Some(self.out_schema.into())),
         };
-        let mut capabilities = vec![Capability::Acks as i32, Capability::Credits as i32];
+        let mut capabilities = vec![
+            Capability::Acks as i32,
+            Capability::Credits as i32,
+            Capability::Redirect as i32,
+        ];
         if self.live_feed.is_some() {
             capabilities.push(Capability::LiveFeed as i32);
         }
@@ -361,8 +365,11 @@ pub const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 /// How to reach the hub and authenticate to it.
 #[derive(Clone, Debug)]
 pub struct ConnectionConfig {
+    /// The hub: one host, or several separated by commas (the hubs of a
+    /// cluster, tried in turn; see [`ConnectionConfig::hubs`]).
     pub host: String,
-    pub port: u16,
+    /// The hub's port: one for every host, or one per host (commas).
+    pub port: HubPorts,
     /// Connection token. If `None`, the runner reads [`TOKEN_ENV`]. Prefer the
     /// environment over a command-line argument: arguments show up in `ps`.
     pub token: Option<String>,
@@ -375,6 +382,11 @@ pub struct ConnectionConfig {
 
 impl ConnectionConfig {
     pub fn new(host: impl Into<String>, port: u16) -> Self {
+        Self::with_ports(host, HubPorts::One(port))
+    }
+
+    /// Several hubs: `host` and `port` as [`hub_list`] takes them.
+    pub fn with_ports(host: impl Into<String>, port: HubPorts) -> Self {
         Self {
             host: host.into(),
             port,
@@ -402,8 +414,9 @@ impl ConnectionConfig {
         self
     }
 
-    pub(crate) fn addr(&self) -> String {
-        format!("{}:{}", self.host, self.port)
+    /// The configured hubs, in order.
+    pub fn hubs(&self) -> Result<Vec<(String, u16)>, String> {
+        hub_list(&self.host, &self.port)
     }
 
     /// The connection a runner for `plugin_type` uses.
@@ -411,6 +424,9 @@ impl ConnectionConfig {
         &self,
         plugin_type: PluginType,
     ) -> Result<std::sync::Arc<HubClient>, crate::plugin::error::Error> {
+        let hubs = self
+            .hubs()
+            .map_err(|e| crate::plugin::error::Error::IOError(io_invalid(e)))?;
         #[cfg(feature = "tls")]
         let connector = match self
             .tls
@@ -418,13 +434,13 @@ impl ConnectionConfig {
             .or_else(crate::plugin::tls::TlsSettings::from_env)
         {
             Some(settings) => Connector::Tls(std::sync::Arc::new(
-                crate::plugin::tls::ClientTls::new(&settings, &self.host)?,
+                crate::plugin::tls::ClientTls::new(&settings, &hubs[0].0)?,
             )),
             None => Connector::Plain,
         };
         #[cfg(not(feature = "tls"))]
         let connector = Connector::Plain;
-        Ok(HubClient::new(self.addr(), plugin_type, connector))
+        Ok(HubClient::new(hubs, plugin_type, connector))
     }
 
     /// The configured token, else [`TOKEN_ENV`], else empty (the hub will
@@ -474,4 +490,73 @@ mod tests {
         let back: PbSchemaDefinition = SchemaDefinition::from(pb.clone()).into();
         assert_eq!(back, pb);
     }
+}
+
+/// The hub's port(s) in a [`ConnectionConfig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HubPorts {
+    /// The same port on every host.
+    One(u16),
+    /// One per host, in order.
+    Each(Vec<u16>),
+}
+
+impl std::str::FromStr for HubPorts {
+    type Err = String;
+
+    /// `7400`, or `7400,7401,…` (a port per host).
+    fn from_str(text: &str) -> Result<Self, String> {
+        let ports = text
+            .split(',')
+            .map(|p| {
+                p.trim()
+                    .parse::<u16>()
+                    .map_err(|_| format!("{:?} isn't a port", p.trim()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(match ports.as_slice() {
+            [port] => HubPorts::One(*port),
+            _ => HubPorts::Each(ports),
+        })
+    }
+}
+
+impl From<u16> for HubPorts {
+    fn from(port: u16) -> Self {
+        HubPorts::One(port)
+    }
+}
+
+/// The hubs `--host` and `--port` name: hosts separated by commas (IPv6
+/// addresses as they are or in brackets), and one port for all of them or
+/// one per host.
+pub fn hub_list(hosts: &str, ports: &HubPorts) -> Result<Vec<(String, u16)>, String> {
+    let hosts: Vec<String> = hosts
+        .split(',')
+        .map(|h| {
+            let h = h.trim();
+            h.strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .unwrap_or(h)
+                .to_string()
+        })
+        .collect();
+    if let Some(blank) = hosts.iter().position(String::is_empty) {
+        return Err(format!("host {} of --host is empty", blank + 1));
+    }
+    match ports {
+        HubPorts::One(0) => Err("the hub's port can't be 0".into()),
+        HubPorts::One(port) => Ok(hosts.into_iter().map(|h| (h, *port)).collect()),
+        HubPorts::Each(each) if each.len() != hosts.len() => Err(format!(
+            "{} hosts and {} ports: give one port, or one per host",
+            hosts.len(),
+            each.len()
+        )),
+        HubPorts::Each(each) if each.contains(&0) => Err("the hub's port can't be 0".into()),
+        HubPorts::Each(each) => Ok(hosts.into_iter().zip(each.iter().copied()).collect()),
+    }
+}
+
+fn io_invalid(what: String) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, what)
 }

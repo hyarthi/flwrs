@@ -16,6 +16,14 @@
 //! `PING`, adds `CREDIT`, resolves the hub's `ACK` / `NACK` of emitted events,
 //! checks the hub's sequence numbers and the liveness timeout. The runner only
 //! sees acceptance, `Shutdown` and incoming data events.
+//!
+//! Redirects (capability `REDIRECT`): a `Shutdown` naming other hubs before
+//! acceptance ends the connection like a disconnect, and [`Redirected`]
+//! keeps the hubs it named. Each connection goes to the first of them that
+//! answers (one that doesn't is dropped from the list); a lost connection
+//! puts its hub last, so the next one tries the others first; once none is
+//! left, or one of them refuses the plugin, connections go to the configured
+//! hub again.
 
 use crate::plugin::core::{InboundEvent, InputRef};
 use crate::plugin::credits::{Acquire, Credits, Grant};
@@ -28,13 +36,13 @@ use crate::plugin::reservations::Reservations;
 use crate::schema::payload::PluginPayload;
 use crate::schema::protocol::{
     Ack, Credit, Event, EventLogCancel, EventLogQuery, FrameHeader, InitializeResponse,
-    LiveFeedControl, Nack, Ping, Pong, Shutdown, capability::Enum as Capability,
+    LiveFeedControl, Nack, Ping, Pong, Redirect, Shutdown, capability::Enum as Capability,
     msg_code::Enum as MsgCode, plugin_type::Enum as PluginType,
 };
 use prost::Message;
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -47,6 +55,10 @@ pub(crate) type BoxedWriter = Box<dyn AsyncWrite + Send + Unpin>;
 
 /// A silent hub is given up on after this many heartbeat intervals.
 const MISSED_HEARTBEATS: u32 = 3;
+
+/// Redirects followed in a row without being accepted; past this, the next
+/// connection goes to the configured hub after a backoff delay.
+pub(crate) const MAX_REDIRECTS: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Stage {
@@ -91,7 +103,10 @@ impl Conn {
 }
 
 pub(crate) struct HubClient {
-    addr: String,
+    /// The configured hubs, in order (`--host` may list several).
+    hubs: Vec<(String, u16)>,
+    /// The configured hub tried first: the one that answered last.
+    first: std::sync::atomic::AtomicUsize,
     plugin_type: PluginType,
     connector: Connector,
     // Stage changes happen only while this lock is held, so a send that
@@ -111,6 +126,14 @@ pub(crate) struct HubClient {
     event_log: OnceLock<EventLog>,
     /// The plugin's reservations, if it offers the capability.
     reservations: OnceLock<Reservations>,
+    /// The plugin offered REDIRECT in its `Initialize`.
+    follows_redirects: AtomicBool,
+    /// The hubs a redirect named, still to try.
+    redirect: parking_lot::Mutex<Redirected>,
+    /// Redirects followed since the last acceptance.
+    redirects: AtomicU32,
+    /// Too many redirects: wait a backoff delay before the next connection.
+    pause: AtomicBool,
 }
 
 /// How to open the byte stream to the hub.
@@ -122,9 +145,15 @@ pub(crate) enum Connector {
 }
 
 impl HubClient {
-    pub(crate) fn new(addr: String, plugin_type: PluginType, connector: Connector) -> Arc<Self> {
+    pub(crate) fn new(
+        hubs: Vec<(String, u16)>,
+        plugin_type: PluginType,
+        connector: Connector,
+    ) -> Arc<Self> {
+        assert!(!hubs.is_empty(), "at least one hub");
         Arc::new(Self {
-            addr,
+            hubs,
+            first: std::sync::atomic::AtomicUsize::new(0),
             plugin_type,
             connector,
             conn: Mutex::new(None),
@@ -136,11 +165,56 @@ impl HubClient {
             live_conn: watch::Sender::new(None),
             event_log: OnceLock::new(),
             reservations: OnceLock::new(),
+            follows_redirects: AtomicBool::new(false),
+            redirect: parking_lot::Mutex::new(Redirected::default()),
+            redirects: AtomicU32::new(0),
+            pause: AtomicBool::new(false),
         })
     }
 
-    pub(crate) fn addr(&self) -> &str {
-        &self.addr
+    /// The configured hubs, for messages.
+    pub(crate) fn addr(&self) -> String {
+        self.hubs
+            .iter()
+            .map(|(host, port)| show(host, *port))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Whether the plugin follows redirects (it offered REDIRECT).
+    pub(crate) fn set_follows_redirects(&self, follows: bool) {
+        self.follows_redirects.store(follows, Ordering::Relaxed);
+    }
+
+    /// A redirect to follow from the next connection on: `false` (and none
+    /// kept) past [`MAX_REDIRECTS`] in a row, when the next connection waits
+    /// a backoff delay instead and goes to the configured hub.
+    fn redirect_to(&self, hubs: Vec<(String, u16)>) -> bool {
+        let mut redirect = self.redirect.lock();
+        *redirect = Redirected::default();
+        if self.redirects.fetch_add(1, Ordering::Relaxed) >= MAX_REDIRECTS {
+            self.redirects.store(0, Ordering::Relaxed);
+            self.pause.store(true, Ordering::Relaxed);
+            return false;
+        }
+        redirect.hubs = hubs.into();
+        true
+    }
+
+    /// Whether the current connection went to a hub a redirect named.
+    fn is_redirected(&self) -> bool {
+        self.redirect.lock().current.is_some()
+    }
+
+    /// Forgets the redirect: connections go to the configured hub again.
+    fn end_redirect(&self) {
+        *self.redirect.lock() = Redirected::default();
+    }
+
+    /// Whether to wait a backoff delay before the next connection (after
+    /// too many redirects); clears the flag.
+    pub(crate) fn take_pause(&self) -> bool {
+        self.pause.swap(false, Ordering::Relaxed)
     }
 
     pub(crate) fn stage(&self) -> Stage {
@@ -150,7 +224,52 @@ impl HubClient {
     /// Opens a new connection (replacing any old one). Its stage is `Down`
     /// until [`HubClient::send_initialize`] succeeds.
     pub(crate) async fn connect(&self) -> io::Result<(u64, BoxedReader)> {
-        let stream = TcpStream::connect(&self.addr).await?;
+        // The hubs a redirect named, in turn; the last connection's hub (if
+        // it was one of them) after the others.
+        loop {
+            let next = {
+                let mut redirect = self.redirect.lock();
+                if let Some(last) = redirect.current.take() {
+                    redirect.hubs.push_back(last);
+                }
+                redirect.hubs.pop_front()
+            };
+            let Some((host, port)) = next else { break };
+            match self.open(&host, port).await {
+                Ok(opened) => {
+                    self.redirect.lock().current = Some((host, port));
+                    return Ok(opened);
+                }
+                Err(err) => log::warn!(
+                    "Can't connect to the hub at {} this plugin was redirected to: {err}",
+                    show(&host, port)
+                ),
+            }
+        }
+        // The configured hubs, from the one that answered last, each once.
+        let first = self.first.load(Ordering::Relaxed);
+        let mut last_error = None;
+        for i in (0..self.hubs.len()).map(|k| (first + k) % self.hubs.len()) {
+            let (host, port) = &self.hubs[i];
+            match self.open(host, *port).await {
+                Ok(opened) => {
+                    self.first.store(i, Ordering::Relaxed);
+                    return Ok(opened);
+                }
+                Err(err) => {
+                    if self.hubs.len() > 1 {
+                        log::warn!("Can't connect to the hub at {}: {err}", show(host, *port));
+                    }
+                    last_error = Some(err);
+                }
+            }
+        }
+        Err(last_error.expect("at least one hub"))
+    }
+
+    /// Opens a connection to the hub at `to`.
+    async fn open(&self, host: &str, port: u16) -> io::Result<(u64, BoxedReader)> {
+        let stream = TcpStream::connect((host, port)).await?;
         stream.set_nodelay(true)?;
         let (reader, writer): (BoxedReader, BoxedWriter) = match &self.connector {
             Connector::Plain => {
@@ -159,7 +278,7 @@ impl HubClient {
             }
             #[cfg(feature = "tls")]
             Connector::Tls(tls) => {
-                let stream = tls.connect(stream).await?;
+                let stream = tls.connect(stream, Some(host)).await?;
                 let (r, w) = tokio::io::split(stream);
                 (Box::new(r), Box::new(w))
             }
@@ -392,6 +511,7 @@ impl HubClient {
             && self.stage() == Stage::Initializing
         {
             let has = |cap: Capability| response.capabilities.contains(&(cap as i32));
+            self.redirects.store(0, Ordering::Relaxed);
             self.credits.reset(id, has(Capability::Credits));
             conn.acks = has(Capability::Acks);
             conn.live_feed = has(Capability::LiveFeed) && self.live_feed.get().is_some();
@@ -672,6 +792,59 @@ async fn read_messages(
     client.disconnect(Some(conn_id)).await;
 }
 
+/// The hubs a redirect named (see the module docs).
+#[derive(Default)]
+struct Redirected {
+    /// Still to try, in order.
+    hubs: std::collections::VecDeque<(String, u16)>,
+    /// The hub of the current connection, if a redirect named it.
+    current: Option<(String, u16)>,
+}
+
+fn show(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// A redirect before acceptance: the connection ends (as a disconnect), and
+/// the next ones go to the hubs it names.
+fn follow(client: &HubClient, redirect: Redirect, reason: &str) -> Result<(), String> {
+    let mut hubs = Vec::with_capacity(redirect.hubs.len());
+    for hub in redirect.hubs {
+        match u16::try_from(hub.port) {
+            Ok(port) if port > 0 && !hub.host.is_empty() => hubs.push((hub.host, port)),
+            _ => {
+                client.end_redirect();
+                return Err(format!(
+                    "protocol violation by the hub: a redirect to {:?} port {}",
+                    hub.host, hub.port
+                ));
+            }
+        }
+    }
+    if hubs.is_empty() {
+        client.end_redirect();
+        return Err("protocol violation by the hub: a redirect to no hub".into());
+    }
+    let shown = hubs
+        .iter()
+        .map(|(host, port)| show(host, *port))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if client.redirect_to(hubs) {
+        log::info!("The hub redirects this plugin to {shown}: {reason}");
+        Ok(())
+    } else {
+        Err(format!(
+            "{MAX_REDIRECTS} redirects in a row without being accepted (the last to {shown}); \
+             trying the configured hub again after a delay"
+        ))
+    }
+}
+
 async fn read_loop(
     client: &Arc<HubClient>,
     conn_id: u64,
@@ -721,7 +894,25 @@ async fn read_loop(
                 client.set_ready(conn_id, &response).await;
                 Some(Incoming::Accepted(response))
             }
-            MsgCode::Shutdown => Some(Incoming::Shutdown(decode(&frame)?)),
+            MsgCode::Shutdown => {
+                let shutdown: Shutdown = decode(&frame)?;
+                if !accepted && client.follows_redirects.load(Ordering::Relaxed) {
+                    if let Some(redirect) = shutdown.redirect {
+                        return follow(client, redirect, &shutdown.reason);
+                    }
+                    // Refused by a hub a redirect named: the node may have
+                    // moved on. Back to the configured hub, which decides.
+                    if client.is_redirected() {
+                        client.end_redirect();
+                        return Err(format!(
+                            "the hub this plugin was redirected to refused it ({}); \
+                             back to the configured hub",
+                            shutdown.reason
+                        ));
+                    }
+                }
+                Some(Incoming::Shutdown(shutdown))
+            }
             MsgCode::Ping => {
                 let ping: Ping = decode(&frame)?;
                 let pong = encode_message(&Pong { nonce: ping.nonce });

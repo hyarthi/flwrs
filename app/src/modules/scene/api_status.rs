@@ -76,11 +76,12 @@ pub(crate) struct PurgeResponse {
     path = "/by-id/{id}/spool",
     operation_id = "scene-purge-spool",
     summary = "Drop every event queued for the scene's nodes",
-    description = "Starts the inbound queues of all the scene's nodes over, for when they're corrupted, filling the disk or not keeping up: every queued event goes, including those already handed to a plugin and not acknowledged yet (they aren't delivered again), and spool files are deleted (a running scene's queues start fresh ones). For a disabled scene, that's the events its durable queues kept for when it runs again. Also how a durable queue whose file couldn't be opened gets going again.",
+    description = "Starts the inbound queues of all the scene's nodes over, for when they're corrupted, filling the disk or not keeping up: every queued event goes, including those already handed to a plugin and not acknowledged yet (they aren't delivered again), and spool files are deleted (a running scene's queues start fresh ones). For a disabled scene, that's the events its durable queues kept for when it runs again. Also how a durable queue whose file couldn't be opened gets going again. In cluster mode, ask the instance that runs the scene (any instance while none does).",
     params(("id" = String, Path, description = "Scene ID")),
     responses(
         (status = 200, description = "Purged", body = PurgeResponse),
         (status = 404, description = "Not found", body = ErrorBody),
+        (status = 409, description = "Cluster mode: another instance runs the scene", body = ErrorBody),
         (status = 503, description = "The director isn't answering", body = ErrorBody),
     )
 )]
@@ -105,6 +106,7 @@ pub(super) async fn purge_scene_spool(
     responses(
         (status = 200, description = "Purged", body = PurgeResponse),
         (status = 404, description = "Not found", body = ErrorBody),
+        (status = 409, description = "Cluster mode: another instance runs the scene", body = ErrorBody),
         (status = 503, description = "The director isn't answering", body = ErrorBody),
     )
 )]

@@ -93,6 +93,23 @@ pub struct Request {
     pub node_id: String,
     pub launch_args: Value,
     pub fields: Vec<String>,
+    /// The machines the node may run on (manifest `configurator.machines`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machines: Option<Vec<Machine>>,
+}
+
+/// A machine a node may run on, as a configurator is told of it (manifest
+/// `configurator.machines`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Machine {
+    /// In a cluster: the instance's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    /// The configurator runs on it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub here: bool,
+    pub capabilities: super::targets::Capabilities,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -149,6 +166,19 @@ pub struct Invocation<'a> {
     pub uploads: &'a dyn Fn(&str) -> Option<PathBuf>,
     pub node_id: &'a str,
     pub limits: &'a Limits,
+    /// The machines the node may run on: sent to a configurator declaring
+    /// `machines` (configure and describe: where scenes run; pre-flight:
+    /// this machine).
+    pub machines: &'a [Machine],
+}
+
+/// The request's `machines`, for a configurator that declares them.
+fn machines_for(inv: &Invocation) -> Option<Vec<Machine>> {
+    inv.manifest
+        .configurator
+        .as_ref()
+        .is_some_and(|c| c.machines)
+        .then(|| inv.machines.to_vec())
 }
 
 /// A file the configurator produced, to become a node upload.
@@ -380,6 +410,7 @@ pub fn configure(inv: &Invocation) -> Result<Configured, Vec<String>> {
         node_id: inv.node_id.to_string(),
         launch_args: without_secrets(inv.spec, &base),
         fields: fields.clone(),
+        machines: machines_for(inv),
     };
     let request_text = serde_json::to_vec_pretty(&request).expect("a request serializes");
     std::fs::write(dir.path().join(REQUEST_FILE), request_text)
@@ -571,6 +602,9 @@ pub struct PreflightRequest {
     /// stops before the new version starts: what they hold will be free.
     #[serde(default)]
     pub releasing: Vec<ReleasingNode>,
+    /// This machine (manifest `configurator.machines`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machines: Option<Vec<Machine>>,
 }
 
 /// A running node that will have stopped by the time the checked node starts.
@@ -718,6 +752,7 @@ pub fn preflight_with(
                 launch_args: releasing_args(inv.spec, &r.launch_args),
             })
             .collect(),
+        machines: machines_for(inv),
     };
     let text = serde_json::to_vec_pretty(&request).expect("a request serializes");
     if let Err(e) = std::fs::write(dir.path().join(REQUEST_FILE), text) {
@@ -801,7 +836,7 @@ pub fn describe(inv: &Invocation) -> Result<Option<Map<String, Value>>, Vec<Stri
         .map_err(|e| vec![format!("a temporary folder: {e}")])?;
     let launch_args = upload_args(inv.spec, inv.launch_args);
     let plan = lay_out(inv, &launch_args, dir.path())?;
-    let request = serde_json::json!({
+    let mut request = serde_json::json!({
         "contract": DESCRIBE_CONTRACT,
         "mode": DESCRIBE_MODE,
         "plugin": PluginRef {
@@ -812,6 +847,9 @@ pub fn describe(inv: &Invocation) -> Result<Option<Map<String, Value>>, Vec<Stri
         "launch_args": launch_args,
         "fields": configurator.fields,
     });
+    if let Some(machines) = machines_for(inv) {
+        request["machines"] = serde_json::to_value(machines).expect("machines serialize");
+    }
     let text = serde_json::to_vec_pretty(&request).expect("a request serializes");
     std::fs::write(dir.path().join(REQUEST_FILE), text)
         .map_err(|e| vec![format!("{REQUEST_FILE}: {e}")])?;
@@ -1127,6 +1165,7 @@ mod tests {
                 uploads: &uploads,
                 node_id: "n1",
                 limits: &limits,
+                machines: &[],
             })
         }
     }
@@ -1233,6 +1272,7 @@ mod tests {
             uploads: &uploads,
             node_id: "n1",
             limits: &limits,
+            machines: &[],
         };
         let request = remote_request(&inv, false).unwrap();
         assert_eq!(request.launch_args, json!({"spec": "x", "doc": "doc.yaml"}));
@@ -1299,6 +1339,7 @@ mod tests {
             uploads: &|_| None,
             node_id: "n",
             limits: &limits,
+            machines: &[],
         })
         .unwrap_err();
         assert!(e[0].contains("didn't finish"), "{e:?}");
@@ -1325,6 +1366,7 @@ mod tests {
             uploads: &|_| None,
             node_id: "n1",
             limits: &limits,
+            machines: &[],
         })
     }
 
@@ -1348,6 +1390,53 @@ mod tests {
         assert!(report.problems[0].retryable);
         assert!(!report.problems[1].retryable);
         assert!(report.is_permanent());
+    }
+
+    /// A configurator declaring `machines` gets them in every mode; one that
+    /// doesn't, never.
+    #[cfg(unix)]
+    #[test]
+    fn machines_go_only_to_configurators_declaring_them() {
+        let machines = [Machine {
+            instance: Some("flwrs-0".into()),
+            here: true,
+            capabilities: super::super::targets::Capabilities::of_platform("linux", "aarch64"),
+        }];
+        let script = r#"if grep -q '"machines"' request.json; then
+                 grep -q '"instance": "flwrs-0"' request.json || exit 8
+                 grep -q '"arch": "aarch64"' request.json || exit 7
+                 w=with
+               else w=without; fi
+               if [ "$1" = --mode ]; then echo "{\"warnings\": [\"$w\"]}" > response.json
+               else echo "{\"values\": {\"out_schema\": {\"fields\": []}}, \"warnings\": [\"$w\"]}" > response.json; fi"#;
+        for declared in [false, true] {
+            let mut f = Fixture::new(script);
+            let c = f.manifest.configurator.as_mut().unwrap();
+            c.machines = declared;
+            c.preflight = true;
+            let (spec, _) = LaunchSpec::new(&f.manifest, Some(&f.schema));
+            let limits = Limits {
+                timeout: T,
+                ..Limits::default()
+            };
+            let args = json!({"spec": "x"});
+            let inv = Invocation {
+                package_dir: f.dir.path(),
+                fit: Fit::Anywhere,
+                executable: None,
+                manifest: &f.manifest,
+                spec: &spec,
+                schema: None,
+                launch_args: &args,
+                uploads: &|_| None,
+                node_id: "n1",
+                limits: &limits,
+                machines: &machines,
+            };
+            let want = if declared { "with" } else { "without" };
+            assert_eq!(configure(&inv).unwrap().warnings, [want]);
+            assert_eq!(preflight(&inv).warnings, [want]);
+        }
     }
 
     fn describe_of(
@@ -1376,6 +1465,7 @@ mod tests {
             uploads: &uploads,
             node_id: "n1",
             limits: &limits,
+            machines: &[],
         })
     }
 
@@ -1476,6 +1566,7 @@ mod tests {
             uploads: &|_| None,
             node_id: "n",
             limits: &Limits::default(),
+            machines: &[],
         });
         assert!(r.is_permanent(), "{r:?}");
         assert!(
@@ -1500,6 +1591,7 @@ mod tests {
             uploads: &|_| None,
             node_id: "n",
             limits: &Limits::default(),
+            machines: &[],
         };
         assert_eq!(preflight(&inv), PreflightReport::default());
 
@@ -1520,6 +1612,7 @@ mod tests {
                 uploads: &|_| None,
                 node_id: "n",
                 limits: &Limits::default(),
+                machines: &[],
             },
             &cancel,
         );

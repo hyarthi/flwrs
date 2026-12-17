@@ -102,8 +102,37 @@ pub(crate) async fn uploads(
     Ok(out)
 }
 
-/// Builds the invocation (the plugin's rules) and calls `f` with it.
+/// The machines a node may run on, as a configurator declaring `machines`
+/// is told of them: where scenes run (this server; in cluster mode the live
+/// instances), or for a pre-flight check (`here_only`) this machine.
+pub(crate) fn machines(here_only: bool) -> Vec<configure::Machine> {
+    let here = crate::modules::cluster::instance_id().map(str::to_string);
+    let members = (!here_only)
+        .then(crate::modules::cluster::placement)
+        .flatten()
+        .map(|p| p.members)
+        .filter(|m| !m.is_empty());
+    match members {
+        Some(members) => members
+            .into_iter()
+            .map(|(id, capabilities)| configure::Machine {
+                here: here.as_deref() == Some(id.as_str()),
+                instance: Some(id),
+                capabilities,
+            })
+            .collect(),
+        None => vec![configure::Machine {
+            instance: here,
+            here: true,
+            capabilities: crate::modules::capabilities::host(),
+        }],
+    }
+}
+
+/// Builds the invocation (the plugin's rules) and calls `f` with it;
+/// `here_only`: a pre-flight check's [`machines`].
 fn with_invocation<T>(
+    here_only: bool,
     package: &PackageRef,
     launch_args: &Value,
     node_id: &str,
@@ -127,6 +156,7 @@ fn with_invocation<T>(
     let lookup = |name: &str| uploads.get(name).cloned();
     let fit = crate::modules::capabilities::fit(&package.manifest)
         .map_err(|no| vec![format!("this server can't run the plugin: {no}")])?;
+    let machines = machines(here_only);
     f(&Invocation {
         package_dir: &package.dir,
         fit,
@@ -138,6 +168,7 @@ fn with_invocation<T>(
         uploads: &lookup,
         node_id,
         limits,
+        machines: &machines,
     })
 }
 
@@ -158,9 +189,15 @@ pub(crate) async fn describe(
         limits.clone(),
     );
     tokio::task::spawn_blocking(move || {
-        with_invocation(&package, &launch_args, &node_id, &uploads, &limits, |inv| {
-            configure::describe(inv)
-        })
+        with_invocation(
+            false,
+            &package,
+            &launch_args,
+            &node_id,
+            &uploads,
+            &limits,
+            configure::describe,
+        )
     })
     .await
     .map_err(|e| vec![format!("the describe run's thread failed: {e}")])?
@@ -183,6 +220,7 @@ pub(crate) async fn run(
     );
     tokio::task::spawn_blocking(move || {
         with_invocation(
+            false,
             &package,
             &launch_args,
             &node_id,
@@ -284,6 +322,7 @@ pub(crate) async fn run_preflight(
             };
             let ran = tokio::task::spawn_blocking(move || {
                 with_invocation(
+                    true,
                     &target.package,
                     &target.launch_args,
                     &target.node_id,
@@ -380,7 +419,7 @@ pub(crate) async fn run_remote(
         remote.send_secrets,
     );
     let request = tokio::task::spawn_blocking(move || {
-        with_invocation(&pkg, &args, &id, &ups, &lim, |inv| {
+        with_invocation(false, &pkg, &args, &id, &ups, &lim, |inv| {
             configure::remote_request(inv, send)
         })
     })
@@ -439,7 +478,7 @@ pub(crate) async fn run_remote(
                 std::fs::write(dest, bytes).map_err(|e| e.to_string())
             })
         };
-        with_invocation(&pkg, &args, &id, &uploads, &lim, |inv| {
+        with_invocation(false, &pkg, &args, &id, &uploads, &lim, |inv| {
             configure::remote_result(inv, response, &download)
         })
     })

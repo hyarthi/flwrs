@@ -13,12 +13,18 @@
 //! overlap when one contains the other; devices when they're the same.
 //! Devices and local paths are on the machine a node runs on, so only local
 //! nodes' take part; a remote node's locations do.
+//!
+//! In cluster mode devices and local paths stay per instance (the assigner
+//! keeps scenes that share one apart), and locations are cluster-wide: the
+//! registry takes them in a [`SharedLocations`] store as well (the cluster
+//! database's, `cluster/locations.rs`), after its own check.
 
+use async_trait::async_trait;
 use flwrs_plugin::package::{LaunchSpec, ResourceType as AnnotatedType};
 use flwrs_plugin::schema::protocol::{
     ReservationConflict, Resource as WireResource, resource_type::Enum as WireType,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -98,12 +104,16 @@ impl Resource {
         match self.resource_type {
             ResourceType::Device => self.class == other.class && self.key == other.key,
             ResourceType::Path => prefix_of_either(&path_parts(&self.key), &path_parts(&other.key)),
-            ResourceType::Location => {
-                let (a, b) = (location_parts(&self.key), location_parts(&other.key));
-                a.0 == b.0 && prefix_of_either(&a.1, &b.1)
-            }
+            ResourceType::Location => locations_overlap(&self.key, &other.key),
         }
     }
+}
+
+/// Whether two canonical location URLs overlap (the cluster database's
+/// rows, compared as [`Resource::overlaps`] does).
+pub(crate) fn locations_overlap(a: &str, b: &str) -> bool {
+    let (a, b) = (location_parts(a), location_parts(b));
+    a.0 == b.0 && prefix_of_either(&a.1, &b.1)
 }
 
 /// Where a node runs: what relative paths resolve against, and whether its
@@ -397,11 +407,71 @@ impl NodeReservations {
 
 type Holder = (String, String);
 
+/// Why reservations were refused: the clashes, or the shared store failed.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Refusal<C> {
+    Conflicts(Vec<C>),
+    #[cfg_attr(
+        not(feature = "cluster"),
+        allow(dead_code, reason = "cluster mode's store")
+    )]
+    Failed(String),
+}
+
+impl Refusal<(String, Conflict)> {
+    /// A line per clash (`node <id> needs …`), or the failure.
+    pub(crate) fn lines(&self) -> Vec<String> {
+        match self {
+            Self::Conflicts(c) => c
+                .iter()
+                .map(|(node, c)| c.line(&format!("node {node}")))
+                .collect(),
+            Self::Failed(e) => vec![format!("its locations couldn't be reserved: {e}")],
+        }
+    }
+}
+
+/// Locations held across servers (cluster mode: every instance's). Each call
+/// checks against other scenes' locations and changes nothing when refused.
+#[async_trait]
+pub(crate) trait SharedLocations: Send + Sync {
+    /// The scene's declared locations become `declared` (node id,
+    /// location); what the `kept` nodes asked for stays, the rest of the
+    /// scene's goes.
+    async fn declare(
+        &self,
+        scene_id: &str,
+        declared: &[(String, Resource)],
+        kept: &[String],
+    ) -> Result<(), Refusal<(String, Conflict)>>;
+
+    /// A running node asks for `wanted` (locations).
+    async fn request(
+        &self,
+        scene_id: &str,
+        node_id: &str,
+        wanted: &[Resource],
+    ) -> Result<(), Refusal<Conflict>>;
+
+    /// What a node asked for goes (`resources`; empty: all of it), or with
+    /// no node the whole scene's. Best effort: what this server holds is
+    /// dropped by its store anyway once the scene isn't its own any more.
+    async fn release(&self, scene_id: &str, node_id: Option<&str>, resources: &[Resource]);
+}
+
 /// The server's reservations, by node. Shared by the hub (requests) and the
 /// director (declared ones).
 #[derive(Clone, Default)]
 pub(crate) struct Reservations {
     nodes: Arc<Mutex<BTreeMap<Holder, NodeReservations>>>,
+    shared: Arc<RwLock<Option<Arc<dyn SharedLocations>>>>,
+    /// Calls that go to the shared store, one at a time: the local check
+    /// and the shared one together.
+    serial: Arc<tokio::sync::Mutex<()>>,
+}
+
+fn is_location(r: &Resource) -> bool {
+    r.resource_type == ResourceType::Location
 }
 
 /// A node of a scene about to run, for [`Reservations::declare_scene`].
@@ -413,15 +483,94 @@ pub(crate) struct NodeDeclared {
 }
 
 impl Reservations {
+    /// Takes locations in `shared` as well from now on (cluster mode).
+    #[cfg_attr(
+        not(any(test, feature = "cluster")),
+        allow(dead_code, reason = "cluster mode's")
+    )]
+    pub(crate) fn set_shared(&self, shared: Arc<dyn SharedLocations>) {
+        *self.shared.write() = Some(shared);
+    }
+
+    fn shared(&self) -> Option<Arc<dyn SharedLocations>> {
+        self.shared.read().clone()
+    }
+
+    /// Whether the scene holds a location here.
+    fn has_locations(&self, scene_id: &str) -> bool {
+        self.nodes
+            .lock()
+            .iter()
+            .any(|((scene, _), r)| scene == scene_id && r.all().any(is_location))
+    }
+
     /// Makes `nodes` the scene's nodes with their declared reservations, all
     /// at once: nodes not listed lose everything, fresh ones what they asked
-    /// for. Refused with every clash (each pair once), changing nothing.
-    pub(crate) fn declare_scene(
+    /// for. Refused with every clash (each pair once), changing nothing; in
+    /// a cluster, also with clashes of its locations elsewhere.
+    pub(crate) async fn declare_scene(
         &self,
         scene_id: &str,
         nodes: &BTreeMap<String, NodeDeclared>,
-    ) -> Result<(), Vec<(String, Conflict)>> {
+    ) -> Result<(), Refusal<(String, Conflict)>> {
+        let shared = self.shared();
+        let _serial = match &shared {
+            Some(_) => Some(self.serial.lock().await),
+            None => None,
+        };
+        let conflicts = self.local_conflicts(scene_id, nodes);
+        if !conflicts.is_empty() {
+            return Err(Refusal::Conflicts(conflicts));
+        }
+        if let Some(shared) = shared {
+            let declared: Vec<(String, Resource)> = nodes
+                .iter()
+                .flat_map(|(id, n)| {
+                    n.declared
+                        .iter()
+                        .filter(|d| is_location(&d.resource))
+                        .map(|d| (id.clone(), d.resource.clone()))
+                })
+                .collect();
+            if !declared.is_empty() || self.has_locations(scene_id) {
+                let kept: Vec<String> = nodes
+                    .iter()
+                    .filter(|(_, n)| !n.fresh)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                shared.declare(scene_id, &declared, &kept).await?;
+            }
+        }
         let mut state = self.nodes.lock();
+        let old: BTreeMap<String, NodeReservations> = state
+            .iter()
+            .filter(|((scene, _), _)| scene == scene_id)
+            .map(|((_, node), r)| (node.clone(), r.clone()))
+            .collect();
+        state.retain(|(scene, _), _| scene != scene_id);
+        for (node_id, node) in nodes {
+            let requested = match old.get(node_id) {
+                Some(old) if !node.fresh => old.requested.clone(),
+                _ => vec![],
+            };
+            state.insert(
+                (scene_id.to_string(), node_id.clone()),
+                NodeReservations {
+                    declared: node.declared.clone(),
+                    requested,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// The clashes `declare_scene` would meet here.
+    fn local_conflicts(
+        &self,
+        scene_id: &str,
+        nodes: &BTreeMap<String, NodeDeclared>,
+    ) -> Vec<(String, Conflict)> {
+        let state = self.nodes.lock();
         let mut next: BTreeMap<Holder, NodeReservations> = state
             .iter()
             .filter(|((scene, _), _)| scene != scene_id)
@@ -463,32 +612,42 @@ impl Reservations {
                 }
             }
         }
-        if conflicts.is_empty() {
-            *state = next;
-            Ok(())
-        } else {
-            Err(conflicts)
-        }
+        conflicts
     }
 
     /// The scene stopped: its nodes hold nothing.
     pub(crate) fn release_scene(&self, scene_id: &str) {
+        let had = self.has_locations(scene_id);
         self.nodes.lock().retain(|(scene, _), _| scene != scene_id);
+        if had && let Some(shared) = self.shared() {
+            let scene_id = scene_id.to_string();
+            spawn(async move { shared.release(&scene_id, None, &[]).await });
+        }
     }
 
     /// A running node asks for `resources` (resolved): all, or none if
-    /// another node holds an overlapping one.
-    pub(crate) fn request(
+    /// another node holds an overlapping one (in a cluster, its locations
+    /// anywhere).
+    pub(crate) async fn request(
         &self,
         scene_id: &str,
         node_id: &str,
         resources: Vec<Resource>,
-    ) -> Result<(), Vec<Conflict>> {
-        let mut state = self.nodes.lock();
+    ) -> Result<(), Refusal<Conflict>> {
+        let shared = self.shared().filter(|_| resources.iter().any(is_location));
+        let _serial = match &shared {
+            Some(_) => Some(self.serial.lock().await),
+            None => None,
+        };
         let me: Holder = (scene_id.to_string(), node_id.to_string());
         let mut conflicts = vec![];
         for wanted in &resources {
-            for ((scene, other), held) in state.iter().filter(|(holder, _)| **holder != me) {
+            for ((scene, other), held) in self
+                .nodes
+                .lock()
+                .iter()
+                .filter(|(holder, _)| **holder != me)
+            {
                 for held in held.all().filter(|h| h.overlaps(wanted)) {
                     conflicts.push(Conflict {
                         wanted: wanted.clone(),
@@ -500,8 +659,17 @@ impl Reservations {
             }
         }
         if !conflicts.is_empty() {
-            return Err(conflicts);
+            return Err(Refusal::Conflicts(conflicts));
         }
+        if let Some(shared) = shared {
+            let locations: Vec<Resource> = resources
+                .iter()
+                .filter(|r| is_location(r))
+                .cloned()
+                .collect();
+            shared.request(scene_id, node_id, &locations).await?;
+        }
+        let mut state = self.nodes.lock();
         let mine = state.entry(me).or_default();
         for resource in resources {
             if !mine.requested.contains(&resource) {
@@ -514,12 +682,26 @@ impl Reservations {
     /// A running node releases what it asked for (`resources`; empty: all).
     pub(crate) fn release(&self, scene_id: &str, node_id: &str, resources: &[Resource]) {
         let mut state = self.nodes.lock();
-        if let Some(mine) = state.get_mut(&(scene_id.to_string(), node_id.to_string())) {
-            if resources.is_empty() {
-                mine.requested.clear();
-            } else {
-                mine.requested.retain(|r| !resources.contains(r));
-            }
+        let Some(mine) = state.get_mut(&(scene_id.to_string(), node_id.to_string())) else {
+            return;
+        };
+        let locations: Vec<Resource> = mine
+            .requested
+            .iter()
+            .filter(|r| is_location(r) && (resources.is_empty() || resources.contains(r)))
+            .cloned()
+            .collect();
+        if resources.is_empty() {
+            mine.requested.clear();
+        } else {
+            mine.requested.retain(|r| !resources.contains(r));
+        }
+        drop(state);
+        if !locations.is_empty()
+            && let Some(shared) = self.shared()
+        {
+            let (scene_id, node_id) = (scene_id.to_string(), node_id.to_string());
+            spawn(async move { shared.release(&scene_id, Some(&node_id), &locations).await });
         }
     }
 
@@ -530,6 +712,14 @@ impl Reservations {
             .get(&(scene_id.to_string(), node_id.to_string()))
             .cloned()
             .unwrap_or_default()
+    }
+}
+
+/// Runs a release in the background (none without a runtime: a test's
+/// synchronous end).
+fn spawn(f: impl std::future::Future<Output = ()> + Send + 'static) {
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn(f);
     }
 }
 
@@ -634,8 +824,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_registry_keeps_nodes_apart() {
+    #[tokio::test]
+    async fn the_registry_keeps_nodes_apart() {
         let r = Reservations::default();
         let a = location("s3://b/in");
         let b = location("s3://b/in/x");
@@ -645,7 +835,7 @@ mod tests {
             ("n1".to_string(), declared(&[&a], true)),
             ("n2".to_string(), declared(&[&b], true)),
         ]);
-        let refused = r.declare_scene("s", &both).unwrap_err();
+        let refused = conflicts(r.declare_scene("s", &both).await);
         assert_eq!(refused.len(), 1, "{refused:?}");
         assert_eq!(refused[0].0, "n1");
         assert!(r.of("s", "n1").is_empty());
@@ -653,26 +843,31 @@ mod tests {
             "s",
             &BTreeMap::from([("n1".to_string(), declared(&[&a], true))]),
         )
+        .await
         .unwrap();
         // Another scene's node: refused; a node asking at run time too.
         let other = BTreeMap::from([("m".to_string(), declared(&[&b], true))]);
-        let refused = r.declare_scene("t", &other).unwrap_err();
+        let refused = conflicts(r.declare_scene("t", &other).await);
         assert!(
             refused[0]
                 .1
                 .line("node m")
                 .contains("held by node n1 of scene s")
         );
-        assert_eq!(r.request("t", "m", vec![b.clone()]).unwrap_err().len(), 1);
-        r.request("t", "m", vec![c.clone()]).unwrap();
+        assert!(matches!(
+            r.request("t", "m", vec![b.clone()]).await,
+            Err(Refusal::Conflicts(c)) if c.len() == 1
+        ));
+        r.request("t", "m", vec![c.clone()]).await.unwrap();
         // A node never clashes with itself.
-        r.request("s", "n1", vec![b.clone()]).unwrap();
+        r.request("s", "n1", vec![b.clone()]).await.unwrap();
         assert_eq!(r.of("s", "n1").requested, std::slice::from_ref(&b));
         // Kept across a reload unless the node starts afresh.
         r.declare_scene(
             "s",
             &BTreeMap::from([("n1".to_string(), declared(&[&a], false))]),
         )
+        .await
         .unwrap();
         assert_eq!(r.of("s", "n1").requested, std::slice::from_ref(&b));
         r.release("s", "n1", &[]);
@@ -680,7 +875,165 @@ mod tests {
         // The scene goes: so do its reservations.
         r.release_scene("s");
         let kept = BTreeMap::from([("m".to_string(), declared(&[&b], false))]);
-        r.declare_scene("t", &kept).unwrap();
+        r.declare_scene("t", &kept).await.unwrap();
         assert_eq!(r.of("t", "m").requested, [c]);
+    }
+
+    fn conflicts<C: std::fmt::Debug>(r: Result<(), Refusal<C>>) -> Vec<C> {
+        match r {
+            Err(Refusal::Conflicts(c)) => c,
+            other => panic!("not refused for clashes: {other:?}"),
+        }
+    }
+
+    /// A shared store holding one other server's location, recording calls.
+    #[derive(Default)]
+    struct Fake {
+        elsewhere: Vec<Resource>,
+        down: bool,
+        calls: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl SharedLocations for Fake {
+        async fn declare(
+            &self,
+            scene_id: &str,
+            declared: &[(String, Resource)],
+            kept: &[String],
+        ) -> Result<(), Refusal<(String, Conflict)>> {
+            self.calls.lock().push(format!(
+                "declare {scene_id} {} kept {kept:?}",
+                declared.len()
+            ));
+            if self.down {
+                return Err(Refusal::Failed("down".into()));
+            }
+            let c: Vec<_> = declared
+                .iter()
+                .flat_map(|(node, r)| {
+                    self.elsewhere.iter().filter(|e| e.overlaps(r)).map(|e| {
+                        (
+                            node.clone(),
+                            Conflict {
+                                wanted: r.clone(),
+                                held: e.clone(),
+                                scene_id: "far".into(),
+                                node_id: "x".into(),
+                            },
+                        )
+                    })
+                })
+                .collect();
+            if c.is_empty() {
+                Ok(())
+            } else {
+                Err(Refusal::Conflicts(c))
+            }
+        }
+
+        async fn request(
+            &self,
+            scene_id: &str,
+            node_id: &str,
+            wanted: &[Resource],
+        ) -> Result<(), Refusal<Conflict>> {
+            self.calls
+                .lock()
+                .push(format!("request {scene_id}/{node_id} {}", wanted.len()));
+            Ok(())
+        }
+
+        async fn release(&self, scene_id: &str, node_id: Option<&str>, resources: &[Resource]) {
+            self.calls.lock().push(format!(
+                "release {scene_id} {node_id:?} {}",
+                resources.len()
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn locations_are_taken_in_the_shared_store_too() {
+        let r = Reservations::default();
+        let fake = Arc::new(Fake {
+            elsewhere: vec![location("s3://b/far")],
+            ..Fake::default()
+        });
+        r.set_shared(fake.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let local_path = path(&local(dir.path()), "/data/x");
+        // No locations, none held: nothing asked of the store.
+        r.declare_scene(
+            "s",
+            &BTreeMap::from([("n".to_string(), declared(&[&local_path], true))]),
+        )
+        .await
+        .unwrap();
+        assert!(fake.calls.lock().is_empty());
+        // Held elsewhere: refused, nothing taken here either.
+        let far = location("s3://b/far/in");
+        let refused = conflicts(
+            r.declare_scene(
+                "t",
+                &BTreeMap::from([("m".to_string(), declared(&[&far], true))]),
+            )
+            .await,
+        );
+        assert_eq!(refused[0].1.scene_id, "far");
+        assert!(r.of("t", "m").is_empty());
+        // Free: taken in both; a request for a location goes there too, a
+        // device's doesn't.
+        let near = location("s3://b/near");
+        r.declare_scene(
+            "t",
+            &BTreeMap::from([("m".to_string(), declared(&[&near], true))]),
+        )
+        .await
+        .unwrap();
+        r.request("t", "m", vec![location("s3://b/more")])
+            .await
+            .unwrap();
+        r.request("t", "m", vec![path(&local(dir.path()), "/data/y")])
+            .await
+            .unwrap();
+        // A reload keeping m: what it asked for stays.
+        r.declare_scene(
+            "t",
+            &BTreeMap::from([("m".to_string(), declared(&[], false))]),
+        )
+        .await
+        .unwrap();
+        r.release("t", "m", &[]);
+        // Nothing left there: the scene's stop asks nothing more.
+        r.release_scene("t");
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            *fake.calls.lock(),
+            [
+                "declare t 1 kept []",
+                "declare t 1 kept []",
+                "request t/m 1",
+                "declare t 0 kept [\"m\"]",
+                "release t Some(\"m\") 1",
+            ]
+        );
+        // The store down: a scene with locations can't start.
+        let down = Reservations::default();
+        down.set_shared(Arc::new(Fake {
+            down: true,
+            ..Fake::default()
+        }));
+        let failed = down
+            .declare_scene(
+                "u",
+                &BTreeMap::from([("k".to_string(), declared(&[&near], true))]),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            failed.lines()[0].contains("couldn't be reserved: down"),
+            "{failed:?}"
+        );
     }
 }

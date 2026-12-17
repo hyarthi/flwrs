@@ -98,6 +98,7 @@ const HINTS: &[&str] = &[
     "x-flwrs-advanced",
     "x-flwrs-widget",
     "x-flwrs-platforms",
+    "x-flwrs-requires",
 ];
 const WIDGETS: &[&str] = &["duration", "cron", "file-path", "code"];
 
@@ -1064,6 +1065,7 @@ fn check_hint(hint: &str, value: &Value) -> Result<(), String> {
                 Err("must be a non-empty list of platforms: an OS (`macos`) or `<os>-<arch>` (`linux-aarch64`)".into())
             }
         }
+        "x-flwrs-requires" => super::requires::parse(value).map(|_| ()),
         _ => Ok(()),
     }
 }
@@ -1097,6 +1099,78 @@ pub fn off_platform_values(
     args: &Value,
     platform: &str,
 ) -> Vec<(String, Vec<String>)> {
+    let mut out = vec![];
+    walk_values(schema, args, &mut |at| {
+        if at.value.is_none_or(Value::is_null) {
+            return false;
+        }
+        match at.keyword("x-flwrs-platforms").and_then(Value::as_array) {
+            Some(list) if !covers(list, platform) => {
+                let names = list
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                out.push((at.pointer.to_string(), names));
+                false
+            }
+            _ => true,
+        }
+    });
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// A property met while walking a value along its schema
+/// ([`walk_values`]).
+pub(crate) struct At<'a> {
+    pub root: &'a Value,
+    /// The property's JSON pointer in the value.
+    pub pointer: &'a str,
+    /// Its schema, as written (a `$ref` not followed).
+    pub schema: &'a Value,
+    /// Its value, if the object has one.
+    pub value: Option<&'a Value>,
+    /// The object holding it, and that object's schema (followed).
+    pub parent: &'a Map<String, Value>,
+    pub parent_schema: &'a Value,
+}
+
+impl<'a> At<'a> {
+    /// A keyword on the property's schema, or on what its `$ref` names.
+    pub fn keyword(&self, name: &str) -> Option<&'a Value> {
+        self.schema
+            .get(name)
+            .or_else(|| follow(self.root, self.schema).get(name))
+    }
+}
+
+const MAX_REF_HOPS: usize = 16;
+const MAX_VISIT_DEPTH: usize = 32;
+
+/// Follows `$ref`s (local ones) from `node`.
+pub(crate) fn follow<'a>(root: &'a Value, mut node: &'a Value) -> &'a Value {
+    for _ in 0..MAX_REF_HOPS {
+        match node
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|r| r.strip_prefix('#'))
+            .and_then(|p| root.pointer(p))
+        {
+            Some(target) => node = target,
+            None => break,
+        }
+    }
+    node
+}
+
+/// Walks `args` along `schema`: `f` sees every property of every object
+/// the schema describes (`properties`, set or not; `additionalProperties`
+/// for each key set), and says whether to go into its value. `oneOf` /
+/// `anyOf` branches count when their `const` properties match, `allOf` ones
+/// always; arrays by `items`.
+pub(crate) fn walk_values(schema: &Value, args: &Value, f: &mut dyn FnMut(&At) -> bool) {
     fn branch_matches(root: &Value, branch: &Value, value: &Value) -> bool {
         let branch = follow(root, branch);
         branch
@@ -1110,88 +1184,73 @@ pub fn off_platform_values(
                 })
             })
     }
-    fn follow<'a>(root: &'a Value, mut node: &'a Value) -> &'a Value {
-        for _ in 0..MAX_REF_HOPS {
-            match node
-                .get("$ref")
-                .and_then(Value::as_str)
-                .and_then(|r| r.strip_prefix('#'))
-                .and_then(|p| root.pointer(p))
-            {
-                Some(target) => node = target,
-                None => break,
-            }
+    fn node(
+        root: &Value,
+        node_schema: &Value,
+        value: &Value,
+        pointer: &str,
+        depth: usize,
+        f: &mut dyn FnMut(&At) -> bool,
+    ) {
+        if depth > MAX_VISIT_DEPTH {
+            return;
         }
-        node
-    }
-    struct Visit<'a> {
-        root: &'a Value,
-        platform: &'a str,
-        out: Vec<(String, Vec<String>)>,
-    }
-    impl Visit<'_> {
-        fn node(&mut self, node: &Value, value: &Value, pointer: &str, depth: usize) {
-            if depth > MAX_VISIT_DEPTH {
-                return;
+        let schema = follow(root, node_schema);
+        if let Some(object) = value.as_object() {
+            let props = schema.get("properties").and_then(Value::as_object);
+            for (name, prop) in props.into_iter().flatten() {
+                let at = format!("{pointer}/{}", escape(name));
+                let child = object.get(name);
+                let go = f(&At {
+                    root,
+                    pointer: &at,
+                    schema: prop,
+                    value: child,
+                    parent: object,
+                    parent_schema: schema,
+                });
+                if go && let Some(child) = child.filter(|v| !v.is_null()) {
+                    node(root, prop, child, &at, depth + 1, f);
+                }
             }
-            let root = self.root;
-            let node = follow(root, node);
-            if let (Some(props), Some(object)) = (
-                node.get("properties").and_then(Value::as_object),
-                value.as_object(),
-            ) {
-                for (name, prop) in props {
-                    let Some(child) = object.get(name).filter(|v| !v.is_null()) else {
+            if let Some(extra) = schema.get("additionalProperties").filter(|e| e.is_object()) {
+                for (name, child) in object {
+                    if props.is_some_and(|p| p.contains_key(name)) || child.is_null() {
                         continue;
-                    };
+                    }
                     let at = format!("{pointer}/{}", escape(name));
-                    let list = prop
-                        .get("x-flwrs-platforms")
-                        .or_else(|| follow(root, prop).get("x-flwrs-platforms"))
-                        .and_then(Value::as_array);
-                    match list {
-                        Some(list) if !covers(list, self.platform) => {
-                            let names = list
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_string)
-                                .collect();
-                            self.out.push((at, names));
-                        }
-                        _ => self.node(prop, child, &at, depth + 1),
+                    if f(&At {
+                        root,
+                        pointer: &at,
+                        schema: extra,
+                        value: Some(child),
+                        parent: object,
+                        parent_schema: schema,
+                    }) {
+                        node(root, extra, child, &at, depth + 1, f);
                     }
-                }
-            }
-            for key in ["oneOf", "anyOf", "allOf"] {
-                for branch in node
-                    .get(key)
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    if key == "allOf" || branch_matches(root, branch, value) {
-                        self.node(branch, value, pointer, depth + 1);
-                    }
-                }
-            }
-            if let (Some(items), Some(list)) = (node.get("items"), value.as_array()) {
-                for (i, item) in list.iter().enumerate() {
-                    self.node(items, item, &format!("{pointer}/{i}"), depth + 1);
                 }
             }
         }
+        for key in ["oneOf", "anyOf", "allOf"] {
+            for branch in schema
+                .get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if key == "allOf" || branch_matches(root, branch, value) {
+                    node(root, branch, value, pointer, depth + 1, f);
+                }
+            }
+        }
+        if let (Some(items), Some(list)) = (schema.get("items"), value.as_array()) {
+            for (i, item) in list.iter().enumerate() {
+                node(root, items, item, &format!("{pointer}/{i}"), depth + 1, f);
+            }
+        }
     }
-    const MAX_REF_HOPS: usize = 16;
-    const MAX_VISIT_DEPTH: usize = 32;
-    let mut visit = Visit {
-        root: schema,
-        platform,
-        out: vec![],
-    };
-    visit.node(schema, args, "", 0);
-    visit.out.sort();
-    visit.out.dedup();
-    visit.out
+    node(schema, schema, args, "", 0, f);
 }
 
 /// `x-flwrs-template`: the path of a package file. A property that may be a

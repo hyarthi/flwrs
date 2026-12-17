@@ -123,7 +123,11 @@ async fn sink_lifecycle_with_acks_and_nacks() {
     assert!(init.in_schema.is_some() && init.out_schema.is_none());
     assert_eq!(
         init.capabilities,
-        [Capability::Acks as i32, Capability::Credits as i32]
+        [
+            Capability::Acks as i32,
+            Capability::Credits as i32,
+            Capability::Redirect as i32
+        ]
     );
     assert_eq!(init.max_unacked, DEFAULT_MAX_UNACKED);
 
@@ -376,4 +380,93 @@ async fn protocol_violations_by_the_hub_close_and_reconnect() {
     expect_exit_ok(&mut hub).await;
     common::finished(runner).await.unwrap();
     assert!(counters.seen.lock().is_empty());
+}
+
+/// A redirect's hubs are tried in turn (a dead one skipped), the one lost
+/// tried again, and a refusal from a hub it was sent to ends the redirect
+/// (back to the configured hub), not the plugin.
+#[tokio::test]
+async fn redirects_are_followed_over_their_hubs_and_end_back_home() {
+    use flwrs_plugin::schema::protocol::{HubAddress, Redirect, Shutdown};
+    let _serial = SERIAL.lock().await;
+    let (home, port) = listen().await;
+    let (other, other_port) = listen().await;
+    let dead_port = listen().await.1; // bound and let go
+    let runner = start(port, Arc::new(Counters::default()));
+
+    let (mut hub, first) = FakeHub::handshake(&home).await;
+    assert!(first.capabilities.contains(&(Capability::Redirect as i32)));
+    hub.send(&Shutdown {
+        reason: "runs elsewhere".into(),
+        redirect: Some(Redirect {
+            hubs: [dead_port, other_port]
+                .into_iter()
+                .map(|port| HubAddress {
+                    host: "127.0.0.1".into(),
+                    port: u32::from(port),
+                })
+                .collect(),
+        }),
+    })
+    .await;
+    hub.expect_closed().await;
+
+    // The dead hub skipped; the live one gets the same Initialize.
+    let (mut there, init) = FakeHub::handshake(&other).await;
+    assert_eq!(init, first);
+    there.accept_plugin(&[Capability::Acks], 0).await;
+    drop(there);
+
+    // Lost: the redirect's hub again, which no longer runs the node.
+    let (mut there, init) = FakeHub::handshake(&other).await;
+    assert_eq!(init, first);
+    there
+        .shutdown("unknown instance id or wrong credentials")
+        .await;
+    there.expect_closed().await;
+
+    // Back home, where a refusal would stop it; a shutdown ends the run.
+    let (mut hub, init) = FakeHub::handshake(&home).await;
+    assert_eq!(init, first);
+    hub.accept_plugin(&[Capability::Acks], 0).await;
+    hub.shutdown("done").await;
+    expect_exit_ok(&mut hub).await;
+    common::finished(runner).await.unwrap();
+}
+
+#[tokio::test]
+async fn configured_hubs_are_tried_in_turn() {
+    use flwrs_plugin::plugin::core::HubPorts;
+    let _serial = SERIAL.lock().await;
+    let dead_port = listen().await.1; // bound and let go
+    let (first_hub, first_port) = listen().await;
+    let (second_hub, second_port) = listen().await;
+    let connection = common::connection(0);
+    let connection = flwrs_plugin::plugin::core::ConnectionConfig {
+        host: "127.0.0.1, 127.0.0.1,127.0.0.1".into(),
+        port: HubPorts::Each(vec![dead_port, first_port, second_port]),
+        ..connection
+    };
+    let runner = tokio::spawn(async move {
+        let mut runner = SinkRunner::initialize(
+            TestSink(Arc::new(Counters::default())),
+            SinkRunnerConfig::new("sink-1".into(), LogLevel::Trace, connection),
+        )
+        .await
+        .unwrap();
+        runner.run().await
+    });
+
+    // The dead one skipped: the next answers.
+    let (mut hub, first) = FakeHub::handshake(&first_hub).await;
+    hub.accept_plugin(&[Capability::Acks], 0).await;
+    drop(hub);
+    drop(first_hub);
+    // Lost, and gone: the one after it.
+    let (mut hub, init) = FakeHub::handshake(&second_hub).await;
+    assert_eq!(init, first);
+    hub.accept_plugin(&[Capability::Acks], 0).await;
+    hub.shutdown("done").await;
+    expect_exit_ok(&mut hub).await;
+    common::finished(runner).await.unwrap();
 }

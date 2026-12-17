@@ -5,7 +5,8 @@ use crate::plugin::error::{Error, ShutdownError};
 use crate::plugin::logger;
 use crate::plugin::msg_client::{HubClient, Session, Stage};
 use crate::schema::protocol::{
-    ErrorEvent, Exit, Initialize, InitializeResponse, exit_code::Enum as ExitCode,
+    ErrorEvent, Exit, Initialize, InitializeResponse, capability::Enum as Capability,
+    exit_code::Enum as ExitCode,
 };
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
@@ -79,6 +80,14 @@ pub(crate) async fn open_session(
     initialize: &Initialize,
     backoff: &mut Backoff,
 ) -> Session {
+    client.set_follows_redirects(
+        initialize
+            .capabilities
+            .contains(&(Capability::Redirect as i32)),
+    );
+    if client.take_pause() {
+        tokio::time::sleep(backoff.next_delay()).await;
+    }
     let mut attempt: u32 = 0;
     loop {
         attempt += 1;

@@ -119,6 +119,72 @@ pub(crate) struct Transport {
     pub tls: bool,
     /// The client certificate it presented, if any.
     pub client_cert: Option<ClientCert>,
+    /// Cluster mode: the instance that passed it through (proxied), which
+    /// checked the two above; `None` when it came straight here.
+    pub via: Option<String>,
+}
+
+/// Where a node runs that this hub doesn't expect (cluster mode: its
+/// scene runs on another instance). Answers only once the plugin's
+/// credentials match the node's ([`credentials_match_auth`]), so a
+/// stranger learns nothing.
+#[async_trait::async_trait]
+pub(crate) trait Redirector: Send + Sync {
+    /// Where the node of a plugin this hub doesn't expect runs.
+    async fn locate(&self, init: &InitInfo, transport: &Transport) -> Located;
+
+    /// Passes the plugin's connection through to `to` (after [`locate`]
+    /// answered [`Located::Proxy`]), until either side closes it.
+    /// `initialize`: the plugin's `Initialize` (protobuf).
+    async fn proxy(
+        &self,
+        to: Proxy,
+        initialize: Vec<u8>,
+        transport: Transport,
+        peer: SocketAddr,
+        reader: BoxedReader,
+        writer: BoxedWriter,
+    );
+}
+
+/// A [`Redirector`]'s answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(test, feature = "cluster")),
+    allow(dead_code, reason = "made by cluster mode's redirector")
+)]
+pub(crate) enum Located {
+    /// Not a node it knows, or not these credentials: refused as usual.
+    Unknown,
+    /// The node and its credentials are known, but there's nowhere to send
+    /// it now (its scene starting here, placed nowhere, or on an instance
+    /// that takes no redirects): the connection is closed without
+    /// `Shutdown`, so the plugin comes back after its backoff rather than
+    /// stopping. `why`: for the log.
+    Later(String),
+    /// Send it there.
+    Redirect(Redirect),
+    /// Pass its connection through to the instance that runs it (it can't
+    /// be redirected there).
+    Proxy(Proxy),
+}
+
+/// Where to pass a plugin's connection through to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Proxy {
+    /// The instance that runs the node.
+    pub instance_id: String,
+    /// Its internal address (`[cluster.internal]`).
+    pub address: (String, u16),
+    pub reason: String,
+}
+
+/// Where to send a plugin: hubs in order of preference, with a reason for
+/// the plugin's log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Redirect {
+    pub hubs: Vec<(String, u16)>,
+    pub reason: String,
 }
 
 /// What the hub knows about a client certificate.
@@ -228,6 +294,8 @@ struct Inner {
     /// What nodes hold (the director's declared reservations, the plugins'
     /// requests).
     reservations: Reservations,
+    /// Where nodes it doesn't expect run (cluster mode).
+    redirector: std::sync::OnceLock<Arc<dyn Redirector>>,
 }
 
 struct NodeEntry {
@@ -370,6 +438,7 @@ impl Hub {
                 live: LiveFeeds::default(),
                 event_logs: EventLogs::default(),
                 reservations: Reservations::default(),
+                redirector: std::sync::OnceLock::new(),
             }),
         })
     }
@@ -406,6 +475,15 @@ impl Hub {
     }
 
     /// What nodes hold, server-wide.
+    /// Sets where plugins of nodes this hub doesn't expect are sent (once).
+    #[cfg_attr(
+        not(any(test, feature = "cluster")),
+        allow(dead_code, reason = "cluster mode")
+    )]
+    pub(crate) fn set_redirector(&self, redirector: Arc<dyn Redirector>) {
+        let _ = self.inner.redirector.set(redirector);
+    }
+
     pub(crate) fn reservations(&self) -> Reservations {
         self.inner.reservations.clone()
     }
@@ -451,6 +529,43 @@ impl Hub {
             },
             events: rx,
         }
+    }
+
+    /// A plugin's connection another instance passes through (cluster
+    /// mode's proxy): served as if it had come here, with the transport the
+    /// other instance checked; `initialize`: the plugin's (protobuf).
+    #[cfg_attr(
+        not(feature = "cluster"),
+        allow(dead_code, reason = "cluster mode's proxy")
+    )]
+    pub(crate) async fn serve_relayed(
+        &self,
+        reader: BoxedReader,
+        writer: BoxedWriter,
+        peer: SocketAddr,
+        transport: Transport,
+        initialize: Vec<u8>,
+    ) {
+        let init = match <Initialize as prost::Message>::decode(initialize.as_slice()) {
+            Ok(init) => init,
+            Err(err) => {
+                return stranger(
+                    &self.inner,
+                    peer,
+                    format!("invalid Initialize passed through: {err}"),
+                );
+            }
+        };
+        serve_connection(
+            self.inner.clone(),
+            reader,
+            writer,
+            peer,
+            transport,
+            None,
+            Some((init.into(), initialize)),
+        )
+        .await;
     }
 
     /// Accepts connections until `shutdown` is cancelled, then closes every
@@ -617,6 +732,7 @@ impl LinkSender {
         let conn = self.current_conn().ok_or(HubError::NotConnected)?;
         let frame = encode_message(&Shutdown {
             reason: reason.into(),
+            ..Default::default()
         });
         conn.out
             .send(frame)
@@ -747,7 +863,18 @@ fn negotiate(config: &HubConfig, plugin_type: PluginType, init: &InitInfo) -> Ne
 
 /// Whether a connection's credentials (and transport) prove it's `expected`.
 fn credentials_match(expected: &ExpectedNode, init: &InitInfo, transport: &Transport) -> bool {
-    match &expected.auth {
+    credentials_match_auth(&expected.auth, &expected.instance_id, init, transport)
+}
+
+/// Whether `init`, over `transport`, carries the credentials `auth` asks of
+/// the node with instance id `instance_id`.
+pub(crate) fn credentials_match_auth(
+    auth: &NodeAuth,
+    instance_id: &str,
+    init: &InitInfo,
+    transport: &Transport,
+) -> bool {
+    match auth {
         NodeAuth::Token { token, require_tls } => {
             (transport.tls || !require_tls) && tokens_match(token, &init.token)
         }
@@ -756,7 +883,7 @@ fn credentials_match(expected: &ExpectedNode, init: &InitInfo, transport: &Trans
             .as_ref()
             .is_some_and(|cert| match pin {
                 Some(pin) => tokens_match(pin, &cert.sha256),
-                None => cert.ca_verified && cert.names.contains(&expected.instance_id),
+                None => cert.ca_verified && cert.names.iter().any(|n| n == instance_id),
             }),
     }
 }
@@ -946,7 +1073,8 @@ async fn serve_tcp(inner: Arc<Inner>, stream: TcpStream, peer: SocketAddr, slot:
         Box::new(writer),
         peer,
         Transport::default(),
-        slot,
+        Some(slot),
+        None,
     )
     .await;
 }
@@ -971,6 +1099,7 @@ async fn serve_tls(
     let transport = Transport {
         tls: true,
         client_cert,
+        via: None,
     };
     serve_connection(
         inner,
@@ -978,7 +1107,8 @@ async fn serve_tls(
         Box::new(writer),
         peer,
         transport,
-        slot,
+        Some(slot),
+        None,
     )
     .await;
 }
@@ -989,7 +1119,7 @@ async fn read_initialize(
     inner: &Inner,
     reader: &mut BoxedReader,
     peer: SocketAddr,
-) -> Option<InitInfo> {
+) -> Option<(InitInfo, Vec<u8>)> {
     let timeout = Duration::from_millis(inner.config.handshake_timeout_ms);
     let first = tokio::select! {
         _ = inner.shutdown.cancelled() => return None,
@@ -1034,7 +1164,10 @@ async fn read_initialize(
         return None;
     }
     match frame.decode::<Initialize>() {
-        Ok(init) => Some(init.into()),
+        Ok(init) => {
+            let bytes = prost::Message::encode_to_vec(&init);
+            Some((init.into(), bytes))
+        }
         Err(err) => {
             stranger(inner, peer, format!("invalid Initialize: {err}"));
             None
@@ -1048,20 +1181,70 @@ async fn serve_connection(
     mut writer: BoxedWriter,
     peer: SocketAddr,
     transport: Transport,
-    slot: PendingSlot,
+    slot: Option<PendingSlot>,
+    // Read already (a proxied connection's).
+    first: Option<(InitInfo, Vec<u8>)>,
 ) {
     let (out_tx, out_rx) = mpsc::channel(OUTBOUND_CAPACITY);
     // The connection counts as pending until the handshake has its answer.
-    let (init, verdict) = {
+    let (init, initialize, verdict) = {
         let _slot = slot;
-        let Some(init) = read_initialize(&inner, &mut reader, peer).await else {
+        let first = match first {
+            Some(first) => Some(first),
+            None => read_initialize(&inner, &mut reader, peer).await,
+        };
+        let Some((init, initialize)) = first else {
             return;
         };
         let verdict = authenticate(&inner, &init, &transport, out_tx);
-        (init, verdict)
+        (init, initialize, verdict)
+    };
+    let from = match &transport.via {
+        Some(via) => format!("{peer} (through instance {via})"),
+        None => peer.to_string(),
     };
     let (expected, events, conn, superseded) = match verdict {
         Verdict::Refused(reason) => {
+            if let Some(redirector) = inner.redirector.get() {
+                match redirector.locate(&init, &transport).await {
+                    Located::Redirect(redirect)
+                        if init.capabilities.contains(&Capability::Redirect) =>
+                    {
+                        log::debug!(
+                            "Hub: plugin instance [{}] from {from} sent to {:?} ({})",
+                            init.instance_id,
+                            redirect.hubs,
+                            redirect.reason
+                        );
+                        return reply_redirect(writer, redirect).await;
+                    }
+                    // Never twice: a connection proxied here whose node
+                    // has moved on is closed, and comes back.
+                    Located::Proxy(to) if transport.via.is_none() => {
+                        log::debug!(
+                            "Hub: plugin instance [{}] from {peer} passed through to instance {} ({})",
+                            init.instance_id,
+                            to.instance_id,
+                            to.reason
+                        );
+                        return redirector
+                            .proxy(to, initialize, transport, peer, reader, writer)
+                            .await;
+                    }
+                    // Known, but not to be sent anywhere now (or it doesn't
+                    // follow redirects): closed, so it comes back.
+                    Located::Redirect(_) | Located::Later(_) | Located::Proxy(_) => {
+                        log::debug!(
+                            "Hub: plugin instance [{}] from {from}: its node runs elsewhere; closed for now",
+                            init.instance_id
+                        );
+                        let mut writer = writer;
+                        let _ = writer.shutdown().await;
+                        return;
+                    }
+                    Located::Unknown => {}
+                }
+            }
             stranger(&inner, peer, reason);
             // The plugin learns only that it's not welcome here.
             return reply_and_close(writer, "unknown instance id or wrong credentials").await;
@@ -1072,7 +1255,7 @@ async fn serve_connection(
             log,
         } => {
             let message = format!(
-                "Hub: rejected plugin instance [{}] from {peer}: {}",
+                "Hub: rejected plugin instance [{}] from {from}: {}",
                 init.instance_id,
                 reasons.join("; ")
             );
@@ -1094,7 +1277,7 @@ async fn serve_connection(
     };
     let tag = format!("[{}/{}]", expected.scene_id, expected.node_id);
     if superseded {
-        log::warn!("Hub: {tag} new connection from {peer} replaces the previous one");
+        log::warn!("Hub: {tag} new connection from {from} replaces the previous one");
     }
 
     // InitializeResponse (and the initial credit) go out before anything the
@@ -1117,7 +1300,7 @@ async fn serve_connection(
         return;
     }
     log::info!(
-        "Hub: {tag} plugin [{}] {} ({}) connected from {peer} (capabilities {:?})",
+        "Hub: {tag} plugin [{}] {} ({}) connected from {from} (capabilities {:?})",
         expected.plugin_id,
         expected.plugin_version,
         expected.plugin_type.as_str(),
@@ -1358,7 +1541,7 @@ impl Running {
             MsgCode::Reserve => {
                 self.require_reservations("Reserve")?;
                 let request: Reserve = decode(&frame)?;
-                let result = self.reserve(request);
+                let result = self.reserve(request).await;
                 let _ = self.conn.out.send(encode_message(&result)).await;
                 return Ok(true);
             }
@@ -1509,7 +1692,7 @@ impl Running {
     }
 
     /// Answers a plugin's reservation request: all of it, or nothing.
-    fn reserve(&self, request: Reserve) -> ReserveResult {
+    async fn reserve(&self, request: Reserve) -> ReserveResult {
         let mut resources = vec![];
         for r in &request.resources {
             match reservations::from_wire(r, &self.expected.scope) {
@@ -1527,13 +1710,25 @@ impl Running {
         match self
             .reservations
             .request(&self.expected.scene_id, &self.expected.node_id, resources)
+            .await
         {
             Ok(()) => ReserveResult {
                 request_id: request.request_id,
                 granted: true,
                 ..Default::default()
             },
-            Err(conflicts) => {
+            Err(reservations::Refusal::Failed(error)) => {
+                log::warn!(
+                    "Hub: {}'s reservation couldn't be checked: {error}",
+                    self.tag
+                );
+                ReserveResult {
+                    request_id: request.request_id,
+                    error: format!("the reservation couldn't be checked: {error}"),
+                    ..Default::default()
+                }
+            }
+            Err(reservations::Refusal::Conflicts(conflicts)) => {
                 let lines: Vec<String> = conflicts.iter().map(|c| c.line("it")).collect();
                 log::info!(
                     "Hub: {} was refused a reservation: {}",
@@ -1644,9 +1839,29 @@ fn stranger(inner: &Inner, peer: SocketAddr, reason: String) {
     }
 }
 
+/// `Shutdown` with a redirect, then close.
+async fn reply_redirect(mut writer: BoxedWriter, redirect: Redirect) {
+    let frame = encode_message(&Shutdown {
+        reason: redirect.reason,
+        redirect: Some(flwrs_plugin::schema::protocol::Redirect {
+            hubs: redirect
+                .hubs
+                .into_iter()
+                .map(|(host, port)| flwrs_plugin::schema::protocol::HubAddress {
+                    host,
+                    port: u32::from(port),
+                })
+                .collect(),
+        }),
+    });
+    let _ = write_and_flush(&mut writer, &frame).await;
+    let _ = writer.shutdown().await;
+}
+
 async fn reply_and_close(mut writer: BoxedWriter, reason: &str) {
     let frame = encode_message(&Shutdown {
         reason: reason.into(),
+        ..Default::default()
     });
     let _ = write_and_flush(&mut writer, &frame).await;
     let _ = writer.shutdown().await;

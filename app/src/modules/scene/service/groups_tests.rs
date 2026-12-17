@@ -35,8 +35,9 @@ fn details(e: ServiceError) -> String {
     }
 }
 
-/// `test-threaded` (takes a core count), `test-camera` (claims a camera)
-/// and `test-files` (reserves a folder and a remote location).
+/// `test-threaded` (takes a core count), `test-camera` (claims a camera),
+/// `test-files` (reserves a folder and a remote location) and `test-gpu`
+/// (a setting needing an accelerator, unless it falls back).
 async fn register(f: &Fixture) {
     let db = f.plugins.service.db().raw();
     for (id, extra, schema) in [
@@ -57,6 +58,14 @@ async fn register(f: &Fixture) {
             r#"{"type":"object","additionalProperties":false,"properties":{
                 "dir":{"type":"string","x-flwrs-resource":{"type":"path"}},
                 "bucket":{"type":"string","x-flwrs-resource":{"type":"location"}}}}"#,
+        ),
+        (
+            "test-gpu",
+            "",
+            r#"{"type":"object","additionalProperties":false,"properties":{
+                "device":{"enum":["cpu","gpu"],"default":"cpu","x-flwrs-requires":{
+                    "values":{"gpu":{"accelerators":{"ort-gpu":"*"}}},"fallback":"allow_fallback"}},
+                "allow_fallback":{"type":"boolean","default":false}}}"#,
         ),
     ] {
         let manifest = format!(
@@ -657,4 +666,47 @@ fn a_new_membership_alone_needs_no_pre_flight() {
     assert!(!draft::submit::may_restart("config.groups"));
     assert!(draft::submit::may_restart("config.runtime"));
     assert!(draft::submit::may_restart("plugin"));
+}
+
+/// A setting's value needs what this server lacks: a problem, or with the
+/// plugin falling back, a warning.
+#[tokio::test]
+async fn settings_needing_an_accelerator_are_checked() {
+    let f = fixture().await;
+    register(&f).await;
+    let s = scene_with(&f, vec![]).await;
+    let node = f
+        .node(&s.id, "test-gpu", json!({"launch_args": {"device": "gpu"}}))
+        .await;
+    let check = f.service.check(&s.id).await.unwrap();
+    let needs = |list: &[String]| {
+        list.iter()
+            .any(|p| p.contains("launch_args device gpu needs accelerator ort-gpu"))
+    };
+    assert!(needs(&check.problems), "{:?}", check.problems);
+    f.service
+        .update_node(
+            &s.id,
+            &node.id,
+            node_input(
+                "test-gpu",
+                json!({"launch_args": {"device": "gpu", "allow_fallback": true}}),
+            ),
+        )
+        .await
+        .unwrap();
+    let check = f.service.check(&s.id).await.unwrap();
+    assert!(!needs(&check.problems), "{:?}", check.problems);
+    assert!(needs(&check.warnings), "{:?}", check.warnings);
+    // The default (cpu) needs nothing.
+    f.service
+        .update_node(
+            &s.id,
+            &node.id,
+            node_input("test-gpu", json!({"launch_args": {}})),
+        )
+        .await
+        .unwrap();
+    let check = f.service.check(&s.id).await.unwrap();
+    assert!(!needs(&check.problems) && !needs(&check.warnings));
 }

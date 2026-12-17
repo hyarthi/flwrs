@@ -110,6 +110,14 @@ impl NodeRules {
             .collect()
     }
 
+    /// What a local node's settings need of its machine (`x-flwrs-requires`).
+    pub(crate) fn needed(&self, args: &Value) -> Vec<flwrs_plugin::package::Needed> {
+        match &self.schema {
+            Some(schema) => flwrs_plugin::package::needed(schema, args),
+            None => vec![],
+        }
+    }
+
     /// A node launched as `launch` can't use this plugin: a remote plugin
     /// definition has nothing to run here.
     pub(crate) fn launch_problem(

@@ -72,6 +72,8 @@ impl TlsSettings {
 pub(crate) struct ClientTls {
     connector: TlsConnector,
     server_name: ServerName<'static>,
+    /// The name was configured (not the host): redirects keep it.
+    fixed_name: bool,
 }
 
 impl std::fmt::Debug for ClientTls {
@@ -126,12 +128,22 @@ impl ClientTls {
         Ok(Self {
             connector: TlsConnector::from(Arc::new(config)),
             server_name,
+            fixed_name: settings.server_name.is_some(),
         })
     }
 
-    pub(crate) async fn connect(&self, stream: TcpStream) -> io::Result<TlsStream<TcpStream>> {
-        self.connector
-            .connect(self.server_name.clone(), stream)
-            .await
+    /// `host`: a redirect's, checked as the hub's name unless a server
+    /// name was configured.
+    pub(crate) async fn connect(
+        &self,
+        stream: TcpStream,
+        host: Option<&str>,
+    ) -> io::Result<TlsStream<TcpStream>> {
+        let name = match host {
+            Some(host) if !self.fixed_name => ServerName::try_from(host.to_string())
+                .map_err(|e| invalid(format!("{host:?}: {e}")))?,
+            _ => self.server_name.clone(),
+        };
+        self.connector.connect(name, stream).await
     }
 }

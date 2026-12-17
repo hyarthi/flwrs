@@ -23,6 +23,12 @@ pub(crate) use link_stats::{HubConnections, LinkReport};
 pub(crate) use service::{
     ExpectedNode, Hub, HubError, HubEvent, LinkSender, NodeAuth, NodeLink, Routed,
 };
+// Cluster mode's redirector and proxy.
+#[cfg(feature = "cluster")]
+pub(crate) use service::{
+    BoxedReader, BoxedWriter, ClientCert, Located, Proxy, Redirect, Redirector, Transport,
+    credentials_match_auth,
+};
 use std::sync::OnceLock;
 
 static HUB: OnceLock<Hub> = OnceLock::new();

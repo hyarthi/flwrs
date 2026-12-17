@@ -9,7 +9,8 @@
 
 use crate::modules::capabilities::fit_on;
 use crate::modules::plugin::manifest::Manifest;
-use flwrs_plugin::package::Capabilities;
+use crate::modules::reservations::Resource;
+use flwrs_plugin::package::{Capabilities, Needed};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -53,6 +54,14 @@ pub(crate) struct Needs {
     pub plugins: BTreeMap<String, Arc<Manifest>>,
     /// The devices its local nodes claim: (class, name).
     pub devices: BTreeSet<(String, String)>,
+    /// What its local nodes hold exclusively on their machine (devices and
+    /// local paths), by scene id: two scenes holding overlapping ones can't
+    /// share an instance.
+    pub exclusive: Vec<(String, Resource)>,
+    /// What its local nodes' settings need (`x-flwrs-requires`), by node
+    /// (`node <id>`): a need without fallback must hold, one with is a
+    /// preference.
+    pub settings: Vec<(String, Needed)>,
     pub selectors: Vec<Selector>,
     /// The broadcast ids of its tunnel nodes: scenes sharing one run
     /// together, for now.
@@ -86,6 +95,11 @@ impl Needs {
                 unmet.push(s.describe());
             }
         }
+        for (node, need) in self.settings.iter().filter(|(_, n)| !n.falls_back) {
+            if let Some(why) = need.unmet(caps) {
+                unmet.push(format!("{node}: {} needs {why}", need.describe()));
+            }
+        }
         unmet
     }
 
@@ -96,6 +110,11 @@ impl Needs {
             .iter()
             .filter(|s| !s.required && s.matches(caps))
             .count()
+            + self
+                .settings
+                .iter()
+                .filter(|(_, n)| n.falls_back && n.unmet(caps).is_none())
+                .count()
     }
 
     /// `other`'s needs added (scenes that run together).
@@ -106,6 +125,8 @@ impl Needs {
             self.plugins.entry(id.clone()).or_insert_with(|| m.clone());
         }
         self.devices.extend(other.devices.iter().cloned());
+        self.exclusive.extend(other.exclusive.iter().cloned());
+        self.settings.extend(other.settings.iter().cloned());
         for s in &other.selectors {
             if !self.selectors.contains(s) {
                 self.selectors.push(s.clone());
@@ -113,6 +134,28 @@ impl Needs {
         }
         self.tunnels.extend(other.tunnels.iter().cloned());
     }
+}
+
+/// The first overlap between what `a` and `b` hold exclusively (other
+/// scenes'), as `scene s holds …`.
+#[cfg_attr(not(feature = "cluster"), allow(dead_code, reason = "the assigner's"))]
+pub(crate) fn exclusive_clash(
+    a: &[(String, Resource)],
+    b: &[(String, Resource)],
+) -> Option<String> {
+    for (sa, ra) in a {
+        for (sb, rb) in b {
+            if sa != sb && ra.overlaps(rb) {
+                let what = if ra == rb {
+                    ra.describe()
+                } else {
+                    format!("{} (overlapping {})", rb.describe(), ra.describe())
+                };
+                return Some(format!("scene {sb} holds {what}"));
+            }
+        }
+    }
+    None
 }
 
 /// Why none of `members` can run it, in one line; `None` when one can.
@@ -133,6 +176,52 @@ pub(crate) fn nowhere(needs: &Needs, members: &[(String, Capabilities)]) -> Opti
             why.join("; ")
         )
     })
+}
+
+/// The scenes `needs`' scene runs together with among `others` (enabled
+/// scenes): those sharing a tunnel's broadcast id with it, or with one of
+/// those, its own entry left out; and what they need all together. No
+/// partners: `None`.
+pub(crate) fn together(needs: &Needs, others: &[Needs]) -> Option<(Needs, Vec<String>)> {
+    let mut all = needs.clone();
+    let mut partners = vec![];
+    let mut taken = vec![false; others.len()];
+    loop {
+        let mut grew = false;
+        for (i, other) in others.iter().enumerate() {
+            if !taken[i]
+                && other.scene_id != needs.scene_id
+                && !other.tunnels.is_disjoint(&all.tunnels)
+            {
+                taken[i] = true;
+                all.merge(other);
+                partners.push(other.scene_id.clone());
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    partners.sort();
+    (!partners.is_empty()).then_some((all, partners))
+}
+
+/// Why the scene can't run with the scenes it shares tunnels with (they
+/// run on one instance) when it could alone; `None` when some instance can
+/// run them all, or it has no partners.
+pub(crate) fn nowhere_together(
+    needs: &Needs,
+    others: &[Needs],
+    members: &[(String, Capabilities)],
+) -> Option<String> {
+    let (all, partners) = together(needs, others)?;
+    let why = nowhere(&all, members)?;
+    Some(format!(
+        "it shares tunnels with scene(s) {}, and they run on one instance: {}",
+        partners.join(", "),
+        why.replacen(" run it", " run them all", 1)
+    ))
 }
 
 #[cfg(test)]
@@ -171,6 +260,8 @@ mod tests {
             nodes: 2,
             plugins: BTreeMap::from([("gpu".to_string(), Arc::new(gpu))]),
             devices: BTreeSet::from([("camera".to_string(), "/dev/video0".to_string())]),
+            exclusive: vec![],
+            settings: vec![],
             selectors: vec![
                 Selector {
                     group: "site".into(),
@@ -206,5 +297,50 @@ mod tests {
             why.starts_with("no live instance") && why.contains("a: plugin gpu"),
             "{why}"
         );
+    }
+
+    #[test]
+    fn scenes_sharing_tunnels_are_placed_together() {
+        let scene = |id: &str, labels: &[(&str, &str)], tunnels: &[&str]| Needs {
+            scene_id: id.into(),
+            nodes: 1,
+            selectors: vec![Selector {
+                group: format!("{id}-site"),
+                labels: labels
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                required: true,
+            }],
+            tunnels: tunnels.iter().map(|t| t.to_string()).collect(),
+            ..Needs::default()
+        };
+        let mine = scene("s1", &[("site", "a")], &["t1"]);
+        let others = vec![
+            scene("s1", &[], &["t1"]), // its own live entry
+            scene("s2", &[("zone", "x")], &["t1", "t2"]),
+            scene("s3", &[("zone", "y")], &["t2"]), // through s2
+            scene("s4", &[("site", "b")], &["t9"]),
+        ];
+        let (all, partners) = together(&mine, &others).unwrap();
+        assert_eq!(partners, ["s2", "s3"]);
+        assert_eq!(all.nodes, 3);
+        assert!(together(&scene("s4", &[], &["t9"]), &others[..3]).is_none());
+        let members = vec![
+            ("a".to_string(), caps(&[("site", "a"), ("zone", "x")], &[])),
+            ("b".to_string(), caps(&[("site", "a"), ("zone", "y")], &[])),
+        ];
+        // Each fits somewhere alone, not together.
+        assert_eq!(nowhere(&mine, &members), None);
+        let why = nowhere_together(&mine, &others, &members).unwrap();
+        assert!(
+            why.starts_with("it shares tunnels with scene(s) s2, s3")
+                && why.contains("can run them all")
+                && why.contains("a: ")
+                && why.contains("zone=y"),
+            "{why}"
+        );
+        let all_three = vec![("c".to_string(), caps(&[("site", "a"), ("zone", "x")], &[]))];
+        assert_eq!(nowhere_together(&mine, &others[..2], &all_three), None);
     }
 }

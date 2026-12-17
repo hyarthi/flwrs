@@ -895,11 +895,111 @@
                     "cpu",
                     "gpu",
                     "npu"
-                  ]
+                  ],
+                  "x-flwrs-requires": {
+                    "values": {
+                      "gpu": {
+                        "accelerators": {
+                          "ort-gpu": "*"
+                        }
+                      },
+                      "npu": {
+                        "accelerators": {
+                          "ort-npu": "*"
+                        }
+                      }
+                    },
+                    "fallback": "allow_fallback"
+                  }
                 },
                 "provider": {
                   "description": "The execution provider for the device (ONNX Runtime).",
-                  "type": "string"
+                  "type": "string",
+                  "x-flwrs-requires": {
+                    "values": {
+                      "coreml": {
+                        "accelerators": {
+                          "ort-coreml": "*"
+                        }
+                      },
+                      "CoreMLExecutionProvider": {
+                        "accelerators": {
+                          "ort-coreml": "*"
+                        }
+                      },
+                      "cuda": {
+                        "accelerators": {
+                          "ort-cuda": "*"
+                        }
+                      },
+                      "CUDAExecutionProvider": {
+                        "accelerators": {
+                          "ort-cuda": "*"
+                        }
+                      },
+                      "tensorrt": {
+                        "accelerators": {
+                          "ort-tensorrt": "*"
+                        }
+                      },
+                      "TensorrtExecutionProvider": {
+                        "accelerators": {
+                          "ort-tensorrt": "*"
+                        }
+                      },
+                      "directml": {
+                        "accelerators": {
+                          "ort-directml": "*"
+                        }
+                      },
+                      "DmlExecutionProvider": {
+                        "accelerators": {
+                          "ort-directml": "*"
+                        }
+                      },
+                      "openvino": {
+                        "accelerators": {
+                          "ort-openvino": "*"
+                        }
+                      },
+                      "OpenVINOExecutionProvider": {
+                        "accelerators": {
+                          "ort-openvino": "*"
+                        }
+                      },
+                      "webgpu": {
+                        "accelerators": {
+                          "ort-webgpu": "*"
+                        }
+                      },
+                      "WebGpuExecutionProvider": {
+                        "accelerators": {
+                          "ort-webgpu": "*"
+                        }
+                      },
+                      "xnnpack": {
+                        "accelerators": {
+                          "ort-xnnpack": "*"
+                        }
+                      },
+                      "XnnpackExecutionProvider": {
+                        "accelerators": {
+                          "ort-xnnpack": "*"
+                        }
+                      },
+                      "qnn": {
+                        "accelerators": {
+                          "ort-qnn": "*"
+                        }
+                      },
+                      "QNNExecutionProvider": {
+                        "accelerators": {
+                          "ort-qnn": "*"
+                        }
+                      }
+                    },
+                    "fallback": "allow_fallback"
+                  }
                 },
                 "allow_fallback": {
                   "description": "A model that won't run on its device runs on the CPU, with a warning.",
@@ -1315,12 +1415,112 @@
             "cpu",
             "gpu",
             "npu"
-          ]
+          ],
+          "x-flwrs-requires": {
+            "values": {
+              "gpu": {
+                "accelerators": {
+                  "ort-gpu": "*"
+                }
+              },
+              "npu": {
+                "accelerators": {
+                  "ort-npu": "*"
+                }
+              }
+            },
+            "fallback": "allow_fallback"
+          }
         },
         "provider": {
           "description": "The ONNX Runtime execution provider: coreml, cuda, tensorrt, directml, openvino, webgpu, xnnpack, qnn, or a full ...ExecutionProvider name (default: the first the device offers).",
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "x-flwrs-requires": {
+            "values": {
+              "coreml": {
+                "accelerators": {
+                  "ort-coreml": "*"
+                }
+              },
+              "CoreMLExecutionProvider": {
+                "accelerators": {
+                  "ort-coreml": "*"
+                }
+              },
+              "cuda": {
+                "accelerators": {
+                  "ort-cuda": "*"
+                }
+              },
+              "CUDAExecutionProvider": {
+                "accelerators": {
+                  "ort-cuda": "*"
+                }
+              },
+              "tensorrt": {
+                "accelerators": {
+                  "ort-tensorrt": "*"
+                }
+              },
+              "TensorrtExecutionProvider": {
+                "accelerators": {
+                  "ort-tensorrt": "*"
+                }
+              },
+              "directml": {
+                "accelerators": {
+                  "ort-directml": "*"
+                }
+              },
+              "DmlExecutionProvider": {
+                "accelerators": {
+                  "ort-directml": "*"
+                }
+              },
+              "openvino": {
+                "accelerators": {
+                  "ort-openvino": "*"
+                }
+              },
+              "OpenVINOExecutionProvider": {
+                "accelerators": {
+                  "ort-openvino": "*"
+                }
+              },
+              "webgpu": {
+                "accelerators": {
+                  "ort-webgpu": "*"
+                }
+              },
+              "WebGpuExecutionProvider": {
+                "accelerators": {
+                  "ort-webgpu": "*"
+                }
+              },
+              "xnnpack": {
+                "accelerators": {
+                  "ort-xnnpack": "*"
+                }
+              },
+              "XnnpackExecutionProvider": {
+                "accelerators": {
+                  "ort-xnnpack": "*"
+                }
+              },
+              "qnn": {
+                "accelerators": {
+                  "ort-qnn": "*"
+                }
+              },
+              "QNNExecutionProvider": {
+                "accelerators": {
+                  "ort-qnn": "*"
+                }
+              }
+            },
+            "fallback": "allow_fallback"
+          }
         },
         "provider_options": {
           "description": "The provider's options, e.g. {\"ModelFormat\": \"MLProgram\"} for CoreML.",

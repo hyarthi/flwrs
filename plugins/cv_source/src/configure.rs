@@ -44,6 +44,47 @@ impl Problem {
     }
 }
 
+/// The machines the node may run on, as the server tells them (request
+/// `machines`, manifest `configurator.machines`; `docs/plugin-spec.md`).
+/// They only shape warnings and problems: the configured values never
+/// depend on them, since a node may run on another machine than the one
+/// that configured it. None: not told (an older server), this machine alone.
+#[derive(Clone, Debug, Default)]
+pub struct Machines(Option<Vec<Value>>);
+
+impl Machines {
+    /// From a request.
+    pub fn of_request(request: &Value) -> Self {
+        Self(request.get("machines").and_then(Value::as_array).cloned())
+    }
+
+    /// The most cores a machine has, and how many machines there are.
+    fn cores(&self) -> Option<(u64, usize)> {
+        let list = self.0.as_ref().filter(|l| !l.is_empty())?;
+        let most = list
+            .iter()
+            .filter_map(|m| m.pointer("/capabilities/cores").and_then(Value::as_u64))
+            .max()?;
+        Some((most, list.len()))
+    }
+
+    /// Another machine than this one declares the camera `name`: the scene
+    /// runs where it is, so this machine lacking it says nothing.
+    fn camera_elsewhere(&self, name: &str) -> bool {
+        self.0.iter().flatten().any(|m| {
+            m.get("here").and_then(Value::as_bool) != Some(true)
+                && m.pointer("/capabilities/devices")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .any(|d| {
+                        d.get("class").and_then(Value::as_str) == Some("camera")
+                            && d.get("name").and_then(Value::as_str) == Some(name)
+                    })
+        })
+    }
+}
+
 struct Node {
     graph: GraphConfig,
     checked: Checked,
@@ -214,9 +255,14 @@ fn load_models(node: &Node) -> (Vec<Problem>, Vec<String>) {
     }
 }
 
-fn check_input(node: &Node) -> Result<(), Problem> {
+fn check_input(node: &Node, machines: &Machines) -> Result<(), Problem> {
     match &node.input {
         None => Ok(()),
+        Some(InputConfig::Camera(camera))
+            if machines.camera_elsewhere(camera.device.as_deref().unwrap_or("default")) =>
+        {
+            Ok(())
+        }
         Some(InputConfig::Camera(camera)) => {
             camera::find(camera).map(|_| ()).map_err(|e| Problem {
                 message: format!("input: {}", e.message),
@@ -256,7 +302,7 @@ struct Probe {
     models: BTreeMap<String, ModelInfo>,
 }
 
-fn probe(node: &Node) -> Probe {
+fn probe(node: &Node, machines: &Machines) -> Probe {
     let mut p = Probe {
         problems: vec![],
         warnings: vec![],
@@ -295,10 +341,10 @@ fn probe(node: &Node) -> Probe {
         p.warnings
             .extend(fit_warnings(id, model, &p.models[&model.model]));
     }
-    if let Err(problem) = check_input(node) {
+    if let Err(problem) = check_input(node, machines) {
         p.problems.push(problem);
     }
-    p.warnings.extend(core_note(&node.graph));
+    p.warnings.extend(core_note(&node.graph, machines));
     if readable {
         let (problems, warnings) = load_models(node);
         p.problems.extend(problems);
@@ -307,21 +353,43 @@ fn probe(node: &Node) -> Probe {
     p
 }
 
-/// A note when the execution groups ask for more cores than this machine
-/// has. Only a warning: the node may run elsewhere, and the configured
-/// values don't depend on the host.
-fn core_note(graph: &GraphConfig) -> Option<String> {
+/// A note when the execution groups ask for more cores than the machines
+/// the node may run on have (not told: this machine). Only a warning: the
+/// configured values don't depend on the host.
+fn core_note(graph: &GraphConfig, machines: &Machines) -> Option<String> {
     let asked = graph::groups::thread_sum(graph);
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
+    let (cores, count) = machines.cores().unwrap_or_else(|| {
+        (
+            std::thread::available_parallelism().map_or(1, |n| n.get()) as u64,
+            1,
+        )
+    });
     (asked > cores).then(|| {
-        format!("the execution groups ask for {asked} threads, and this machine has {cores} cores")
+        if count > 1 {
+            format!(
+                "the execution groups ask for {asked} threads, and no machine the node may run on has more than {cores} cores"
+            )
+        } else {
+            format!(
+                "the execution groups ask for {asked} threads, and this machine has {cores} cores"
+            )
+        }
     })
 }
 
 /// The answer to a save: the configured values, and warnings.
 pub fn configure(args: &Value, folder: &Path) -> Result<(Value, Vec<String>), Vec<String>> {
+    configure_on(args, folder, &Machines::default())
+}
+
+/// [`configure`], told the machines the node may run on.
+pub fn configure_on(
+    args: &Value,
+    folder: &Path,
+    machines: &Machines,
+) -> Result<(Value, Vec<String>), Vec<String>> {
     let node = parse(args, folder)?;
-    let probe = probe(&node);
+    let probe = probe(&node, machines);
     let mut warnings: Vec<String> = probe.problems.into_iter().map(|p| p.message).collect();
     warnings.extend(probe.warnings);
     if emit::config_of(&node.graph).mode == crate::graph::config::EmitMode::Rules
@@ -356,13 +424,22 @@ fn graph_info(graph: &GraphConfig) -> Value {
 
 /// The answer to a pre-flight check: can this node run here now?
 pub fn preflight(args: &Value, folder: &Path) -> (Vec<Problem>, Vec<String>) {
+    preflight_on(args, folder, &Machines::default())
+}
+
+/// [`preflight`], told this machine.
+pub fn preflight_on(
+    args: &Value,
+    folder: &Path,
+    machines: &Machines,
+) -> (Vec<Problem>, Vec<String>) {
     match parse(args, folder) {
         Err(problems) => (
             problems.into_iter().map(Problem::permanent).collect(),
             vec![],
         ),
         Ok(node) => {
-            let probe = probe(&node);
+            let probe = probe(&node, machines);
             (probe.problems, probe.warnings)
         }
     }
@@ -429,12 +506,13 @@ fn answer(request: &Path, preflight_mode: bool) -> (Value, bool) {
     };
     let contract = request.get("contract").and_then(Value::as_u64);
     let args = request.get("launch_args").cloned().unwrap_or(Value::Null);
+    let machines = Machines::of_request(&request);
     if preflight_mode {
         if contract != Some(2) {
             let p = Problem::permanent("this pre-flight check speaks contract 2");
             return (json!({"problems": [p]}), false);
         }
-        let (problems, warnings) = preflight(&args, folder);
+        let (problems, warnings) = preflight_on(&args, folder, &machines);
         let ok = problems.is_empty();
         let problems: Vec<Problem> = problems
             .into_iter()
@@ -461,7 +539,7 @@ fn answer(request: &Path, preflight_mode: bool) -> (Value, bool) {
             false,
         );
     }
-    match configure(&args, folder) {
+    match configure_on(&args, folder, &machines) {
         Ok((values, warnings)) => {
             let warnings: Vec<String> = warnings.into_iter().map(located).collect();
             (json!({"values": values, "warnings": warnings}), true)
@@ -662,6 +740,50 @@ mod tests {
                 "{problems:?}"
             );
         }
+    }
+
+    /// A camera another machine declares isn't this machine's to lack: the
+    /// scene runs where it is.
+    #[test]
+    fn a_camera_another_machine_has_is_left_to_it() {
+        let dir = folder();
+        let mut settings = args("rows", 64, json!({}));
+        settings["input"] = json!({ "type": "camera", "device": "no-such-camera-here" });
+        let machines = Machines::of_request(&json!({"machines": [
+            {"here": true, "capabilities": {"os": "linux", "arch": "x86_64", "cores": 4}},
+            {"instance": "b", "capabilities": {"os": "linux", "arch": "x86_64", "cores": 4,
+                "devices": [{"class": "camera", "name": "no-such-camera-here"}]}}
+        ]}));
+        let (_, warnings) = configure_on(&settings, dir.path(), &machines).unwrap();
+        assert!(
+            !warnings.iter().any(|w| w.contains("camera")),
+            "{warnings:?}"
+        );
+    }
+
+    /// Cores are counted on the machines the node may run on.
+    #[test]
+    fn the_core_note_counts_the_machines_cores() {
+        let mut settings = args("rows", 64, json!({}));
+        settings["graph"]["groups"] =
+            json!([{"id": "g", "family": "execution", "policy": {"threads": 12}}]);
+        settings["graph"]["nodes"]["det"]["groups"] = json!(["g"]);
+        let graph = graph::parse(&settings["graph"]).unwrap().0;
+        let machine =
+            |cores: u64| json!({"capabilities": {"os": "linux", "arch": "x86_64", "cores": cores}});
+        let note =
+            |list: Vec<Value>| core_note(&graph, &Machines::of_request(&json!({"machines": list})));
+        assert_eq!(note(vec![machine(16)]), None);
+        assert_eq!(
+            note(vec![machine(8)]).unwrap(),
+            "the execution groups ask for 12 threads, and this machine has 8 cores"
+        );
+        assert!(
+            note(vec![machine(4), machine(8)])
+                .unwrap()
+                .contains("no machine the node may run on has more than 8 cores")
+        );
+        assert_eq!(note(vec![machine(4), machine(32)]), None);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 {
-  "manifest_version": 2,
+  "manifest_version": 3,
   "id": "http-push-sink",
   "name": "HTTP push sink",
   "version": "0.0.1",

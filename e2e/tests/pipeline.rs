@@ -10,11 +10,11 @@
 
 mod common;
 
-use common::{call, free_port, root, server_binary, start_server, target_dir, wait_for_port};
+use common::{call, free_port, install, package, server_binary, start_server, wait_for_port};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// An embedded MQTT broker (MQTT 5 listener); its port.
@@ -32,52 +32,6 @@ fn start_broker() -> u16 {
     std::thread::spawn(move || rumqttd::Broker::new(config).start().unwrap());
     wait_for_port(port, "the broker");
     port
-}
-
-/// A plugin package (ZIP), built with trellis into `out`.
-fn package(plugin: &str, out: &Path) -> PathBuf {
-    let options = flwrs_trellis::package::PackageOptions {
-        dir: root().join("plugins").join(plugin),
-        targets: vec![],
-        target: None,
-        flavor: None,
-        release: false,
-        out: Some(out.to_path_buf()),
-        config: None,
-        target_dir: Some(target_dir(plugin)),
-    };
-    flwrs_trellis::package::package(&options)
-        .unwrap_or_else(|e| panic!("packaging {plugin}: {e}"))
-        .path
-}
-
-/// Installs a package (multipart upload, built by hand).
-async fn install(client: &reqwest::Client, base: &str, zip: &Path) {
-    let boundary = "flwrs-e2e-boundary";
-    let mut body = format!(
-        "--{boundary}\r\ncontent-disposition: form-data; name=\"file\"; filename=\"{}\"\r\ncontent-type: application/zip\r\n\r\n",
-        zip.file_name().unwrap().to_string_lossy()
-    )
-    .into_bytes();
-    body.extend(std::fs::read(zip).unwrap());
-    body.extend(format!("\r\n--{boundary}--\r\n").into_bytes());
-    let response = client
-        .post(format!("{base}/plugins"))
-        .header(
-            "content-type",
-            format!("multipart/form-data; boundary={boundary}"),
-        )
-        .body(body)
-        .send()
-        .await
-        .unwrap();
-    let status = response.status().as_u16();
-    assert!(
-        status == 201 || status == 200,
-        "installing {}: {status} {}",
-        zip.display(),
-        response.text().await.unwrap()
-    );
 }
 
 const OPENAPI: &str = r#"

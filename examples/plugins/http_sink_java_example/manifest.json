@@ -1,5 +1,5 @@
 {
-  "manifest_version": 2,
+  "manifest_version": 3,
   "id": "http-sink-java-example",
   "name": "HTTP sink (Java example)",
   "version": "0.0.1",

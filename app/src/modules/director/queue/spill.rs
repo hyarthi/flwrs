@@ -123,7 +123,11 @@ async fn refill(queue: &NodeQueue, spill: &SpillSettings, store: &mut Option<Sto
         }
     };
     if let Err(err) = open.delete_through(last).await {
-        log::error!("Spool {}: couldn't delete: {err}", open.describe());
+        log::log!(
+            super::store::failure_level(&err),
+            "Spool {}: couldn't delete: {err}",
+            open.describe()
+        );
         return false;
     }
     let emptied = {
@@ -312,7 +316,11 @@ async fn flush(
         {
             Ok(opened) => *store = Some(opened.store),
             Err(err) => {
-                log::error!("Spool {}: couldn't open: {err}", spill.queue);
+                log::log!(
+                    super::store::failure_level(&err),
+                    "Spool {}: couldn't open: {err}",
+                    spill.queue
+                );
             }
         }
     }
@@ -344,7 +352,8 @@ async fn flush(
                     .fetch_add(bytes as u64, Ordering::Relaxed);
             }
             Err(err) => {
-                log::error!(
+                log::log!(
+                    super::store::failure_level(&err),
                     "Spool {}: couldn't write {} events, dropped: {err}",
                     spill.queue,
                     batch.len()
@@ -510,6 +519,7 @@ pub(super) mod tests {
                 queue: QueueId {
                     scene: "scene".into(),
                     node: node.into(),
+                    fence: None,
                 },
                 shared: shared.clone(),
             }),

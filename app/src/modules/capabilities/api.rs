@@ -114,6 +114,85 @@ async fn run_probes() -> Json<Report> {
     Json(super::probe_now().await.as_ref().clone())
 }
 
+/// Requirements to check: each a list of `requires` objects (as a target's,
+/// or an `x-flwrs-requires` value's), any one of which will do.
+#[derive(Deserialize, ToSchema, Debug)]
+pub(crate) struct MeetsRequest {
+    #[schema(value_type = Vec<Vec<Object>>)]
+    pub requires: Vec<Vec<flwrs_plugin::package::targets::Requires>>,
+}
+
+/// Whether a requirement can be met where nodes run.
+#[derive(Serialize, ToSchema, Debug, PartialEq)]
+pub(crate) struct Meets {
+    /// A machine scenes run on meets it: this server, or in a cluster a
+    /// live instance.
+    pub available: bool,
+    /// Why not, when it isn't.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Cluster mode: the live instances meeting it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instances: Option<Vec<String>>,
+}
+
+/// Each requirement against this machine, or the cluster's live instances.
+pub(crate) fn meets(
+    requires: &[Vec<flwrs_plugin::package::targets::Requires>],
+    here: &flwrs_plugin::package::Capabilities,
+    members: Option<&[(String, flwrs_plugin::package::Capabilities)]>,
+) -> Vec<Meets> {
+    use flwrs_plugin::package::unmet_any;
+    requires
+        .iter()
+        .map(|any_of| match members {
+            None => {
+                let reason = unmet_any(any_of, here);
+                Meets {
+                    available: reason.is_none(),
+                    reason: reason.map(|why| format!("this server lacks {why}")),
+                    instances: None,
+                }
+            }
+            Some(members) => {
+                let instances: Vec<String> = members
+                    .iter()
+                    .filter(|(_, caps)| unmet_any(any_of, caps).is_none())
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                let reason = instances.is_empty().then(|| {
+                    let why = members
+                        .first()
+                        .and_then(|(_, caps)| unmet_any(any_of, caps))
+                        .unwrap_or_default();
+                    format!("no live instance of the cluster has {why}")
+                });
+                Meets {
+                    available: reason.is_none(),
+                    reason,
+                    instances: Some(instances),
+                }
+            }
+        })
+        .collect()
+}
+
+#[utoipa::path(
+    post,
+    path = "/capabilities/meets",
+    operation_id = "capabilities-meet",
+    summary = "Whether requirements can be met",
+    description = "For each requirement (a list of `requires` objects, any one of which will do), whether a machine scenes run on meets it: this server, or in cluster mode a live instance (which are named). Editors use it to show settings whose values need what no machine has (`x-flwrs-requires`).",
+    request_body = MeetsRequest,
+    responses((status = 200, description = "One answer per requirement, in order", body = Vec<Meets>))
+)]
+async fn check_meets(Json(request): Json<MeetsRequest>) -> Json<Vec<Meets>> {
+    let members = crate::modules::cluster::placement()
+        .map(|p| p.members)
+        .filter(|m| !m.is_empty());
+    Json(meets(&request.requires, &super::host(), members.as_deref()))
+}
+
 /// What the probe API allows, for editors.
 #[derive(Serialize, utoipa::ToSchema, Debug)]
 pub(crate) struct ProbeSettings {
@@ -379,6 +458,7 @@ pub(crate) fn router(state: ProbesState) -> Router {
         .route("/server/capabilities", get(get_capabilities))
         .route("/server/capabilities/probe", post(run_probes))
         .route("/server/capabilities/settings", get(probe_settings))
+        .route("/server/capabilities/meets", post(check_meets))
         .route("/probes", get(list))
         .route("/probes/{name}", axum::routing::put(put).delete(delete))
         .route("/probes/{name}/content", get(content))
@@ -388,8 +468,8 @@ pub(crate) fn router(state: ProbesState) -> Router {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(get_capabilities, run_probes, probe_settings),
-    components(schemas(Report, super::ProbeRun, ProbeSettings))
+    paths(get_capabilities, run_probes, probe_settings, check_meets),
+    components(schemas(Report, super::ProbeRun, ProbeSettings, MeetsRequest, Meets))
 )]
 pub(crate) struct CapabilitiesApi;
 
@@ -495,5 +575,45 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
         let (status, _) = call(s, "DELETE", "/probes/gst.sh", b"", LOCAL).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn requirements_are_met_here_or_by_an_instance() {
+        use flwrs_plugin::package::Capabilities;
+        use serde_json::json;
+        let req = |v: serde_json::Value| serde_json::from_value(v).unwrap();
+        let gpu = vec![req(json!({"accelerators": {"ort-gpu": "*"}}))];
+        let either = vec![
+            req(json!({"accelerators": {"ort-npu": "*"}})),
+            req(json!({"labels": {"npu": "yes"}})),
+        ];
+        let mut here = Capabilities::of_platform("linux", "x86_64");
+        here.labels.insert("npu".into(), "yes".into());
+        let found = meets(&[gpu.clone(), either.clone()], &here, None);
+        assert_eq!(
+            found[0],
+            Meets {
+                available: false,
+                reason: Some("this server lacks accelerator ort-gpu".into()),
+                instances: None
+            }
+        );
+        assert!(found[1].available);
+        let mut b = Capabilities::of_platform("linux", "x86_64");
+        b.accelerators.insert("ort-gpu".into(), "1".into());
+        let members = [
+            (
+                "a".to_string(),
+                Capabilities::of_platform("linux", "x86_64"),
+            ),
+            ("b".to_string(), b),
+        ];
+        let found = meets(&[gpu, either], &here, Some(&members));
+        assert_eq!(found[0].instances.as_deref(), Some(&["b".to_string()][..]));
+        assert!(found[0].available);
+        assert_eq!(
+            found[1].reason.as_deref(),
+            Some("no live instance of the cluster has accelerator ort-npu or label npu=yes")
+        );
     }
 }

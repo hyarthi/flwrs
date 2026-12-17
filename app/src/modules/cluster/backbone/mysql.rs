@@ -1,7 +1,10 @@
 //! The backbone on MySQL / MariaDB (`[db.cluster]` in a MySQL store).
 //! Sessions run in UTC with `ANSI_QUOTES` (`flwrs_core::mysql`).
 
-use super::{Assignment, Backbone, Grant, Holder, IssueRow, Joined, Member, MemberRow, json, ms};
+use super::{
+    Assignment, Backbone, Grant, Holder, IssueRow, Joined, LocationClash, LocationHolder,
+    LocationRow, Member, MemberRow, clashes, json, ms, not_holder,
+};
 use async_trait::async_trait;
 use flwrs_core::mysql::Pool;
 use flwrs_core::mysql::mysql_async::prelude::Queryable;
@@ -133,6 +136,30 @@ impl Backbone for MysqlBackbone {
         tx.exec_drop(
             "UPDATE instances SET capabilities = ? WHERE id = ? AND incarnation = ?",
             (capabilities.to_string(), id, incarnation),
+        )
+        .await?;
+        let version = bump(&mut tx).await?;
+        tx.commit().await?;
+        Ok(Some(version))
+    }
+
+    async fn set_draining(&self, id: &str, draining: bool) -> Result<Option<i64>, StoreError> {
+        let mut c = self.pool.get().await?;
+        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        // Matched rows, not changed ones: draining twice still finds it.
+        let found: Option<String> = tx
+            .exec_first(
+                "SELECT id FROM instances
+                 WHERE id = ? AND \"state\" IN ('active', 'draining') FOR UPDATE",
+                (id,),
+            )
+            .await?;
+        if found.is_none() {
+            return Ok(None);
+        }
+        tx.exec_drop(
+            "UPDATE instances SET \"state\" = ? WHERE id = ?",
+            (if draining { "draining" } else { "active" }, id),
         )
         .await?;
         let version = bump(&mut tx).await?;
@@ -371,6 +398,42 @@ impl Backbone for MysqlBackbone {
         }))
     }
 
+    async fn last_epoch(&self, resource: &str) -> Result<Option<i64>, StoreError> {
+        let mut c = self.pool.get().await?;
+        Ok(
+            c.exec_first("SELECT epoch FROM leases WHERE resource = ?", (resource,))
+                .await?,
+        )
+    }
+
+    async fn prune_leases(
+        &self,
+        prefix: &str,
+        keep: &std::collections::HashSet<String>,
+        age: Duration,
+    ) -> Result<u64, StoreError> {
+        let mut c = self.pool.get().await?;
+        let age = micros(age);
+        let stale: Vec<String> = c
+            .exec(
+                "SELECT resource FROM leases WHERE LEFT(resource, CHAR_LENGTH(?)) = ? \
+                 AND expire_time < DATE_SUB(NOW(6), INTERVAL ? MICROSECOND)",
+                (prefix, prefix, age),
+            )
+            .await?;
+        let mut pruned = 0;
+        for resource in stale.iter().filter(|r| !keep.contains(*r)) {
+            c.exec_drop(
+                "DELETE FROM leases WHERE resource = ? \
+                 AND expire_time < DATE_SUB(NOW(6), INTERVAL ? MICROSECOND)",
+                (resource, age),
+            )
+            .await?;
+            pruned += c.affected_rows();
+        }
+        Ok(pruned)
+    }
+
     async fn holders(&self, prefix: &str) -> Result<Vec<(String, Holder)>, StoreError> {
         let mut c = self.pool.get().await?;
         let rows: Vec<(String, String, String, i64, i64)> = c
@@ -465,6 +528,157 @@ impl Backbone for MysqlBackbone {
         Ok(Some(version))
     }
 
+    async fn reserve_locations(
+        &self,
+        h: &LocationHolder<'_>,
+        wanted: &[(String, String)],
+        declare: Option<&[String]>,
+    ) -> Result<Result<(), Vec<LocationClash>>, StoreError> {
+        let mut c = self.pool.get().await?;
+        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        // The scene's lease first (as a takeover takes it), then the lock.
+        let lease = format!("scene/{}", h.scene_id);
+        let held: Option<i64> = tx
+            .exec_first(
+                "SELECT 1 FROM leases
+                 WHERE resource = ? AND owner = ? AND owner_incarnation = ? AND epoch = ?
+                   AND expire_time > NOW(6)
+                 LOCK IN SHARE MODE",
+                (&lease, h.instance_id, h.incarnation, h.epoch),
+            )
+            .await?;
+        if held.is_none() {
+            return Err(not_holder(h));
+        }
+        let _: Option<i64> = tx
+            .query_first("SELECT id FROM reservations_lock WHERE id = 1 FOR UPDATE")
+            .await?;
+        tx.query_drop(
+            "DELETE r FROM reservations r
+             LEFT JOIN leases l ON l.resource = CONCAT('scene/', r.scene_id)
+                 AND l.owner = r.instance_id AND l.epoch = r.epoch AND l.expire_time > NOW(6)
+             WHERE l.resource IS NULL",
+        )
+        .await?;
+        let others: Vec<LocationRow> = tx
+            .exec_map(
+                "SELECT scene_id, node_id, location, requested, instance_id
+                 FROM reservations WHERE scene_id <> ?",
+                (h.scene_id,),
+                location_row,
+            )
+            .await?;
+        let clashes = clashes(wanted, &others);
+        if !clashes.is_empty() {
+            return Ok(Err(clashes));
+        }
+        let insert = "INSERT INTO reservations
+                (scene_id, node_id, location, requested, instance_id, epoch)
+             VALUES (?, ?, ?, ?, ?, ?)";
+        match declare {
+            Some(kept) => {
+                let asked: Vec<String> = tx
+                    .exec(
+                        "SELECT DISTINCT node_id FROM reservations
+                         WHERE scene_id = ? AND requested",
+                        (h.scene_id,),
+                    )
+                    .await?;
+                tx.exec_drop(
+                    "DELETE FROM reservations WHERE scene_id = ? AND NOT requested",
+                    (h.scene_id,),
+                )
+                .await?;
+                for node in asked.iter().filter(|n| !kept.contains(n)) {
+                    tx.exec_drop(
+                        "DELETE FROM reservations WHERE scene_id = ? AND node_id = ?",
+                        (h.scene_id, node),
+                    )
+                    .await?;
+                }
+                for (node, location) in wanted {
+                    tx.exec_drop(
+                        insert,
+                        (h.scene_id, node, location, false, h.instance_id, h.epoch),
+                    )
+                    .await?;
+                }
+            }
+            None => {
+                for (node, location) in wanted {
+                    let there: Option<i64> = tx
+                        .exec_first(
+                            "SELECT 1 FROM reservations
+                             WHERE scene_id = ? AND node_id = ? AND location = ? AND requested",
+                            (h.scene_id, node, location),
+                        )
+                        .await?;
+                    if there.is_none() {
+                        tx.exec_drop(
+                            insert,
+                            (h.scene_id, node, location, true, h.instance_id, h.epoch),
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
+        tx.commit().await?;
+        Ok(Ok(()))
+    }
+
+    async fn release_locations(
+        &self,
+        scene_id: &str,
+        instance_id: &str,
+        node_id: Option<&str>,
+        locations: &[String],
+    ) -> Result<(), StoreError> {
+        let mut c = self.pool.get().await?;
+        match node_id {
+            None => {
+                c.exec_drop(
+                    "DELETE FROM reservations WHERE scene_id = ? AND instance_id = ?",
+                    (scene_id, instance_id),
+                )
+                .await?
+            }
+            Some(node) if locations.is_empty() => {
+                c.exec_drop(
+                    "DELETE FROM reservations
+                     WHERE scene_id = ? AND instance_id = ? AND node_id = ? AND requested",
+                    (scene_id, instance_id, node),
+                )
+                .await?
+            }
+            Some(node) => {
+                for location in locations {
+                    c.exec_drop(
+                        "DELETE FROM reservations
+                         WHERE scene_id = ? AND instance_id = ? AND node_id = ? AND requested
+                           AND location = ?",
+                        (scene_id, instance_id, node, location),
+                    )
+                    .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn locations(&self) -> Result<Vec<LocationRow>, StoreError> {
+        let mut c = self.pool.get().await?;
+        Ok(c.query_map(
+            "SELECT r.scene_id, r.node_id, r.location, r.requested, r.instance_id
+                 FROM reservations r
+                 JOIN leases l ON l.resource = CONCAT('scene/', r.scene_id)
+                     AND l.owner = r.instance_id AND l.epoch = r.epoch AND l.expire_time > NOW(6)
+                 ORDER BY r.scene_id, r.node_id, r.location",
+            location_row,
+        )
+        .await?)
+    }
+
     async fn report(
         &self,
         id: &str,
@@ -549,6 +763,8 @@ impl Backbone for MysqlBackbone {
             .collect())
     }
 
+    // Lease rows are never deleted: their epochs only go up, and the queue
+    // stores' fences rely on it (a scene's next owner always has a higher one).
     async fn prune(&self, keep: Duration) -> Result<(), StoreError> {
         let mut c = self.pool.get().await?;
         let keep = micros(keep);
@@ -563,5 +779,17 @@ impl Backbone for MysqlBackbone {
         )
         .await?;
         Ok(())
+    }
+}
+
+fn location_row(
+    (scene_id, node_id, location, requested, instance_id): (String, String, String, bool, String),
+) -> LocationRow {
+    LocationRow {
+        scene_id,
+        node_id,
+        location,
+        requested,
+        instance_id,
     }
 }

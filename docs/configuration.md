@@ -154,16 +154,28 @@ Cluster mode: several servers sharing a Postgres or MySQL / MariaDB server (the 
 | `lease_ttl` | `"15s"` | How long a lease lasts without a renewal, on the database's clock (at least `3s`): roughly how long a dead instance's work waits to be taken over. Each instance takes its leases as gone a little earlier (a fifth of this, at most 2 s), so it stops before another can start. |
 | `lease_renew_every` | `"5s"` | How often leases are renewed and the heartbeat written; at most a third of `lease_ttl`. |
 | `check_every` | `"5s"` | How often the cluster's change counter is read, as a backup for change notices that got lost. |
+| `drain_timeout` | `"60s"` | At a graceful stop, how long the instance waits for its scenes to stop (each handed to its next instance as it stops) before it leaves anyway, which frees the rest (at least `1s`). |
 
 ### `[cluster.internal]`
 
-The channel instances notify each other on: a signed UDP datagram to every member when something changed (a join, a leave, a lease changing hands), so the others re-read the cluster database at once rather than at their next check. Losing notices only delays things until then.
+The channel instances notify each other on: a signed UDP datagram to every member when something changed (a join, a leave, a lease changing hands), so the others re-read the cluster database at once rather than at their next check. Losing notices only delays things until then. On the same port over TCP, instances pass remote plugins' connections through to each other ([remote plugins](cluster.md#remote-plugins)), encrypted with keys derived from the cluster secret.
 
 | Key | Default | What it does |
 |---|---|---|
 | `host` | `"0.0.0.0"` | The address to listen on. |
-| `port` | `7402` | The UDP port to listen on (0: a free one). Open it between instances. |
+| `port` | `7402` | The port to listen on, UDP and TCP (0: a free one). Open both between instances. |
 | `advertise` | none (the `host`, when it's a specific address) | The host the other instances reach this one at (an address or a name; also used for the API and hub addresses the instance lists). `FLWRS_CLUSTER_ADVERTISE` overrides it. Required when `host` is a wildcard. |
+
+### `[cluster.remote_plugins]`
+
+Remote plugins may connect to any instance. One whose node runs on another instance is sent there, if the plugin follows redirects (the `REDIRECT` capability, [protocol section 21](protocol.md#21-redirects-capability-redirect); the Rust SDK's plugins do) and that instance takes them; otherwise its connection is passed through to that instance over `[cluster.internal]`. These keys are about this instance as a redirect's target.
+
+| Key | Default | What it does |
+|---|---|---|
+| `redirect` | `true` | Plugins may be redirected to this instance's hub. Turn it off (its nodes' plugins are then passed through to it) where plugins can't reach this instance on its own: several instances behind one address (a Kubernetes ingress or service, a load balancer) where a new connection may land on any of them. Set it the same in every instance's config to decide for the whole cluster. |
+| `host` | the advertised host (`[cluster.internal] advertise`) | The host plugins reach this instance's hub at, when it isn't the one the other instances use (a public name, an address outside a NAT). |
+| `port` | `[hub] port` | The port plugins reach the hub's plain listener at, when it isn't the hub's own (a NAT, a node port). |
+| `tls_port` | `[hub.tls] port` | The same for the TLS listener. |
 
 ### `[cluster.files]`
 

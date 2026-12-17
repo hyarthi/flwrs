@@ -254,6 +254,16 @@ pub fn stop_gracefully(server: &mut Server) {
     }
 }
 
+/// Freezes the server (SIGSTOP) or lets it go on (SIGCONT), as a stalled
+/// machine or a long pause would.
+#[cfg(unix)]
+pub fn pause(server: &Server, paused: bool) {
+    let pid = server.child.id().to_string();
+    let signal = if paused { "-STOP" } else { "-CONT" };
+    let status = Command::new("kill").args([signal, &pid]).status().unwrap();
+    assert!(status.success(), "kill {signal} {pid}");
+}
+
 /// A name no earlier run used (schemas, databases): lowercase, digits, `_`.
 pub fn unique_name(prefix: &str) -> String {
     let nanos = std::time::SystemTime::now()
@@ -261,4 +271,50 @@ pub fn unique_name(prefix: &str) -> String {
         .unwrap()
         .as_nanos();
     format!("{prefix}_{nanos:x}_{}", std::process::id())
+}
+
+/// A plugin package (ZIP), built with trellis into `out`.
+pub fn package(plugin: &str, out: &Path) -> PathBuf {
+    let options = flwrs_trellis::package::PackageOptions {
+        dir: root().join("plugins").join(plugin),
+        targets: vec![],
+        target: None,
+        flavor: None,
+        release: false,
+        out: Some(out.to_path_buf()),
+        config: None,
+        target_dir: Some(target_dir(plugin)),
+    };
+    flwrs_trellis::package::package(&options)
+        .unwrap_or_else(|e| panic!("packaging {plugin}: {e}"))
+        .path
+}
+
+/// Installs a package (multipart upload, built by hand).
+pub async fn install(client: &reqwest::Client, base: &str, zip: &Path) {
+    let boundary = "flwrs-e2e-boundary";
+    let mut body = format!(
+        "--{boundary}\r\ncontent-disposition: form-data; name=\"file\"; filename=\"{}\"\r\ncontent-type: application/zip\r\n\r\n",
+        zip.file_name().unwrap().to_string_lossy()
+    )
+    .into_bytes();
+    body.extend(std::fs::read(zip).unwrap());
+    body.extend(format!("\r\n--{boundary}--\r\n").into_bytes());
+    let response = client
+        .post(format!("{base}/plugins"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    assert!(
+        status == 201 || status == 200,
+        "installing {}: {status} {}",
+        zip.display(),
+        response.text().await.unwrap()
+    );
 }

@@ -14,6 +14,7 @@ pub mod graph;
 pub mod launch;
 pub mod manifest;
 pub mod merge;
+pub mod requires;
 pub mod targets;
 
 pub use archive::{ExtraCheck, Limits, Package, PackageError, extract_and_validate, validate};
@@ -29,4 +30,5 @@ pub use manifest::{
     ThreadsVia, Ui, check_relative_path, current_platform, is_semver, is_valid_id,
     launch_args_to_argv, parse_pointer,
 };
+pub use requires::{Fallback, Needed, RequiresHint, needed, unmet_any};
 pub use targets::{Capabilities, Device, Libc, ProbeDecl, Requires, Target};

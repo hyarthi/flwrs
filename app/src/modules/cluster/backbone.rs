@@ -15,6 +15,9 @@
 //! - The change counter goes up with every change others should notice
 //!   (joins, leaves, lease owners); it's returned so the change can be
 //!   announced.
+//! - A location reservation counts while its instance holds its scene's
+//!   lease at its epoch; writers take one lock row, drop what no longer
+//!   counts and refuse what overlaps another scene's.
 
 pub(crate) mod mysql;
 pub(crate) mod postgres;
@@ -99,6 +102,62 @@ pub(crate) struct Assignment {
     pub assign_time: Option<String>,
 }
 
+/// A location held cluster-wide by a node.
+#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
+pub(crate) struct LocationRow {
+    pub scene_id: String,
+    pub node_id: String,
+    /// The canonical URL.
+    pub location: String,
+    /// Asked for by the running plugin (else declared by its settings).
+    pub requested: bool,
+    /// The instance running the scene.
+    pub instance_id: String,
+}
+
+/// Who takes locations: an instance for a scene whose lease it holds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LocationHolder<'a> {
+    pub scene_id: &'a str,
+    pub instance_id: &'a str,
+    pub incarnation: &'a str,
+    /// The scene lease's.
+    pub epoch: i64,
+}
+
+/// A location wanted by a node, and another scene's that overlaps it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LocationClash {
+    pub node_id: String,
+    pub location: String,
+    pub held: LocationRow,
+}
+
+/// The rows of `others` each wanted (node, location) overlaps.
+fn clashes(wanted: &[(String, String)], others: &[LocationRow]) -> Vec<LocationClash> {
+    let mut out = vec![];
+    for (node_id, location) in wanted {
+        for held in others {
+            if crate::modules::reservations::locations_overlap(location, &held.location) {
+                out.push(LocationClash {
+                    node_id: node_id.clone(),
+                    location: location.clone(),
+                    held: held.clone(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Not the scene's holder at that epoch: what `reserve_locations` answers.
+fn not_holder(h: &LocationHolder) -> StoreError {
+    StoreError::Fenced(format!(
+        "{} doesn't hold scene {} at epoch {}",
+        h.instance_id, h.scene_id, h.epoch
+    ))
+}
+
 /// An issue an instance reported.
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub(crate) struct IssueRow {
@@ -132,6 +191,12 @@ pub(crate) trait Backbone: Send + Sync {
         incarnation: &str,
         capabilities: &serde_json::Value,
     ) -> Result<Option<i64>, StoreError>;
+
+    /// Marks the instance draining (no scenes placed on it; those it runs
+    /// move) or active again: the counter's new value, or `None` when no
+    /// joined instance has that id (unknown or left). A rejoin makes it
+    /// active.
+    async fn set_draining(&self, id: &str, draining: bool) -> Result<Option<i64>, StoreError>;
 
     /// Marks the instance left and frees its leases; the counter's new value.
     async fn leave(&self, id: &str, incarnation: &str) -> Result<i64, StoreError>;
@@ -186,6 +251,21 @@ pub(crate) trait Backbone: Send + Sync {
     /// resource.
     async fn holders(&self, prefix: &str) -> Result<Vec<(String, Holder)>, StoreError>;
 
+    /// The lease's epoch, held or not (`None`: never taken). Lease rows
+    /// stay when freed, so it's the highest epoch ever granted for it.
+    async fn last_epoch(&self, resource: &str) -> Result<Option<i64>, StoreError>;
+
+    /// Deletes the leases whose resource starts with `prefix`, isn't in
+    /// `keep`, and expired more than `age` ago; how many went. (Their epochs
+    /// start over if the resource is ever taken again: only for resources
+    /// that are gone for good, such as deleted scenes.)
+    async fn prune_leases(
+        &self,
+        prefix: &str,
+        keep: &std::collections::HashSet<String>,
+        age: Duration,
+    ) -> Result<u64, StoreError>;
+
     /// Every assignment, by scene id.
     async fn assignments(&self) -> Result<Vec<Assignment>, StoreError>;
 
@@ -203,6 +283,32 @@ pub(crate) trait Backbone: Send + Sync {
         set: &[Assignment],
         remove: &[String],
     ) -> Result<Option<i64>, StoreError>;
+
+    /// Takes locations for the holder's scene, all or none, refused
+    /// (`Ok(Err)`) with the overlapping locations of other scenes, or
+    /// `Err(Fenced)` unless the holder has the scene's lease at its epoch,
+    /// unexpired. `declare: Some(kept)`: the scene's declared locations
+    /// become `wanted` (node, location), and of what nodes asked for only
+    /// the `kept` nodes' stays; `None`: `wanted` added as asked for.
+    async fn reserve_locations(
+        &self,
+        holder: &LocationHolder<'_>,
+        wanted: &[(String, String)],
+        declare: Option<&[String]>,
+    ) -> Result<Result<(), Vec<LocationClash>>, StoreError>;
+
+    /// Deletes the scene's rows `instance_id` wrote: with a node, what it
+    /// asked for (`locations`; empty: all of it); without, all of them.
+    async fn release_locations(
+        &self,
+        scene_id: &str,
+        instance_id: &str,
+        node_id: Option<&str>,
+        locations: &[String],
+    ) -> Result<(), StoreError>;
+
+    /// The locations held now (rows that count), by scene, node, location.
+    async fn locations(&self) -> Result<Vec<LocationRow>, StoreError>;
 
     /// Records an issue: the instance's open one of `kind` counted again
     /// (with this message), else a new one.
@@ -357,6 +463,30 @@ pub(crate) mod tests {
             assert!(members[0].alive, "{label}");
             assert_eq!(members[0].labels, json!({"zone": "a"}), "{label}");
             assert_eq!(members[0].state, "active", "{label}");
+            // Draining and back; an unknown id is no change.
+            let before = b.version().await.unwrap();
+            let drained = b.set_draining("a", true).await.unwrap();
+            assert!(drained.is_some_and(|v| v > before), "{label}");
+            assert_eq!(
+                b.members(TTL).await.unwrap()[0].state,
+                "draining",
+                "{label}"
+            );
+            assert!(
+                b.heartbeat("a", "a1").await.unwrap(),
+                "{label}: still joined"
+            );
+            assert!(
+                b.set_draining("a", false).await.unwrap().is_some(),
+                "{label}"
+            );
+            assert_eq!(b.members(TTL).await.unwrap()[0].state, "active", "{label}");
+            assert_eq!(
+                b.set_draining("nobody", true).await.unwrap(),
+                None,
+                "{label}"
+            );
+            b.set_draining("a", true).await.unwrap();
             // a1 goes silent: a2 gets the id once its heartbeat is stale,
             // and a1's heartbeats then fail.
             eventually("a2 joins", || async {
@@ -367,6 +497,11 @@ pub(crate) mod tests {
             })
             .await;
             assert!(!b.heartbeat("a", "a1").await.unwrap(), "{label}: replaced");
+            assert_eq!(
+                b.members(TTL).await.unwrap()[0].state,
+                "active",
+                "{label}: rejoined"
+            );
             // Leaving.
             let before = b.version().await.unwrap();
             assert!(b.leave("a", "a2").await.unwrap() > before, "{label}");
@@ -374,6 +509,11 @@ pub(crate) mod tests {
             assert_eq!(members[0].state, "left", "{label}");
             assert!(!members[0].alive, "{label}");
             assert!(!b.heartbeat("a", "a2").await.unwrap(), "{label}: left");
+            assert_eq!(
+                b.set_draining("a", true).await.unwrap(),
+                None,
+                "{label}: left"
+            );
             // A left id is free at once.
             assert!(
                 matches!(
@@ -441,6 +581,38 @@ pub(crate) mod tests {
                 None,
                 "{label}: a left instance can't take leases"
             );
+            // A freed lease keeps its epoch.
+            assert_eq!(b.last_epoch("r").await.unwrap(), Some(3), "{label}");
+            assert_eq!(b.last_epoch("never").await.unwrap(), None, "{label}");
+        }
+    }
+
+    /// Only expired leases of gone resources are pruned.
+    #[tokio::test]
+    async fn leases_of_gone_resources_are_pruned() {
+        for (label, b) in backbones().await {
+            let long = TTL * 20;
+            b.join(&member("a", "a1"), long).await.unwrap();
+            for r in ["p/gone", "p/kept", "p/held", "q/other"] {
+                b.acquire(r, "a", "a1", long).await.unwrap().unwrap();
+            }
+            for r in ["p/gone", "p/kept", "q/other"] {
+                b.release(r, "a", "a1", 1).await.unwrap().unwrap();
+            }
+            let keep = std::collections::HashSet::from(["p/kept".to_string()]);
+            assert_eq!(
+                b.prune_leases("p/", &keep, long).await.unwrap(),
+                0,
+                "{label}: not expired long enough"
+            );
+            eventually("p/gone pruned", || async {
+                b.prune_leases("p/", &keep, Duration::ZERO).await.unwrap() == 1
+            })
+            .await;
+            assert_eq!(b.last_epoch("p/gone").await.unwrap(), None, "{label}");
+            for r in ["p/kept", "p/held", "q/other"] {
+                assert_eq!(b.last_epoch(r).await.unwrap(), Some(1), "{label}: {r}");
+            }
         }
     }
 
@@ -558,6 +730,130 @@ pub(crate) mod tests {
                 ("scene/s1", "b"),
                 "{label}"
             );
+        }
+    }
+
+    /// Locations: all or none, refused when another scene's overlaps,
+    /// counted only while their scene's lease is held at their epoch.
+    #[tokio::test]
+    async fn locations_follow_their_scene_lease() {
+        for (label, b) in backbones().await {
+            let long = TTL * 20;
+            for (id, inc) in [("a", "a1"), ("b", "b1")] {
+                b.join(&member(id, inc), long).await.unwrap();
+            }
+            let ga = b
+                .acquire("scene/s1", "a", "a1", long)
+                .await
+                .unwrap()
+                .unwrap();
+            let gb = b
+                .acquire("scene/s2", "b", "b1", long)
+                .await
+                .unwrap()
+                .unwrap();
+            let ha = LocationHolder {
+                scene_id: "s1",
+                instance_id: "a",
+                incarnation: "a1",
+                epoch: ga.epoch,
+            };
+            let hb = LocationHolder {
+                scene_id: "s2",
+                instance_id: "b",
+                incarnation: "b1",
+                epoch: gb.epoch,
+            };
+            let w = |n: &str, l: &str| (n.to_string(), l.to_string());
+            let stale = LocationHolder {
+                epoch: ga.epoch + 1,
+                ..ha
+            };
+            assert!(
+                matches!(
+                    b.reserve_locations(&stale, &[w("n1", "s3://b/in")], Some(&[]))
+                        .await,
+                    Err(StoreError::Fenced(_))
+                ),
+                "{label}: not the holder"
+            );
+            b.reserve_locations(&ha, &[w("n1", "s3://b/in")], Some(&[]))
+                .await
+                .unwrap()
+                .unwrap();
+            let refused = b
+                .reserve_locations(
+                    &hb,
+                    &[w("m", "s3://b/in/x"), w("m", "s3://b/out")],
+                    Some(&[]),
+                )
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(refused.len(), 1, "{label}: {refused:?}");
+            assert_eq!(
+                (
+                    refused[0].location.as_str(),
+                    refused[0].held.scene_id.as_str()
+                ),
+                ("s3://b/in/x", "s1"),
+                "{label}"
+            );
+            // Nothing of the refused call taken; asked for at run time instead.
+            b.reserve_locations(&hb, &[w("m", "s3://b/out")], None)
+                .await
+                .unwrap()
+                .unwrap();
+            b.reserve_locations(&hb, &[w("m", "s3://b/out")], None)
+                .await
+                .unwrap()
+                .unwrap();
+            // A scene never clashes with itself.
+            b.reserve_locations(&ha, &[w("n2", "s3://b/in/y")], None)
+                .await
+                .unwrap()
+                .unwrap();
+            let rows = |rows: Vec<LocationRow>| {
+                rows.into_iter()
+                    .map(|r| {
+                        format!(
+                            "{}/{} {} {}",
+                            r.scene_id, r.node_id, r.location, r.requested
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                rows(b.locations().await.unwrap()),
+                [
+                    "s1/n1 s3://b/in false",
+                    "s1/n2 s3://b/in/y true",
+                    "s2/m s3://b/out true"
+                ],
+                "{label}"
+            );
+            // A reload keeping only n1: n2's request goes with it.
+            b.reserve_locations(&ha, &[w("n1", "s3://b/in")], Some(&["n1".into()]))
+                .await
+                .unwrap()
+                .unwrap();
+            b.release_locations("s2", "b", Some("m"), &["s3://b/out".into()])
+                .await
+                .unwrap();
+            assert_eq!(
+                rows(b.locations().await.unwrap()),
+                ["s1/n1 s3://b/in false"],
+                "{label}"
+            );
+            // s1's lease goes: its rows don't count, and s2 may take them.
+            b.release("scene/s1", "a", "a1", ga.epoch).await.unwrap();
+            assert!(b.locations().await.unwrap().is_empty(), "{label}");
+            b.reserve_locations(&hb, &[w("m", "s3://b/in/x")], Some(&[]))
+                .await
+                .unwrap()
+                .unwrap();
+            b.release_locations("s2", "b", None, &[]).await.unwrap();
+            assert!(b.locations().await.unwrap().is_empty(), "{label}");
         }
     }
 

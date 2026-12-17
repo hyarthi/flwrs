@@ -7,8 +7,8 @@ use crate::stimulus::{Stimulus, StimulusCtx};
 use crate::target::Target;
 use flwrs_plugin::plugin::frame::{PROTOCOL_VERSION, encode_frame, header};
 use flwrs_plugin::schema::protocol::{
-    Ack, Credit, Event, Exit, Nack, Ping, Pong, Shutdown, capability::Enum as Capability,
-    msg_code::Enum as MsgCode, plugin_type::Enum as PluginType,
+    Ack, Credit, Event, Exit, HubAddress, Nack, Ping, Pong, Redirect, Shutdown,
+    capability::Enum as Capability, msg_code::Enum as MsgCode, plugin_type::Enum as PluginType,
 };
 use flwrs_plugin::schema::rules;
 use prost::Message;
@@ -66,6 +66,10 @@ pub const CASES: &[(&str, &str)] = &[
     (
         "closes-on-violation",
         "a frame with an unknown framing version closes the connection",
+    ),
+    (
+        "follows-redirect",
+        "a plugin offering REDIRECT follows a redirect over its hubs with the same Initialize, then comes back (passes for plugins without it)",
     ),
     (
         "live-feed",
@@ -154,6 +158,7 @@ impl Audit {
             "stops-when-rejected" => stops_when_rejected(&mut fixture).await,
             "reconnects" => reconnects(&mut fixture).await,
             "closes-on-violation" => closes_on_violation(&mut fixture).await,
+            "follows-redirect" => follows_redirect(&mut fixture).await,
             "live-feed" => live_feed(&mut fixture).await,
             "reservations" => reservations(&mut fixture).await,
             "event-log" => crate::audit_event_log::event_log(&mut fixture).await,
@@ -456,6 +461,7 @@ async fn shuts_down(f: &mut Fixture) -> CaseResultInner {
     conn.writer
         .send(&Shutdown {
             reason: "trellis audit".into(),
+            ..Default::default()
         })
         .await?;
     let exit = async {
@@ -494,6 +500,7 @@ async fn stops_when_rejected(f: &mut Fixture) -> CaseResultInner {
     conn.writer
         .send(&Shutdown {
             reason: "rejected by trellis audit".into(),
+            ..Default::default()
         })
         .await?;
     let _ = conn.reader.closed(Duration::from_secs(10)).await;
@@ -525,6 +532,81 @@ async fn closes_on_violation(f: &mut Fixture) -> CaseResultInner {
     frame[4] = 9;
     conn.writer.raw(&frame).await?;
     conn.reader.closed(Duration::from_secs(5)).await?;
+    Ok(Outcome::Pass)
+}
+
+/// A plugin offering `REDIRECT` that's sent to other hubs (a port nobody
+/// listens on, then a second listener) skips the dead one and connects to
+/// the next with the same `Initialize`; once that connection drops and no
+/// hub of the redirect answers, the plugin comes back to the hub it was
+/// given.
+async fn follows_redirect(f: &mut Fixture) -> CaseResultInner {
+    let (mut conn, first) = f.handshake().await?;
+    // Optional: a cluster proxies the connection of a plugin without it.
+    if !first.capabilities.contains(&(Capability::Redirect as i32)) {
+        return Ok(Outcome::Pass);
+    }
+    let local = f.listener.local_addr().map_err(|e| e.to_string())?;
+    let other = tokio::net::TcpListener::bind((local.ip(), 0))
+        .await
+        .map_err(|e| format!("second fake hub: {e}"))?;
+    let port = other.local_addr().map_err(|e| e.to_string())?.port();
+    // A port nobody listens on (bound, then let go).
+    let dead = tokio::net::TcpListener::bind((local.ip(), 0))
+        .await
+        .and_then(|l| l.local_addr())
+        .map_err(|e| format!("a free port: {e}"))?
+        .port();
+    let host = match &f.target.remote {
+        Some(r) => r.hub_host(),
+        None => local.ip().to_string(),
+    };
+    conn.writer
+        .send(&Shutdown {
+            reason: "trellis audit: the node runs elsewhere".into(),
+            redirect: Some(Redirect {
+                hubs: [dead, port]
+                    .into_iter()
+                    .map(|port| HubAddress {
+                        host: host.trim_matches(['[', ']']).to_string(),
+                        port: u32::from(port),
+                    })
+                    .collect(),
+            }),
+        })
+        .await?;
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(10), other.accept())
+        .await
+        .map_err(|_| "the plugin didn't connect to the live hub it was redirected to within 10 s (the first named doesn't answer)")?
+        .map_err(|e| format!("accept: {e}"))?;
+    let mut second = crate::hub::Conn::from_stream(stream);
+    let frame = second
+        .reader
+        .frame(Duration::from_secs(10))
+        .await?
+        .ok_or("the plugin closed the redirected connection before Initialize")?;
+    if frame.code() != MsgCode::Initialize {
+        return Err(format!(
+            "the first frame to the redirected hub is {:?}, not Initialize",
+            frame.code()
+        ));
+    }
+    if decode::<flwrs_plugin::schema::protocol::Initialize>(&frame)? != first {
+        return Err("the Initialize sent to the redirected hub differs from the first".into());
+    }
+    drop(conn);
+    // Lost there: the redirect's hubs tried again (the live one goes last,
+    // so the dead one first), then back to the hub it was given (within
+    // the 30 s backoff). The second hub stops listening meanwhile.
+    drop(second);
+    drop(other);
+    let (_, again) = tokio::time::timeout(Duration::from_secs(35), f.handshake())
+        .await
+        .map_err(|_| "after losing the redirected connection, the plugin didn't come back to its own hub")?
+        .map_err(|e| format!("after losing the redirected connection: {e}"))?;
+    if again != first {
+        return Err("the Initialize after coming back differs from the first".into());
+    }
     Ok(Outcome::Pass)
 }
 

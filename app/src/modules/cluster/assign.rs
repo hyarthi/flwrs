@@ -4,6 +4,8 @@
 //!   scene's needs (`scene/placement.rs`): its local nodes' plugins' targets,
 //!   the devices they claim (declared by the instance), its required label
 //!   selectors.
+//! - **Apart:** devices and local paths are held per instance, so a scene
+//!   doesn't go where a scene placed already holds an overlapping one.
 //! - **Together:** scenes joined by tunnels (a broadcast id in common) run on
 //!   one instance, so they're placed as one, needing what all of them need.
 //! - **Sticky:** a scene stays where it is while that instance is live and
@@ -14,7 +16,8 @@
 //! - **Unschedulable** scenes get a row without an instance, and the reason.
 
 use super::backbone::Assignment;
-use crate::modules::scene::placement::{Needs, nowhere};
+use crate::modules::reservations::Resource;
+use crate::modules::scene::placement::{Needs, exclusive_clash, nowhere};
 use flwrs_plugin::package::Capabilities;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -96,7 +99,16 @@ pub(crate) fn plan(current: &[Assignment], members: &[Candidate], scenes: &[Need
             }
         })
         .collect();
-    let fits = |unit: &Unit, m: &Candidate| unit.needs.unmet(&m.caps, true).is_empty();
+    // What the scenes placed so far hold exclusively, per member: a unit
+    // holding an overlapping device or local path goes elsewhere.
+    let mut held: BTreeMap<&str, Vec<(String, Resource)>> = BTreeMap::new();
+    let clash = |unit: &Unit, m: &Candidate, held: &BTreeMap<&str, Vec<(String, Resource)>>| {
+        held.get(m.id.as_str())
+            .and_then(|h| exclusive_clash(&unit.needs.exclusive, h))
+    };
+    let fits = |unit: &Unit, m: &Candidate, held: &BTreeMap<&str, Vec<(String, Resource)>>| {
+        unit.needs.unmet(&m.caps, true).is_empty() && clash(unit, m, held).is_none()
+    };
 
     // Sticky: kept where most of the unit's nodes run now, if that still fits.
     let mut pending = vec![];
@@ -112,14 +124,19 @@ pub(crate) fn plan(current: &[Assignment], members: &[Candidate], scenes: &[Need
         }
         let keep = members
             .iter()
-            .filter(|m| on.contains_key(m.id.as_str()) && fits(unit, m))
+            .filter(|m| on.contains_key(m.id.as_str()) && fits(unit, m, &held))
             .max_by(|a, b| {
                 on[a.id.as_str()]
                     .cmp(&on[b.id.as_str()])
                     .then(b.id.cmp(&a.id))
             });
         match keep {
-            Some(m) => place(unit.scenes.iter().copied(), &m.id, &mut load, &mut want),
+            Some(m) => {
+                held.entry(m.id.as_str())
+                    .or_default()
+                    .extend(unit.needs.exclusive.iter().cloned());
+                place(unit.scenes.iter().copied(), &m.id, &mut load, &mut want)
+            }
             None => pending.push(unit),
         }
     }
@@ -132,24 +149,50 @@ pub(crate) fn plan(current: &[Assignment], members: &[Candidate], scenes: &[Need
             .then(a.scenes[0].scene_id.cmp(&b.scenes[0].scene_id))
     });
     for unit in pending {
-        let best = members.iter().filter(|m| fits(unit, m)).min_by_key(|m| {
-            let (scenes, nodes) = load[m.id.as_str()];
-            (
-                std::cmp::Reverse(unit.needs.preference(&m.caps)),
-                scenes,
-                nodes,
-                m.id.clone(),
-            )
-        });
+        // Scenes that must share an instance but hold the same thing.
+        let inner = exclusive_clash(&unit.needs.exclusive, &unit.needs.exclusive);
+        let best = members
+            .iter()
+            .filter(|m| inner.is_none() && fits(unit, m, &held))
+            .min_by_key(|m| {
+                let (scenes, nodes) = load[m.id.as_str()];
+                (
+                    std::cmp::Reverse(unit.needs.preference(&m.caps)),
+                    scenes,
+                    nodes,
+                    m.id.clone(),
+                )
+            });
         match best {
-            Some(m) => place(unit.scenes.iter().copied(), &m.id, &mut load, &mut want),
+            Some(m) => {
+                held.entry(m.id.as_str())
+                    .or_default()
+                    .extend(unit.needs.exclusive.iter().cloned());
+                place(unit.scenes.iter().copied(), &m.id, &mut load, &mut want)
+            }
             None => {
                 let caps: Vec<(String, Capabilities)> = members
                     .iter()
                     .map(|m| (m.id.clone(), m.caps.clone()))
                     .collect();
-                let problem = nowhere(&unit.needs, &caps)
-                    .unwrap_or_else(|| "no live instance of the cluster can run it".into());
+                let problem = if let Some(inner) = &inner {
+                    format!(
+                        "its tunnels need it on one instance with a scene that holds what it holds ({inner})"
+                    )
+                } else if nowhere(&unit.needs, &caps).is_none() {
+                    // Every fitting member runs a scene holding what it holds.
+                    let why: Vec<String> = members
+                        .iter()
+                        .filter_map(|m| clash(unit, m, &held).map(|c| format!("{}: {c}", m.id)))
+                        .collect();
+                    format!(
+                        "every live instance that could run it runs a scene holding what it holds exclusively: {}",
+                        why.join("; ")
+                    )
+                } else {
+                    nowhere(&unit.needs, &caps)
+                        .unwrap_or_else(|| "no live instance of the cluster can run it".into())
+                };
                 for s in &unit.scenes {
                     let mut why = problem.clone();
                     if unit.scenes.len() > 1 {
@@ -366,5 +409,116 @@ mod tests {
             &[cam],
         );
         assert_eq!(d.set, vec![row("cam", Some("b"))]);
+    }
+
+    fn camera(scene: &str, name: &str) -> (String, Resource) {
+        (
+            scene.to_string(),
+            Resource {
+                resource_type: crate::modules::reservations::ResourceType::Device,
+                class: Some("camera".into()),
+                key: name.into(),
+            },
+        )
+    }
+
+    #[test]
+    fn scenes_holding_the_same_device_go_apart() {
+        let members = [
+            member("a", &[], &["/dev/video0"]),
+            member("b", &[], &["/dev/video0"]),
+        ];
+        let with_cam = |id: &str| {
+            let mut s = scene(id, 1);
+            s.devices.insert(("camera".into(), "/dev/video0".into()));
+            s.exclusive.push(camera(id, "/dev/video0"));
+            s
+        };
+        // Both on a now: the first stays, the second moves.
+        let current = [row("c1", Some("a")), row("c2", Some("a"))];
+        let d = plan(&current, &members, &[with_cam("c1"), with_cam("c2")]);
+        let rows = after(&current, &d);
+        assert_eq!(rows["c1"].as_deref(), Some("a"));
+        assert_eq!(rows["c2"].as_deref(), Some("b"));
+        // A third has nowhere to go, and says why.
+        let d = plan(
+            &[],
+            &members,
+            &[with_cam("c1"), with_cam("c2"), with_cam("c3")],
+        );
+        let third = d.set.iter().find(|a| a.instance_id.is_none()).unwrap();
+        let problem = third.problem.clone().unwrap();
+        assert!(
+            problem.contains("runs a scene holding what it holds exclusively")
+                && problem.contains("camera device \"/dev/video0\""),
+            "{problem}"
+        );
+        // Tunnel partners holding the same device: neither can run.
+        let (mut t1, mut t2) = (with_cam("t1"), with_cam("t2"));
+        t1.tunnels.insert("x".into());
+        t2.tunnels.insert("x".into());
+        let d = plan(&[], &members, &[t1, t2]);
+        assert!(d.set.iter().all(|a| a.instance_id.is_none()), "{d:?}");
+        assert!(
+            d.set[0]
+                .problem
+                .as_deref()
+                .unwrap()
+                .contains("its tunnels need it on one instance"),
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn settings_needs_place_scenes_or_are_preferred() {
+        let mut gpu = member("gpu", &[], &[]);
+        gpu.caps.accelerators.insert("ort-gpu".into(), "1".into());
+        let members = [member("a", &[], &[]), gpu];
+        let with = |id: &str, falls_back: bool| {
+            let mut s = scene(id, 1);
+            s.settings.push((
+                "node n".into(),
+                flwrs_plugin::package::Needed {
+                    pointer: "/device".into(),
+                    value: "gpu".into(),
+                    any_of: vec![
+                        serde_json::from_value(serde_json::json!(
+                            {"accelerators": {"ort-gpu": "*"}}
+                        ))
+                        .unwrap(),
+                    ],
+                    falls_back,
+                },
+            ));
+            s
+        };
+        // Loaded so that spreading alone would pick a.
+        let current = [row("x1", Some("gpu")), row("x2", Some("gpu"))];
+        let scenes = [
+            scene("x1", 1),
+            scene("x2", 1),
+            with("needs", false),
+            with("prefers", true),
+        ];
+        let rows = after(&current, &plan(&current, &members, &scenes));
+        assert_eq!(rows["needs"].as_deref(), Some("gpu"));
+        assert_eq!(rows["prefers"].as_deref(), Some("gpu"));
+        // Nowhere to meet it: a need is unschedulable, a preference isn't.
+        let rows = after(
+            &[],
+            &plan(
+                &[],
+                &members[..1],
+                &[with("needs", false), with("prefers", true)],
+            ),
+        );
+        assert_eq!(rows["needs"], None);
+        assert_eq!(rows["prefers"].as_deref(), Some("a"));
+        let d = plan(&[], &members[..1], &[with("needs", false)]);
+        let problem = d.set[0].problem.clone().unwrap();
+        assert!(
+            problem.contains("node n: device gpu needs accelerator ort-gpu"),
+            "{problem}"
+        );
     }
 }

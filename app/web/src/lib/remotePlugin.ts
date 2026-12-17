@@ -203,7 +203,7 @@ export function toDefinition(state: WizardState): { definition: Definition; prob
   const files: Record<string, DefinitionFile> = {};
   const manifest: Record<string, unknown> = {
     ...state.extra,
-    manifest_version: 2,
+    manifest_version: 3,
     id: state.id,
     name: state.name.trim(),
     version: state.version,

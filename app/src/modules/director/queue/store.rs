@@ -8,9 +8,11 @@
 //! `store_sqlite`) or Postgres (tables in a schema, `store_postgres`).
 //!
 //! The director calls a backend's lifecycle at fixed points: [`init`] and
-//! [`collect_garbage`] at start, [`prepare_scene`] before a scene starts,
-//! [`drop_stored`] for a purge of a queue that isn't running,
-//! [`scene_stopped`] and [`remove_scene`] when a scene stops or is deleted.
+//! (on a single server) [`collect_garbage`] at start, [`prepare_scene`]
+//! before a scene starts, [`drop_stored`] for a purge of a queue that isn't
+//! running, [`scene_stopped`] and [`remove_scene`] when a scene stops or is
+//! deleted. In cluster mode the assigner collects instead, now and then:
+//! [`stored`] lists what's kept, then [`collect`] drops what it picked.
 //!
 //! [`init`]: QueueBackend::init
 //! [`collect_garbage`]: QueueBackend::collect_garbage
@@ -18,6 +20,8 @@
 //! [`drop_stored`]: QueueBackend::drop_stored
 //! [`scene_stopped`]: QueueBackend::scene_stopped
 //! [`remove_scene`]: QueueBackend::remove_scene
+//! [`stored`]: QueueBackend::stored
+//! [`collect`]: QueueBackend::collect
 
 use super::index::Listing;
 use crate::modules::hub::wire::DataEvent;
@@ -31,7 +35,24 @@ use std::sync::Arc;
 pub(crate) struct QueueId {
     pub scene: String,
     pub node: String,
+    /// Cluster mode: the epoch of this instance's lease on the scene
+    /// ([`Fence`]); `None` on a single server (nothing fenced).
+    pub fence: Fence,
 }
+
+/// The scene lease's epoch a queue's writes go under (cluster mode), or
+/// `None` (a single server: nothing is fenced).
+///
+/// A database store keeps the highest epoch it has seen per scene. Opening
+/// a queue or preparing a scene with a higher one raises it (the new owner
+/// takes over); with a lower one it's refused ([`StoreError::Fenced`]), and
+/// so is every write of a queue opened under an epoch that's since been
+/// raised: a paused previous owner can't append to, delete from or drop a
+/// queue the new owner has adopted. Epochs come from the cluster's leases,
+/// which only ever go up; 0 means "not this instance's scene" and is always
+/// refused. File stores (SQLite) are per instance and fence nothing (cluster
+/// mode refuses them for queues).
+pub(crate) type Fence = Option<i64>;
 
 impl std::fmt::Display for QueueId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -69,6 +90,24 @@ pub(crate) struct Opened {
 /// keeps (a node not in it is gone, and so is its stored queue).
 pub(crate) type LiveQueues = HashMap<String, HashSet<String>>;
 
+/// A queue a store keeps, as [`QueueBackend::stored`] lists it (`id`: the
+/// store's own, so [`QueueBackend::collect`] drops exactly what was listed,
+/// never a queue opened since).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StoredQueue {
+    pub id: i64,
+    pub scene: String,
+    pub node: String,
+    pub durable: bool,
+}
+
+/// What a store keeps: its queues and its scenes' fences (scene, epoch).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Stored {
+    pub queues: Vec<StoredQueue>,
+    pub fences: Vec<(String, i64)>,
+}
+
 /// A configured store as node queues use it.
 #[async_trait]
 pub(crate) trait QueueBackend: Send + Sync {
@@ -84,16 +123,41 @@ pub(crate) trait QueueBackend: Send + Sync {
     /// nodes stay: durable ones replay them when their scene runs.
     async fn collect_garbage(&self, live: &LiveQueues);
 
+    /// Cluster mode's collection, first step: what the store keeps now
+    /// (nothing for stores that cluster mode refuses to queues).
+    async fn stored(&self) -> Result<Stored, StoreError> {
+        Ok(Stored::default())
+    }
+
+    /// Cluster mode's collection, second step: drops `queues` (by id; one
+    /// gone meanwhile is skipped) and `fences` (only while a fence still
+    /// has the epoch listed); returns how many events went.
+    async fn collect(
+        &self,
+        queues: &[StoredQueue],
+        fences: &[(String, i64)],
+    ) -> Result<u64, StoreError> {
+        let _ = (queues, fences);
+        Ok(0)
+    }
+
     /// Before a scene starts (fresh, not a reload): the scene's own
     /// structures, and leftovers of its nodes other than `durable` (those
-    /// adopt theirs) go.
-    async fn prepare_scene(&self, scene: &str, durable: &HashSet<String>)
-    -> Result<(), StoreError>;
+    /// adopt theirs) go. With a [`Fence`], it's raised first (refused if
+    /// another owner's is higher).
+    async fn prepare_scene(
+        &self,
+        scene: &str,
+        durable: &HashSet<String>,
+        fence: Fence,
+    ) -> Result<(), StoreError>;
 
     /// Opens a queue's store, creating it if missing. With `adopt` (a fresh
     /// start of a durable queue), it takes over what's stored for the node,
     /// in order; otherwise it starts empty (a replaced node's previous queue
-    /// may still be closing, with its own store).
+    /// may still be closing, with its own store). The queue's [`Fence`] is
+    /// raised, or the open refused, as for `prepare_scene`; the store's
+    /// writes then check it.
     async fn open(
         &self,
         queue: &QueueId,
@@ -103,7 +167,14 @@ pub(crate) trait QueueBackend: Send + Sync {
 
     /// Drops everything stored for a node's queue (or every queue of the
     /// scene with `None`), whatever its state. Returns how many events went.
-    async fn drop_stored(&self, scene: &str, node: Option<&str>) -> u64;
+    /// With a [`Fence`], it's raised first and the drop happens only while
+    /// it stands (refused once another owner's is higher).
+    async fn drop_stored(
+        &self,
+        scene: &str,
+        node: Option<&str>,
+        fence: Fence,
+    ) -> Result<u64, StoreError>;
 
     /// A scene stopped: its structures go if nothing is left in them
     /// (durable queues keep theirs).
@@ -115,6 +186,16 @@ pub(crate) trait QueueBackend: Send + Sync {
     /// Whether `bytes` more may be written for the scene's queues. `Err`
     /// says why not, for the log (SQLite: the free-space guard).
     async fn has_room(&self, scene: &str, bytes: u64) -> Result<(), String>;
+}
+
+/// How loudly to log a store's failure: an error, but a fenced write only a
+/// warning (cluster mode: the scene runs on another instance now, and stops
+/// here as soon as this instance sees its lease is gone).
+pub(crate) fn failure_level(err: &StoreError) -> log::Level {
+    match err {
+        StoreError::Fenced(_) => log::Level::Warn,
+        _ => log::Level::Error,
+    }
 }
 
 /// One queue's storage. Seqs increase (not necessarily densely).
@@ -193,6 +274,7 @@ impl QueueBackend for Unsupported {
         &self,
         _scene: &str,
         _durable: &HashSet<String>,
+        _fence: Fence,
     ) -> Result<(), StoreError> {
         Ok(())
     }
@@ -204,8 +286,8 @@ impl QueueBackend for Unsupported {
         )))
     }
 
-    async fn drop_stored(&self, _scene: &str, _node: Option<&str>) -> u64 {
-        0
+    async fn drop_stored(&self, _: &str, _: Option<&str>, _: Fence) -> Result<u64, StoreError> {
+        Ok(0)
     }
 
     async fn scene_stopped(&self, _scene: &str) {}
@@ -368,4 +450,210 @@ impl QueueStores {
     pub(crate) fn all(&self) -> impl Iterator<Item = &Arc<dyn QueueBackend>> {
         self.by_name.values()
     }
+}
+
+/// What fencing promises, on two instances' backends of one shared store
+/// (the database backends' tests run it).
+#[cfg(all(test, any(feature = "postgres", feature = "mysql")))]
+pub(crate) async fn check_fencing(old: &dyn QueueBackend, new: &dyn QueueBackend) {
+    use crate::modules::hub::wire::DataEvent;
+    let event = |n: usize| DataEvent {
+        body: n.to_string().into(),
+        attempt: 1,
+        ..Default::default()
+    };
+    let queue = |fence: Fence| QueueId {
+        scene: "scene".into(),
+        node: "n".into(),
+        fence,
+    };
+    let bodies = |rows: &[Row]| -> Vec<String> {
+        rows.iter()
+            .map(|r| String::from_utf8(r.event.as_ref().unwrap().body.to_vec()).unwrap())
+            .collect()
+    };
+    let fenced = |r: Result<(), StoreError>, what: &str| {
+        assert!(
+            matches!(r, Err(StoreError::Fenced(_))),
+            "{what}: {:?}",
+            r.err()
+        );
+    };
+    let durable = HashSet::from(["n".to_string()]);
+
+    // The old owner, under epoch 1: two events kept, one delivered.
+    old.prepare_scene("scene", &durable, Some(1)).await.unwrap();
+    let a = old
+        .open(&queue(Some(1)), Durability::Durable, true)
+        .await
+        .unwrap();
+    let (e0, e1, e2) = (event(0), event(1), event(2));
+    let seqs = a.store.append(&[(&e0, 10), (&e1, 10)]).await.unwrap();
+    // A spill queue of the same scene, for the new owner's preparation.
+    let spill = old
+        .open(
+            &QueueId {
+                node: "s".into(),
+                ..queue(Some(1))
+            },
+            Durability::Spill,
+            false,
+        )
+        .await
+        .unwrap();
+
+    // The new owner takes over under epoch 2 and adopts what's there.
+    new.prepare_scene("scene", &durable, Some(2)).await.unwrap();
+    let b = new
+        .open(&queue(Some(2)), Durability::Durable, true)
+        .await
+        .unwrap();
+    assert_eq!(b.rows, 2);
+
+    // Whatever the old owner still tries is refused, and changes nothing.
+    fenced(a.store.append(&[(&e2, 10)]).await.map(drop), "append");
+    fenced(a.store.delete(&seqs[..1]).await, "delete");
+    fenced(a.store.delete_through(seqs[1]).await, "delete_through");
+    fenced(
+        spill.store.append(&[(&e2, 10)]).await.map(drop),
+        "spill append",
+    );
+    a.store.close(true).await; // refused: logged, nothing dropped
+    spill.store.close(true).await;
+    fenced(
+        old.prepare_scene("scene", &durable, Some(1)).await,
+        "prepare under the old epoch",
+    );
+    for epoch in [1, 0] {
+        fenced(
+            old.open(&queue(Some(epoch)), Durability::Durable, true)
+                .await
+                .map(drop),
+            "open under an old epoch",
+        );
+    }
+    let rows = b.store.read_range(0, i64::MAX).await.unwrap();
+    assert_eq!(bodies(&rows), ["0", "1"]);
+
+    // The new owner works on.
+    b.store.append(&[(&e2, 10)]).await.unwrap();
+    b.store.delete(&seqs[..1]).await.unwrap();
+    let rows = b.store.read_range(0, i64::MAX).await.unwrap();
+    assert_eq!(bodies(&rows), ["1", "2"]);
+
+    // Unfenced (a single server) nothing is checked.
+    let free = new
+        .open(
+            &QueueId {
+                scene: "other".into(),
+                ..queue(None)
+            },
+            Durability::Durable,
+            true,
+        )
+        .await
+        .unwrap();
+    free.store.append(&[(&e0, 10)]).await.unwrap();
+    free.store.close(true).await;
+
+    // A removed scene's fence goes; a straggler's writes are refused.
+    new.remove_scene("scene").await;
+    fenced(
+        b.store.append(&[(&e2, 10)]).await.map(drop),
+        "after removal",
+    );
+    b.store.close(false).await;
+}
+
+/// What cluster mode's collection and fenced purges promise, on two
+/// instances' backends of one shared store (the database backends' tests
+/// run it): `collect` drops exactly what `stored` listed, never a queue
+/// opened since nor a fence raised since; a purge under an old epoch is
+/// refused, and one under a new epoch keeps a lower owner out.
+#[cfg(all(test, any(feature = "postgres", feature = "mysql")))]
+pub(crate) async fn check_collecting(a: &dyn QueueBackend, b: &dyn QueueBackend) {
+    use crate::modules::hub::wire::DataEvent;
+    let event = DataEvent {
+        body: "x".into(),
+        attempt: 1,
+        ..Default::default()
+    };
+    let id = |node: &str, fence: Fence| QueueId {
+        scene: "scene".into(),
+        node: node.into(),
+        fence,
+    };
+    let nodes = |stored: &Stored| -> Vec<(String, bool)> {
+        let mut nodes: Vec<_> = stored
+            .queues
+            .iter()
+            .map(|q| (q.node.clone(), q.durable))
+            .collect();
+        nodes.sort();
+        nodes
+    };
+
+    // a runs the scene under epoch 1: a durable queue and a spill one.
+    let durable = HashSet::from(["d".to_string()]);
+    a.prepare_scene("scene", &durable, Some(1)).await.unwrap();
+    let d = a
+        .open(&id("d", Some(1)), Durability::Durable, true)
+        .await
+        .unwrap();
+    d.store.append(&[(&event, 10), (&event, 10)]).await.unwrap();
+    let s = a
+        .open(&id("s", Some(1)), Durability::Spill, false)
+        .await
+        .unwrap();
+    s.store.append(&[(&event, 10)]).await.unwrap();
+    let listed = b.stored().await.unwrap();
+    assert_eq!(
+        nodes(&listed),
+        [("d".to_string(), true), ("s".to_string(), false)]
+    );
+    assert_eq!(listed.fences, [("scene".to_string(), 1)]);
+
+    // Meanwhile b takes the scene over (epoch 2) and opens a new queue.
+    d.store.close(false).await;
+    s.store.close(false).await;
+    b.prepare_scene("scene", &durable, Some(2)).await.unwrap();
+    let fresh = b
+        .open(&id("new", Some(2)), Durability::Durable, true)
+        .await
+        .unwrap();
+    fresh.store.append(&[(&event, 10)]).await.unwrap();
+
+    // Collecting all that was listed leaves what came after.
+    let all: Vec<StoredQueue> = listed.queues.clone();
+    let dropped = a.collect(&all, &listed.fences).await.unwrap();
+    assert_eq!(
+        dropped, 2,
+        "the durable queue's events (spill went with b's start)"
+    );
+    let now = a.stored().await.unwrap();
+    assert_eq!(nodes(&now), [("new".to_string(), true)]);
+    assert_eq!(
+        now.fences,
+        [("scene".to_string(), 2)],
+        "a raised fence stays"
+    );
+    // Again: nothing listed is left.
+    assert_eq!(a.collect(&all, &listed.fences).await.unwrap(), 0);
+
+    // A purge under the old epoch is refused; under b's it goes.
+    assert!(matches!(
+        a.drop_stored("scene", None, Some(1)).await,
+        Err(StoreError::Fenced(_))
+    ));
+    assert_eq!(b.stored().await.unwrap().queues.len(), 1);
+    // One under a newer epoch (nobody held the lease) keeps b out after.
+    fresh.store.close(false).await;
+    assert_eq!(a.drop_stored("scene", None, Some(3)).await.unwrap(), 1);
+    assert!(a.stored().await.unwrap().queues.is_empty());
+    assert!(matches!(
+        b.open(&id("new", Some(2)), Durability::Durable, true)
+            .await
+            .map(drop),
+        Err(StoreError::Fenced(_))
+    ));
 }

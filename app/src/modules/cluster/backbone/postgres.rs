@@ -1,6 +1,9 @@
 //! The backbone on Postgres (`[db.cluster]` in a Postgres store).
 
-use super::{Assignment, Backbone, Grant, Holder, IssueRow, Joined, Member, MemberRow, json, ms};
+use super::{
+    Assignment, Backbone, Grant, Holder, IssueRow, Joined, LocationClash, LocationHolder,
+    LocationRow, Member, MemberRow, clashes, json, ms, not_holder,
+};
 use async_trait::async_trait;
 use flwrs_core::postgres::deadpool_postgres::GenericClient;
 use flwrs_core::postgres::deadpool_postgres::Pool;
@@ -124,6 +127,25 @@ impl Backbone for PostgresBackbone {
                 "UPDATE instances SET capabilities = $3
                  WHERE id = $1 AND incarnation = $2 AND \"state\" <> 'left'",
                 &[&id, &incarnation, &capabilities.to_string()],
+            )
+            .await?;
+        if n != 1 {
+            return Ok(None);
+        }
+        let version = bump(&tx).await?;
+        tx.commit().await?;
+        Ok(Some(version))
+    }
+
+    async fn set_draining(&self, id: &str, draining: bool) -> Result<Option<i64>, StoreError> {
+        let mut c = self.pool.get().await?;
+        let tx = c.transaction().await?;
+        let state = if draining { "draining" } else { "active" };
+        let n = tx
+            .execute(
+                "UPDATE instances SET \"state\" = $2
+                 WHERE id = $1 AND \"state\" IN ('active', 'draining')",
+                &[&id, &state],
             )
             .await?;
         if n != 1 {
@@ -344,6 +366,44 @@ impl Backbone for PostgresBackbone {
         }))
     }
 
+    async fn last_epoch(&self, resource: &str) -> Result<Option<i64>, StoreError> {
+        let c = self.pool.get().await?;
+        let row = c
+            .query_opt("SELECT epoch FROM leases WHERE resource = $1", &[&resource])
+            .await?;
+        Ok(row.map(|r| r.get(0)))
+    }
+
+    async fn prune_leases(
+        &self,
+        prefix: &str,
+        keep: &std::collections::HashSet<String>,
+        age: Duration,
+    ) -> Result<u64, StoreError> {
+        let c = self.pool.get().await?;
+        let age = ms(age);
+        let stale: Vec<String> = c
+            .query(
+                "SELECT resource FROM leases WHERE starts_with(resource, $1) \
+                 AND expire_time < now() - $2::float8 * interval '1 millisecond'",
+                &[&prefix, &age],
+            )
+            .await?
+            .iter()
+            .map(|r| r.get(0))
+            .filter(|r: &String| !keep.contains(r))
+            .collect();
+        if stale.is_empty() {
+            return Ok(0);
+        }
+        Ok(c.execute(
+            "DELETE FROM leases WHERE resource = ANY($1) \
+             AND expire_time < now() - $2::float8 * interval '1 millisecond'",
+            &[&stale, &age],
+        )
+        .await?)
+    }
+
     async fn holders(&self, prefix: &str) -> Result<Vec<(String, Holder)>, StoreError> {
         let c = self.pool.get().await?;
         let rows = c
@@ -441,6 +501,146 @@ impl Backbone for PostgresBackbone {
         Ok(Some(version))
     }
 
+    async fn reserve_locations(
+        &self,
+        h: &LocationHolder<'_>,
+        wanted: &[(String, String)],
+        declare: Option<&[String]>,
+    ) -> Result<Result<(), Vec<LocationClash>>, StoreError> {
+        let mut c = self.pool.get().await?;
+        let tx = c.transaction().await?;
+        // The scene's lease first (as a takeover takes it), then the lock.
+        let lease = format!("scene/{}", h.scene_id);
+        let held = tx
+            .query_opt(
+                "SELECT 1 FROM leases
+                 WHERE resource = $1 AND owner = $2 AND owner_incarnation = $3 AND epoch = $4
+                   AND expire_time > now()
+                 FOR SHARE",
+                &[&lease, &h.instance_id, &h.incarnation, &h.epoch],
+            )
+            .await?;
+        if held.is_none() {
+            return Err(not_holder(h));
+        }
+        tx.query_one(
+            "SELECT id FROM reservations_lock WHERE id = 1 FOR UPDATE",
+            &[],
+        )
+        .await?;
+        tx.execute(
+            &*format!("DELETE FROM reservations r WHERE NOT EXISTS ({LIVE})"),
+            &[],
+        )
+        .await?;
+        let others: Vec<LocationRow> = tx
+            .query(
+                "SELECT scene_id, node_id, location, requested, instance_id
+                 FROM reservations WHERE scene_id <> $1",
+                &[&h.scene_id],
+            )
+            .await?
+            .iter()
+            .map(location_row)
+            .collect();
+        let clashes = clashes(wanted, &others);
+        if !clashes.is_empty() {
+            return Ok(Err(clashes));
+        }
+        let insert = "INSERT INTO reservations
+                (scene_id, node_id, location, requested, instance_id, epoch)
+             VALUES ($1, $2, $3, $4, $5, $6)";
+        match declare {
+            Some(kept) => {
+                tx.execute(
+                    "DELETE FROM reservations
+                     WHERE scene_id = $1 AND (NOT requested OR NOT (node_id = ANY($2)))",
+                    &[&h.scene_id, &kept],
+                )
+                .await?;
+                for (node, location) in wanted {
+                    tx.execute(
+                        insert,
+                        &[
+                            &h.scene_id,
+                            node,
+                            location,
+                            &false,
+                            &h.instance_id,
+                            &h.epoch,
+                        ],
+                    )
+                    .await?;
+                }
+            }
+            None => {
+                for (node, location) in wanted {
+                    let there = tx
+                        .query_opt(
+                            "SELECT 1 FROM reservations
+                             WHERE scene_id = $1 AND node_id = $2 AND location = $3 AND requested",
+                            &[&h.scene_id, node, location],
+                        )
+                        .await?;
+                    if there.is_none() {
+                        tx.execute(
+                            insert,
+                            &[&h.scene_id, node, location, &true, &h.instance_id, &h.epoch],
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
+        tx.commit().await?;
+        Ok(Ok(()))
+    }
+
+    async fn release_locations(
+        &self,
+        scene_id: &str,
+        instance_id: &str,
+        node_id: Option<&str>,
+        locations: &[String],
+    ) -> Result<(), StoreError> {
+        let c = self.pool.get().await?;
+        match node_id {
+            None => {
+                c.execute(
+                    "DELETE FROM reservations WHERE scene_id = $1 AND instance_id = $2",
+                    &[&scene_id, &instance_id],
+                )
+                .await?;
+            }
+            Some(node) => {
+                c.execute(
+                    "DELETE FROM reservations
+                     WHERE scene_id = $1 AND instance_id = $2 AND node_id = $3 AND requested
+                       AND (cardinality($4::text[]) = 0 OR location = ANY($4))",
+                    &[&scene_id, &instance_id, &node, &locations],
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn locations(&self) -> Result<Vec<LocationRow>, StoreError> {
+        let c = self.pool.get().await?;
+        Ok(c.query(
+            &*format!(
+                "SELECT scene_id, node_id, location, requested, instance_id
+                     FROM reservations r WHERE EXISTS ({LIVE})
+                     ORDER BY scene_id, node_id, location"
+            ),
+            &[],
+        )
+        .await?
+        .iter()
+        .map(location_row)
+        .collect())
+    }
+
     async fn report(
         &self,
         id: &str,
@@ -513,6 +713,8 @@ impl Backbone for PostgresBackbone {
             .collect())
     }
 
+    // Lease rows are never deleted: their epochs only go up, and the queue
+    // stores' fences rely on it (a scene's next owner always has a higher one).
     async fn prune(&self, keep: Duration) -> Result<(), StoreError> {
         let c = self.pool.get().await?;
         let keep = ms(keep);
@@ -527,5 +729,20 @@ impl Backbone for PostgresBackbone {
         )
         .await?;
         Ok(())
+    }
+}
+
+/// The lease that makes a reservation row `r` count.
+const LIVE: &str = "SELECT 1 FROM leases l
+     WHERE l.resource = 'scene/' || r.scene_id AND l.owner = r.instance_id
+       AND l.epoch = r.epoch AND l.expire_time > now()";
+
+fn location_row(r: &flwrs_core::postgres::tokio_postgres::Row) -> LocationRow {
+    LocationRow {
+        scene_id: r.get(0),
+        node_id: r.get(1),
+        location: r.get(2),
+        requested: r.get(3),
+        instance_id: r.get(4),
     }
 }

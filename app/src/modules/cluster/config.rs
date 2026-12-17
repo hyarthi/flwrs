@@ -58,6 +58,10 @@ pub(crate) struct ClusterConfig {
     /// How often the cluster's change counter is read, beside the messages
     /// other instances send when something changes (a backup for lost ones).
     pub check_every: String,
+    /// At shutdown, how long this instance waits for its scenes to stop
+    /// (each released to its next owner as it stops) before it leaves
+    /// anyway. At least `1s`.
+    pub drain_timeout: String,
     /// The channel instances talk to each other on (UDP: change notices).
     pub internal: InternalConfig,
     /// `[cluster.files]`: where every instance keeps and finds the files
@@ -71,6 +75,9 @@ pub(crate) struct ClusterConfig {
     /// default `1h`).
     #[schema(value_type = Option<Object>)]
     pub files: Option<serde_json::Map<String, serde_json::Value>>,
+    /// `[cluster.remote_plugins]`: whether remote plugins may be sent to
+    /// this instance directly.
+    pub remote_plugins: RemotePluginsConfig,
 }
 
 impl Default for ClusterConfig {
@@ -84,8 +91,10 @@ impl Default for ClusterConfig {
             lease_ttl: "15s".into(),
             lease_renew_every: "5s".into(),
             check_every: "5s".into(),
+            drain_timeout: "60s".into(),
             internal: InternalConfig::default(),
             files: None,
+            remote_plugins: RemotePluginsConfig::default(),
         }
     }
 }
@@ -114,6 +123,40 @@ impl Default for InternalConfig {
     }
 }
 
+/// `[cluster.remote_plugins]`. A remote plugin may connect to any
+/// instance; one whose node runs elsewhere is redirected there (if it
+/// follows redirects and the instance running it takes them) or proxied.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, utoipa::ToSchema)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct RemotePluginsConfig {
+    /// Plugins may be redirected to this instance's hub. Turn it off where
+    /// plugins can't reach the instance on its own (several instances
+    /// behind one address, e.g. a Kubernetes ingress or a load balancer
+    /// without stickiness): its nodes' plugins are then proxied to it by
+    /// whichever instance they reach. Set it the same in every instance's
+    /// config to decide for the whole cluster.
+    pub redirect: bool,
+    /// The host plugins reach this instance's hub at, when it isn't the
+    /// advertised one (`[cluster.internal] advertise`).
+    pub host: Option<String>,
+    /// The port plugins reach the hub's plain listener at (default: its
+    /// own, `[hub] port`), e.g. behind a NAT or a node port.
+    pub port: Option<u16>,
+    /// The same for the TLS listener (default: `[hub.tls] port`).
+    pub tls_port: Option<u16>,
+}
+
+impl Default for RemotePluginsConfig {
+    fn default() -> Self {
+        Self {
+            redirect: true,
+            host: None,
+            port: None,
+            tls_port: None,
+        }
+    }
+}
+
 /// Cluster mode, checked and resolved.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ClusterSettings {
@@ -123,12 +166,16 @@ pub(crate) struct ClusterSettings {
     pub lease_ttl: Duration,
     pub renew_every: Duration,
     pub check_every: Duration,
+    /// How long a shutdown waits for its scenes to stop.
+    pub drain_timeout: Duration,
     /// Where the internal channel listens.
     pub internal: SocketAddr,
     /// The host others reach this instance at.
     pub advertise: String,
     /// The shared files.
     pub files: FilesSettings,
+    /// `[cluster.remote_plugins]` (its host checked not to be blank).
+    pub remote_plugins: RemotePluginsConfig,
 }
 
 /// `[cluster.files]`, checked: the location's own settings (checked, read
@@ -376,6 +423,12 @@ impl ClusterConfig {
         let lease_ttl = duration("lease_ttl", &self.lease_ttl);
         let renew_every = duration("lease_renew_every", &self.lease_renew_every);
         let check_every = duration("check_every", &self.check_every);
+        let drain_timeout = duration("drain_timeout", &self.drain_timeout);
+        if let Some(d) = drain_timeout
+            && d < Duration::from_secs(1)
+        {
+            problems.push("[cluster] drain_timeout: at least 1s".into());
+        }
         if let Some(ttl) = lease_ttl
             && ttl < MIN_LEASE_TTL
         {
@@ -427,6 +480,17 @@ impl ClusterConfig {
             }
         }
         let files = files(self.files.as_ref(), &mut problems);
+        let remote_plugins = self.remote_plugins.clone();
+        if let Some(host) = &remote_plugins.host
+            && (host.trim().is_empty() || host.trim() != host)
+        {
+            problems.push(format!(
+                "[cluster.remote_plugins] host {host:?}: a host name or an address (IPv6 without brackets)"
+            ));
+        }
+        if remote_plugins.port == Some(0) || remote_plugins.tls_port == Some(0) {
+            problems.push("[cluster.remote_plugins] port / tls_port: not 0".into());
+        }
         let store_of = |setting: &str| stores.iter().find(|u| u.setting == setting);
         if let (Some(main), Some(cluster)) =
             (store_of("[db.main] store"), store_of("[db.cluster] store"))
@@ -447,6 +511,7 @@ impl ClusterConfig {
             Some(lease_ttl),
             Some(renew_every),
             Some(check_every),
+            Some(drain_timeout),
             Some(internal),
             Some(advertise),
             Some(files),
@@ -456,6 +521,7 @@ impl ClusterConfig {
             lease_ttl,
             renew_every,
             check_every,
+            drain_timeout,
             internal,
             advertise,
             files,
@@ -470,9 +536,11 @@ impl ClusterConfig {
             lease_ttl,
             renew_every,
             check_every,
+            drain_timeout,
             internal,
             advertise,
             files,
+            remote_plugins,
         }))
     }
 
@@ -590,6 +658,28 @@ mod tests {
         assert_eq!(s.advertise, "10.0.0.5", "a specific host is advertised");
         assert_eq!(s.files.location["root"], "/mnt/flwrs");
         assert_eq!(s.files.grace, Duration::from_secs(3600));
+        assert!(s.remote_plugins.redirect, "redirects are taken by default");
+    }
+
+    #[test]
+    fn remote_plugins_settings_are_checked() {
+        let mut config = on(Some("a"));
+        config.remote_plugins = RemotePluginsConfig {
+            redirect: false,
+            host: Some("plugins.example.com".into()),
+            port: Some(30400),
+            tls_port: None,
+        };
+        let s = config.clone().resolve(Env::default(), &shared(), true);
+        assert_eq!(s.unwrap().unwrap().remote_plugins, config.remote_plugins);
+        config.remote_plugins.host = Some(" ".into());
+        config.remote_plugins.tls_port = Some(0);
+        let all = config
+            .resolve(Env::default(), &shared(), true)
+            .unwrap_err()
+            .join("\n");
+        assert!(all.contains("[cluster.remote_plugins] host"), "{all}");
+        assert!(all.contains("port / tls_port: not 0"), "{all}");
     }
 
     #[test]

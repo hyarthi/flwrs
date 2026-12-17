@@ -29,7 +29,7 @@ use crate::modules::plugin::service::{
 use crate::modules::reservations::{self, Declared, ResourceType, Scope};
 use crate::modules::scene::graph;
 use crate::modules::scene::groups::{self as scene_groups, Member, NodeDevice, NodeThreads, Split};
-use crate::modules::scene::placement::{Needs, Selector, nowhere};
+use crate::modules::scene::placement::{self, Needs, Selector, nowhere};
 pub(crate) use crate::storage::Store;
 use crate::storage::{EdgeValues, MainStore, NodeValues, Ops, StoreError, Topic};
 use chrono::Local;
@@ -909,6 +909,10 @@ impl Service {
                 }
             }
         }
+        // In a cluster, devices and local paths are each instance's: the
+        // assigner keeps scenes sharing one apart, unless tunnels join them.
+        let cluster = crate::modules::cluster::enabled();
+        let mut partners: Option<Vec<String>> = None;
         for other in conn.enabled_scene_ids().await? {
             if other == scene_id {
                 continue;
@@ -919,10 +923,31 @@ impl Service {
                     .iter()
                     .filter(|(_, _, b)| a.resource.overlaps(&b.resource))
                 {
-                    check.problems.push(format!(
-                        "{a_label} reserves {}, as does {b_label} of enabled scene {other}: only one node may hold it",
-                        clash(a, b)
-                    ));
+                    let what = clash(a, b);
+                    if !cluster || a.resource.resource_type == ResourceType::Location {
+                        check.problems.push(format!(
+                            "{a_label} reserves {what}, as does {b_label} of enabled scene {other}: only one node may hold it"
+                        ));
+                        continue;
+                    }
+                    if partners.is_none() {
+                        let needs = self.needs_in(conn, store, scene_id, groups).await?;
+                        let others = self.placement_needs_in(conn).await?;
+                        partners = Some(
+                            placement::together(&needs, &others)
+                                .map(|(_, ids)| ids)
+                                .unwrap_or_default(),
+                        );
+                    }
+                    if partners.as_ref().is_some_and(|p| p.contains(&other)) {
+                        check.problems.push(format!(
+                            "{a_label} reserves {what}, as does {b_label} of enabled scene {other}, which shares tunnels with it (so runs on the same instance): only one node may hold it"
+                        ));
+                    } else {
+                        check.warnings.push(format!(
+                            "{a_label} reserves {what}, as does {b_label} of enabled scene {other}: they run on different instances"
+                        ));
+                    }
                 }
             }
         }
@@ -945,11 +970,18 @@ impl Service {
                 .push(declared);
         }
         let needs = self.needs_in(conn, store, scene_id, groups).await?;
-        check.problems.extend(placement_problem(
-            &needs,
-            &self.plugins.host_capabilities(),
-            crate::modules::cluster::placement(),
-        ));
+        let placement = crate::modules::cluster::placement().filter(|p| !p.members.is_empty());
+        // In a cluster, the scenes it shares tunnels with run on its
+        // instance too: what they need all together must fit one.
+        let together = match &placement {
+            Some(placement) if !needs.tunnels.is_empty() => {
+                let others = self.placement_needs_in(conn).await?;
+                placement::nowhere_together(&needs, &others, &placement.members)
+            }
+            _ => None,
+        };
+        let alone = placement_problem(&needs, &self.plugins.host_capabilities(), placement);
+        check.problems.extend(alone.or(together));
         Ok(())
     }
 
@@ -985,6 +1017,9 @@ impl Service {
                     d.resource.key.clone(),
                 ));
             }
+            if d.resource.resource_type != ResourceType::Location {
+                needs.exclusive.push((scene_id.to_string(), d.resource));
+            }
         }
         for row in conn.list_nodes(store, scene_id).await? {
             let node = Node::try_from(row)?;
@@ -995,9 +1030,18 @@ impl Service {
                 }
                 continue;
             }
-            if node.config.launch == crate::modules::node_config::LaunchMode::Local
-                && !needs.plugins.contains_key(&node.plugin_id)
-                && let Ok(plugin) = self.plugins.get(&node.plugin_id).await
+            if node.config.launch != crate::modules::node_config::LaunchMode::Local {
+                continue;
+            }
+            let Ok(plugin) = self.plugins.get(&node.plugin_id).await else {
+                continue;
+            };
+            if let Ok(rules) = NodeRules::of(&plugin) {
+                for need in rules.needed(&node.config.launch_args) {
+                    needs.settings.push((format!("node {}", node.id), need));
+                }
+            }
+            if !needs.plugins.contains_key(&node.plugin_id)
                 && let Some(manifest) = plugin.parsed_manifest()
             {
                 needs
@@ -1015,15 +1059,20 @@ impl Service {
     )]
     pub(crate) async fn placement_needs(&self) -> Result<Vec<Needs>, ServiceError> {
         let mut conn = self.conn().await?;
+        self.placement_needs_in(&mut *conn).await
+    }
+
+    /// [`Self::placement_needs`] on `conn`.
+    async fn placement_needs_in(
+        &self,
+        conn: &mut (impl Ops + ?Sized),
+    ) -> Result<Vec<Needs>, ServiceError> {
         let mut out = vec![];
         for id in conn.enabled_scene_ids().await? {
             let Ok(scene) = conn.get_scene(&id).await else {
                 continue; // deleted meanwhile
             };
-            out.push(
-                self.needs_in(&mut *conn, Store::Live, &id, &scene.groups)
-                    .await?,
-            );
+            out.push(self.needs_in(conn, Store::Live, &id, &scene.groups).await?);
         }
         Ok(out)
     }
@@ -1235,6 +1284,41 @@ impl Service {
                 for warning in rules.off_platform(&node.config.launch_args) {
                     check.warnings.push(format!("{label}: {warning}"));
                 }
+                // What its settings need of the machine: on a single server
+                // this one; in a cluster, any live instance (one that must
+                // hold is the placement check's, below).
+                let members = crate::modules::cluster::placement()
+                    .map(|p| p.members)
+                    .filter(|m| !m.is_empty());
+                for need in rules.needed(&node.config.launch_args) {
+                    let what = need.describe();
+                    match &members {
+                        None => {
+                            let Some(why) = need.unmet(&self.plugins.host_capabilities()) else {
+                                continue;
+                            };
+                            if need.falls_back {
+                                check.warnings.push(format!(
+                                    "{label}: launch_args {what} needs {why}, which this server lacks: the plugin runs without it"
+                                ));
+                            } else {
+                                check.problems.push(format!(
+                                    "{label}: launch_args {what} needs {why}, which this server lacks"
+                                ));
+                            }
+                        }
+                        Some(members) if need.falls_back => {
+                            if let Some(why) = need.unmet(&members[0].1)
+                                && members.iter().all(|(_, caps)| need.unmet(caps).is_some())
+                            {
+                                check.warnings.push(format!(
+                                    "{label}: launch_args {what} needs {why}, which no live instance of the cluster has: the plugin runs without it"
+                                ));
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                }
                 let uploads = conn.list_uploads(store, &node.id).await?;
                 for (field, name, _) in rules.uploads_referenced(&node.config.launch_args) {
                     if !uploads.iter().any(|u| u.name == name) {
@@ -1405,7 +1489,12 @@ impl Service {
         self.director
             .purge(scene_id, node_id)
             .await
-            .map_err(|e| ServiceError::Unavailable(format!("director: {e}")))
+            .map_err(|e| match e {
+                crate::modules::director::handle::DirectorError::Conflict(m) => {
+                    ServiceError::Conflict(m, vec![])
+                }
+                e => ServiceError::Unavailable(format!("director: {e}")),
+            })
     }
 
     /// Sends an event into the running scene as if `node_id` emitted it

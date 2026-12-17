@@ -17,10 +17,19 @@
 //! made with `IF NOT EXISTS` (again when adopted), and on removal the row
 //! goes first; tables no row names are dropped by `init`. MySQL has no
 //! unlogged tables: spill queues are written like durable ones.
+//!
+//! Fencing ([`Fence`], cluster mode) as in Postgres, with `scene_fences`:
+//! a raise is its own transaction, committed before the open or the
+//! scene's preparation goes on; writes read the fence `LOCK IN SHARE MODE`
+//! in their transaction. Fenced per-queue tables aren't truncated when
+//! emptied (a truncate commits on its own, so the fence couldn't hold it).
 
 use super::codec::{decode, encode_header};
 use super::index::{LIST_CHUNK, Listing};
-use super::store::{Durability, LiveQueues, Opened, QueueBackend, QueueId, QueueStore, Row};
+use super::store::{
+    Durability, Fence, LiveQueues, Opened, QueueBackend, QueueId, QueueStore, Row, Stored,
+    StoredQueue,
+};
 use crate::modules::director::config::QueueTables;
 use crate::modules::hub::wire::DataEvent;
 use async_trait::async_trait;
@@ -34,7 +43,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::OnceCell;
 
 /// The registry and the seq counter, whatever the layout.
-const REGISTRY: [&str; 3] = [
+const REGISTRY: [&str; 4] = [
     "CREATE TABLE IF NOT EXISTS queues (
         id       BIGINT       NOT NULL AUTO_INCREMENT PRIMARY KEY,
         store    VARCHAR(255) NOT NULL,
@@ -49,6 +58,12 @@ const REGISTRY: [&str; 3] = [
         next   BIGINT  NOT NULL
     ) ENGINE = InnoDB",
     "INSERT IGNORE INTO queue_seq (id, next) VALUES (1, 0)",
+    "CREATE TABLE IF NOT EXISTS scene_fences (
+        store    VARCHAR(255) NOT NULL,
+        scene_id VARCHAR(255) NOT NULL,
+        epoch    BIGINT       NOT NULL,
+        PRIMARY KEY (store, scene_id)
+    ) ENGINE = InnoDB",
 ];
 
 /// The shared layout's tables: what a user without the right to create
@@ -103,6 +118,68 @@ async fn take_seqs(c: &mut Conn, n: u64) -> Result<i64, StoreError> {
         .await?
         .ok_or_else(|| StoreError::other("queue_seq: no value"))?;
     Ok(last - i64::try_from(n).unwrap_or(i64::MAX) + 1)
+}
+
+/// A fenced queue's scene and the epoch its writes go under.
+#[derive(Clone, Debug)]
+struct FenceKey {
+    store: String,
+    scene: String,
+    epoch: i64,
+}
+
+fn fenced(scene: &str, ours: i64, theirs: Option<i64>) -> StoreError {
+    StoreError::Fenced(match theirs {
+        Some(theirs) => format!(
+            "scene {scene}'s queues are written under lease epoch {theirs} now, this instance's is {ours}: \
+             the scene runs on another instance"
+        ),
+        None if ours < 1 => format!("this instance holds no lease on scene {scene}"),
+        None => format!("scene {scene}'s queues are gone"),
+    })
+}
+
+/// Raises the scene's fence to `epoch` (committed at once), or refuses a
+/// lower one.
+async fn claim(c: &mut Conn, store: &str, scene: &str, epoch: i64) -> Result<(), StoreError> {
+    if epoch < 1 {
+        return Err(fenced(scene, epoch, None));
+    }
+    let mut tx = c.start_transaction(TxOpts::default()).await?;
+    tx.exec_drop(
+        "INSERT INTO scene_fences (store, scene_id, epoch) VALUES (?, ?, ?) \
+         ON DUPLICATE KEY UPDATE epoch = GREATEST(epoch, VALUES(epoch))",
+        (store, scene, epoch),
+    )
+    .await?;
+    let now: Option<i64> = tx
+        .exec_first(
+            "SELECT epoch FROM scene_fences WHERE store = ? AND scene_id = ?",
+            (store, scene),
+        )
+        .await?;
+    tx.commit().await?;
+    if now == Some(epoch) {
+        Ok(())
+    } else {
+        Err(fenced(scene, epoch, now))
+    }
+}
+
+/// Whether the fence still stands at the key's epoch; read in share mode,
+/// so it can't be raised before the caller's transaction ends.
+async fn check(c: &mut impl Queryable, key: &FenceKey) -> Result<(), StoreError> {
+    let now: Option<i64> = c
+        .exec_first(
+            "SELECT epoch FROM scene_fences WHERE store = ? AND scene_id = ? LOCK IN SHARE MODE",
+            (&key.store, &key.scene),
+        )
+        .await?;
+    if now == Some(key.epoch) {
+        Ok(())
+    } else {
+        Err(fenced(&key.scene, key.epoch, now))
+    }
 }
 
 /// A queue's registry entry.
@@ -187,15 +264,33 @@ impl Place {
     /// Drops its registry row, then its events (its table, per queue);
     /// returns how many events went.
     async fn drop(&self, c: &mut Conn) -> Result<u64, StoreError> {
+        self.drop_checked(c, None).await
+    }
+
+    /// [`drop`](Self::drop), the registry row removed only while `fence`
+    /// stands (a table no row names is never used again).
+    async fn drop_checked(
+        &self,
+        c: &mut Conn,
+        fence: Option<&FenceKey>,
+    ) -> Result<u64, StoreError> {
         if self.per_queue {
             let n = self.count(c).await.unwrap_or(0);
-            c.exec_drop("DELETE FROM queues WHERE id = ?", (self.id,))
+            let mut tx = c.start_transaction(TxOpts::default()).await?;
+            if let Some(key) = fence {
+                check(&mut tx, key).await?;
+            }
+            tx.exec_drop("DELETE FROM queues WHERE id = ?", (self.id,))
                 .await?;
+            tx.commit().await?;
             c.query_drop(format!("DROP TABLE IF EXISTS {}", self.table()))
                 .await?;
             Ok(n)
         } else {
             let mut tx = c.start_transaction(TxOpts::default()).await?;
+            if let Some(key) = fence {
+                check(&mut tx, key).await?;
+            }
             tx.query_drop(format!(
                 "DELETE FROM {} WHERE {}",
                 self.table(),
@@ -301,7 +396,13 @@ impl QueueBackend for MysqlQueues {
         let result = async {
             // Nothing made when it's all there: a user that may not create
             // tables works with tables made for it (shared layout).
-            let all = ["queues", "queue_seq", "durable_events", "spill_events"];
+            let all = [
+                "queues",
+                "queue_seq",
+                "scene_fences",
+                "durable_events",
+                "spill_events",
+            ];
             if self.existing(&mut c, &all).await? < all.len() {
                 let made = async {
                     for statement in REGISTRY.iter().chain(SHARED_TABLES.iter()) {
@@ -370,13 +471,43 @@ impl QueueBackend for MysqlQueues {
                 self.name
             ),
         }
+        // Fences of scenes that are gone.
+        let fences = async {
+            let mut c = self.pool().await?.get().await?;
+            let scenes: Vec<String> = c
+                .exec(
+                    "SELECT scene_id FROM scene_fences WHERE store = ?",
+                    (&self.name,),
+                )
+                .await?;
+            for scene in scenes.iter().filter(|s| !live.contains_key(*s)) {
+                c.exec_drop(
+                    "DELETE FROM scene_fences WHERE store = ? AND scene_id = ?",
+                    (&self.name, scene),
+                )
+                .await?;
+            }
+            Ok::<_, StoreError>(())
+        }
+        .await;
+        if let Err(err) = fences {
+            log::debug!(
+                "Queues in store \"{}\": couldn't drop old fences: {err}",
+                self.name
+            );
+        }
     }
 
     async fn prepare_scene(
         &self,
         scene: &str,
         durable: &HashSet<String>,
+        fence: Fence,
     ) -> Result<(), StoreError> {
+        if let Some(epoch) = fence {
+            let mut c = self.pool().await?.get().await?;
+            claim(&mut c, &self.name, scene, epoch).await?;
+        }
         self.drop_where(|e| e.scene == scene && !(e.place.durable && durable.contains(&e.node)))
             .await?;
         Ok(())
@@ -394,6 +525,9 @@ impl QueueBackend for MysqlQueues {
         let describe = format!("{}/{} in store \"{}\"", queue.scene, queue.node, self.name);
         let pool = self.pool().await?.clone();
         let mut c = pool.get().await?;
+        if let Some(epoch) = queue.fence {
+            claim(&mut c, &self.name, &queue.scene, epoch).await?;
+        }
         let existing: Vec<Place> = if adopt {
             self.entries(&mut c)
                 .await?
@@ -476,21 +610,92 @@ impl QueueBackend for MysqlQueues {
             rows: u64::try_from(rows).unwrap_or(0),
             bytes: u64::try_from(bytes).unwrap_or(0),
             max_seq,
-            store: Box::new(MysqlQueue::new(pool, place, describe)),
+            store: Box::new(MysqlQueue::new(
+                pool,
+                place,
+                describe,
+                queue.fence.map(|epoch| FenceKey {
+                    store: self.name.clone(),
+                    scene: queue.scene.clone(),
+                    epoch,
+                }),
+            )),
         })
     }
 
-    async fn drop_stored(&self, scene: &str, node: Option<&str>) -> u64 {
-        let dropped = self
-            .drop_where(|e| e.scene == scene && node.is_none_or(|n| e.node == n))
-            .await;
-        dropped.unwrap_or_else(|err| {
-            log::warn!(
-                "Queues in store \"{}\": couldn't drop {scene}'s: {err}",
-                self.name
-            );
+    async fn drop_stored(
+        &self,
+        scene: &str,
+        node: Option<&str>,
+        fence: Fence,
+    ) -> Result<u64, StoreError> {
+        let Some(epoch) = fence else {
+            return self
+                .drop_where(|e| e.scene == scene && node.is_none_or(|n| e.node == n))
+                .await;
+        };
+        // Raised (committed on its own), then each queue dropped only while
+        // it stands: an owner taking over meanwhile keeps what it adopted.
+        let mut c = self.pool().await?.get().await?;
+        claim(&mut c, &self.name, scene, epoch).await?;
+        let key = FenceKey {
+            store: self.name.clone(),
+            scene: scene.to_string(),
+            epoch,
+        };
+        let mut dropped = 0;
+        for entry in self.entries(&mut c).await? {
+            if entry.scene == scene && node.is_none_or(|n| entry.node == n) {
+                dropped += entry.place.drop_checked(&mut c, Some(&key)).await?;
+            }
+        }
+        Ok(dropped)
+    }
+
+    async fn stored(&self) -> Result<Stored, StoreError> {
+        let mut c = self.pool().await?.get().await?;
+        let queues = self
+            .entries(&mut c)
+            .await?
+            .into_iter()
+            .map(|e| StoredQueue {
+                id: e.place.id,
+                scene: e.scene,
+                node: e.node,
+                durable: e.place.durable,
+            })
+            .collect();
+        let fences: Vec<(String, i64)> = c
+            .exec(
+                "SELECT scene_id, epoch FROM scene_fences WHERE store = ?",
+                (&self.name,),
+            )
+            .await?;
+        Ok(Stored { queues, fences })
+    }
+
+    async fn collect(
+        &self,
+        queues: &[StoredQueue],
+        fences: &[(String, i64)],
+    ) -> Result<u64, StoreError> {
+        let ids: HashSet<i64> = queues.iter().map(|q| q.id).collect();
+        let dropped = if ids.is_empty() {
             0
-        })
+        } else {
+            self.drop_where(|e| ids.contains(&e.place.id)).await?
+        };
+        if !fences.is_empty() {
+            let mut c = self.pool().await?.get().await?;
+            for (scene, epoch) in fences {
+                c.exec_drop(
+                    "DELETE FROM scene_fences WHERE store = ? AND scene_id = ? AND epoch = ?",
+                    (&self.name, scene, epoch),
+                )
+                .await?;
+            }
+        }
+        Ok(dropped)
     }
 
     async fn scene_stopped(&self, _scene: &str) {
@@ -498,7 +703,18 @@ impl QueueBackend for MysqlQueues {
     }
 
     async fn remove_scene(&self, scene: &str) {
-        if let Err(err) = self.drop_where(|e| e.scene == scene).await {
+        let removed = async {
+            self.drop_where(|e| e.scene == scene).await?;
+            let mut c = self.pool().await?.get().await?;
+            c.exec_drop(
+                "DELETE FROM scene_fences WHERE store = ? AND scene_id = ?",
+                (&self.name, scene),
+            )
+            .await?;
+            Ok::<_, StoreError>(())
+        }
+        .await;
+        if let Err(err) = removed {
             log::warn!(
                 "Queues in store \"{}\": couldn't remove {scene}'s: {err}",
                 self.name
@@ -517,20 +733,42 @@ impl QueueBackend for MysqlQueues {
 struct MysqlQueue {
     pool: Pool,
     place: Place,
+    /// Cluster mode: checked by every write.
+    fence: Option<FenceKey>,
+    /// Refused once: every later write is too, without asking.
+    fenced_off: std::sync::atomic::AtomicBool,
     describe: String,
     /// Bytes written since the table was last truncated.
     written: AtomicU64,
 }
 
 impl MysqlQueue {
-    fn new(pool: Pool, place: Place, describe: String) -> Self {
+    fn new(pool: Pool, place: Place, describe: String, fence: Option<FenceKey>) -> Self {
         let table = place.table();
         Self {
             describe: format!("{describe} ({table})"),
             pool,
             place,
+            fence,
+            fenced_off: std::sync::atomic::AtomicBool::new(false),
             written: AtomicU64::new(0),
         }
+    }
+
+    /// Before a write, in its transaction: the fence still stands (nothing
+    /// to check without one).
+    async fn check_fence(&self, c: &mut impl Queryable) -> Result<(), StoreError> {
+        let Some(key) = &self.fence else {
+            return Ok(());
+        };
+        if self.fenced_off.load(Ordering::Relaxed) {
+            return Err(fenced(&key.scene, key.epoch, None));
+        }
+        let checked = check(c, key).await;
+        if let Err(StoreError::Fenced(_)) = &checked {
+            self.fenced_off.store(true, Ordering::Relaxed);
+        }
+        checked
     }
 }
 
@@ -552,6 +790,7 @@ impl QueueStore for MysqlQueue {
         let seqs: Vec<i64> = (first..).take(batch.len()).collect();
         let (table, (columns, prefix)) = (self.place.table(), self.place.insert());
         let mut tx = c.start_transaction(TxOpts::default()).await?;
+        self.check_fence(&mut tx).await?;
         let mut rows = batch.iter().zip(&seqs).peekable();
         let mut total = 0u64;
         while rows.peek().is_some() {
@@ -648,7 +887,9 @@ impl QueueStore for MysqlQueue {
 
     async fn delete_through(&self, last: i64) -> Result<(), StoreError> {
         let mut c = self.pool.get().await?;
-        c.exec_drop(
+        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        self.check_fence(&mut tx).await?;
+        tx.exec_drop(
             format!(
                 "DELETE FROM {} WHERE {} AND seq <= ?",
                 self.place.table(),
@@ -657,6 +898,7 @@ impl QueueStore for MysqlQueue {
             (last,),
         )
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -665,8 +907,10 @@ impl QueueStore for MysqlQueue {
             return Ok(());
         }
         let mut c = self.pool.get().await?;
+        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        self.check_fence(&mut tx).await?;
         for chunk in seqs.chunks(1000) {
-            c.exec_drop(
+            tx.exec_drop(
                 format!(
                     "DELETE FROM {} WHERE {} AND seq IN ({})",
                     self.place.table(),
@@ -677,6 +921,7 @@ impl QueueStore for MysqlQueue {
             )
             .await?;
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -685,7 +930,10 @@ impl QueueStore for MysqlQueue {
         // enough went through it (a queue that keeps up empties after every
         // batch), and only if it's still empty (the queue's task is the only
         // writer).
-        if !self.place.per_queue || self.written.load(Ordering::Relaxed) < COMPACT_BYTES {
+        if !self.place.per_queue
+            || self.fence.is_some()
+            || self.written.load(Ordering::Relaxed) < COMPACT_BYTES
+        {
             return;
         }
         let truncated = async {
@@ -709,7 +957,7 @@ impl QueueStore for MysqlQueue {
         }
         let dropped = async {
             let mut c = self.pool.get().await?;
-            self.place.drop(&mut c).await
+            self.place.drop_checked(&mut c, self.fence.as_ref()).await
         }
         .await;
         if let Err(err) = dropped {
@@ -738,6 +986,7 @@ mod tests {
         QueueId {
             scene: scene.into(),
             node: node.into(),
+            fence: None,
         }
     }
 
@@ -821,7 +1070,11 @@ mod tests {
                     assert!(again[0] > seqs[4], "seqs go on");
                     opened.store.close(true).await;
                 }
-                assert_eq!(q.drop_stored("s", None).await, 0, "closed with destroy");
+                assert_eq!(
+                    q.drop_stored("s", None, None).await.unwrap(),
+                    0,
+                    "closed with destroy"
+                );
                 assert!(queue_tables(&q).await.is_empty(), "{var} {tables:?}");
             }
         }
@@ -883,6 +1136,34 @@ mod tests {
                 if tables == QueueTables::PerQueue {
                     assert_eq!(queue_tables(&q).await.len(), 1, "merged tables dropped");
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn writes_of_a_previous_owner_are_fenced() {
+        for var in SERVERS {
+            for tables in LAYOUTS {
+                let database = fresh_database();
+                let Some(old) = backend(var, "s", &database, tables).await else {
+                    continue;
+                };
+                let new = backend(var, "s", &database, tables).await.unwrap();
+                super::super::store::check_fencing(&old, &new).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn collection_drops_only_what_was_listed() {
+        for var in SERVERS {
+            for tables in LAYOUTS {
+                let database = fresh_database();
+                let Some(old) = backend(var, "s", &database, tables).await else {
+                    continue;
+                };
+                let new = backend(var, "s", &database, tables).await.unwrap();
+                super::super::store::check_collecting(&old, &new).await;
             }
         }
     }
@@ -1022,22 +1303,32 @@ mod tests {
                 keep(&a, "old-scene", "n", 1).await;
 
                 b.collect_garbage(&HashMap::new()).await;
-                b.prepare_scene("scene", &HashSet::new()).await.unwrap();
+                b.prepare_scene("scene", &HashSet::new(), None)
+                    .await
+                    .unwrap();
                 let live: LiveQueues =
                     HashMap::from([("scene".to_string(), HashSet::from(["n".to_string()]))]);
                 a.collect_garbage(&live).await;
-                assert_eq!(a.drop_stored("old-scene", None).await, 0, "collected");
-                assert_eq!(a.drop_stored("scene", Some("gone")).await, 0, "collected");
                 assert_eq!(
-                    b.drop_stored("scene", None).await,
+                    a.drop_stored("old-scene", None, None).await.unwrap(),
+                    0,
+                    "collected"
+                );
+                assert_eq!(
+                    a.drop_stored("scene", Some("gone"), None).await.unwrap(),
+                    0,
+                    "collected"
+                );
+                assert_eq!(
+                    b.drop_stored("scene", None, None).await.unwrap(),
                     0,
                     "b's prepare dropped it"
                 );
-                a.prepare_scene("scene", &HashSet::from(["n".to_string()]))
+                a.prepare_scene("scene", &HashSet::from(["n".to_string()]), None)
                     .await
                     .unwrap();
                 assert_eq!(
-                    a.drop_stored("scene", Some("n")).await,
+                    a.drop_stored("scene", Some("n"), None).await.unwrap(),
                     2,
                     "{var} {tables:?}"
                 );

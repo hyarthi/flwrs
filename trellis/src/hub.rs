@@ -15,8 +15,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpListener;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
@@ -96,23 +96,7 @@ impl Fixture {
     /// The plugin's next connection.
     pub async fn accept(&self, wait: Duration) -> Result<Conn, String> {
         match tokio::time::timeout(wait, self.listener.accept()).await {
-            Ok(Ok((stream, _))) => {
-                let _ = stream.set_nodelay(true);
-                let (reader, writer) = stream.into_split();
-                let writer = Arc::new(Mutex::new(writer));
-                Ok(Conn {
-                    reader: ConnReader {
-                        stream: reader,
-                        writer: writer.clone(),
-                        grants: false,
-                        reserved: vec![],
-                    },
-                    writer: ConnWriter {
-                        stream: writer,
-                        next_seq: 1,
-                    },
-                })
-            }
+            Ok(Ok((stream, _))) => Ok(Conn::from_stream(stream)),
             Ok(Err(e)) => Err(format!("accept: {e}")),
             Err(_) => Err(format!(
                 "the plugin didn't connect within {} s",
@@ -311,6 +295,26 @@ pub(crate) struct Negotiated {
 pub(crate) struct Conn {
     pub reader: ConnReader,
     pub writer: ConnWriter,
+}
+
+impl Conn {
+    pub(crate) fn from_stream(stream: TcpStream) -> Self {
+        let _ = stream.set_nodelay(true);
+        let (reader, writer) = stream.into_split();
+        let writer = Arc::new(Mutex::new(writer));
+        Self {
+            reader: ConnReader {
+                stream: reader,
+                writer: writer.clone(),
+                grants: false,
+                reserved: vec![],
+            },
+            writer: ConnWriter {
+                stream: writer,
+                next_seq: 1,
+            },
+        }
+    }
 }
 
 /// The reading half. With `RESERVATIONS` enabled it answers the plugin's

@@ -8,7 +8,7 @@
 
 use super::codec::{decode, encode_header};
 use super::index::{LIST_CHUNK, Listing};
-use super::store::{Durability, LiveQueues, Opened, QueueBackend, QueueId, QueueStore, Row};
+use super::store::{Durability, Fence, LiveQueues, Opened, QueueBackend, QueueId, QueueStore, Row};
 use crate::modules::hub::wire::DataEvent;
 use async_trait::async_trait;
 use flwrs_core::sqlite::rusqlite::{self, params};
@@ -88,7 +88,9 @@ impl QueueBackend for SqliteQueues {
         &self,
         scene: &str,
         durable: &HashSet<String>,
+        fence: Fence,
     ) -> Result<(), StoreError> {
+        let _ = fence; // per instance: nothing to fence
         let dir = self.scene_dir(scene);
         for file in db_files(&dir) {
             if !durable.contains(node_of(&file)) {
@@ -135,7 +137,13 @@ impl QueueBackend for SqliteQueues {
         }
     }
 
-    async fn drop_stored(&self, scene: &str, node: Option<&str>) -> u64 {
+    async fn drop_stored(
+        &self,
+        scene: &str,
+        node: Option<&str>,
+        _fence: Fence,
+    ) -> Result<u64, StoreError> {
+        // Never fenced: cluster mode refuses SQLite stores to queues.
         let dir = self.scene_dir(scene);
         let files = match node {
             Some(node) => node_files(&dir, node),
@@ -146,7 +154,7 @@ impl QueueBackend for SqliteQueues {
             dropped += count_rows(&file).await.unwrap_or(0);
             delete_files(&file).await;
         }
-        dropped
+        Ok(dropped)
     }
 
     async fn scene_stopped(&self, scene: &str) {
@@ -496,6 +504,7 @@ mod tests {
         QueueId {
             scene: scene.into(),
             node: node.into(),
+            fence: None,
         }
     }
 
@@ -565,7 +574,7 @@ mod tests {
 
         // A fresh start: only durable nodes keep what's stored.
         store
-            .prepare_scene("kept", &HashSet::from(["durable".to_string()]))
+            .prepare_scene("kept", &HashSet::from(["durable".to_string()]), None)
             .await
             .unwrap();
         assert!(node_files(&root.join("kept"), "spill").is_empty());
@@ -575,8 +584,14 @@ mod tests {
         store.scene_stopped("kept").await;
         assert!(root.join("kept").is_dir());
         // A purge of the stopped scene drops it and counts the events.
-        assert_eq!(store.drop_stored("kept", Some("durable")).await, 2);
-        assert_eq!(store.drop_stored("kept", None).await, 0);
+        assert_eq!(
+            store
+                .drop_stored("kept", Some("durable"), None)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(store.drop_stored("kept", None, None).await.unwrap(), 0);
         store.scene_stopped("kept").await;
         assert!(!root.join("kept").exists(), "empty: removed");
 

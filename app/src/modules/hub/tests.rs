@@ -356,6 +356,163 @@ async fn unknown_instance_and_wrong_token_get_shutdown_and_no_event() {
     assert_quiet(&mut link).await;
 }
 
+/// Sends instance `elsewhere` with token `right` to 10.0.0.9:7400 and
+/// [fd00::9]:7400; instance `starting` with that token: later.
+struct FakeRedirector {
+    /// Passes plugins of node `sink` through to this hub.
+    to: Option<Hub>,
+}
+
+#[async_trait::async_trait]
+impl super::service::Redirector for FakeRedirector {
+    async fn locate(
+        &self,
+        init: &crate::modules::hub::wire::InitInfo,
+        _: &super::service::Transport,
+    ) -> super::service::Located {
+        match (init.instance_id.as_str(), init.token.as_str()) {
+            ("sink", TOKEN) if self.to.is_some() => {
+                super::service::Located::Proxy(super::service::Proxy {
+                    instance_id: "b".into(),
+                    address: ("127.0.0.1".into(), 1),
+                    reason: "runs on b".into(),
+                })
+            }
+            ("elsewhere", "right") => super::service::Located::Redirect(super::service::Redirect {
+                hubs: vec![("10.0.0.9".into(), 7400), ("fd00::9".into(), 7400)],
+                reason: "runs on b".into(),
+            }),
+            ("starting", "right") => super::service::Located::Later("starting".into()),
+            _ => super::service::Located::Unknown,
+        }
+    }
+
+    /// Straight to the other hub, as cluster mode's proxy does over its
+    /// channel.
+    async fn proxy(
+        &self,
+        _: super::service::Proxy,
+        initialize: Vec<u8>,
+        transport: super::service::Transport,
+        peer: std::net::SocketAddr,
+        reader: super::service::BoxedReader,
+        writer: super::service::BoxedWriter,
+    ) {
+        let transport = super::service::Transport {
+            via: Some("a".into()),
+            ..transport
+        };
+        if let Some(to) = &self.to {
+            to.serve_relayed(reader, writer, peer, transport, initialize)
+                .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn plugins_are_passed_through_to_the_hub_that_runs_their_node() {
+    let b = start_hub(config()).await;
+    let a = start_hub(config()).await;
+    a.hub.set_redirector(std::sync::Arc::new(FakeRedirector {
+        to: Some(b.hub.clone()),
+    }));
+    // B, asked again, would pass it on too: it never does twice.
+    b.hub.set_redirector(std::sync::Arc::new(FakeRedirector {
+        to: Some(a.hub.clone()),
+    }));
+    // Not expected on B yet: closed, and nothing reaches A again.
+    let mut plugin = FakePlugin::connect(&a.hub).await;
+    plugin.send(&sink_init("sink", TOKEN)).await;
+    assert!(plugin.recv().await.is_none(), "closed without Shutdown");
+
+    let mut link = b.hub.expect(expected("sink", PluginType::Sink));
+    // Through A to B, which accepts it: events flow both ways.
+    let (mut plugin, conn_id, _) = {
+        let mut plugin = FakePlugin::connect(&a.hub).await;
+        plugin.send(&sink_init("sink", TOKEN)).await;
+        let response: InitializeResponse = plugin.recv_msg().await;
+        assert_eq!(response.protocol_version, PROTOCOL_VERSION);
+        match next(&mut link).await {
+            HubEvent::Connected { conn_id, .. } => (plugin, conn_id, response),
+            other => panic!("expected Connected, got {other:?}"),
+        }
+    };
+    let _ = conn_id;
+    link.sender()
+        .send_event(&data("hello", None))
+        .await
+        .unwrap();
+    let frame = plugin.recv().await.unwrap();
+    assert_eq!(frame.code(), MsgCode::Event);
+    // The wrong token: refused, as before.
+    let mut stranger = FakePlugin::connect(&a.hub).await;
+    stranger.send(&sink_init("sink", "wrong")).await;
+    let shutdown: Shutdown = stranger.recv_msg().await;
+    assert_eq!(shutdown.reason, "unknown instance id or wrong credentials");
+}
+
+#[tokio::test]
+async fn plugins_of_nodes_running_elsewhere_are_redirected_when_they_follow() {
+    let hub = start_hub(config()).await;
+    hub.hub
+        .set_redirector(std::sync::Arc::new(FakeRedirector { to: None }));
+    let mut link = hub.hub.expect(expected("sink", PluginType::Sink));
+
+    let mut plugin = FakePlugin::connect(&hub.hub).await;
+    plugin
+        .send(&with_caps(
+            sink_init("elsewhere", "right"),
+            &[Capability::Redirect],
+        ))
+        .await;
+    let shutdown: Shutdown = plugin.recv_msg().await;
+    plugin.expect_closed().await;
+    assert_eq!(shutdown.reason, "runs on b");
+    let hubs: Vec<_> = shutdown
+        .redirect
+        .unwrap()
+        .hubs
+        .into_iter()
+        .map(|h| (h.host, h.port))
+        .collect();
+    assert_eq!(
+        hubs,
+        [
+            ("10.0.0.9".to_string(), 7400),
+            ("fd00::9".to_string(), 7400)
+        ]
+    );
+
+    // A known node with nowhere to go now, or a plugin that doesn't follow
+    // redirects: closed without a word, so it comes back later.
+    for init in [
+        with_caps(sink_init("starting", "right"), &[Capability::Redirect]),
+        sink_init("elsewhere", "right"),
+    ] {
+        let mut plugin = FakePlugin::connect(&hub.hub).await;
+        plugin.send(&init).await;
+        assert!(plugin.recv().await.is_none(), "closed without Shutdown");
+    }
+    // The wrong token: refused as before.
+    for init in [with_caps(
+        sink_init("elsewhere", "wrong"),
+        &[Capability::Redirect],
+    )] {
+        let mut plugin = FakePlugin::connect(&hub.hub).await;
+        plugin.send(&init).await;
+        let shutdown: Shutdown = plugin.recv_msg().await;
+        assert_eq!(shutdown.redirect, None);
+        assert_eq!(shutdown.reason, "unknown instance id or wrong credentials");
+    }
+    // A node expected here is accepted here, whatever the redirector says.
+    connected(
+        &hub.hub,
+        &mut link,
+        with_caps(sink_init("sink", TOKEN), &[Capability::Redirect]),
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn mismatched_declarations_are_rejected_with_reasons() {
     let hub = start_hub(config()).await;
@@ -1773,6 +1930,7 @@ mod reservations {
                     },
                 )]),
             )
+            .await
             .unwrap();
         let mut link = hub.hub.expect(expected("sink", PluginType::Sink));
         let (mut plugin, _, response) =

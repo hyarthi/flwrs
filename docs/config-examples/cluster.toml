@@ -36,11 +36,15 @@ enabled = true
 instance_id = "flwrs-0"      # FLWRS_INSTANCE_ID wins: set it per instance
 secret_file = "/run/secrets/flwrs-cluster"   # the same on every instance (or FLWRS_CLUSTER_SECRET)
 labels = { zone = "a" }
-# lease_ttl = "15s"; lease_renew_every = "5s"; check_every = "5s"
+# lease_ttl = "15s"; lease_renew_every = "5s"; check_every = "5s"; drain_timeout = "60s"
 
-[cluster.internal]           # UDP: change notices between instances
+[cluster.internal]           # UDP and TCP: change notices, plugins passed through
 port = 7402
 advertise = "flwrs-0.flwrs.svc"  # how the others reach this one; FLWRS_CLUSTER_ADVERTISE wins
+
+[cluster.remote_plugins]      # remote plugins connecting to an instance that doesn't run their node
+redirect = true               # they may be sent here; false behind a shared address (an ingress): passed through instead
+# host = "flwrs-0.example.com"; port = 30400; tls_port = 30401   # where plugins reach this hub, if not the advertised host and the hub's ports
 
 [cluster.files]              # uploaded files and plugin packages, shared by every instance (required)
 type = "s3"                  # or "local" (root: a folder every instance mounts), "gcs", "azure"

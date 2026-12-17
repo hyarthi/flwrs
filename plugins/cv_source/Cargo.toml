@@ -29,6 +29,11 @@ required-features = ["gstreamer-helper"]
 test = false
 
 [[bin]]
+name = "flwrs-cv-source-probe"
+path = "src/bin/probe.rs"
+test = false
+
+[[bin]]
 name = "flwrs-cv-source-config"
 path = "src/bin/config.rs"
 test = false # no unit tests of its own

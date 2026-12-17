@@ -35,6 +35,7 @@ use crate::modules::supervisor::{
     DeliverySpec, Launch, NodeHandle, NodeOutput, NodeSpec, NodeState, NodeStatus, Output,
     Surroundings, supervise, workdir,
 };
+use flwrs_core::store::StoreError;
 use flwrs_plugin::package::configure::ReleasingNode;
 use flwrs_plugin::schema::payload::PluginPayload;
 use flwrs_plugin::schema::protocol::EventMetadata;
@@ -695,6 +696,7 @@ fn new_queue(
     let id = QueueId {
         scene: scene_id.to_string(),
         node: planned.spec.node_id.clone(),
+        fence: crate::modules::cluster::fence(scene_id),
     };
     // Checked by `Plan::new`.
     let store = || {
@@ -1075,7 +1077,7 @@ pub(crate) fn nodes_to_start(
 
 /// Takes what the plan's nodes declare, for the scene, all at once; refused
 /// with a line per clash, changing nothing.
-fn declare(
+async fn declare(
     reservations: &Reservations,
     scene_id: &str,
     plan: &Plan,
@@ -1096,12 +1098,8 @@ fn declare(
         .collect();
     reservations
         .declare_scene(scene_id, &nodes)
-        .map_err(|conflicts| {
-            conflicts
-                .iter()
-                .map(|(node, c)| c.line(&format!("node {node}")))
-                .collect()
-        })
+        .await
+        .map_err(|refusal| refusal.lines())
 }
 
 impl RunningScene {
@@ -1126,7 +1124,7 @@ impl RunningScene {
         let plan = Plan::new(snapshot, ctx)?;
         let scene_id = snapshot.scene.id.clone();
         let reservations = ctx.hub.reservations();
-        declare(&reservations, &scene_id, &plan, |_| true)?;
+        declare(&reservations, &scene_id, &plan, |_| true).await?;
         let mut scene = Self {
             reservations,
             catchers: Catchers::new(&snapshot.scene.id),
@@ -1139,7 +1137,10 @@ impl RunningScene {
             packages: vec![],
             uploads: vec![],
         };
-        scene.clean_spool(&plan).await;
+        if let Err(problem) = scene.clean_spool(&plan).await {
+            scene.reservations.release_scene(&scene.scene_id);
+            return Err(vec![problem]);
+        }
         scene.apply(plan, ctx, true).await;
         log::info!(
             "[{}] scene started with {} nodes (max_hops {})",
@@ -1167,7 +1168,9 @@ impl RunningScene {
                 .iter()
                 .any(|n| n.id == planned.spec.node_id && n.stays_for(planned))
         };
-        declare(&self.reservations, &self.scene_id, &plan, fresh).map_err(ReloadError::Reserved)?;
+        declare(&self.reservations, &self.scene_id, &plan, fresh)
+            .await
+            .map_err(ReloadError::Reserved)?;
         let summary = self.apply(plan, ctx, false).await;
         log::info!(
             "[{}] scene reloaded: {summary} (max_hops {})",
@@ -1492,8 +1495,11 @@ impl RunningScene {
 
     /// Before a fresh start: every store sets the scene up; what's left of
     /// nodes that don't keep a durable queue in it (now) is from an earlier
-    /// run and goes, durable nodes adopt theirs.
-    async fn clean_spool(&self, plan: &Plan) {
+    /// run and goes, durable nodes adopt theirs. Fails only when a store
+    /// fences the scene off (cluster mode: another instance has taken it
+    /// over); other failures are warnings.
+    async fn clean_spool(&self, plan: &Plan) -> Result<(), String> {
+        let fence = crate::modules::cluster::fence(&self.scene_id);
         for store in self.stores.all() {
             let durable: std::collections::HashSet<String> = plan
                 .nodes
@@ -1503,14 +1509,19 @@ impl RunningScene {
                 })
                 .map(|n| n.spec.node_id.clone())
                 .collect();
-            if let Err(err) = store.prepare_scene(&self.scene_id, &durable).await {
-                log::warn!(
+            match store.prepare_scene(&self.scene_id, &durable, fence).await {
+                Ok(()) => {}
+                Err(err @ StoreError::Fenced(_)) => {
+                    return Err(format!("queue store {}: {err}", store.name()));
+                }
+                Err(err) => log::warn!(
                     "[{}] couldn't prepare queue store {}: {err}",
                     self.scene_id,
                     store.name()
-                );
+                ),
             }
         }
+        Ok(())
     }
 }
 

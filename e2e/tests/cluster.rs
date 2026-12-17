@@ -1,7 +1,9 @@
 //! Cluster mode, end to end: several server processes on one backbone,
 //! with short leases (3 s): membership, one assigner, an instance waiting
 //! for an id another holds, the change feed (a scene made on one instance in
-//! another's live list), failover after a kill, a graceful leave.
+//! another's live list), failover after a kill, a graceful leave; a remote
+//! plugin given an instance that doesn't run its scene, redirected to the
+//! one that does, and following the scene when its owner dies.
 //!
 //! The refusals and the single-server probes always run. The backbone tests
 //! run when `FLWRS_TEST_POSTGRES`, `FLWRS_TEST_MYSQL` or `FLWRS_TEST_MARIADB`
@@ -11,8 +13,8 @@
 mod common;
 
 use common::{
-    Server, base_config, call, free_port, run_to_exit, server_binary, spawn, start_server,
-    unique_name, wait_for_port, wait_ready,
+    Server, base_config, call, free_port, install, package, run_to_exit, server_binary, spawn,
+    start_server, target_dir, unique_name, wait_for_port, wait_ready,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -148,6 +150,7 @@ files_dir = "files"
 [cluster]
 enabled = true
 {id}secret = "{secret}"
+labels = {{ api = "{port}" }}
 lease_ttl = "3s"
 lease_renew_every = "1s"
 check_every = "1s"
@@ -166,6 +169,7 @@ root = "{files}"
             .replace('\\', "/"),
         secret = SECRET,
         base = base,
+        port = port,
         backend = backbone.backend,
         url = backbone.url,
         tls = backbone.tls,
@@ -443,6 +447,10 @@ async fn cluster_life(
     );
 
     let scenes = scenes_spread(client, &servers).await;
+    tunnels_need_one_instance(client, &servers).await;
+    #[cfg(unix)]
+    let assigner = paused_owner(client, &servers).await;
+    drained(client, &servers, &scenes).await;
 
     // A newcomer with node-1's id waits while node-1 lives.
     let dir = tempfile::tempdir().unwrap();
@@ -529,6 +537,60 @@ async fn cluster_life(
         })
         .await;
     }
+}
+
+/// An instance drained through another's API: its scenes move to the
+/// others, it stays ready and says it's draining; undrained, it's active.
+async fn drained(client: &reqwest::Client, servers: &[Server], scenes: &[String]) {
+    let (_, body) = get(client, &servers[0], "/cluster/instances").await;
+    let assigner = live(&body).1[0].clone();
+    let on = placed(&body, scenes).expect("placed");
+    // One running scenes, not the assigner.
+    let target = on
+        .values()
+        .find(|i| **i != assigner)
+        .expect("a scene off the assigner")
+        .clone();
+    let index: usize = target.strip_prefix("node-").unwrap().parse().unwrap();
+    let other = servers
+        .iter()
+        .find(|s| s.base != servers[index].base)
+        .unwrap();
+    let path = format!("{}/cluster/instances/by-id/{target}/drain", other.base);
+    let (status, body) = call(client, Method::POST, &path, None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["state"], "draining", "{body}");
+    until_instances(client, &servers[0], "the drained one's scenes moved", |b| {
+        placed(b, scenes).is_some_and(|on| on.values().all(|i| *i != target))
+    })
+    .await;
+    let (status, own) = get(client, &servers[index], "/cluster/instances").await;
+    assert_eq!(status, 200, "{own}");
+    assert_eq!(own["self"]["state"], "draining", "{own:#}");
+    let row = own["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == json!(target))
+        .unwrap();
+    assert_eq!(row["state"], "draining", "{own:#}");
+    let (status, ready) = get(client, &servers[index], "/health/ready").await;
+    assert_eq!(status, 200, "still ready while draining: {ready}");
+    let (status, body) = call(client, Method::DELETE, &path, None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["state"], "active", "{body}");
+    until_instances(client, &servers[index], "active again", |b| {
+        b["self"]["state"] == "active"
+    })
+    .await;
+    let (status, body) = call(
+        client,
+        Method::POST,
+        &format!("{}/cluster/instances/by-id/nobody/drain", other.base),
+        None,
+    )
+    .await;
+    assert_eq!(status, 404, "{body}");
 }
 
 /// Where each of `scenes` runs: assigned and its lease held by the same
@@ -709,6 +771,241 @@ async fn scenes_spread(client: &reqwest::Client, servers: &[Server]) -> Vec<Stri
     scenes
 }
 
+/// Two scenes joined by a tunnel, each requiring another instance (by its
+/// `api` label): the first runs; the second, which could run alone, can't
+/// run with it, so its check says so and enabling it is refused.
+async fn tunnels_need_one_instance(client: &reqwest::Client, servers: &[Server]) {
+    let api = |server: &Server| {
+        server
+            .base
+            .trim_end_matches("/api")
+            .rsplit_once(':')
+            .unwrap()
+            .1
+            .to_string()
+    };
+    let broadcast = unique_name("joined");
+    let mut ids = vec![];
+    for (server, node) in [
+        (
+            &servers[0],
+            json!({"plugin_id": "flwrs.tunnel-sink", "config": {"launch": "local",
+            "launch_args": {"broadcast_id": broadcast,
+                "schema": {"fields": [{"key": "text", "type": "STRING"}]}}}}),
+        ),
+        (
+            &servers[1],
+            json!({"plugin_id": "flwrs.tunnel-source", "config": {"launch": "local",
+            "launch_args": {"broadcast_id": broadcast}}}),
+        ),
+    ] {
+        let (status, scene) = call(
+            client,
+            Method::POST,
+            &format!("{}/scenes", servers[0].base),
+            Some(json!({"name": unique_name("joined")})),
+        )
+        .await;
+        assert!(status < 300, "{status} {scene}");
+        let id = scene["id"].as_str().unwrap().to_string();
+        let base = format!("{}/scenes/by-id/{id}", servers[0].base);
+        let groups = json!([{"id": "here", "family": "placement",
+            "policy": {"strategy": "pack", "required": true, "labels": {"api": api(server)}}}]);
+        let (status, body) = call(
+            client,
+            Method::PUT,
+            &base,
+            Some(json!({"name": scene["name"], "groups": groups})),
+        )
+        .await;
+        assert!(status < 300, "{status} {body}");
+        let (status, body) = call(client, Method::POST, &format!("{base}/nodes"), Some(node)).await;
+        assert!(status < 300, "{status} {body}");
+        ids.push(id);
+    }
+    let (status, body) = call(
+        client,
+        Method::POST,
+        &format!("{}/scenes/by-id/{}/enable", servers[0].base, ids[0]),
+        None,
+    )
+    .await;
+    assert!(status < 300, "{status} {body}");
+    let (status, check) = get(
+        client,
+        &servers[2],
+        &format!("/scenes/by-id/{}/check", ids[1]),
+    )
+    .await;
+    assert_eq!(status, 200, "{check}");
+    let problems = check["problems"].to_string();
+    assert!(
+        problems.contains(&format!("shares tunnels with scene(s) {}", ids[0]))
+            && problems.contains("can run them all"),
+        "{check:#}"
+    );
+    let (status, body) = call(
+        client,
+        Method::POST,
+        &format!("{}/scenes/by-id/{}/enable", servers[0].base, ids[1]),
+        None,
+    )
+    .await;
+    assert_eq!(status, 409, "{body}");
+    // Apart again: nothing to say.
+    let (status, body) = call(
+        client,
+        Method::POST,
+        &format!("{}/scenes/by-id/{}/disable", servers[0].base, ids[0]),
+        None,
+    )
+    .await;
+    assert!(status < 300, "{status} {body}");
+    let (_, check) = get(
+        client,
+        &servers[2],
+        &format!("/scenes/by-id/{}/check", ids[1]),
+    )
+    .await;
+    assert!(
+        !check["problems"].to_string().contains("shares tunnels"),
+        "{check:#}"
+    );
+}
+
+/// A scene with a durable queue whose owner stalls (SIGSTOP) past its
+/// lease: it moves, its new owner adopts the queue (raising the queue
+/// store's fence), and the old one, going on, stops it rather than run it
+/// too. The assigner afterwards.
+#[cfg(unix)]
+async fn paused_owner(client: &reqwest::Client, servers: &[Server]) -> String {
+    let (status, scene) = call(
+        client,
+        Method::POST,
+        &format!("{}/scenes", servers[0].base),
+        Some(json!({"name": unique_name("paused")})),
+    )
+    .await;
+    assert!(status < 300, "{status} {scene}");
+    let scene = scene["id"].as_str().unwrap().to_string();
+    let base = format!("{}/scenes/by-id/{scene}", servers[0].base);
+    let broadcast = unique_name("paused");
+    let (status, sink) = call(
+        client,
+        Method::POST,
+        &format!("{base}/nodes"),
+        Some(
+            json!({"plugin_id": "flwrs.tunnel-sink", "config": {"launch": "local",
+            "launch_args": {"broadcast_id": broadcast,
+                "schema": {"fields": [{"key": "text", "type": "STRING"}]}}}}),
+        ),
+    )
+    .await;
+    assert!(status < 300, "{status} {sink}");
+    let (status, source) = call(
+        client,
+        Method::POST,
+        &format!("{base}/nodes"),
+        Some(
+            json!({"plugin_id": "flwrs.tunnel-source", "config": {"launch": "local",
+            "launch_args": {"broadcast_id": broadcast},
+            "runtime": {"queue": {"durable": true}}}}),
+        ),
+    )
+    .await;
+    assert!(status < 300, "{status} {source}");
+    let source = source["id"].as_str().unwrap().to_string();
+    let (status, body) = call(client, Method::POST, &format!("{base}/enable"), None).await;
+    assert!(status < 300, "{status} {body}");
+    let one = [scene.clone()];
+    let body = until_instances(client, &servers[0], "the paused scene placed", |b| {
+        placed(b, &one).is_some()
+    })
+    .await;
+    let first = placed(&body, &one).unwrap()[&scene].clone();
+    let server_of = |instance: &str| {
+        let i: usize = instance.strip_prefix("node-").unwrap().parse().unwrap();
+        &servers[i]
+    };
+    let durable_here = |b: &Value| {
+        b["state"] == "RUNNING"
+            && b["placement"]["here"] == json!(true)
+            && b["nodes"].as_array().is_some_and(|nodes| {
+                nodes
+                    .iter()
+                    .any(|n| n["node_id"] == json!(source) && n["queue"]["durable"] == json!(true))
+            })
+    };
+    until_status(
+        client,
+        server_of(&first),
+        &scene,
+        "running with a durable queue",
+        durable_here,
+    )
+    .await;
+
+    // The owner stalls: past its lease, the scene goes to another.
+    let stalled = server_of(&first);
+    common::pause(stalled, true);
+    let watcher = servers.iter().find(|s| s.base != stalled.base).unwrap();
+    let body = until_instances(client, watcher, "the paused scene moved", |b| {
+        placed(b, &one).is_some_and(|on| on[&scene] != first)
+    })
+    .await;
+    let second = placed(&body, &one).unwrap()[&scene].clone();
+    until_status(
+        client,
+        server_of(&second),
+        &scene,
+        "adopted by its new owner",
+        durable_here,
+    )
+    .await;
+
+    // Going on, the stalled one finds its lease gone and stops the scene.
+    common::pause(stalled, false);
+    until_status(client, stalled, &scene, "stopped where it stalled", |b| {
+        b["state"] == "STOPPED" && b["placement"]["instance_id"] == json!(second)
+    })
+    .await;
+    let running = scene_status(client, server_of(&second), &scene).await;
+    assert!(durable_here(&running), "{running:#}");
+
+    // A purge sent to an instance that doesn't run the scene is refused
+    // (it would drop the owner's queue).
+    let other = servers
+        .iter()
+        .find(|s| s.base != server_of(&second).base)
+        .unwrap();
+    let spool = format!("{}/scenes/by-id/{scene}/spool", other.base);
+    let (status, body) = call(client, Method::DELETE, &spool, None).await;
+    assert_eq!(status, 409, "{body}");
+
+    let (status, body) = call(client, Method::POST, &format!("{base}/disable"), None).await;
+    assert!(status < 300, "{status} {body}");
+    // Once nobody runs it, any instance may.
+    let deadline = Instant::now() + FAILOVER;
+    loop {
+        let (status, body) = call(client, Method::DELETE, &spool, None).await;
+        if status == 200 {
+            break;
+        }
+        assert!(
+            status == 409 && Instant::now() < deadline,
+            "{status} {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let all: Vec<String> = (0..servers.len()).map(|i| format!("node-{i}")).collect();
+    let body = until_instances(client, &servers[0], "all back, one assigner", |b| {
+        let (alive, assigners) = live(b);
+        alive == all && assigners.len() == 1
+    })
+    .await;
+    live(&body).1[0].clone()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn three_instances_share_a_postgres_backbone() {
     match postgres() {
@@ -730,5 +1027,385 @@ async fn three_instances_share_a_mariadb_backbone() {
     match mysql("FLWRS_TEST_MARIADB") {
         Some(backbone) => three_instances_share(backbone).await,
         None => eprintln!("skipped: FLWRS_TEST_MARIADB isn't set"),
+    }
+}
+
+/// A process killed when dropped (the remote plugin).
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A remote ticker node: its plugin is given two instances that don't run
+/// the scene, reaches the one that does (redirected, or with `redirect`
+/// off on every instance, passed through), and when that one dies, ends up
+/// on the scene's new owner.
+async fn remote_plugins_follow_their_scene(backbone: Backbone, redirect: bool) {
+    let binary = server_binary();
+    let work = tempfile::tempdir().unwrap();
+    let zip = tokio::task::spawn_blocking({
+        let out = work.path().to_path_buf();
+        move || package("ticker", &out)
+    });
+    let prefix = unique_name("cl");
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut servers = vec![];
+    for (i, dir) in dirs.iter().enumerate() {
+        let port = free_port();
+        let mut config = cluster_config(port, &backbone, &prefix, Some(&format!("node-{i}")));
+        if !redirect {
+            config.push_str("\n[cluster.remote_plugins]\nredirect = false\n");
+        }
+        servers.push((port, spawn(dir.path(), &binary, &config, port, &[])));
+    }
+    let client = reqwest::Client::new();
+    for (port, server) in &servers {
+        wait_for_port(*port, "an instance");
+        wait_ready(&client, server).await;
+    }
+    // By instance id.
+    let mut servers: std::collections::BTreeMap<String, Server> = servers
+        .into_iter()
+        .enumerate()
+        .map(|(i, (_, s))| (format!("node-{i}"), s))
+        .collect();
+    let zip = zip.await.unwrap();
+    install(&client, &servers["node-0"].base, &zip).await;
+
+    let (status, scene) = call(
+        &client,
+        Method::POST,
+        &format!("{}/scenes", servers["node-1"].base),
+        Some(json!({"name": unique_name("remote")})),
+    )
+    .await;
+    assert!(status < 300, "{status} {scene}");
+    let scene = scene["id"].as_str().unwrap().to_string();
+    let base = format!("{}/scenes/by-id/{scene}", servers["node-1"].base);
+    let remote_id = unique_name("ticker");
+    let token = "e2e-remote-token-0123456789abcdef";
+    let (status, node) = call(
+        &client,
+        Method::POST,
+        &format!("{base}/nodes"),
+        Some(json!({"plugin_id": "ticker", "config": {"launch": "remote",
+            "remote_id": remote_id, "token": token}})),
+    )
+    .await;
+    assert!(status < 300, "{status} {node}");
+    let node = node["id"].as_str().unwrap().to_string();
+    let (status, body) = call(&client, Method::POST, &format!("{base}/enable"), None).await;
+    assert!(status < 300, "{status} {body}");
+
+    let one = [scene.clone()];
+    let body = until_instances(
+        &client,
+        &servers["node-0"],
+        "the remote scene placed",
+        |b| placed(b, &one).is_some(),
+    )
+    .await;
+    let owner = placed(&body, &one).unwrap()[&scene].clone();
+    let addresses = |id: &str| {
+        body["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == json!(id))
+            .unwrap()["addresses"]
+            .clone()
+    };
+    assert_eq!(
+        addresses(&owner)["redirect"].is_string(),
+        redirect,
+        "redirects taken unless turned off: {body:#}"
+    );
+    // The plugin is given the other instances' hubs.
+    let ports: Vec<String> = servers
+        .keys()
+        .filter(|id| **id != owner)
+        .map(|id| {
+            let hub = addresses(id)["hub"].as_str().unwrap().to_string();
+            hub.rsplit_once(':').unwrap().1.to_string()
+        })
+        .collect();
+    let hosts = vec!["127.0.0.1"; ports.len()].join(",");
+    let hub_port = ports.join(",");
+    let ticker = target_dir("ticker")
+        .join("debug")
+        .join(format!("flwrs-ticker{}", std::env::consts::EXE_SUFFIX));
+    let _plugin = Killed(
+        std::process::Command::new(&ticker)
+            .args([
+                "--id",
+                &remote_id,
+                "--host",
+                &hosts,
+                "--port",
+                &hub_port,
+                "--interval",
+                "200ms",
+            ])
+            .env("FLWRS_TOKEN", token)
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("{}: {e}", ticker.display())),
+    );
+    let ticking = |b: &Value| {
+        b["state"] == "RUNNING"
+            && b["nodes"].as_array().is_some_and(|nodes| {
+                nodes.iter().any(|n| {
+                    n["node_id"] == json!(node)
+                        && n["status"]["state"] == "RUNNING"
+                        && n["counters"]["emitted"].as_u64().is_some_and(|e| e > 0)
+                })
+            })
+    };
+    until_status(
+        &client,
+        &servers[&owner],
+        &scene,
+        "the redirected plugin running on the owner",
+        ticking,
+    )
+    .await;
+
+    // The owner dies: the scene moves, and the plugin finds it there (its
+    // connection lost, the redirect's hub gone: back to the hub it was given,
+    // which runs it now or sends it on).
+    let mut dead = servers.remove(&owner).unwrap();
+    dead.child.kill().unwrap();
+    dead.child.wait().unwrap();
+    let watcher = servers.values().next().unwrap();
+    let body = until_instances(&client, watcher, "the remote scene moved", |b| {
+        placed(b, &one).is_some_and(|on| on[&scene] != owner)
+    })
+    .await;
+    let next = placed(&body, &one).unwrap()[&scene].clone();
+    until_status(
+        &client,
+        &servers[&next],
+        &scene,
+        "the plugin running on the new owner",
+        ticking,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_plugins_follow_their_scene_on_postgres() {
+    match postgres() {
+        Some(backbone) => remote_plugins_follow_their_scene(backbone, true).await,
+        None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_plugins_are_passed_through_on_postgres() {
+    match postgres() {
+        Some(backbone) => remote_plugins_follow_their_scene(backbone, false).await,
+        None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
+    }
+}
+
+/// Events waiting in a durable queue when their scene's owner dies are
+/// delivered by its next owner: each of them, once. The queue belongs to a
+/// remote debug sink that isn't running yet, so they wait there; the
+/// events come from inject (into a tunnel source).
+async fn durable_events_survive_a_move(backbone: Backbone) {
+    const EVENTS: usize = 20;
+    let binary = server_binary();
+    let work = tempfile::tempdir().unwrap();
+    let zip = tokio::task::spawn_blocking({
+        let out = work.path().to_path_buf();
+        move || package("debug_sink", &out)
+    });
+    let prefix = unique_name("cl");
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut servers = vec![];
+    for (i, dir) in dirs.iter().enumerate() {
+        let port = free_port();
+        let config = cluster_config(port, &backbone, &prefix, Some(&format!("node-{i}")));
+        servers.push((port, spawn(dir.path(), &binary, &config, port, &[])));
+    }
+    let client = reqwest::Client::new();
+    for (port, server) in &servers {
+        wait_for_port(*port, "an instance");
+        wait_ready(&client, server).await;
+    }
+    let mut servers: std::collections::BTreeMap<String, Server> = servers
+        .into_iter()
+        .enumerate()
+        .map(|(i, (_, s))| (format!("node-{i}"), s))
+        .collect();
+    let zip = zip.await.unwrap();
+    install(&client, &servers["node-0"].base, &zip).await;
+
+    let (status, scene) = call(
+        &client,
+        Method::POST,
+        &format!("{}/scenes", servers["node-0"].base),
+        Some(json!({"name": unique_name("durable")})),
+    )
+    .await;
+    assert!(status < 300, "{status} {scene}");
+    let scene = scene["id"].as_str().unwrap().to_string();
+    let base = format!("{}/scenes/by-id/{scene}", servers["node-0"].base);
+    let node = |body: Value| {
+        let client = client.clone();
+        let url = format!("{base}/nodes");
+        async move {
+            let (status, node) = call(&client, Method::POST, &url, Some(body)).await;
+            assert!(status < 300, "{status} {node}");
+            node["id"].as_str().unwrap().to_string()
+        }
+    };
+    let broadcast = unique_name("durable");
+    node(
+        json!({"plugin_id": "flwrs.tunnel-sink", "config": {"launch": "local",
+        "launch_args": {"broadcast_id": broadcast,
+            "schema": {"fields": [{"key": "text", "type": "STRING"}]}}}}),
+    )
+    .await;
+    let source = node(
+        json!({"plugin_id": "flwrs.tunnel-source", "config": {"launch": "local",
+        "launch_args": {"broadcast_id": broadcast}}}),
+    )
+    .await;
+    let remote_id = unique_name("debug");
+    let token = "e2e-durable-token-0123456789abcdef";
+    let sink = node(
+        json!({"plugin_id": "debug-sink", "config": {"launch": "remote",
+        "remote_id": remote_id, "token": token,
+        "runtime": {"queue": {"durable": true}}}}),
+    )
+    .await;
+    let (status, edge) = call(
+        &client,
+        Method::POST,
+        &format!("{base}/edges"),
+        Some(json!({"source_node_id": source, "target_node_id": sink})),
+    )
+    .await;
+    assert!(status < 300, "{status} {edge}");
+    let (status, body) = call(&client, Method::POST, &format!("{base}/enable"), None).await;
+    assert!(status < 300, "{status} {body}");
+
+    let one = [scene.clone()];
+    let body = until_instances(&client, &servers["node-0"], "placed", |b| {
+        placed(b, &one).is_some()
+    })
+    .await;
+    let owner = placed(&body, &one).unwrap()[&scene].clone();
+    let waiting = |count: usize| {
+        let sink = sink.clone();
+        move |b: &Value| {
+            b["state"] == "RUNNING"
+                && b["placement"]["here"] == json!(true)
+                && b["nodes"].as_array().is_some_and(|nodes| {
+                    nodes.iter().any(|n| {
+                        n["node_id"] == json!(sink)
+                            && n["queue"]["durable"] == json!(true)
+                            && n["queue"]["disk_len"] == json!(count)
+                    })
+                })
+        }
+    };
+    until_status(&client, &servers[&owner], &scene, "running", waiting(0)).await;
+    let inject = format!(
+        "{}/scenes/by-id/{scene}/nodes/by-id/{source}/inject",
+        servers[&owner].base
+    );
+    for i in 0..EVENTS {
+        let (status, report) = call(
+            &client,
+            Method::POST,
+            &inject,
+            Some(json!({"payload": {"text": format!("e{i}")}})),
+        )
+        .await;
+        assert_eq!(status, 200, "{report}");
+    }
+    until_status(
+        &client,
+        &servers[&owner],
+        &scene,
+        "every event stored",
+        waiting(EVENTS),
+    )
+    .await;
+
+    // The owner dies with them stored: the next owner adopts the queue.
+    let mut dead = servers.remove(&owner).unwrap();
+    dead.child.kill().unwrap();
+    dead.child.wait().unwrap();
+    let watcher = servers.values().next().unwrap();
+    let body = until_instances(&client, watcher, "moved", |b| {
+        placed(b, &one).is_some_and(|on| on[&scene] != owner)
+    })
+    .await;
+    let next = placed(&body, &one).unwrap()[&scene].clone();
+    until_status(
+        &client,
+        &servers[&next],
+        &scene,
+        "adopted with every event",
+        waiting(EVENTS),
+    )
+    .await;
+
+    // The sink comes: it gets each event once.
+    let hub = body["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == json!(next))
+        .unwrap()["addresses"]["hub"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (host, port) = hub.rsplit_once(':').unwrap();
+    let program = target_dir("debug_sink")
+        .join("debug")
+        .join(format!("flwrs-debug-sink{}", std::env::consts::EXE_SUFFIX));
+    let events_dir = work.path().join("events");
+    let _plugin = Killed(
+        std::process::Command::new(&program)
+            .args(["--id", &remote_id, "--host", host, "--port", port, "--dir"])
+            .arg(&events_dir)
+            .env("FLWRS_TOKEN", token)
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("{}: {e}", program.display())),
+    );
+    until_status(&client, &servers[&next], &scene, "delivered", waiting(0)).await;
+    let (status, page) = get(
+        &client,
+        &servers[&next],
+        &format!("/scenes/by-id/{scene}/nodes/by-id/{sink}/events?limit=1000&order=oldest"),
+    )
+    .await;
+    assert_eq!(status, 200, "{page}");
+    let mut texts: Vec<String> = page["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["payload"]["text"].as_str().unwrap_or("?").to_string())
+        .collect();
+    texts.sort();
+    let mut want: Vec<String> = (0..EVENTS).map(|i| format!("e{i}")).collect();
+    want.sort();
+    assert_eq!(texts, want, "each event once: {page:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn durable_events_survive_a_move_on_postgres() {
+    match postgres() {
+        Some(backbone) => durable_events_survive_a_move(backbone).await,
+        None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
     }
 }

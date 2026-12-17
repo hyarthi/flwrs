@@ -21,6 +21,7 @@ struct Fake {
     feed: Mutex<BTreeMap<String, i64>>,
     joins: Mutex<Vec<String>>,
     left: Mutex<Vec<String>>,
+    drains: Mutex<Vec<bool>>,
     reports: Mutex<Vec<(String, String)>>,
     resolved: Mutex<Vec<String>>,
     /// Capabilities pushed after joining.
@@ -84,6 +85,11 @@ impl Backbone for Fake {
         self.capabilities.lock().push(caps.clone());
         Ok(Some(self.bump()))
     }
+    async fn set_draining(&self, _: &str, draining: bool) -> Result<Option<i64>, StoreError> {
+        self.check()?;
+        self.drains.lock().push(draining);
+        Ok(Some(self.bump()))
+    }
     async fn leave(&self, _: &str, inc: &str) -> Result<i64, StoreError> {
         self.check()?;
         self.left.lock().push(inc.into());
@@ -91,7 +97,24 @@ impl Backbone for Fake {
     }
     async fn members(&self, _: Duration) -> Result<Vec<MemberRow>, StoreError> {
         self.check()?;
-        Ok(vec![])
+        // Its own row once a test drains it (none before: nothing else
+        // here reads them).
+        let Some(&draining) = self.drains.lock().last() else {
+            return Ok(vec![]);
+        };
+        let incarnation = self.joins.lock().last().cloned().unwrap_or_default();
+        Ok(vec![MemberRow {
+            id: "me".into(),
+            incarnation,
+            state: if draining { "draining" } else { "active" }.into(),
+            alive: true,
+            addresses: serde_json::json!({}),
+            labels: serde_json::json!({}),
+            capabilities: serde_json::json!({}),
+            join_time: String::new(),
+            heartbeat_time: String::new(),
+            heartbeat_age_ms: 0,
+        }])
     }
     async fn version(&self) -> Result<i64, StoreError> {
         self.check()?;
@@ -148,6 +171,17 @@ impl Backbone for Fake {
     async fn holders(&self, _: &str) -> Result<Vec<(String, Holder)>, StoreError> {
         Ok(vec![])
     }
+    async fn last_epoch(&self, _: &str) -> Result<Option<i64>, StoreError> {
+        Ok(None)
+    }
+    async fn prune_leases(
+        &self,
+        _: &str,
+        _: &std::collections::HashSet<String>,
+        _: Duration,
+    ) -> Result<u64, StoreError> {
+        Ok(0)
+    }
     async fn assignments(&self) -> Result<Vec<Assignment>, StoreError> {
         self.check()?;
         Ok(self.assignments.lock().clone())
@@ -189,6 +223,26 @@ impl Backbone for Fake {
     async fn prune(&self, _: Duration) -> Result<(), StoreError> {
         Ok(())
     }
+    async fn reserve_locations(
+        &self,
+        _: &super::super::backbone::LocationHolder<'_>,
+        _: &[(String, String)],
+        _: Option<&[String]>,
+    ) -> Result<Result<(), Vec<super::super::backbone::LocationClash>>, StoreError> {
+        Ok(Ok(()))
+    }
+    async fn release_locations(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: &[String],
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+    async fn locations(&self) -> Result<Vec<super::super::backbone::LocationRow>, StoreError> {
+        Ok(vec![])
+    }
 }
 
 const TTL: Duration = Duration::from_secs(15);
@@ -201,6 +255,7 @@ async fn start(fake: Arc<Fake>) -> (Arc<Runtime>, CancellationToken, tokio::task
         lease_ttl: TTL,
         renew_every: Duration::from_secs(5),
         check_every: Duration::from_secs(5),
+        drain_timeout: Duration::from_secs(60),
         internal: "127.0.0.1:0".parse().unwrap(),
         advertise: "127.0.0.1".into(),
         files: super::super::config::FilesSettings {
@@ -213,6 +268,7 @@ async fn start(fake: Arc<Fake>) -> (Arc<Runtime>, CancellationToken, tokio::task
             max_package_cache_bytes: None,
             max_upload_cache_bytes: None,
         },
+        remote_plugins: Default::default(),
     };
     let gossip = Gossip::bind(settings.internal, &settings.secret, "me")
         .await
@@ -261,6 +317,24 @@ async fn joins_takes_the_assigner_role_and_leaves() {
     task.await.unwrap();
     assert_eq!(rt.status().state, MemberState::Left);
     assert_eq!(*fake.left.lock(), vec![rt.status().incarnation]);
+    // Drained before leaving.
+    assert_eq!(*fake.drains.lock(), vec![true]);
+}
+
+/// Its row drained (by any instance's API) and undrained: its status
+/// follows, and it stays ready throughout.
+#[tokio::test(start_paused = true)]
+async fn follows_its_row_draining() {
+    let fake = Arc::new(Fake::default());
+    let (rt, stop, task) = start(fake.clone()).await;
+    until("active", || rt.ready()).await;
+    fake.set_draining("me", true).await.unwrap();
+    until("draining", || rt.status().state == MemberState::Draining).await;
+    assert!(rt.ready());
+    fake.set_draining("me", false).await.unwrap();
+    until("active again", || rt.status().state == MemberState::Active).await;
+    stop.cancel();
+    task.await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -491,5 +565,31 @@ async fn assigned_scenes_are_owned_and_given_up_once_stopped() {
     rt.stopped("s2");
     task.await.unwrap();
     assert_eq!(*fake.released.lock(), ["scene/s1", "scene/s2"]);
+    assert_eq!(fake.left.lock().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn at_shutdown_every_scene_lease_goes_once_the_director_has_stopped() {
+    let fake = Arc::new(Fake::default());
+    assign_to(&fake, &[("s1", "me"), ("s2", "me")]);
+    let (rt, stop, task) = start(fake.clone()).await;
+    let owned = rt.owned();
+    until("both owned", || owned.borrow().len() == 2).await;
+    let started = tokio::time::Instant::now();
+    // The director, cancelled with the runtime, may report a stop before
+    // the runtime has seen the cancellation: it still counts.
+    stop.cancel();
+    rt.stopped("s1");
+    // s2 never had a worker: the director's last report lets it go.
+    rt.stopped(super::ALL_STOPPED);
+    task.await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(60),
+        "waited {:?} for stops already reported",
+        started.elapsed()
+    );
+    let mut released = fake.released.lock().clone();
+    released.sort();
+    assert_eq!(released, ["scene/s1", "scene/s2"]);
     assert_eq!(fake.left.lock().len(), 1);
 }

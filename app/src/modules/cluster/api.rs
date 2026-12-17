@@ -1,13 +1,13 @@
-//! REST for the cluster, read-only: its instances (with their open issues)
-//! and the issues instances reported. In builds with the `cluster` feature;
-//! 409 while cluster mode is off.
+//! REST for the cluster: its instances (with their open issues), the issues
+//! instances reported, and draining an instance. In builds with the
+//! `cluster` feature; 409 while cluster mode is off.
 
 use super::backbone::{Assignment, Backbone, Holder, IssueRow, MemberRow};
 use super::runtime::{ASSIGNER, SCENE_PREFIX, Status};
 use crate::modules::api_error::{ApiError, ErrorBody, api_error};
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -19,6 +19,8 @@ pub(crate) struct ClusterState {
     pub backbone: Option<Arc<dyn Backbone>>,
     pub status: fn() -> Option<Status>,
     pub lease_ttl: std::time::Duration,
+    /// Called after a change here, so the others hear of it at once.
+    pub changed: fn(),
 }
 
 impl ClusterState {
@@ -29,11 +31,17 @@ impl ClusterState {
                 backbone: Some(rt.backbone().clone()),
                 status: || super::runtime().map(|rt| rt.status()),
                 lease_ttl: rt.settings().lease_ttl,
+                changed: || {
+                    if let Some(rt) = super::runtime() {
+                        rt.committed();
+                    }
+                },
             },
             None => Self {
                 backbone: None,
                 status: || None,
                 lease_ttl: std::time::Duration::ZERO,
+                changed: || {},
             },
         }
     }
@@ -80,6 +88,9 @@ pub(crate) struct Instances {
     /// The scenes' leases: who runs each scene now (during a move, the
     /// previous owner until it has stopped it).
     pub scene_leases: Vec<SceneLease>,
+    /// The locations nodes hold cluster-wide (reservations of remote
+    /// places), while their scenes run.
+    pub locations: Vec<super::backbone::LocationRow>,
 }
 
 /// A scene's lease.
@@ -106,7 +117,7 @@ const OPEN_ISSUES: u32 = 1000;
     path = "/instances",
     operation_id = "cluster-instances",
     summary = "The cluster's instances",
-    description = "Every instance the cluster database knows (live, dead and left ones, until pruned a day after their last heartbeat), each with its open issues; who holds the assigner lease; this instance's own view of itself.",
+    description = "Every instance the cluster database knows (live, dead and left ones, until pruned a day after their last heartbeat), each with its open issues; who holds the assigner lease; this instance's own view of itself; the scenes' assignments and leases; the locations nodes hold cluster-wide.",
     responses(
         (status = 200, description = "Instances", body = Instances),
         (status = 409, description = "Cluster mode is off", body = ErrorBody),
@@ -115,13 +126,14 @@ const OPEN_ISSUES: u32 = 1000;
 )]
 async fn instances(State(state): State<ClusterState>) -> Result<Json<Instances>, ApiError> {
     let b = state.backbone()?;
-    let (version, members, holder, mut issues, assignments, leases) = tokio::try_join!(
+    let (version, members, holder, mut issues, assignments, leases, locations) = tokio::try_join!(
         b.version(),
         b.members(state.lease_ttl),
         b.holder(ASSIGNER),
         b.issues(true, OPEN_ISSUES),
         b.assignments(),
         b.holders(SCENE_PREFIX),
+        b.locations(),
     )
     .map_err(unavailable)?;
     let instances = members
@@ -149,6 +161,7 @@ async fn instances(State(state): State<ClusterState>) -> Result<Json<Instances>,
         instances,
         other_issues: issues,
         assignments,
+        locations,
         scene_leases: leases
             .into_iter()
             .filter_map(|(resource, holder)| {
@@ -195,14 +208,98 @@ async fn issues(
         .map_err(unavailable)
 }
 
+/// An instance drained or undrained.
+#[derive(Serialize, utoipa::ToSchema)]
+pub(crate) struct Drained {
+    pub instance_id: String,
+    /// `draining` or `active`.
+    pub state: String,
+    /// Scenes whose lease it still holds: they move as they stop there.
+    pub scenes: usize,
+}
+
+async fn set_draining(
+    state: ClusterState,
+    id: String,
+    draining: bool,
+) -> Result<Json<Drained>, ApiError> {
+    let b = state.backbone()?;
+    match b.set_draining(&id, draining).await.map_err(unavailable)? {
+        Some(_) => (state.changed)(),
+        None => {
+            return Err(api_error(
+                StatusCode::NOT_FOUND,
+                format!("no joined instance \"{id}\""),
+                vec![],
+            ));
+        }
+    }
+    let scenes = b
+        .holders(SCENE_PREFIX)
+        .await
+        .map_err(unavailable)?
+        .iter()
+        .filter(|(_, h)| h.owner == id)
+        .count();
+    Ok(Json(Drained {
+        instance_id: id,
+        state: if draining { "draining" } else { "active" }.into(),
+        scenes,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/instances/by-id/{id}/drain",
+    operation_id = "cluster-drain",
+    summary = "Drain an instance",
+    description = "Marks the instance draining, from any instance: no scenes are placed on it, and those it runs move to the others (each stopped there first, then started by its next owner). It stays in the cluster and serves the API until it's undrained or stops; a restart makes it active again. Draining an instance that's draining changes nothing.",
+    params(("id" = String, Path, description = "The instance's id")),
+    responses(
+        (status = 200, description = "Draining", body = Drained),
+        (status = 404, description = "No joined instance has that id", body = ErrorBody),
+        (status = 409, description = "Cluster mode is off", body = ErrorBody),
+        (status = 503, description = "The cluster database doesn't answer", body = ErrorBody),
+    )
+)]
+async fn drain(
+    State(state): State<ClusterState>,
+    Path(id): Path<String>,
+) -> Result<Json<Drained>, ApiError> {
+    set_draining(state, id, true).await
+}
+
+#[utoipa::path(
+    delete,
+    path = "/instances/by-id/{id}/drain",
+    operation_id = "cluster-undrain",
+    summary = "Undrain an instance",
+    description = "Marks a draining instance active again: scenes may be placed on it. Scenes that moved away stay where they are (placement is sticky); new and moving ones may come.",
+    params(("id" = String, Path, description = "The instance's id")),
+    responses(
+        (status = 200, description = "Active", body = Drained),
+        (status = 404, description = "No joined instance has that id", body = ErrorBody),
+        (status = 409, description = "Cluster mode is off", body = ErrorBody),
+        (status = 503, description = "The cluster database doesn't answer", body = ErrorBody),
+    )
+)]
+async fn undrain(
+    State(state): State<ClusterState>,
+    Path(id): Path<String>,
+) -> Result<Json<Drained>, ApiError> {
+    set_draining(state, id, false).await
+}
+
 #[derive(OpenApi)]
 #[openapi(
     info(
         title = "Cluster",
         description = "The cluster's instances and issues (cluster mode)"
     ),
-    paths(instances, issues),
-    components(schemas(Instances, Instance, MemberRow, IssueRow, Holder, Status, ErrorBody))
+    paths(instances, issues, drain, undrain),
+    components(schemas(
+        Instances, Instance, MemberRow, IssueRow, Holder, Status, Drained, ErrorBody
+    ))
 )]
 pub(crate) struct Api;
 
@@ -210,6 +307,10 @@ pub(crate) fn router(state: ClusterState) -> Router {
     Router::new()
         .route("/cluster/instances", get(instances))
         .route("/cluster/issues", get(issues))
+        .route(
+            "/cluster/instances/by-id/{id}/drain",
+            post(drain).delete(undrain),
+        )
         .with_state(state)
 }
 
@@ -219,7 +320,7 @@ mod tests {
     use crate::modules::cluster::backbone::tests::{TTL, backbones, member};
     use crate::modules::cluster::runtime::MemberState;
     use axum::body::Body;
-    use axum::http::Request;
+    use axum::http::{Method, Request};
     use http_body_util::BodyExt;
     use serde_json::Value;
     use tower::ServiceExt;
@@ -232,6 +333,55 @@ mod tests {
         let status = res.status();
         let body = res.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    async fn send(state: ClusterState, method: Method, path: &str) -> (StatusCode, Value) {
+        let res = router(state)
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = res.status();
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn instances_are_drained_and_undrained() {
+        for (label, b) in backbones().await {
+            b.join(&member("a", "a1"), TTL * 50).await.unwrap();
+            b.acquire(&format!("{SCENE_PREFIX}s1"), "a", "a1", TTL * 50)
+                .await
+                .unwrap()
+                .unwrap();
+            let state = ClusterState {
+                backbone: Some(b.clone()),
+                status: me,
+                lease_ttl: TTL * 50,
+                changed: || {},
+            };
+            let path = "/cluster/instances/by-id/a/drain";
+            let (status, body) = send(state.clone(), Method::POST, path).await;
+            assert_eq!(status, StatusCode::OK, "{label}: {body}");
+            assert_eq!(body["state"], "draining", "{label}");
+            assert_eq!(body["scenes"], 1, "{label}");
+            assert_eq!(
+                b.members(TTL * 50).await.unwrap()[0].state,
+                "draining",
+                "{label}"
+            );
+            let (status, body) = send(state.clone(), Method::DELETE, path).await;
+            assert_eq!(status, StatusCode::OK, "{label}: {body}");
+            assert_eq!(body["state"], "active", "{label}");
+            let (status, _) =
+                send(state, Method::POST, "/cluster/instances/by-id/nobody/drain").await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{label}");
+        }
     }
 
     fn me() -> Option<Status> {
@@ -254,12 +404,22 @@ mod tests {
             backbone: None,
             status: || None,
             lease_ttl: TTL,
+            changed: || {},
         };
         assert_eq!(
             get(state.clone(), "/cluster/instances").await.0,
             StatusCode::CONFLICT
         );
-        assert_eq!(get(state, "/cluster/issues").await.0, StatusCode::CONFLICT);
+        assert_eq!(
+            get(state.clone(), "/cluster/issues").await.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            send(state, Method::POST, "/cluster/instances/by-id/a/drain")
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
     }
 
     #[tokio::test]
@@ -279,6 +439,7 @@ mod tests {
                 backbone: Some(b),
                 status: me,
                 lease_ttl: TTL * 50,
+                changed: || {},
             };
             let (status, body) = get(state.clone(), "/cluster/instances").await;
             assert_eq!(status, StatusCode::OK, "{label}: {body}");

@@ -99,6 +99,7 @@ impl FakeHub {
     pub async fn shutdown(&mut self, reason: &str) {
         self.send(&Shutdown {
             reason: reason.into(),
+            ..Default::default()
         })
         .await;
     }

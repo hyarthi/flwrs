@@ -1,5 +1,5 @@
 {
-  "manifest_version": 2,
+  "manifest_version": 3,
   "id": "cv-source",
   "name": "Vision source",
   "version": "0.0.1",
@@ -16,8 +16,10 @@
     "executable": "bin/flwrs-cv-source-config",
     "fields": ["out_schema", "model_info", "graph_info"],
     "preflight": true,
-    "describe": true
+    "describe": true,
+    "machines": true
   },
+  "probes": [{ "executable": "bin/flwrs-cv-source-probe" }],
   "runtime_defaults": { "is_critical_path": true },
   "ui": {
     "icon": "ui/cv.svg",

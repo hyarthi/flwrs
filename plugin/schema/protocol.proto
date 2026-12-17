@@ -114,6 +114,9 @@ message Capability {
     // the node while it runs, so no other node holds them: RESERVE,
     // RESERVE_RESULT and RELEASE.
     RESERVATIONS = 5;
+    // The plugin follows a redirect: a hub may answer its Initialize with
+    // Shutdown naming another hub to connect to (Shutdown.redirect).
+    REDIRECT = 6;
   }
 }
 
@@ -272,6 +275,24 @@ message ErrorEvent {
 message Shutdown {
   // Why, for the plugin's log (e.g. "wrong token", "no common protocol version").
   string reason = 1;
+  // Only before InitializeResponse, only to a plugin that offered REDIRECT,
+  // and only once its credentials passed: the node runs behind other hubs;
+  // connect there instead, with the same transport and Initialize.
+  Redirect redirect = 2;
+}
+
+// Where to connect instead (see Shutdown.redirect).
+message Redirect {
+  // In order of preference; the plugin tries them in turn, and cycles over
+  // them after a lost connection, before going back to its own hub.
+  repeated HubAddress hubs = 1;
+}
+
+// A hub's address.
+message HubAddress {
+  // A host name or IP address (an IPv6 address without brackets).
+  string host = 1;
+  uint32 port = 2;
 }
 
 message ExitCode {

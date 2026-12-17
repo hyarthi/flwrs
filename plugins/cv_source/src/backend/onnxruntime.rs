@@ -59,6 +59,39 @@ fn provider_name(short: &str) -> String {
     .to_string()
 }
 
+/// A provider's short name from its full one (`CoreMLExecutionProvider` →
+/// `coreml`), as `provider` settings take it.
+pub(super) fn provider_short(full: &str) -> String {
+    match full {
+        "DmlExecutionProvider" => "directml".into(),
+        other => other
+            .strip_suffix("ExecutionProvider")
+            .unwrap_or(other)
+            .to_ascii_lowercase(),
+    }
+}
+
+/// Every device ONNX Runtime offers here: (type, provider, vendor).
+pub(super) fn devices() -> Result<Vec<(&'static str, String, String)>, String> {
+    let env = environment()?;
+    Ok(env
+        .devices()
+        .map(|d| {
+            let ty = match d.hardware_device().ty() {
+                DeviceType::CPU => "cpu",
+                DeviceType::GPU => "gpu",
+                DeviceType::NPU => "npu",
+                DeviceType::FPGA => "fpga",
+            };
+            (
+                ty,
+                d.ep().unwrap_or_default().to_string(),
+                d.hardware_device().vendor().unwrap_or_default().to_string(),
+            )
+        })
+        .collect())
+}
+
 /// `gpu (CoreMLExecutionProvider, Apple)`.
 fn describe(d: &ort::device::Device) -> String {
     let device_type = match d.hardware_device().ty() {

@@ -23,7 +23,13 @@ pub(crate) mod files;
 #[cfg(feature = "cluster")]
 pub(crate) mod gossip;
 #[cfg(feature = "cluster")]
+pub(crate) mod locations;
+#[cfg(feature = "cluster")]
 pub(crate) mod packages;
+#[cfg(feature = "cluster")]
+pub(crate) mod proxy;
+#[cfg(feature = "cluster")]
+pub(crate) mod redirect;
 #[cfg(feature = "cluster")]
 pub(crate) mod runtime;
 
@@ -45,6 +51,11 @@ static RUNTIME: OnceLock<runtime::Runtime> = OnceLock::new();
 /// The shared files (`[cluster.files]`), open while cluster mode is on.
 #[cfg(feature = "cluster")]
 static FILES: OnceLock<files::SharedFiles> = OnceLock::new();
+/// The internal address' TCP listener (passed-through plugins), until the
+/// service takes it.
+#[cfg(feature = "cluster")]
+static PROXY_LISTENER: parking_lot::Mutex<Option<tokio::net::TcpListener>> =
+    parking_lot::Mutex::new(None);
 
 /// The shared files, in cluster mode.
 #[cfg(feature = "cluster")]
@@ -85,19 +96,46 @@ pub(crate) async fn init() -> Result<(), String> {
             .map_err(|e| format!("[cluster.files] {e}"))?;
         log::info!("Cluster mode: shared files on {}", shared.describe());
         let _ = FILES.set(shared);
-        let gossip =
-            gossip::Gossip::bind(settings.internal, &settings.secret, &settings.instance_id)
-                .await
-                .map_err(|e| format!("[cluster.internal] {}: {e}", settings.internal))?;
+        let (gossip, listener) = bind_internal(settings)
+            .await
+            .map_err(|e| format!("[cluster.internal] {}: {e}", settings.internal))?;
+        let internal = listener.local_addr().unwrap_or(settings.internal);
+        *PROXY_LISTENER.lock() = Some(listener);
         let _ = RUNTIME.set(runtime::Runtime::new(settings.clone(), backbone, gossip));
         log::info!(
-            "Cluster mode: instance \"{}\", internal channel on {} (UDP)",
+            "Cluster mode: instance \"{}\", internal channel on {internal} (UDP and TCP)",
             settings.instance_id,
-            settings.internal
         );
     }
     let _ = SETTINGS.set(settings);
     Ok(())
+}
+
+/// The internal address: UDP for change notices, TCP on the same port for
+/// plugins passed through. With port 0, both on one free port (tried a few
+/// times: the TCP port may be taken where the UDP one isn't).
+#[cfg(feature = "cluster")]
+async fn bind_internal(
+    settings: &config::ClusterSettings,
+) -> std::io::Result<(gossip::Gossip, tokio::net::TcpListener)> {
+    let mut attempts = 0;
+    loop {
+        let gossip =
+            gossip::Gossip::bind(settings.internal, &settings.secret, &settings.instance_id)
+                .await?;
+        let at = std::net::SocketAddr::new(settings.internal.ip(), gossip.local_addr()?.port());
+        match tokio::net::TcpListener::bind(at).await {
+            Ok(listener) => return Ok((gossip, listener)),
+            Err(err) if settings.internal.port() == 0 && attempts < 10 => {
+                attempts += 1;
+                log::debug!(
+                    "Cluster mode: TCP port {} taken ({err}); trying another",
+                    at.port()
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// Whether cluster mode is on (after [`init`]).
@@ -149,6 +187,18 @@ pub(crate) fn owns(scene_id: &str) -> bool {
     true
 }
 
+/// The epoch queues of `scene_id` are written under: the lease this
+/// instance holds on it (0 when it holds none, which every store refuses);
+/// `None` with cluster mode off (nothing fenced).
+pub(crate) fn fence(scene_id: &str) -> Option<i64> {
+    #[cfg(feature = "cluster")]
+    if let Some(rt) = RUNTIME.get() {
+        return Some(rt.owned().borrow().get(scene_id).copied().unwrap_or(0));
+    }
+    let _ = scene_id;
+    None
+}
+
 /// The director stopped `scene_id` here (cluster mode: its lease may go).
 pub(crate) fn scene_stopped(scene_id: &str) {
     #[cfg(feature = "cluster")]
@@ -156,6 +206,15 @@ pub(crate) fn scene_stopped(scene_id: &str) {
         rt.stopped(scene_id);
     }
     let _ = scene_id;
+}
+
+/// The director stopped every scene at shutdown (cluster mode: every scene
+/// lease may go, those of scenes it never started too).
+pub(crate) fn director_stopped() {
+    #[cfg(feature = "cluster")]
+    if let Some(rt) = RUNTIME.get() {
+        rt.stopped(runtime::ALL_STOPPED);
+    }
 }
 
 /// Where the assigner placed `scene_id`: `Some(instance)` or `Some(None)`
@@ -172,6 +231,132 @@ pub(crate) fn assignment(scene_id: &str) -> Option<(Option<String>, Option<Strin
     }
     let _ = scene_id;
     None
+}
+
+/// Why a purge of a scene that doesn't run here can't go ahead.
+#[derive(Debug)]
+#[cfg_attr(not(feature = "cluster"), allow(dead_code, reason = "cluster mode"))]
+pub(crate) enum PurgeRefused {
+    /// Another instance runs it (or this one is stopping it).
+    Elsewhere(String),
+    /// The cluster database didn't answer.
+    Unavailable(String),
+}
+
+/// The fence a purge of `scene_id`'s stored queues goes under when the
+/// scene doesn't run here: this instance's lease's epoch if it holds one;
+/// else, while no instance does, the scene lease's last epoch (an owner
+/// taking it over meanwhile raises the fence above it, so the purge never
+/// drops what the new owner adopted); `None` with cluster mode off, or
+/// when the scene never ran in the cluster. Refused while another instance
+/// holds the lease.
+pub(crate) async fn purge_fence(scene_id: &str) -> Result<Option<i64>, PurgeRefused> {
+    #[cfg(feature = "cluster")]
+    if let Some(rt) = RUNTIME.get() {
+        if let Some(epoch) = rt.owned().borrow().get(scene_id) {
+            return Ok(Some(*epoch));
+        }
+        let resource = format!("{}{scene_id}", runtime::SCENE_PREFIX);
+        let unavailable = |e: flwrs_core::store::StoreError| {
+            PurgeRefused::Unavailable(format!("cluster database: {e}"))
+        };
+        if let Some(holder) = rt.backbone().holder(&resource).await.map_err(unavailable)? {
+            return Err(PurgeRefused::Elsewhere(
+                if holder.owner == rt.settings().instance_id {
+                    "the scene is stopping on this instance; try again in a moment".to_string()
+                } else {
+                    format!(
+                        "the scene runs on instance {}; purge it there",
+                        holder.owner
+                    )
+                },
+            ));
+        }
+        return rt
+            .backbone()
+            .last_epoch(&resource)
+            .await
+            .map_err(unavailable);
+    }
+    let _ = scene_id;
+    Ok(None)
+}
+
+/// Whether this instance is the assigner now (never with cluster mode off).
+pub(crate) fn is_assigner() -> bool {
+    #[cfg(feature = "cluster")]
+    if let Some(rt) = RUNTIME.get() {
+        return rt.status().assigner;
+    }
+    false
+}
+
+/// The scenes some instance holds a lease on now (cluster mode).
+pub(crate) async fn held_scenes() -> Result<std::collections::HashSet<String>, String> {
+    #[cfg(feature = "cluster")]
+    if let Some(rt) = RUNTIME.get() {
+        return rt
+            .backbone()
+            .holders(runtime::SCENE_PREFIX)
+            .await
+            .map(|held| {
+                held.into_iter()
+                    .filter_map(|(r, _)| r.strip_prefix(runtime::SCENE_PREFIX).map(str::to_string))
+                    .collect()
+            })
+            .map_err(|e| e.to_string());
+    }
+    Ok(Default::default())
+}
+
+/// How long lease rows of deleted scenes are kept after they expired.
+#[cfg(feature = "cluster")]
+const LEASE_KEEP: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Deletes the lease rows of scenes that are gone (not in `scenes`) and
+/// expired a day ago (cluster mode); how many went.
+pub(crate) async fn prune_scene_leases(
+    scenes: &std::collections::HashSet<String>,
+) -> Result<u64, String> {
+    #[cfg(feature = "cluster")]
+    if let Some(rt) = RUNTIME.get() {
+        let keep = scenes
+            .iter()
+            .map(|id| format!("{}{id}", runtime::SCENE_PREFIX))
+            .collect();
+        return rt
+            .backbone()
+            .prune_leases(runtime::SCENE_PREFIX, &keep, LEASE_KEEP)
+            .await
+            .map_err(|e| e.to_string());
+    }
+    let _ = scenes;
+    Ok(0)
+}
+
+/// Whether `scene_id` was assigned to another instance at least `age` ago
+/// and doesn't run here (cluster mode; by the assignments as last read).
+pub(crate) fn moved_away(scene_id: &str, age: std::time::Duration) -> bool {
+    #[cfg(feature = "cluster")]
+    if let Some(rt) = RUNTIME.get() {
+        if rt.owned().borrow().contains_key(scene_id) {
+            return false;
+        }
+        let me = &rt.settings().instance_id;
+        return rt.assignments().into_iter().any(|a| {
+            a.scene_id == scene_id
+                && a.instance_id.as_ref().is_some_and(|to| to != me)
+                && a.assign_time
+                    .as_deref()
+                    .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                    .is_some_and(|t| {
+                        chrono::Utc::now().signed_duration_since(t)
+                            > chrono::TimeDelta::from_std(age).unwrap_or(chrono::TimeDelta::MAX)
+                    })
+        });
+    }
+    let _ = (scene_id, age);
+    false
 }
 
 /// The assigner's work: while this instance holds the assigner lease, it
@@ -673,6 +858,22 @@ impl flwrs_core::registry::Service for Member {
     ) -> Result<(), flwrs_core::registry::RegistryError> {
         if let Some(rt) = RUNTIME.get() {
             feed::follow(rt.feed());
+            let hub = crate::modules::hub::get();
+            hub.set_redirector(std::sync::Arc::new(redirect::ClusterRedirector::new(
+                rt,
+                hub.tls_addr().is_some(),
+            )));
+            hub.reservations()
+                .set_shared(std::sync::Arc::new(locations::ClusterLocations::new(rt)));
+            if let Some(listener) = PROXY_LISTENER.lock().take() {
+                tokio::spawn(proxy::serve(
+                    listener,
+                    hub.clone(),
+                    std::sync::Arc::new(rt.settings().secret.clone()),
+                    rt.settings().instance_id.clone(),
+                    shutdown.clone(),
+                ));
+            }
             collect_files(rt, shutdown.clone());
             sweep_caches(shutdown.clone());
             assign_scenes(rt, shutdown.clone());
@@ -684,7 +885,9 @@ impl flwrs_core::registry::Service for Member {
 }
 
 /// How the other instances (and later, clients) reach this one: the
-/// internal channel, the API, the hub, by the advertised host.
+/// internal channel, the API, the hub, by the advertised host; and where
+/// remote plugins are redirected to (`redirect`, `redirect_tls`), unless
+/// it takes no redirects.
 #[cfg(feature = "cluster")]
 fn addresses(rt: &runtime::Runtime) -> serde_json::Value {
     let host = &rt.settings().advertise;
@@ -707,6 +910,29 @@ fn addresses(rt: &runtime::Runtime) -> serde_json::Value {
     out.insert("hub".into(), at(hub.local_addr().port()).into());
     if let Some(tls) = hub.tls_addr() {
         out.insert("hub_tls".into(), at(tls.port()).into());
+    }
+    // Where remote plugins may be redirected to: only when this instance
+    // takes redirects ([cluster.remote_plugins]).
+    let remote = &rt.settings().remote_plugins;
+    if remote.redirect {
+        let host = remote.host.as_deref().unwrap_or(host);
+        let at = |port: u16| {
+            if host.contains(':') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            }
+        };
+        out.insert(
+            "redirect".into(),
+            at(remote.port.unwrap_or(hub.local_addr().port())).into(),
+        );
+        if let Some(tls) = hub.tls_addr() {
+            out.insert(
+                "redirect_tls".into(),
+                at(remote.tls_port.unwrap_or(tls.port())).into(),
+            );
+        }
     }
     out.into()
 }
