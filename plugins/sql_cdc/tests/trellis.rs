@@ -35,6 +35,8 @@ struct Db {
     pg: Arc<Postgres>,
     url: String,
     name: String,
+    /// Drops the slot, publication and schema if the test ends early.
+    _cleanup: flwrs_plugin_kit::sql::testing::Cleanup,
 }
 
 impl Db {
@@ -48,6 +50,7 @@ impl Db {
             .unwrap();
         let db = Db {
             pg: Arc::new(pg),
+            _cleanup: flwrs_plugin_kit::sql::postgres::drop_later(&config, name),
             url: config.url,
             name: name.into(),
         };
@@ -161,8 +164,8 @@ async fn behaves() {
 
 /// MySQL / MariaDB (`FLWRS_TEST_MYSQL`, `FLWRS_TEST_MARIADB`; none
 /// without them): a database `name` on each server (made afresh, dropped
-/// afterwards) with `t (id BIGINT, v TEXT)`, as (server, its URL).
-async fn mysql(name: &str) -> Vec<(String, String)> {
+/// with the third, also when the test fails) with `t (id BIGINT, v TEXT)`, as (server, its URL).
+async fn mysql(name: &str) -> Vec<(String, String, flwrs_plugin_kit::sql::testing::Cleanup)> {
     use flwrs_plugin_kit::sql::mysql::mysql_async::prelude::Queryable;
     use flwrs_plugin_kit::sql::mysql::mysql_async::{Conn, Opts};
     let mut out = vec![];
@@ -181,7 +184,8 @@ async fn mysql(name: &str) -> Vec<(String, String)> {
         let _ = conn.disconnect().await;
         let mut url = url::Url::parse(&base).unwrap();
         url.set_path(&format!("/{name}"));
-        out.push((var.to_string(), url.to_string()));
+        let cleanup = flwrs_plugin_kit::sql::mysql::drop_later(&base, name);
+        out.push((var.to_string(), url.to_string(), cleanup));
     }
     out
 }
@@ -235,7 +239,7 @@ fn mysql_inserter(url: &str) -> impl Stimulus + 'static {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn follows_the_plugin_protocol_with_mysql() {
-    for (server, url) in mysql("trellis_cdc_audit").await {
+    for (server, url, _drop) in mysql("trellis_cdc_audit").await {
         let text = std::fs::read_to_string(dir().join("mysql_audit.json"))
             .unwrap()
             .replace("${mysql}", &url);
@@ -257,7 +261,7 @@ async fn follows_the_plugin_protocol_with_mysql() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn behaves_with_mysql() {
-    for (server, url) in mysql("trellis_cdc").await {
+    for (server, url, _drop) in mysql("trellis_cdc").await {
         let mut results = vec![];
         for file in [
             "mysql_changes.test.toml",

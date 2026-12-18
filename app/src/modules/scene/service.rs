@@ -1,4 +1,7 @@
 pub(crate) mod apply;
+pub(crate) mod checks;
+#[cfg(test)]
+mod checks_tests;
 #[cfg(all(test, unix))]
 mod configure_tests;
 pub(crate) mod draft;
@@ -8,6 +11,7 @@ mod draft_tests;
 mod groups_tests;
 pub(crate) mod mapping_test;
 pub(crate) mod preflight;
+pub(crate) mod states;
 mod transfer;
 pub(crate) mod tunnels;
 #[cfg(test)]
@@ -414,17 +418,8 @@ fn not_found(what: &'static str) -> impl Fn(StoreError) -> ServiceError {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct ListFilters {
-    pub(crate) offset: i64,
-    pub(crate) limit: i64,
-}
-
-impl ListFilters {
-    pub(crate) fn new(offset: i64, limit: i64) -> Self {
-        Self { offset, limit }
-    }
-}
+/// A page of a list: offset, limit and search words.
+pub(crate) type ListFilters = crate::storage::PageQuery;
 
 /// Config-time management of scenes and their graphs (nodes and edges).
 /// Committed changes to enabled scenes are passed to the director.
@@ -575,6 +570,7 @@ impl Service {
         let mut conn = self.conn().await?;
         let mut tx = conn.begin().await?;
         tx.get_scene(id).await.map_err(not_found("scene"))?;
+        self.unindex_keys(&mut *tx, id).await?;
         tx.delete_scene(id).await?;
         tx.commit().await?;
         // Its nodes' uploads went with them (cascade); so do unused files.
@@ -589,16 +585,14 @@ impl Service {
     pub(crate) async fn list_scenes(
         &self,
         filters: ListFilters,
-    ) -> Result<(Vec<Scene>, bool), ServiceError> {
+    ) -> Result<(Vec<Scene>, u64), ServiceError> {
         let mut conn = self.conn().await?;
-        let probe = ListFilters {
-            offset: filters.offset,
-            limit: filters.limit + 1,
-        };
-        let mut scenes = conn.list_scenes(&probe).await?;
-        let has_more = scenes.len() > filters.limit as usize;
-        scenes.truncate(filters.limit as usize);
-        Ok((scenes, has_more))
+        let total = conn.count_scenes(&filters).await?;
+        let scenes = conn.scene_page(&filters).await?;
+        Ok((
+            scenes.into_iter().map(|row| row.scene).collect(),
+            u64::try_from(total).unwrap_or_default(),
+        ))
     }
 
     /// Enables (runs) or disables (stops) a scene's workflow. Enabling checks
@@ -615,7 +609,9 @@ impl Service {
             return Ok(scene);
         }
         if enabled {
-            let check = self.check_nodes(&mut *conn, id).await?;
+            let check = self
+                .check_nodes(&mut *conn, id, &mut Enabled::default())
+                .await?;
             if !check.problems.is_empty() {
                 return Err(ServiceError::Conflict(
                     "scene can't be enabled".into(),
@@ -643,36 +639,44 @@ impl Service {
         Ok(scene)
     }
 
-    /// Every scene with its graph's size and its check (the live list).
-    /// Checks are per scene, so a scene whose check fails to run still lists
-    /// (with the failure as a problem).
-    pub(crate) async fn overview_rows(&self) -> Result<Vec<SceneRow>, ServiceError> {
+    /// The names of the scenes named, by id (the ones there are).
+    #[cfg_attr(
+        not(feature = "cluster"),
+        allow(dead_code, reason = "the cluster page's placements")
+    )]
+    pub(crate) async fn scene_names(
+        &self,
+        ids: &[String],
+    ) -> Result<HashMap<String, String>, ServiceError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
         let mut conn = self.conn().await?;
-        let scenes = conn.all_scenes().await?;
-        let sizes: HashMap<String, (i64, i64)> = conn
-            .graph_sizes()
+        Ok(conn.scene_names(ids).await?.into_iter().collect())
+    }
+
+    /// One page of the live list (`filters`: offset, limit, search), each
+    /// scene with its graph's size and its stored check, and how many scenes
+    /// match the search in all. Nothing is checked here (`checks.rs` keeps
+    /// the stored checks up to date).
+    pub(crate) async fn overview_page(
+        &self,
+        filters: &ListFilters,
+    ) -> Result<(Vec<SceneRow>, u64), ServiceError> {
+        let mut conn = self.conn().await?;
+        let total = conn.count_scenes(filters).await?;
+        let rows = conn
+            .scene_page(filters)
             .await?
             .into_iter()
-            .map(|(id, nodes, edges)| (id, (nodes, edges)))
+            .map(|row| SceneRow {
+                scene: row.scene,
+                nodes: usize::try_from(row.nodes).unwrap_or_default(),
+                edges: usize::try_from(row.edges).unwrap_or_default(),
+                check: row.check,
+            })
             .collect();
-        let mut rows = Vec::with_capacity(scenes.len());
-        for scene in scenes {
-            let (nodes, edges) = sizes.get(&scene.id).copied().unwrap_or_default();
-            let check = match self.check_nodes(&mut *conn, &scene.id).await {
-                Ok(check) => check,
-                Err(e) => SceneCheck {
-                    problems: vec![format!("couldn't check the scene: {e}")],
-                    ..Default::default()
-                },
-            };
-            rows.push(SceneRow {
-                scene,
-                nodes: usize::try_from(nodes).unwrap_or_default(),
-                edges: usize::try_from(edges).unwrap_or_default(),
-                check,
-            });
-        }
-        Ok(rows)
+        Ok((rows, u64::try_from(total).unwrap_or_default()))
     }
 
     /// Whether the scene can run on this server, and why not. Enabling is
@@ -682,7 +686,8 @@ impl Service {
     pub(crate) async fn check(&self, id: &str) -> Result<SceneCheck, ServiceError> {
         let mut conn = self.conn().await?;
         conn.get_scene(id).await.map_err(not_found("scene"))?;
-        self.check_nodes(&mut *conn, id).await
+        self.check_nodes(&mut *conn, id, &mut Enabled::default())
+            .await
     }
 
     /// Why a local node of `plugin` couldn't run where scenes run, for a
@@ -737,10 +742,18 @@ impl Service {
         &self,
         conn: &mut (impl Ops + ?Sized),
         scene_id: &str,
+        others: &mut Enabled,
     ) -> Result<SceneCheck, ServiceError> {
         let scene = conn.get_scene(scene_id).await.map_err(not_found("scene"))?;
-        self.check_store(conn, Store::Live, scene_id, &scene.defaults, &scene.groups)
-            .await
+        self.check_store(
+            conn,
+            Store::Live,
+            scene_id,
+            &scene.defaults,
+            &scene.groups,
+            others,
+        )
+        .await
     }
 
     /// What a scene's nodes declare they hold (`x-flwrs-resource`,
@@ -850,6 +863,7 @@ impl Service {
         scene_id: &str,
         groups: &[Group],
         check: &mut SceneCheck,
+        others: &mut Enabled,
     ) -> Result<(), ServiceError> {
         let nodes: Vec<Node> = conn
             .list_nodes(store, scene_id)
@@ -913,11 +927,17 @@ impl Service {
         // assigner keeps scenes sharing one apart, unless tunnels join them.
         let cluster = crate::modules::cluster::enabled();
         let mut partners: Option<Vec<String>> = None;
-        for other in conn.enabled_scene_ids().await? {
-            if other == scene_id {
-                continue;
-            }
-            let (theirs, _) = self.declared_resources(conn, Store::Live, &other).await?;
+        // Only the scenes holding something that may overlap (the index).
+        let keys: Vec<String> = mine
+            .iter()
+            .map(|(_, _, d)| d.resource.check_key())
+            .collect();
+        let (exact, prefixes) = checks::key_matches(&keys);
+        for other in conn
+            .scenes_with_keys(scene_id, &exact, &prefixes, true)
+            .await?
+        {
+            let theirs = self.enabled_declared(conn, others, &other).await?.to_vec();
             for (a_label, _, a) in &mine {
                 for (b_label, _, b) in theirs
                     .iter()
@@ -932,9 +952,9 @@ impl Service {
                     }
                     if partners.is_none() {
                         let needs = self.needs_in(conn, store, scene_id, groups).await?;
-                        let others = self.placement_needs_in(conn).await?;
+                        let all = self.partner_needs(conn, others, &needs).await?;
                         partners = Some(
-                            placement::together(&needs, &others)
+                            placement::together(&needs, &all)
                                 .map(|(_, ids)| ids)
                                 .unwrap_or_default(),
                         );
@@ -975,8 +995,13 @@ impl Service {
         // instance too: what they need all together must fit one.
         let together = match &placement {
             Some(placement) if !needs.tunnels.is_empty() => {
-                let others = self.placement_needs_in(conn).await?;
-                placement::nowhere_together(&needs, &others, &placement.members)
+                let all = self.partner_needs(conn, others, &needs).await?;
+                placement::nowhere_together(
+                    &needs,
+                    &all,
+                    &placement.members,
+                    Some(&placement.features),
+                )
             }
             _ => None,
         };
@@ -1021,9 +1046,27 @@ impl Service {
                 needs.exclusive.push((scene_id.to_string(), d.resource));
             }
         }
+        for edge in conn.list_edges(store, scene_id).await? {
+            let spec = edge
+                .mapping
+                .as_deref()
+                .and_then(|m| serde_json::from_str::<Value>(m).ok())
+                .and_then(|v| MappingSpec::parse(&v).ok().flatten());
+            if let Some(spec) = spec {
+                needs
+                    .features
+                    .extend(spec.features().into_iter().map(String::from));
+            }
+        }
         for row in conn.list_nodes(store, scene_id).await? {
             let node = Node::try_from(row)?;
             needs.nodes += 1;
+            if node.config.inject.iter().any(|p| p.lua.is_some()) {
+                needs.features.insert("mapping-lua".into());
+            }
+            if node.config.launch == crate::modules::node_config::LaunchMode::Remote {
+                needs.features.insert("remote".into());
+            }
             if crate::modules::tunnel::is_tunnel(&node.plugin_id) {
                 if let Some(id) = crate::modules::tunnel::broadcast_id(&node.config.launch_args) {
                     needs.tunnels.insert(id.to_string());
@@ -1077,6 +1120,74 @@ impl Service {
         Ok(out)
     }
 
+    /// An enabled scene's listen addresses (live), read once per [`Enabled`].
+    async fn enabled_listeners<'a>(
+        &self,
+        conn: &mut (impl Ops + ?Sized),
+        others: &'a mut Enabled,
+        scene_id: &str,
+    ) -> Result<&'a [(String, String, String)], ServiceError> {
+        if !others.listeners.contains_key(scene_id) {
+            let found = self.listeners(conn, Store::Live, scene_id).await?;
+            others.listeners.insert(scene_id.to_string(), found);
+        }
+        Ok(&others.listeners[scene_id])
+    }
+
+    /// What an enabled scene's nodes reserve (live), read once per [`Enabled`].
+    async fn enabled_declared<'a>(
+        &self,
+        conn: &mut (impl Ops + ?Sized),
+        others: &'a mut Enabled,
+        scene_id: &str,
+    ) -> Result<&'a [(String, String, Declared)], ServiceError> {
+        if !others.declared.contains_key(scene_id) {
+            let (found, _) = self.declared_resources(conn, Store::Live, scene_id).await?;
+            others.declared.insert(scene_id.to_string(), found);
+        }
+        Ok(&others.declared[scene_id])
+    }
+
+    /// The needs of the enabled scenes joined to `needs`'s scene by tunnels,
+    /// directly or through others (found by their keys in the index), each
+    /// read once per [`Enabled`].
+    async fn partner_needs(
+        &self,
+        conn: &mut (impl Ops + ?Sized),
+        others: &mut Enabled,
+        needs: &Needs,
+    ) -> Result<Vec<Needs>, ServiceError> {
+        let mut seen = BTreeSet::from([needs.scene_id.clone()]);
+        let mut frontier: Vec<String> = needs
+            .tunnels
+            .iter()
+            .map(|t| checks::tunnel_key(t))
+            .collect();
+        let mut out = vec![];
+        while !frontier.is_empty() {
+            let found = conn
+                .scenes_with_keys(&needs.scene_id, &frontier, &[], true)
+                .await?;
+            frontier.clear();
+            for id in found {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                if !others.needs.contains_key(&id) {
+                    let Ok(scene) = conn.get_scene(&id).await else {
+                        continue; // deleted meanwhile
+                    };
+                    let found = self.needs_in(conn, Store::Live, &id, &scene.groups).await?;
+                    others.needs.insert(id.clone(), found);
+                }
+                let theirs = &others.needs[&id];
+                frontier.extend(theirs.tunnels.iter().map(|t| checks::tunnel_key(t)));
+                out.push(theirs.clone());
+            }
+        }
+        Ok(out)
+    }
+
     /// The scene's check, on its live graph or its draft (with the draft's
     /// scene defaults).
     async fn check_store(
@@ -1086,6 +1197,7 @@ impl Service {
         scene_id: &str,
         defaults: &SceneDefaults,
         groups: &[Group],
+        others: &mut Enabled,
     ) -> Result<SceneCheck, ServiceError> {
         let mut check = SceneCheck::default();
         let mut tunnel_world = None;
@@ -1169,7 +1281,8 @@ impl Service {
             if crate::modules::tunnel::is_tunnel(&plugin.id) {
                 if tunnel_world.is_none() {
                     let name = conn.get_scene(scene_id).await?.name;
-                    tunnel_world = Some(tunnels::world(&mut *conn, store, scene_id, &name).await?);
+                    tunnel_world =
+                        Some(tunnels::world(&mut *conn, store, scene_id, &name, None).await?);
                 }
                 let (problems, warnings) =
                     tunnels::check(tunnel_world.as_deref().unwrap_or_default(), &node);
@@ -1341,11 +1454,13 @@ impl Service {
                 }
             }
         }
-        for other in conn.enabled_scene_ids().await? {
-            if other == scene_id {
-                continue;
-            }
-            let theirs = self.listeners(conn, Store::Live, &other).await?;
+        // Only the scenes listening on one of the same ports (the index).
+        let keys: Vec<String> = mine
+            .iter()
+            .filter_map(|(_, _, a)| checks::listen_key(a))
+            .collect();
+        for other in conn.scenes_with_keys(scene_id, &keys, &[], true).await? {
+            let theirs = self.enabled_listeners(conn, others, &other).await?;
             for (a_label, a_field, a) in &mine {
                 for (b_label, _, b) in theirs.iter().filter(|(_, _, b)| listen_clash(a, b)) {
                     check.warnings.push(format!(
@@ -1354,7 +1469,7 @@ impl Service {
                 }
             }
         }
-        self.check_groups_and_devices(conn, store, scene_id, groups, &mut check)
+        self.check_groups_and_devices(conn, store, scene_id, groups, &mut check, others)
             .await?;
         // Mappings, against this server's plugin schemas.
         for edge in conn.list_edges(store, scene_id).await? {
@@ -1962,9 +2077,12 @@ impl Service {
     }
 
     /// Which nodes use which plugins: live ones, and nodes only in a draft.
-    pub(crate) async fn plugin_usage(&self) -> Result<Vec<PluginUse>, ServiceError> {
+    pub(crate) async fn plugin_usage(
+        &self,
+        plugin_ids: &[String],
+    ) -> Result<Vec<PluginUse>, ServiceError> {
         let mut conn = self.conn().await?;
-        Ok(conn.plugin_usage().await?)
+        Ok(conn.plugin_usage(plugin_ids).await?)
     }
 
     /// Records a committed change in the transaction: the live graph's
@@ -1976,7 +2094,7 @@ impl Service {
         scene_id: &str,
     ) -> Result<(), ServiceError> {
         match store {
-            Store::Live => tx.bump_revision(scene_id).await?,
+            Store::Live => self.revised(&mut *tx, scene_id).await?,
             Store::Draft => draft::touch(&mut *tx, scene_id).await?,
         }
         Ok(())
@@ -1992,7 +2110,7 @@ impl Service {
         if tx.delete_node(Store::Live, scene_id, id).await? == 0 {
             return Err(ServiceError::NotFound("node"));
         }
-        tx.bump_revision(scene_id).await?;
+        self.revised(&mut *tx, scene_id).await?;
         tx.commit().await?;
         self.collect_garbage(&mut *conn).await?;
         crate::modules::node_logs::forget(id);
@@ -2806,13 +2924,24 @@ pub(super) fn graph_rule_errors(nodes: &[Node], pairs: &[(&str, &str)]) -> Vec<S
     errors
 }
 
+/// What checks compare a scene against: the live facts of the other
+/// enabled scenes the check index names, each read once when first needed.
+/// The checker shares one across a round.
+#[derive(Default)]
+pub(crate) struct Enabled {
+    listeners: HashMap<String, Vec<(String, String, String)>>,
+    declared: HashMap<String, Vec<(String, String, Declared)>>,
+    needs: HashMap<String, Needs>,
+}
+
 /// A scene as the live list shows it.
 #[derive(Debug)]
 pub(crate) struct SceneRow {
     pub scene: Scene,
     pub nodes: usize,
     pub edges: usize,
-    pub check: SceneCheck,
+    /// As last stored (`None`: not checked yet).
+    pub check: Option<crate::storage::StoredCheck>,
 }
 
 /// What [`Service::check`] found.
@@ -2986,7 +3115,7 @@ fn placement_problem(
     placement: Option<crate::modules::cluster::Placement>,
 ) -> Option<String> {
     match placement.filter(|p| !p.members.is_empty()) {
-        Some(placement) => nowhere(needs, &placement.members),
+        Some(placement) => nowhere(needs, &placement.members, Some(&placement.features)),
         None => {
             let unmet: Vec<String> = needs
                 .selectors
@@ -3110,6 +3239,7 @@ pub(crate) mod tests {
                     .iter()
                     .map(|(id, caps)| (id.to_string(), (*caps).clone()))
                     .collect(),
+                features: Default::default(),
             })
         };
         // Another instance could: fine, whatever this one (or the assigner) is.

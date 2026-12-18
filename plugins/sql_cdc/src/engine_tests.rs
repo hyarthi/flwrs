@@ -58,6 +58,8 @@ struct Db {
     schema: String,
     /// The node's folder.
     dir: tempfile::TempDir,
+    /// Drops the slot, publication and schema if the test ends early.
+    _cleanup: flwrs_plugin_kit::sql::testing::Cleanup,
 }
 
 impl Db {
@@ -66,17 +68,10 @@ impl Db {
         let pg = Postgres::connect(&config, &Credentials::default())
             .await
             .unwrap();
-        let schema = format!(
-            "cdc_engine_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-                % 1_000_000_000
-        );
+        let schema = flwrs_plugin_kit::sql::testing::test_name();
         let db = Db {
             pg,
+            _cleanup: flwrs_plugin_kit::sql::postgres::drop_later(&config, &schema),
             url: config.url,
             schema,
             dir: tempfile::tempdir().unwrap(),
@@ -281,7 +276,7 @@ async fn wait_saved(dir: &std::path::Path) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn changes_once_confirmed_are_not_sent_again_in_mysql() {
-    for (server, config) in flwrs_plugin_kit::sql::mysql::test_configs().await {
+    for (server, config, _drop) in flwrs_plugin_kit::sql::mysql::test_configs().await {
         let dir = tempfile::tempdir().unwrap();
         let (engine, my) = mysql_engine(&config, dir.path(), json!({})).await;
         let db = my.db_name().unwrap().to_string();
@@ -325,7 +320,7 @@ async fn changes_once_confirmed_are_not_sent_again_in_mysql() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_the_operations_asked_for_in_mysql() {
-    for (server, config) in flwrs_plugin_kit::sql::mysql::test_configs().await {
+    for (server, config, _drop) in flwrs_plugin_kit::sql::mysql::test_configs().await {
         let dir = tempfile::tempdir().unwrap();
         let (engine, my) = mysql_engine(
             &config,
@@ -435,7 +430,7 @@ async fn a_snapshot_comes_first_and_goes_on_after_a_restart() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_snapshot_comes_first_and_goes_on_after_a_restart_in_mysql() {
-    for (server, config) in flwrs_plugin_kit::sql::mysql::test_configs().await {
+    for (server, config, _drop) in flwrs_plugin_kit::sql::mysql::test_configs().await {
         let dir = tempfile::tempdir().unwrap();
         let (_, my) = mysql_engine(&config, dir.path(), json!({})).await;
         for i in 1..=5 {
@@ -480,7 +475,7 @@ async fn a_snapshot_comes_first_and_goes_on_after_a_restart_in_mysql() {
 /// the server, by GTID, without a database in the URL).
 #[tokio::test(flavor = "multi_thread")]
 async fn follows_gtids_to_a_replica() {
-    for (server, config) in flwrs_plugin_kit::sql::mysql::test_configs().await {
+    for (server, config, _drop) in flwrs_plugin_kit::sql::mysql::test_configs().await {
         let Ok(replica) = std::env::var(format!("{server}_REPLICA")) else {
             continue;
         };

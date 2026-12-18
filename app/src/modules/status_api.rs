@@ -16,27 +16,35 @@ type Director = &'static DirectorHandle;
     path = "",
     operation_id = "server-status",
     summary = "The server at a glance: every scene's state, and memory and disk use",
-    description = "Scenes the director has handled since it started, with node counts; the hub address; the hub-wide queue budget, and the spill memory and disk in use. Details per scene: `GET /api/scenes/by-id/{id}/status`.",
+    description = "Scenes the director has handled since it started, with node counts; the hub address; the hub-wide queue budget, and the spill memory and disk in use. In cluster mode, the cluster's: every live instance's scenes (each with its `instance_id` and `sample_time`; `stale` when its instance's last report is old), the uses added up, and each instance's own figures in `instances` (reports come every 2 s). Details per scene: `GET /api/scenes/by-id/{id}/status`.",
     responses(
         (status = 200, description = "Overview", body = Overview),
         (status = 503, description = "The director isn't answering", body = ErrorBody),
     )
 )]
 async fn server_status(State(director): State<Director>) -> Result<Json<Overview>, ApiError> {
-    director.overview().await.map(Json).map_err(|e| {
+    let local = director.overview().await.map_err(|e| {
         api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("director: {e}"),
             vec![],
         )
-    })
+    })?;
+    Ok(Json(crate::modules::cluster::overview(local).await))
 }
 
 #[derive(OpenApi)]
 #[openapi(
     info(title = "Status", description = "Server run-time status"),
     paths(server_status),
-    components(schemas(Overview, Usage, SceneSummary, SceneState, ErrorBody))
+    components(schemas(
+        Overview,
+        crate::modules::director::handle::InstanceOverview,
+        Usage,
+        SceneSummary,
+        SceneState,
+        ErrorBody
+    ))
 )]
 pub(crate) struct Api;
 
@@ -88,7 +96,11 @@ mod tests {
                             emitted: 7,
                             received: 5,
                             dropped: 1,
+                            instance_id: None,
+                            sample_time: None,
+                            stale: false,
                         }],
+                        instances: None,
                     });
                 }
                 other => panic!("expected Overview, got {other:?}"),

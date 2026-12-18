@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds release flavours and bundles them (see README.md).
-#   release/release.sh [--out <dir>] [--no-sign] [<what>/<flavour>/<arch> ...]
+#   release/release.sh [--out <dir>] [--no-sign] [--no-images] [<what>/<flavour>/<arch> ...]
 # With no builds named: every flavour this host can build (all the container
 # ones, plus macos on a Mac). <what> is core or cv; e.g. core/linux/aarch64,
 # cv/linux-bookworm/x86_64. Containers run with podman (or docker), with
@@ -8,19 +8,23 @@
 # SHA256SUMS is signed with minisign (the key in $FLWRS_MINISIGN_KEY, default
 # ~/.minisign/minisign.key; it must match release/minisign.pub); --no-sign
 # skips it (test builds). SERVER_FLAVOURS (default "single cluster") picks
-# the server flavours core builds make.
+# the server flavours core builds make. With podman, the glibc Linux bundles
+# also become server images (image.sh, OCI archives in dist/); --no-images
+# skips them.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 out=$root/target/release-dist
 sign=1
+images=1
 key=${FLWRS_MINISIGN_KEY:-$HOME/.minisign/minisign.key}
 pub=$here/minisign.pub
 while [ $# -gt 0 ]; do
   case "$1" in
     --out) out=$2; shift 2 ;;
     --no-sign) sign=; shift ;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    --no-images) images=; shift ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     *) break ;;
   esac
 done
@@ -98,6 +102,7 @@ fi
 echo "== trellis (host)"
 cargo build --release -q -p flwrs-trellis --manifest-path "$root/Cargo.toml" --target-dir "$root/target/release-host"
 TRELLIS="$root/target/release-host/release/flwrs-trellis" sh "$here/bundle.sh" "$root" "$out"
+[ -n "$images" ] && sh "$here/image.sh" "$root" "$out"
 
 if [ -n "$sign" ]; then
   echo "== signing SHA256SUMS"

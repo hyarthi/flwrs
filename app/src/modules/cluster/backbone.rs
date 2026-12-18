@@ -91,6 +91,16 @@ pub(crate) struct Holder {
     pub expire_in_ms: i64,
 }
 
+/// An instance's last status report.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StatusReport {
+    pub instance_id: String,
+    pub incarnation: String,
+    pub report: serde_json::Value,
+    /// Milliseconds since it was written, on the database's clock.
+    pub age_ms: i64,
+}
+
 /// Where a scene runs, as the assigner decided: `instance_id`, or nowhere
 /// (`problem` says why).
 #[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
@@ -161,6 +171,8 @@ fn not_holder(h: &LocationHolder) -> StoreError {
 /// An issue an instance reported.
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub(crate) struct IssueRow {
+    /// The issue's id (`POST /api/cluster/issues/by-id/{id}/close`).
+    pub id: i64,
     pub instance_id: String,
     pub incarnation: String,
     pub kind: String,
@@ -198,7 +210,8 @@ pub(crate) trait Backbone: Send + Sync {
     /// active.
     async fn set_draining(&self, id: &str, draining: bool) -> Result<Option<i64>, StoreError>;
 
-    /// Marks the instance left and frees its leases; the counter's new value.
+    /// Marks the instance left, frees its leases and drops its status
+    /// report; the counter's new value.
     async fn leave(&self, id: &str, incarnation: &str) -> Result<i64, StoreError>;
 
     /// Every instance (left ones too, until pruned), by id.
@@ -310,6 +323,18 @@ pub(crate) trait Backbone: Send + Sync {
     /// The locations held now (rows that count), by scene, node, location.
     async fn locations(&self) -> Result<Vec<LocationRow>, StoreError>;
 
+    /// Writes this incarnation's status report (a JSON object), replacing
+    /// its last one. Not a change: the counter doesn't move.
+    async fn report_status(
+        &self,
+        id: &str,
+        incarnation: &str,
+        report: &serde_json::Value,
+    ) -> Result<(), StoreError>;
+
+    /// Every instance's last status report, by id, with its age.
+    async fn status_reports(&self) -> Result<Vec<StatusReport>, StoreError>;
+
     /// Records an issue: the instance's open one of `kind` counted again
     /// (with this message), else a new one.
     async fn report(
@@ -323,11 +348,15 @@ pub(crate) trait Backbone: Send + Sync {
     /// Closes the instance's open issue of `kind`, if any.
     async fn resolve(&self, id: &str, kind: &str) -> Result<(), StoreError>;
 
+    /// Closes an open issue by its id, whatever its instance (someone
+    /// dealt with it): `false` when no open issue has that id.
+    async fn close_issue(&self, issue_id: i64) -> Result<bool, StoreError>;
+
     /// The latest issues (open only, or all), newest first.
     async fn issues(&self, open_only: bool, limit: u32) -> Result<Vec<IssueRow>, StoreError>;
 
-    /// Deletes instances not heard of for `keep` (left or dead) and issues
-    /// resolved longer ago.
+    /// Deletes instances not heard of for `keep` (left or dead), their
+    /// status reports, and issues resolved longer ago.
     async fn prune(&self, keep: Duration) -> Result<(), StoreError>;
 }
 
@@ -366,15 +395,47 @@ pub(crate) mod tests {
     /// Leases and heartbeats short enough for tests (the database's clock).
     pub(crate) const TTL: Duration = Duration::from_millis(600);
 
+    /// The backbones a test runs on; their databases go when the loop over
+    /// them ends.
+    pub(crate) struct Backbones {
+        list: Vec<(&'static str, Arc<dyn Backbone>)>,
+        cleanup: flwrs_core::testing::Cleanup,
+    }
+
+    pub(crate) struct BackbonesIter {
+        list: std::vec::IntoIter<(&'static str, Arc<dyn Backbone>)>,
+        _cleanup: flwrs_core::testing::Cleanup,
+    }
+
+    impl Iterator for BackbonesIter {
+        type Item = (&'static str, Arc<dyn Backbone>);
+        fn next(&mut self) -> Option<Self::Item> {
+            self.list.next()
+        }
+    }
+
+    impl IntoIterator for Backbones {
+        type Item = (&'static str, Arc<dyn Backbone>);
+        type IntoIter = BackbonesIter;
+        fn into_iter(self) -> BackbonesIter {
+            BackbonesIter {
+                list: self.list.into_iter(),
+                _cleanup: self.cleanup,
+            }
+        }
+    }
+
     /// A fresh cluster database on each server the test variables name.
-    pub(crate) async fn backbones() -> Vec<(&'static str, Arc<dyn Backbone>)> {
+    pub(crate) async fn backbones() -> Backbones {
         let mut out: Vec<(&'static str, Arc<dyn Backbone>)> = vec![];
-        let name = || format!("test_{}", ulid::Ulid::generate().to_string().to_lowercase());
+        let mut cleanup = flwrs_core::testing::Cleanup::none();
         if let Some(store) = flwrs_core::postgres::test_store() {
+            let (name, drop) = flwrs_core::postgres::test_schema(&store);
+            cleanup = cleanup.and(drop);
             let db = flwrs_core::db::build_db_in_postgres(
                 "cluster",
                 &store,
-                &name(),
+                &name,
                 crate::db::cluster_migrations().unwrap(),
                 None,
             )
@@ -387,10 +448,12 @@ pub(crate) mod tests {
             ("mariadb", "FLWRS_TEST_MARIADB"),
         ] {
             if let Some(store) = flwrs_core::mysql::test_store_from(var) {
+                let (name, drop) = flwrs_core::mysql::test_database(&store);
+                cleanup = cleanup.and(drop);
                 let db = flwrs_core::db::build_db_in_mysql(
                     "cluster",
                     &store,
-                    &name(),
+                    &name,
                     crate::db::cluster_migrations().unwrap(),
                     None,
                 )
@@ -402,7 +465,7 @@ pub(crate) mod tests {
         if out.is_empty() {
             eprintln!("skipped: none of FLWRS_TEST_POSTGRES / _MYSQL / _MARIADB is set");
         }
-        out
+        Backbones { list: out, cleanup }
     }
 
     pub(crate) fn member(id: &str, incarnation: &str) -> Member {
@@ -733,6 +796,54 @@ pub(crate) mod tests {
         }
     }
 
+    /// Status reports: one per instance, replaced by the next, kept apart
+    /// from the change counter, gone when the instance leaves.
+    #[tokio::test]
+    async fn status_reports_are_one_per_instance() {
+        for (label, b) in backbones().await {
+            let long = TTL * 20;
+            for (id, inc) in [("a", "a1"), ("b", "b1")] {
+                b.join(&member(id, inc), long).await.unwrap();
+            }
+            let version = b.version().await.unwrap();
+            b.report_status("a", "a1", &serde_json::json!({"n": 1}))
+                .await
+                .unwrap();
+            b.report_status("b", "b1", &serde_json::json!({"n": 2}))
+                .await
+                .unwrap();
+            b.report_status("a", "a1", &serde_json::json!({"n": 3}))
+                .await
+                .unwrap();
+            assert_eq!(b.version().await.unwrap(), version, "{label}: no change");
+            let reports = b.status_reports().await.unwrap();
+            let got: Vec<(&str, &str, i64)> = reports
+                .iter()
+                .map(|r| {
+                    (
+                        r.instance_id.as_str(),
+                        r.incarnation.as_str(),
+                        r.report["n"].as_i64().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(got, [("a", "a1", 3), ("b", "b1", 2)], "{label}");
+            assert!(
+                reports.iter().all(|r| (0..60_000).contains(&r.age_ms)),
+                "{label}: {reports:?}"
+            );
+            b.leave("a", "a1").await.unwrap();
+            let left: Vec<String> = b
+                .status_reports()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.instance_id)
+                .collect();
+            assert_eq!(left, ["b"], "{label}");
+        }
+    }
+
     /// Locations: all or none, refused when another scene's overlaps,
     /// counted only while their scene's lease is held at their epoch.
     #[tokio::test]
@@ -937,9 +1048,25 @@ pub(crate) mod tests {
             // A new occurrence after resolving opens a new issue.
             b.report("a", "a1", "duplicate_id", "again").await.unwrap();
             assert_eq!(b.issues(false, 10).await.unwrap().len(), 3, "{label}");
+            // Closed by hand, by id: once.
+            let again = b.issues(true, 10).await.unwrap();
+            let again = again.iter().find(|i| i.instance_id == "a").unwrap();
+            assert!(b.close_issue(again.id).await.unwrap(), "{label}");
+            assert!(!b.close_issue(again.id).await.unwrap(), "{label}");
+            assert!(!b.close_issue(-1).await.unwrap(), "{label}");
+            let open = b.issues(true, 10).await.unwrap();
+            assert_eq!(open.len(), 1, "{label}");
+            assert_eq!(open[0].instance_id, "b", "{label}");
+            // The next occurrence opens a new one.
+            b.report("a", "a1", "duplicate_id", "once more")
+                .await
+                .unwrap();
+            assert_eq!(b.issues(true, 10).await.unwrap().len(), 2, "{label}");
+            b.resolve("a", "duplicate_id").await.unwrap();
+            assert_eq!(b.issues(false, 10).await.unwrap().len(), 4, "{label}");
             // Pruning keeps what's recent.
             b.prune(Duration::from_secs(3600)).await.unwrap();
-            assert_eq!(b.issues(false, 10).await.unwrap().len(), 3, "{label}");
+            assert_eq!(b.issues(false, 10).await.unwrap().len(), 4, "{label}");
             b.join(&member("gone", "g1"), TTL).await.unwrap();
             b.leave("gone", "g1").await.unwrap();
             tokio::time::sleep(TTL).await;
@@ -948,11 +1075,10 @@ pub(crate) mod tests {
                 b.members(TTL).await.unwrap().iter().all(|m| m.id != "gone"),
                 "{label}"
             );
-            assert_eq!(
-                b.issues(false, 10).await.unwrap().len(),
-                2,
-                "{label}: resolved pruned"
-            );
+            // Only b's open one is left: a's three were resolved or closed.
+            let left = b.issues(false, 10).await.unwrap();
+            assert_eq!(left.len(), 1, "{label}: resolved pruned");
+            assert_eq!(left[0].instance_id, "b", "{label}");
         }
     }
 }

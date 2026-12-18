@@ -51,25 +51,39 @@ impl End {
     }
 }
 
-/// The tunnel nodes a scene's store sees: the other scenes' live ones, and
-/// this store's own (a draft's in place of the scene's live ones).
+/// The tunnel nodes a scene's store sees: this store's own (a draft's in
+/// place of the scene's live ones), and the live ones of the other scenes
+/// sharing a broadcast id with them (or `also`: a node about to be saved).
 pub(super) async fn world(
     conn: &mut (impl Ops + ?Sized),
     store: Store,
     scene_id: &str,
     scene_name: &str,
+    also: Option<&str>,
 ) -> Result<Vec<End>, ServiceError> {
-    let mut ends: Vec<End> = conn
-        .tunnel_nodes()
-        .await?
-        .iter()
-        .filter(|r| r.scene_id != scene_id)
-        .filter_map(End::of_row)
-        .collect();
+    let mut ends = vec![];
     for row in conn.list_nodes(store, scene_id).await? {
         if tunnel::is_tunnel(&row.plugin_id) {
             let node = Node::try_from(row)?;
             ends.extend(End::of_node(&node, scene_name));
+        }
+    }
+    // The other scenes with one of these broadcast ids (the check index).
+    let keys: Vec<String> = ends
+        .iter()
+        .map(|e| e.broadcast_id.as_str())
+        .chain(also)
+        .map(super::checks::tunnel_key)
+        .collect();
+    for other in conn.scenes_with_keys(scene_id, &keys, &[], false).await? {
+        let Ok(scene) = conn.get_scene(&other).await else {
+            continue; // deleted meanwhile
+        };
+        for row in conn.list_nodes(Store::Live, &other).await? {
+            if tunnel::is_tunnel(&row.plugin_id) {
+                let node = Node::try_from(row)?;
+                ends.extend(End::of_node(&node, &scene.name));
+            }
         }
     }
     Ok(ends)
@@ -221,7 +235,8 @@ impl Service {
             Ok(scene) => scene.name,
             Err(_) => String::new(),
         };
-        let world = world(&mut *conn, store, scene_id, &name).await?;
+        let id = tunnel::broadcast_id(&config.launch_args);
+        let world = world(&mut *conn, store, scene_id, &name, id).await?;
         let schema = sink_schema(&world, &config.launch_args);
         set_schema(&mut config.launch_args, schema);
         Ok(())

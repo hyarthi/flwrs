@@ -266,21 +266,14 @@ async fn pass_through(
     mut writer: BoxedWriter,
 ) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
-    let connect = async {
-        let mut stream =
-            tokio::net::TcpStream::connect((to.address.0.as_str(), to.address.1)).await?;
-        stream.set_nodelay(true)?;
-        let (mut keys, them) = proxy::open_handshake(&mut stream, secret, me).await?;
-        if them != to.instance_id {
-            return Err(std::io::Error::other(format!(
-                "instance {them} answered at {}:{}, not {}",
-                to.address.0, to.address.1, to.instance_id
-            )));
-        }
-        let open = serde_json::to_vec(&open).map_err(std::io::Error::other)?;
-        keys.seal.send(&mut stream, &open).await?;
-        Ok((stream, keys))
-    };
+    let purpose = proxy::Purpose::Plugin(open);
+    let connect = proxy::connect(
+        (to.address.0.as_str(), to.address.1),
+        &to.instance_id,
+        secret,
+        me,
+        &purpose,
+    );
     let (stream, keys) = match tokio::time::timeout(PROXY_CONNECT, connect).await {
         Ok(Ok(connected)) => connected,
         // The plugin is closed without a word: it comes back.

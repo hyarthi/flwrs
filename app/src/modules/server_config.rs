@@ -514,20 +514,38 @@ mod tests {
     /// (Files they name, such as a key file, needn't exist here.)
     #[test]
     fn sample_configs_pass_the_check() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/config-examples");
-        let mut seen = 0;
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_none_or(|e| e != "toml") {
-                continue;
+        // The samples, the deployment examples, the image's and the release
+        // bundles' configs.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut paths = vec![root.join("release/config.toml")];
+        for dir in [
+            "docs/config-examples",
+            "deploy/kubernetes",
+            "deploy/systemd",
+            "release/image",
+        ] {
+            let before = paths.len();
+            for entry in std::fs::read_dir(root.join(dir)).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|e| e == "toml") {
+                    paths.push(path);
+                }
             }
-            seen += 1;
+            assert!(paths.len() > before, "no configs in {dir}");
+        }
+        for path in paths {
             let text = std::fs::read_to_string(&path).unwrap();
             let problems: Vec<_> = check(&text)
                 .into_iter()
                 .filter(|p| !p.message.starts_with("secret_key_file "))
                 .filter(|p| !p.message.contains("[cluster] secret_file "))
                 .filter(|p| !p.message.contains("[cluster.files] secret_file "))
+                // The pods give these (their name and IP).
+                .filter(|p| {
+                    !path.ends_with("deploy/kubernetes/config.toml")
+                        || !(p.message.contains("FLWRS_INSTANCE_ID")
+                            || p.message.contains("FLWRS_CLUSTER_ADVERTISE"))
+                })
                 // A build without cluster mode says so about the cluster
                 // sample, rightly.
                 .filter(|p| {
@@ -537,7 +555,6 @@ mod tests {
                 .collect();
             assert!(problems.is_empty(), "{}: {problems:#?}", path.display());
         }
-        assert!(seen > 0, "no samples in {}", dir.display());
     }
 
     #[test]

@@ -1,0 +1,110 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: flwrs
+spec:
+  serviceName: flwrs-internal
+  replicas: 3                       # three or more: a scene moves when its instance goes
+  podManagementPolicy: Parallel     # instances join on their own; no need to start in order
+  selector:
+    matchLabels: {}
+  template:
+    spec:
+      # Above [cluster] drain_timeout: a stopping instance hands its scenes
+      # over first.
+      terminationGracePeriodSeconds: 90
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: flwrs
+      containers:
+        - name: flwrs
+          image: flwrs-cluster
+          env:
+            - name: FLWRS_INSTANCE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: FLWRS_CLUSTER_ADVERTISE
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: hub
+              containerPort: 7400
+            - name: internal-tcp
+              containerPort: 7402
+              protocol: TCP
+            - name: internal-udp
+              containerPort: 7402
+              protocol: UDP
+          startupProbe:             # the first start installs the plugins
+            httpGet:
+              path: /api/health/ready
+              port: http
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:           # joined, the databases answer, the director runs
+            httpGet:
+              path: /api/health/ready
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /api/health/live
+              port: http
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              memory: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/flwrs/config.toml
+              subPath: config.toml
+              readOnly: true
+            - name: secrets
+              mountPath: /etc/flwrs/secrets
+              readOnly: true
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: flwrs-config
+        - name: secrets
+          secret:
+            secretName: flwrs-secrets
+            defaultMode: 0400
+        # Caches and node folders, this instance's own: what must outlive a
+        # pod is in Postgres and [cluster.files]. A volumeClaimTemplate keeps
+        # the caches across restarts instead.
+        - name: data
+          emptyDir:
+            sizeLimit: 20Gi
+        - name: tmp
+          emptyDir: {}

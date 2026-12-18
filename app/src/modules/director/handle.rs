@@ -4,7 +4,7 @@
 use super::inject::{InjectError, InjectReport, InjectWhat};
 use super::running::NodeReport;
 use crate::modules::hub::HubConnections;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 
@@ -78,10 +78,11 @@ pub(crate) struct PreflightRetryStatus {
     pub next_attempt_time: Option<i64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub(crate) enum SceneState {
     Running,
+    #[default]
     Stopped,
     /// A pre-flight check is running or waiting out retryable problems. On a
     /// reload of a running scene, its nodes keep running the old graph
@@ -91,8 +92,15 @@ pub(crate) enum SceneState {
     Failed,
 }
 
-/// The whole server's run-time picture.
-#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
+/// The whole server's run-time picture (in cluster mode, the cluster's:
+/// every live instance's scenes, its uses added up, and `instances`).
+///
+/// In cluster mode, instances read each other's (status reports), and
+/// during an upgrade they're of different versions: so it reads leniently
+/// (unknown fields ignored, missing ones defaulted, a scene that doesn't
+/// read left out). A field added later must have a default.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(default)]
 pub(crate) struct Overview {
     /// Where plugins connect.
     pub hub_address: String,
@@ -104,8 +112,45 @@ pub(crate) struct Overview {
     pub spill_memory: Usage,
     /// All spool files (`[director] spill_max_bytes`).
     pub spill_disk: Usage,
-    /// Scenes the director has handled since it started.
+    /// Scenes the director has handled since it started (cluster mode:
+    /// every live instance's, each scene once).
+    #[serde(deserialize_with = "readable")]
     pub scenes: Vec<SceneSummary>,
+    /// Cluster mode: each live instance's own picture, as it last reported
+    /// it (the scenes in `scenes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instances: Option<Vec<InstanceOverview>>,
+}
+
+/// The entries of a list that read (the others, a newer version's, left out).
+fn readable<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let values = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(values
+        .into_iter()
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .collect())
+}
+
+/// One instance's part of a cluster's overview.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(default)]
+pub(crate) struct InstanceOverview {
+    pub instance_id: String,
+    /// Milliseconds since it reported it (0: the answering instance, now).
+    pub age_ms: i64,
+    /// Older than a few reports: the instance may be stuck or cut off.
+    pub stale: bool,
+    pub hub_address: String,
+    pub hub_connections: HubConnections,
+    pub queued_memory: Usage,
+    pub spill_memory: Usage,
+    pub spill_disk: Usage,
+    /// The scenes it runs (any state but stopped: waiting and failed ones too).
+    pub scenes: usize,
 }
 
 /// Everything the director knows right now, for telemetry sinks.
@@ -118,27 +163,46 @@ pub(crate) struct StatsSnapshot {
     pub cluster: Option<crate::modules::cluster::ClusterStats>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(default)]
 pub(crate) struct Usage {
     pub used_bytes: u64,
     pub limit_bytes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
+/// Read leniently, as [`Overview`]; `scene_id` is required.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub(crate) struct SceneSummary {
     pub scene_id: String,
+    #[serde(default)]
     pub state: SceneState,
+    #[serde(default)]
     pub nodes: usize,
     /// Nodes whose plugin is connected and accepted.
+    #[serde(default)]
     pub running_nodes: usize,
     /// Why it couldn't start, if it failed.
+    #[serde(default)]
     pub errors: usize,
     /// Its nodes' counters added up (`NodeCounters`): events produced,
     /// handed to plugins and dropped since each node started. Counters restart
     /// with their node, so rates are computed from increases only.
+    #[serde(default)]
     pub emitted: u64,
+    #[serde(default)]
     pub received: u64,
+    #[serde(default)]
     pub dropped: u64,
+    /// Cluster mode: the instance whose summary it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    /// Cluster mode: when it was taken (Unix milliseconds; reports come
+    /// every few seconds, so rates go by this).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_time: Option<i64>,
+    /// Cluster mode: its instance's report is old (stuck, or cut off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
 }
 
 #[derive(Debug)]

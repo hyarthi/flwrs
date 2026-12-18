@@ -947,6 +947,9 @@ async fn gather(
                 emitted: status.nodes.iter().map(|n| n.counters.emitted).sum(),
                 received: status.nodes.iter().map(|n| n.counters.received).sum(),
                 dropped: status.nodes.iter().map(|n| n.counters.dropped).sum(),
+                instance_id: None,
+                sample_time: None,
+                stale: false,
             };
             scenes.push(summary);
             statuses.push((scene_id, status));
@@ -973,6 +976,7 @@ async fn gather(
             limit_bytes: spill_disk_limit,
         },
         scenes,
+        instances: None,
     };
     StatsSnapshot {
         overview,

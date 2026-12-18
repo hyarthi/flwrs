@@ -26,9 +26,10 @@ const SETUP: &[&str] = &["CREATE TABLE t (
         FOREIGN KEY (parent) REFERENCES t (id)
     ) ENGINE = InnoDB"];
 
-async fn servers() -> Vec<(String, Mysql)> {
+/// Each server's database (dropped with the third).
+async fn servers() -> Vec<(String, Mysql, crate::sql::testing::Cleanup)> {
     let mut out = vec![];
-    for (name, config) in test_configs().await {
+    for (name, config, cleanup) in test_configs().await {
         let my = Mysql::connect(&config, &Credentials::default())
             .await
             .unwrap();
@@ -36,14 +37,14 @@ async fn servers() -> Vec<(String, Mysql)> {
         for sql in SETUP {
             conn.query_drop(*sql).await.unwrap();
         }
-        out.push((name, my));
+        out.push((name, my, cleanup));
     }
     out
 }
 
 #[tokio::test]
 async fn describes_columns() {
-    for (server, my) in servers().await {
+    for (server, my, _drop) in servers().await {
         let d = my
             .describe_sql(
                 "SELECT *, count(*) OVER () AS n, NULL AS nothing FROM t WHERE id > :min AND name = :who.name OR id = :min",
@@ -103,7 +104,7 @@ async fn describes_columns() {
 
 #[tokio::test]
 async fn values_round_trip() {
-    for (server, my) in servers().await {
+    for (server, my, _drop) in servers().await {
         let insert = my
             .describe_sql(
                 "INSERT INTO t (id, name, small, big_u, score, ratio, amount, ok, flag, at, stamp, day, span, doc, raw, kind) \
@@ -199,7 +200,7 @@ async fn values_round_trip() {
 
 #[tokio::test]
 async fn refusals_and_transactions() {
-    for (server, my) in servers().await {
+    for (server, my, _drop) in servers().await {
         let insert = "INSERT INTO t (id, name, parent) VALUES (?, ?, ?)";
         // A NOT NULL refusal undoes the batch.
         let e = my
@@ -227,10 +228,11 @@ async fn refusals_and_transactions() {
             .unwrap_err();
         assert!(e.message.contains("1452"), "{server}: {e}");
         // A statement that runs too long is stopped, and may be tried again.
+        let (slow_config, _drop) = test_database(&std::env::var(&server).unwrap()).await;
         let slow = Mysql::connect(
             &MysqlConfig {
                 statement_timeout_ms: Some(200),
-                ..test_database(&std::env::var(&server).unwrap()).await
+                ..slow_config
             },
             &Credentials::default(),
         )
@@ -269,7 +271,7 @@ async fn tls() {
         return;
     };
     let ca = std::fs::read(ca).unwrap();
-    for (server, config) in test_configs().await {
+    for (server, config, _drop) in test_configs().await {
         let config = MysqlConfig {
             tls: TlsMode::VerifyFull,
             ..config

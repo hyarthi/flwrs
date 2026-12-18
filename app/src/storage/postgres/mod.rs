@@ -4,6 +4,7 @@
 //! connection or a transaction. The tables live in the database's schema
 //! (`[db.main] schema`), set as each connection's `search_path`.
 
+mod checks;
 mod drafts;
 mod history;
 mod notes;
@@ -27,6 +28,20 @@ impl<T: GenericClient + Send> Client for T {}
 
 /// Query parameters.
 type Params<'a> = &'a [&'a (dyn ToSql + Sync)];
+
+/// `TRUE AND …`: each of `words` search patterns (`$first`, …) in one of
+/// `columns` (lowercased), `!` escaping.
+fn search_cond(columns: &[&str], words: usize, first: usize) -> String {
+    let mut sql = String::from("TRUE");
+    for i in first..first + words {
+        let any: Vec<String> = columns
+            .iter()
+            .map(|c| format!("LOWER({c}) LIKE ${i} ESCAPE '!'"))
+            .collect();
+        sql.push_str(&format!(" AND ({})", any.join(" OR ")));
+    }
+    sql
+}
 
 /// Every row `sql` answers, mapped by `f`.
 async fn all<T>(
@@ -264,24 +279,28 @@ impl SceneOps for Handle<'_> {
         pg!(self, scenes::delete_scene, id)
     }
 
-    async fn list_scenes(&mut self, filters: &ListFilters) -> Result<Vec<Scene>, StoreError> {
-        pg!(self, scenes::list_scenes, filters)
-    }
-
     async fn all_scenes(&mut self) -> Result<Vec<Scene>, StoreError> {
         pg!(self, scenes::all_scenes)
     }
 
-    async fn graph_sizes(&mut self) -> Result<Vec<(String, i64, i64)>, StoreError> {
-        pg!(self, scenes::graph_sizes)
+    async fn scene_page(&mut self, filters: &ListFilters) -> Result<Vec<ScenePageRow>> {
+        pg!(self, scenes::scene_page, filters)
+    }
+
+    async fn scene_names(&mut self, ids: &[String]) -> Result<Vec<(String, String)>, StoreError> {
+        pg!(self, scenes::scene_names, ids)
+    }
+
+    async fn count_scenes(&mut self, filters: &ListFilters) -> Result<i64, StoreError> {
+        pg!(self, scenes::count_scenes, filters)
     }
 
     async fn enabled_scene_ids(&mut self) -> Result<Vec<String>, StoreError> {
         pg!(self, scenes::enabled_scene_ids)
     }
 
-    async fn plugin_usage(&mut self) -> Result<Vec<PluginUse>, StoreError> {
-        pg!(self, scenes::plugin_usage)
+    async fn plugin_usage(&mut self, plugin_ids: &[String]) -> Result<Vec<PluginUse>, StoreError> {
+        pg!(self, scenes::plugin_usage, plugin_ids)
     }
 
     async fn tunnel_nodes(&mut self) -> Result<Vec<crate::storage::TunnelNodeRow>, StoreError> {
@@ -763,6 +782,14 @@ impl PluginOps for Handle<'_> {
         pg!(self, plugins::get, id)
     }
 
+    async fn plugin_page(&mut self, query: &PageQuery) -> Result<Vec<Plugin>, StoreError> {
+        pg!(self, plugins::page, query)
+    }
+
+    async fn count_plugins(&mut self, query: &PageQuery) -> Result<i64, StoreError> {
+        pg!(self, plugins::count, query)
+    }
+
     async fn list_plugins(&mut self) -> Result<Vec<Plugin>, StoreError> {
         pg!(self, plugins::list)
     }
@@ -797,6 +824,74 @@ impl PluginOps for Handle<'_> {
 
     async fn enabled_scenes_using(&mut self, plugin_id: &str) -> Result<Vec<String>, StoreError> {
         pg!(self, plugins::enabled_scenes_using, plugin_id)
+    }
+}
+
+#[async_trait]
+impl CheckOps for Handle<'_> {
+    async fn stale_checks(&mut self) -> Result<Vec<String>> {
+        pg!(self, checks::stale_checks)
+    }
+
+    async fn all_scene_ids(&mut self) -> Result<Vec<String>> {
+        pg!(self, checks::all_scene_ids)
+    }
+
+    async fn check_keys(&mut self, scene_id: &str) -> Result<Vec<String>> {
+        pg!(self, checks::check_keys, scene_id)
+    }
+
+    async fn set_check_keys(&mut self, scene_id: &str, keys: &[String]) -> Result<()> {
+        pg!(self, checks::set_check_keys, scene_id, keys)
+    }
+
+    async fn scenes_with_keys(
+        &mut self,
+        except: &str,
+        exact: &[String],
+        prefixes: &[String],
+        enabled_only: bool,
+    ) -> Result<Vec<String>> {
+        pg!(
+            self,
+            checks::scenes_with_keys,
+            except,
+            exact,
+            prefixes,
+            enabled_only
+        )
+    }
+
+    async fn mark_checks_stale(&mut self, scene_ids: &[String]) -> Result<()> {
+        pg!(self, checks::mark_checks_stale, scene_ids)
+    }
+
+    async fn put_check(&mut self, row: &CheckRow) -> Result<()> {
+        pg!(self, checks::put_check, row)
+    }
+
+    async fn put_state(&mut self, row: &StateRow) -> Result<()> {
+        pg!(self, checks::put_state, row)
+    }
+
+    async fn delete_state(&mut self, scene_id: &str, instance_id: &str) -> Result<()> {
+        pg!(self, checks::delete_state, scene_id, instance_id)
+    }
+
+    async fn clear_states(&mut self, instance_id: Option<&str>) -> Result<()> {
+        pg!(self, checks::clear_states, instance_id)
+    }
+
+    async fn state_counts(&mut self, alive: Alive) -> Result<StateCounts> {
+        pg!(self, checks::state_counts, alive)
+    }
+
+    async fn attention_page(
+        &mut self,
+        q: &PageQuery,
+        alive: Alive,
+    ) -> Result<(Vec<AttentionRow>, i64)> {
+        pg!(self, checks::attention_page, q, alive)
     }
 }
 

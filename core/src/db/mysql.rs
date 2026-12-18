@@ -26,6 +26,8 @@ struct MigrationDefs;
 pub struct Database {
     pub pool: Pool,
     pub schema: String,
+    /// The last migration this build has for it.
+    pub(crate) known: Version,
 }
 
 /// Opens `name` in `database` of `store` and migrates it (see `db::build_db`).
@@ -37,6 +39,11 @@ pub(crate) async fn build_db(
     down: Vec<MigrationDef>,
     schema_version: Option<Version>,
 ) -> Result<Database, DbError> {
+    let known = up
+        .iter()
+        .map(MigrationDef::version)
+        .max()
+        .unwrap_or_default();
     let pool = crate::mysql::open(store, database).await?;
     let mut conn = pool.get().await?;
     let lock = format!("flwrs-migrate:{database}");
@@ -68,7 +75,19 @@ pub(crate) async fn build_db(
     Ok(Database {
         pool,
         schema: database.to_string(),
+        known,
     })
+}
+
+impl Database {
+    /// The migrator's view of it on a pooled connection (no lock: reads).
+    pub(crate) async fn target(&self) -> Result<MysqlTarget, DbError> {
+        let conn = self.pool.get().await?;
+        Ok(MysqlTarget {
+            id: self.schema.clone(),
+            conn: Mutex::new(conn),
+        })
+    }
 }
 
 /// The migrator's view of the database: one connection, holding the lock.
@@ -85,27 +104,20 @@ fn now() -> chrono::NaiveDateTime {
     chrono::Utc::now().naive_utc()
 }
 
-impl Target for MysqlTarget {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    async fn init(&self) -> Result<(), DbError> {
-        let file = MigrationDefs::get("migrator.sql").ok_or(DbError::MigratorNoFile)?;
-        let script = str::from_utf8(file.data.as_ref())?;
-        self.conn.lock().await.query_drop(script).await.map_err(my)
-    }
-
-    async fn current_version(&self) -> Result<Version, DbError> {
+impl MysqlTarget {
+    /// The highest completed migration's version (`filter`: more conditions).
+    async fn highest(&self, filter: &str) -> Result<Version, DbError> {
         let row: Option<(i64, i64, i64, i64)> = self
             .conn
             .lock()
             .await
             .exec_first(
-                "SELECT version_major, version_minor, version_patch, build_number \
-                 FROM migrations WHERE state = ? \
-                 ORDER BY version_major DESC, version_minor DESC, version_patch DESC, build_number DESC \
-                 LIMIT 1",
+                format!(
+                    "SELECT version_major, version_minor, version_patch, build_number \
+                     FROM migrations WHERE state = ?{filter} \
+                     ORDER BY version_major DESC, version_minor DESC, version_patch DESC, build_number DESC \
+                     LIMIT 1"
+                ),
                 (MigrationState::Done as i64,),
             )
             .await
@@ -122,6 +134,41 @@ impl Target for MysqlTarget {
             patch: part(patch)?,
             build_number: part(build)?,
         })
+    }
+}
+
+impl Target for MysqlTarget {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    async fn init(&self) -> Result<(), DbError> {
+        let file = MigrationDefs::get("migrator.sql").ok_or(DbError::MigratorNoFile)?;
+        let script = str::from_utf8(file.data.as_ref())?;
+        let mut conn = self.conn.lock().await;
+        conn.query_drop(script).await.map_err(my)?;
+        // Tables made before the column existed (MySQL has no ADD COLUMN IF NOT EXISTS).
+        let has: Option<i64> = conn
+            .query_first(
+                "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() \
+                 AND TABLE_NAME = 'migrations' AND COLUMN_NAME = 'breaking'",
+            )
+            .await
+            .map_err(my)?;
+        if has == Some(0) {
+            conn.query_drop("ALTER TABLE migrations ADD COLUMN breaking BIGINT NOT NULL DEFAULT 0")
+                .await
+                .map_err(my)?;
+        }
+        Ok(())
+    }
+
+    async fn current_version(&self) -> Result<Version, DbError> {
+        self.highest("").await
+    }
+
+    async fn compat_floor(&self) -> Result<Version, DbError> {
+        self.highest(" AND breaking = 1").await
     }
 
     async fn run_migration(
@@ -141,10 +188,11 @@ impl Target for MysqlTarget {
         );
         conn.exec_drop(
             "INSERT INTO migrations (version_major, version_minor, version_patch, build_number, \
-                 file_name, file_hash, start_time, state) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+                 file_name, file_hash, start_time, state, breaking) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON DUPLICATE KEY UPDATE file_name = VALUES(file_name), file_hash = VALUES(file_hash), \
-                 start_time = VALUES(start_time), finish_time = NULL, state = VALUES(state)",
+                 start_time = VALUES(start_time), finish_time = NULL, state = VALUES(state), \
+                 breaking = VALUES(breaking)",
             (
                 key.0,
                 key.1,
@@ -154,6 +202,7 @@ impl Target for MysqlTarget {
                 &migration.file_hash,
                 now(),
                 MigrationState::Started as i64,
+                i64::from(migration.breaking),
             ),
         )
         .await

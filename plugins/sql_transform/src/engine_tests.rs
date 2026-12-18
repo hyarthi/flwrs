@@ -262,7 +262,7 @@ async fn sqlite_modes_errors_and_metadata() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mysql_modes_errors_and_metadata() {
-    for (server, config) in flwrs_plugin_kit::sql::mysql::test_configs().await {
+    for (server, config, _drop) in flwrs_plugin_kit::sql::mysql::test_configs().await {
         let args = |query: &str, extra: Json| {
             let mut args = json!({
                 "connection": {"type": "mysql", "url": config.url, "tls": "disable"},

@@ -7,6 +7,7 @@ import PluginsPage from './pages/PluginsPage.svelte';
 import PluginPage from './pages/PluginPage.svelte';
 import RemotePluginWizardPage from './pages/RemotePluginWizardPage.svelte';
 import ServerPage from './pages/ServerPage.svelte';
+import ClusterPage from './pages/ClusterPage.svelte';
 import LoginPage from './pages/LoginPage.svelte';
 
 export interface RouteDef {
@@ -15,7 +16,7 @@ export interface RouteDef {
   component: Component<any>;
   title: string;
   /** The sidebar entry it belongs to. */
-  section?: 'scenes' | 'overview' | 'plugins' | 'server';
+  section?: 'scenes' | 'overview' | 'plugins' | 'cluster' | 'server';
   /** Rendered without the app frame (sidebar, top bar). */
   bare?: boolean;
   /** Fixed props, merged with the path parameters. */
@@ -40,6 +41,9 @@ export const routes: RouteDef[] = [
   { pattern: '/plugins/new-remote', component: RemotePluginWizardPage, title: 'New remote plugin', section: 'plugins' },
   { pattern: '/plugins/by-id/:id', component: PluginPage, title: 'Plugin', section: 'plugins' },
   { pattern: '/plugins/by-id/:id/edit', component: RemotePluginWizardPage, title: 'Edit remote plugin', section: 'plugins' },
+  { pattern: '/cluster', component: ClusterPage, title: 'Cluster', section: 'cluster', props: { tab: 'instances' }, group: 'cluster' },
+  { pattern: '/cluster/scenes', component: ClusterPage, title: 'Cluster', section: 'cluster', props: { tab: 'scenes' }, group: 'cluster' },
+  { pattern: '/cluster/issues', component: ClusterPage, title: 'Cluster', section: 'cluster', props: { tab: 'issues' }, group: 'cluster' },
   { pattern: '/server', component: ServerPage, title: 'Server', section: 'server' },
   { pattern: '/login', component: LoginPage, title: 'Log in', bare: true },
 ];

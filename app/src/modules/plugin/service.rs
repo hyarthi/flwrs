@@ -340,6 +340,49 @@ impl Service {
         Ok(plugins)
     }
 
+    /// One page of the plugins (by id; the built-in node types first),
+    /// matching `query`'s words (each in the id, the name or the type), and
+    /// how many match in all.
+    pub(crate) async fn page(
+        &self,
+        query: &crate::storage::PageQuery,
+    ) -> Result<(Vec<Plugin>, u64), ServiceError> {
+        let words = &query.search;
+        let builtins: Vec<Plugin> = crate::modules::builtin::builtins()
+            .into_iter()
+            .filter(|p| {
+                let fields = [
+                    p.id.to_lowercase(),
+                    p.name.to_lowercase(),
+                    p.plugin_type.to_lowercase(),
+                ];
+                words
+                    .iter()
+                    .all(|w| fields.iter().any(|f| f.contains(w.as_str())))
+            })
+            .collect();
+        let first = builtins.len() as i64;
+        let mut conn = self.conn().await?;
+        let stored = conn.count_plugins(query).await?;
+        // The built-ins come first: the page takes what's left of them, then
+        // the stored plugins from where they start.
+        let mut page: Vec<Plugin> = builtins
+            .into_iter()
+            .skip(usize::try_from(query.offset).unwrap_or(0))
+            .take(usize::try_from(query.limit).unwrap_or(0))
+            .collect();
+        let room = query.limit - page.len() as i64;
+        if room > 0 {
+            let from_stored = crate::storage::PageQuery {
+                offset: (query.offset - first).max(0),
+                limit: room,
+                ..query.clone()
+            };
+            page.extend(conn.plugin_page(&from_stored).await?);
+        }
+        Ok((page, u64::try_from(first + stored).unwrap_or_default()))
+    }
+
     /// Whether the plugin's folder and executable (a remote plugin
     /// definition: its manifest) are present on disk.
     pub(crate) fn is_installed(&self, plugin: &Plugin) -> bool {
@@ -1232,6 +1275,8 @@ pub(crate) mod tests {
     pub(crate) struct Fixture {
         pub dir: tempfile::TempDir,
         pub service: &'static Service,
+        /// Drops a database server's test schema when the test ends.
+        pub _db: flwrs_core::testing::Cleanup,
         pub director: tokio::sync::Mutex<
             tokio::sync::mpsc::Receiver<crate::modules::director::handle::DirectorCommand>,
         >,
@@ -1239,7 +1284,7 @@ pub(crate) mod tests {
 
     pub(crate) async fn fixture(config: impl FnOnce(&mut PluginsConfig)) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
-        let db = crate::db::test_db(&dir.path().join("main.db")).await;
+        let (db, cleanup) = crate::db::test_db(&dir.path().join("main.db")).await;
         let mut cfg = PluginsConfig {
             dir: dir.path().join("plugins"),
             ..PluginsConfig::default()
@@ -1256,6 +1301,7 @@ pub(crate) mod tests {
         Fixture {
             dir,
             service,
+            _db: cleanup,
             director: tokio::sync::Mutex::new(rx),
         }
     }

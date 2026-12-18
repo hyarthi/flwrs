@@ -1,7 +1,7 @@
 use crate::modules::api_error::{ApiError, ErrorBody, api_error, internal};
 use crate::modules::node_config::SceneDefaults;
 use crate::modules::scene::groups::SceneGroup;
-use crate::modules::scene::service::{self, ListFilters, Service, ServiceError};
+use crate::modules::scene::service::{self, Service, ServiceError};
 use crate::modules::scene::{
     api_draft, api_graph, api_inject, api_mapping, api_preflight, api_status, api_transfer,
     api_uploads,
@@ -12,7 +12,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use flwrs_types::groups::Group;
 use serde::{Deserialize, Serialize};
-use utoipa::{IntoParams, OpenApi, ToSchema};
+use utoipa::{OpenApi, ToSchema};
 
 pub(crate) type Svc = &'static Service;
 
@@ -111,18 +111,24 @@ impl From<SceneRequest> for service::SceneInput {
     }
 }
 
-const DEFAULT_LIMIT: u32 = 50;
-
-#[derive(Deserialize, IntoParams, Clone)]
-pub(crate) struct ListFiltersParams {
-    pub offset: Option<u32>,
-    pub limit: Option<u32>,
+/// `GET /api/scenes`'s parameters: a page, or the scenes named. (Its own
+/// fields: urlencoded queries don't parse numbers in flattened ones.)
+#[derive(Deserialize, Debug, Default)]
+pub(crate) struct ListParams {
+    pub offset: Option<i64>,
+    pub limit: Option<i64>,
+    pub q: Option<String>,
+    /// Comma-separated scene ids (at most 200): those scenes (the ones there
+    /// are), in that order, instead of a page.
+    pub ids: Option<String>,
 }
 
+/// A page of scenes.
 #[derive(Serialize, ToSchema)]
 pub(crate) struct ListScenesResponse {
     scenes: Vec<Scene>,
-    has_more: bool,
+    #[serde(flatten)]
+    page: crate::modules::paging::PageOf,
 }
 
 #[utoipa::path(
@@ -207,22 +213,50 @@ async fn delete_scene(
     get,
     path = "",
     operation_id = "list-scenes",
-    summary = "List scenes (paginated)",
-    params(ListFiltersParams),
+    summary = "List scenes, a page at a time",
+    description = "Newest first; `q` searches the name and the id. With `ids`: the scenes named, `total` = how many were found.",
+    params(crate::modules::paging::PageParams, ("ids" = Option<String>, Query, description = "Comma-separated scene ids: those scenes instead of a page")),
     responses((status = 200, description = "Scene page", body = ListScenesResponse))
 )]
 async fn list_scenes(
     State(service): State<Svc>,
-    Query(filters): Query<ListFiltersParams>,
+    Query(params): Query<ListParams>,
 ) -> Result<Json<ListScenesResponse>, ApiError> {
-    let filters = ListFilters::new(
-        i64::from(filters.offset.unwrap_or(0)),
-        i64::from(filters.limit.unwrap_or(DEFAULT_LIMIT)),
-    );
-    let (scenes, has_more) = service.list_scenes(filters).await?;
+    use crate::modules::paging::{MAX_LIMIT, PageOf, PageParams};
+    if let Some(ids) = &params.ids {
+        let mut scenes = vec![];
+        for id in ids
+            .split(',')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .take(MAX_LIMIT as usize)
+        {
+            match service.get_scene(id).await {
+                Ok(scene) => scenes.push(Scene::from(scene)),
+                Err(service::ServiceError::NotFound(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let total = scenes.len() as u64;
+        return Ok(Json(ListScenesResponse {
+            scenes,
+            page: PageOf {
+                total,
+                offset: 0,
+                limit: total as i64,
+            },
+        }));
+    }
+    let query = PageParams {
+        offset: params.offset,
+        limit: params.limit,
+        q: params.q,
+    }
+    .query();
+    let (scenes, total) = service.list_scenes(query.clone()).await?;
     Ok(Json(ListScenesResponse {
         scenes: scenes.into_iter().map(From::from).collect(),
-        has_more,
+        page: PageOf::new(&query, total),
     }))
 }
 

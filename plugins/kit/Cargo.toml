@@ -44,7 +44,7 @@ kv-sqlite = ["kv", "dep:rusqlite", "dep:jiff", "dep:base64", "dep:log"]
 kv-redis = ["kv", "dep:redis", "dep:rustls"]
 # Relational databases (the SQL source, sink and transform): connection
 # settings, named parameters, rows as payloads; the back-ends by feature.
-sql = ["dep:tokio", "dep:log", "dep:pbjson-types"]
+sql = ["dep:tokio", "dep:log", "dep:pbjson-types", "dep:ulid"]
 # Postgres: tokio-postgres in a deadpool pool, TLS by rustls (aws-lc-rs).
 sql-postgres = [
     "sql", "dep:tokio-postgres", "dep:deadpool-postgres", "dep:tokio-postgres-rustls",

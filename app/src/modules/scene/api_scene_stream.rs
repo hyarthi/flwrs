@@ -63,6 +63,10 @@ pub(crate) struct SceneStatusEvent {
     pub time: i64,
     #[serde(flatten)]
     pub status: SceneStatus,
+    /// Cluster mode: the instance whose status it is (the one running the
+    /// scene, or while none does, the one it's assigned to).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<String>,
 }
 
 #[utoipa::path(
@@ -70,7 +74,7 @@ pub(crate) struct SceneStatusEvent {
     path = "/by-id/{id}/stream",
     operation_id = "scene-stream",
     summary = "One scene, live (Server-Sent Events)",
-    description = "Events: `scene` (`SceneViewEvent`: the scene, its live graph and check, its draft and the draft's check; first, and after each change to it), `status` (`SceneStatusEvent`: the director's state and per-node reports, every `[scenes] stream_interval_ms`), `deleted` (the scene is gone; the stream ends), `stream_error` (`ErrorBody`). Keep-alive comments every 15 s.",
+    description = "Events: `scene` (`SceneViewEvent`: the scene, its live graph and check, its draft and the draft's check; first, and after each change to it), `status` (`SceneStatusEvent`: the director's state and per-node reports, every `[scenes] stream_interval_ms`; in cluster mode, the instance running the scene's, `answered_by`), `deleted` (the scene is gone; the stream ends), `stream_error` (`ErrorBody`). Keep-alive comments every 15 s.",
     params(("id" = String, Path, description = "Scene ID")),
     responses(
         (status = 200, description = "An event stream", content_type = "text/event-stream", body = String),
@@ -285,7 +289,27 @@ impl Feed {
     }
 
     /// `None` if the director doesn't answer within an interval (skipped).
+    /// In cluster mode, asked of the instance running the scene.
     async fn status(&self) -> Option<Event> {
+        #[cfg(feature = "cluster")]
+        if let Some(peer) = crate::modules::cluster::scene_peer(&self.id).await {
+            let path = format!("/api/scenes/by-id/{}/status", self.id);
+            let ask = crate::modules::cluster::forward::get_json(&peer, &path);
+            let (code, mut answer) = tokio::time::timeout(self.state.interval, ask)
+                .await
+                .ok()?
+                .ok()?;
+            if !code.is_success() {
+                return None;
+            }
+            // The status response's own fields aren't the event's.
+            let fields = answer.as_object_mut()?;
+            for own in ["scene_id", "enabled", "placement"] {
+                fields.remove(own);
+            }
+            fields.insert("time".into(), chrono::Utc::now().timestamp_millis().into());
+            return Some(json_event("status", &answer));
+        }
         let status = tokio::time::timeout(
             self.state.interval,
             self.state.scenes.runtime_status(&self.id),
@@ -299,6 +323,7 @@ impl Feed {
             &SceneStatusEvent {
                 time: chrono::Utc::now().timestamp_millis(),
                 status,
+                answered_by: crate::modules::cluster::instance_id().map(str::to_string),
             },
         ))
     }

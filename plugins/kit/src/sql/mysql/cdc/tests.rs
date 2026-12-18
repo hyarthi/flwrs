@@ -93,7 +93,7 @@ fn get<'a>(row: &'a Option<Vec<(String, Value)>>, name: &str) -> &'a Value {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn streams_changes() {
-    for (server, config) in test_configs().await {
+    for (server, config, _drop) in test_configs().await {
         let my = Mysql::connect(&config, &Credentials::default())
             .await
             .unwrap();
@@ -177,9 +177,15 @@ async fn streams_changes() {
             assert!(!gtid.is_empty(), "{server}");
             assert_ne!(commits[0].gtid, commits[1].gtid, "{server}");
             let (by_gtid, _) = collect_by(&my, &tables, &commits[0], 4, true).await;
+            // Positions by file and offset: the GTID sets may differ, as
+            // other sessions' transactions (other tests') that were still
+            // committing when the first stream passed reach this one.
             let rows = |c: &[Change]| {
                 c.iter()
-                    .map(|c| (c.op, c.new.clone(), c.old.clone(), c.commit.clone()))
+                    .map(|c| {
+                        let at = (c.commit.file.clone(), c.commit.pos);
+                        (c.op, c.new.clone(), c.old.clone(), at)
+                    })
                     .collect::<Vec<_>>()
             };
             assert_eq!(rows(&by_gtid), rows(&changes[1..]), "{server}");
@@ -197,7 +203,7 @@ async fn tables_of(my: &Mysql, names: &[String]) -> Vec<TableColumns> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn refuses_unknown_tables() {
-    for (server, config) in test_configs().await {
+    for (server, config, _drop) in test_configs().await {
         let my = Mysql::connect(&config, &Credentials::default())
             .await
             .unwrap();
@@ -217,7 +223,7 @@ async fn refuses_unknown_tables() {
 /// applied to the full before image).
 #[tokio::test(flavor = "multi_thread")]
 async fn partial_json_updates() {
-    for (server, config) in test_configs().await {
+    for (server, config, _drop) in test_configs().await {
         let my = Mysql::connect(&config, &Credentials::default())
             .await
             .unwrap();

@@ -2,6 +2,7 @@
 // events) and the draft calls the Layout tab makes. Every edit goes to the
 // scene's draft (started on the first edit); submit commits it to live.
 
+import { idBatches, type Paged } from './paging';
 import { api } from './api';
 import type { NodeDevice, NodeThreads, SceneGroup } from './groups';
 import type { SceneState } from './scenes';
@@ -325,6 +326,8 @@ export interface SceneStatusEvent {
   preflight_retry: { attempt: number; max_attempts: number; next_attempt_time: number | null } | null;
   /** An update the running scene couldn't take: it keeps its previous graph. */
   failed_update: { errors: string[]; problems: PreflightIssue[]; fail_time: number } | null;
+  /** Cluster mode: the instance running the scene, which answered. */
+  answered_by?: string | null;
 }
 
 export interface PreflightIssue {
@@ -390,7 +393,13 @@ const scene = (id: string) => `/scenes/by-id/${encodeURIComponent(id)}`;
 const draft = (id: string) => `${scene(id)}/draft`;
 const part = (s: string) => encodeURIComponent(s);
 
-export const listPlugins = () => api<Plugin[]>('/plugins');
+/** A page of the plugins (`offset`, `limit`, `q`): the palette's. */
+export const pluginPage = (params: string) => api<{ plugins: Plugin[] } & Paged>(`/plugins?${params}`);
+/** The plugins named (the ones there are): the canvas' nodes'. */
+export async function pluginsByIds(ids: string[]): Promise<Plugin[]> {
+  const pages = await Promise.all(idBatches(ids).map((b) => api<{ plugins: Plugin[] }>(`/plugins?ids=${b.map(encodeURIComponent).join(',')}`)));
+  return pages.flatMap((p) => p.plugins);
+}
 export const pluginIconUrl = (id: string) => `/api/plugins/by-id/${part(id)}/ui/icon`;
 
 /** A package file the launch-args schema names (text), cached per plugin version; `null` if it can't be had. */

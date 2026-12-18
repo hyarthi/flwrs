@@ -109,6 +109,40 @@ impl Resource {
     }
 }
 
+/// Separates the parts of a path or location in a check key (the index
+/// scene checks find each other by, `scene/checks.rs`).
+pub(crate) const KEY_SEP: char = '\u{1f}';
+
+impl Resource {
+    /// Its key in the scene check index: `device:<class>:<name>`, or a path
+    /// or location by its parts, each ended by [`KEY_SEP`], so what it
+    /// contains starts with its key and what contains it is a prefix.
+    pub(crate) fn check_key(&self) -> String {
+        let parts = |kind: &str, parts: &[String]| {
+            let mut key = format!("{kind}:");
+            for part in parts {
+                key.push_str(part);
+                key.push(KEY_SEP);
+            }
+            key
+        };
+        match self.resource_type {
+            ResourceType::Device => format!(
+                "device:{}:{}",
+                self.class.as_deref().unwrap_or_default(),
+                self.key
+            ),
+            ResourceType::Path => parts("path", &path_parts(&self.key)),
+            ResourceType::Location => {
+                let (authority, rest) = location_parts(&self.key);
+                let mut all = vec![authority];
+                all.extend(rest.into_iter().filter(|p| !p.is_empty()));
+                parts("location", &all)
+            }
+        }
+    }
+}
+
 /// Whether two canonical location URLs overlap (the cluster database's
 /// rows, compared as [`Resource::overlaps`] does).
 pub(crate) fn locations_overlap(a: &str, b: &str) -> bool {

@@ -5,6 +5,10 @@
     id: string;
     label: string;
     href?: string;
+    /** Shown beside the label (e.g. how many rows the tab lists). */
+    count?: number;
+    /** The count asks for attention. */
+    alert?: boolean;
   }
 </script>
 
@@ -14,13 +18,17 @@
   let { tabs, active, onselect, strong = false }: { tabs: Tab[]; active: string; onselect?: (id: string) => void; strong?: boolean } = $props();
 </script>
 
+{#snippet count(tab: Tab)}
+  {#if tab.count !== undefined}<span class="count" class:alert={tab.alert && tab.count > 0}>{tab.count}</span>{/if}
+{/snippet}
+
 <div class="tabs" class:strong role="tablist">
   {#each tabs as tab (tab.id)}
     {#if tab.href}
-      <a href={tab.href} role="tab" aria-selected={active === tab.id} class:active={active === tab.id}>{tab.label}</a>
+      <a href={tab.href} role="tab" aria-selected={active === tab.id} class:active={active === tab.id}>{tab.label}{@render count(tab)}</a>
     {:else}
       <button type="button" role="tab" aria-selected={active === tab.id} class:active={active === tab.id} onclick={() => onselect?.(tab.id)}>
-        {tab.label}
+        {tab.label}{@render count(tab)}
       </button>
     {/if}
   {/each}
@@ -57,6 +65,21 @@
 
   .active {
     color: var(--text);
+  }
+
+  .count {
+    margin-left: var(--space-2);
+    padding: 0 var(--space-2);
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    font-weight: 500;
+  }
+
+  .count.alert {
+    background: var(--danger-soft);
+    color: var(--danger);
   }
 
   .active::after {

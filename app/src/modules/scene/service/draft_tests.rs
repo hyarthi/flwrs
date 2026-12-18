@@ -1175,7 +1175,7 @@ async fn plugin_usage_lists_live_and_draft_only_nodes() {
         .unwrap();
     let uses: Vec<_> = f
         .service
-        .plugin_usage()
+        .plugin_usage(&[])
         .await
         .unwrap()
         .into_iter()
@@ -1192,4 +1192,15 @@ async fn plugin_usage_lists_live_and_draft_only_nodes() {
     );
     // The live node is also in the draft: listed once.
     assert_eq!(uses.iter().filter(|u| u.0 == live.id).count(), 1);
+    // Asked for one plugin: its nodes only.
+    f.node(&s.id, "test-source", serde_json::Value::Null).await;
+    let only = f.service.plugin_usage(&["test-sink".into()]).await.unwrap();
+    assert_eq!(only.len(), 2, "{only:?}");
+    assert!(only.iter().all(|u| u.plugin_id == "test-sink"));
+    let both = f
+        .service
+        .plugin_usage(&["test-sink".into(), "test-source".into()])
+        .await
+        .unwrap();
+    assert_eq!(both.len(), 3, "{both:?}");
 }

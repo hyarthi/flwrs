@@ -929,8 +929,14 @@ mod tests {
         }
     }
 
-    fn fresh_schema() -> String {
-        format!("test_{}", ulid::Ulid::generate().to_string().to_lowercase())
+    /// A fresh schema's name, dropped with it.
+    fn fresh_schema() -> flwrs_core::testing::Named {
+        match flwrs_core::postgres::test_store() {
+            Some(store) => {
+                flwrs_core::testing::Named::new(flwrs_core::postgres::test_schema(&store))
+            }
+            None => flwrs_core::testing::Named::plain(flwrs_core::testing::test_name()),
+        }
     }
 
     /// A backend of `tables` layout on `schema`, initialised.
@@ -941,13 +947,16 @@ mod tests {
         Some(q)
     }
 
-    /// Two stores' backends on one fresh schema, if `FLWRS_TEST_POSTGRES`
-    /// names a server.
-    async fn backends(tables: QueueTables) -> Option<(PostgresQueues, PostgresQueues)> {
+    /// Two stores' backends on one fresh schema (dropped with the third), if
+    /// `FLWRS_TEST_POSTGRES` names a server.
+    async fn backends(
+        tables: QueueTables,
+    ) -> Option<(PostgresQueues, PostgresQueues, flwrs_core::testing::Named)> {
         let schema = fresh_schema();
         Some((
             backend("a", &schema, tables).await?,
             backend("b", &schema, tables).await?,
+            schema,
         ))
     }
 
@@ -988,7 +997,7 @@ mod tests {
     #[tokio::test]
     async fn rows_are_stored_listed_read_and_deleted() {
         for tables in LAYOUTS {
-            let Some((q, _)) = backends(tables).await else {
+            let Some((q, _, _schema)) = backends(tables).await else {
                 return;
             };
             for durability in [Durability::Spill, Durability::Durable] {
@@ -1035,7 +1044,7 @@ mod tests {
 
     #[tokio::test]
     async fn each_queue_has_a_table_of_its_own() {
-        let Some((q, _)) = backends(QueueTables::PerQueue).await else {
+        let Some((q, _, _schema)) = backends(QueueTables::PerQueue).await else {
             return;
         };
         let one = q
@@ -1085,7 +1094,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_emptied_table_that_grew_is_truncated() {
-        let Some((q, _)) = backends(QueueTables::PerQueue).await else {
+        let Some((q, _, _schema)) = backends(QueueTables::PerQueue).await else {
             return;
         };
         let opened = q
@@ -1143,7 +1152,7 @@ mod tests {
     #[tokio::test]
     async fn adopting_merges_a_nodes_queues_in_order() {
         for tables in LAYOUTS {
-            let Some((q, _)) = backends(tables).await else {
+            let Some((q, _, _schema)) = backends(tables).await else {
                 return;
             };
             keep(&q, "scene", "n", 2).await;
@@ -1291,7 +1300,7 @@ mod tests {
     #[tokio::test]
     async fn stores_sharing_a_schema_keep_to_their_own_queues() {
         for tables in LAYOUTS {
-            let Some((a, b)) = backends(tables).await else {
+            let Some((a, b, _schema)) = backends(tables).await else {
                 return;
             };
             keep(&a, "scene", "n", 2).await;

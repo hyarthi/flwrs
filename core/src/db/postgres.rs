@@ -26,6 +26,8 @@ struct MigrationDefs;
 pub struct Database {
     pub pool: Pool,
     pub schema: String,
+    /// The last migration this build has for it.
+    pub(crate) known: Version,
 }
 
 /// The default schema of database `name`.
@@ -42,6 +44,11 @@ pub(crate) async fn build_db(
     down: Vec<MigrationDef>,
     schema_version: Option<Version>,
 ) -> Result<Database, DbError> {
+    let known = up
+        .iter()
+        .map(MigrationDef::version)
+        .max()
+        .unwrap_or_default();
     let pool = crate::postgres::open(store, schema).await?;
     let client = pool.get().await.map_err(StoreError::from)?;
     client
@@ -70,7 +77,19 @@ pub(crate) async fn build_db(
     Ok(Database {
         pool,
         schema: schema.to_string(),
+        known,
     })
+}
+
+impl Database {
+    /// The migrator's view of it on a pooled connection (no lock: reads).
+    pub(crate) async fn target(&self) -> Result<PgTarget, DbError> {
+        let client = self.pool.get().await.map_err(StoreError::from)?;
+        Ok(PgTarget {
+            id: self.schema.clone(),
+            client: Mutex::new(client),
+        })
+    }
 }
 
 /// The migrator's view of the database: one connection, holding the lock.
@@ -85,6 +104,40 @@ fn pg(e: crate::postgres::tokio_postgres::Error) -> DbError {
 
 fn version_part(n: u32) -> i64 {
     i64::from(n)
+}
+
+impl PgTarget {
+    /// The highest completed migration's version (`filter`: more conditions).
+    async fn highest(&self, filter: &str) -> Result<Version, DbError> {
+        let row = self
+            .client
+            .lock()
+            .await
+            .query_opt(
+                &format!(
+                    "SELECT version_major, version_minor, version_patch, build_number \
+                     FROM migrations WHERE state = $1{filter} \
+                     ORDER BY version_major DESC, version_minor DESC, version_patch DESC, build_number DESC \
+                     LIMIT 1"
+                ),
+                &[&(MigrationState::Done as i64)],
+            )
+            .await
+            .map_err(pg)?;
+        let Some(row) = row else {
+            return Ok(Version::default());
+        };
+        let part = |i: usize| -> Result<u32, DbError> {
+            let n: i64 = row.try_get(i).map_err(pg)?;
+            u32::try_from(n).map_err(|_| DbError::MigrationMalformed(format!("version part {n}")))
+        };
+        Ok(Version {
+            major: part(0)?,
+            minor: part(1)?,
+            patch: part(2)?,
+            build_number: part(3)?,
+        })
+    }
 }
 
 impl Target for PgTarget {
@@ -104,34 +157,12 @@ impl Target for PgTarget {
     }
 
     async fn current_version(&self) -> Result<Version, DbError> {
-        let row = self
-            .client
-            .lock()
-            .await
-            .query_opt(
-                "SELECT version_major, version_minor, version_patch, build_number \
-                 FROM migrations WHERE state = $1 \
-                 ORDER BY version_major DESC, version_minor DESC, version_patch DESC, build_number DESC \
-                 LIMIT 1",
-                &[&(MigrationState::Done as i64)],
-            )
-            .await
-            .map_err(pg)?;
-        let Some(row) = row else {
-            return Ok(Version::default());
-        };
-        let part = |i: usize| -> Result<u32, DbError> {
-            let n: i64 = row.try_get(i).map_err(pg)?;
-            u32::try_from(n).map_err(|_| DbError::MigrationMalformed(format!("version part {n}")))
-        };
-        Ok(Version {
-            major: part(0)?,
-            minor: part(1)?,
-            patch: part(2)?,
-            build_number: part(3)?,
-        })
+        self.highest("").await
     }
 
+    async fn compat_floor(&self) -> Result<Version, DbError> {
+        self.highest(" AND breaking = 1").await
+    }
     async fn run_migration(
         &self,
         migration: &MigrationDef,
@@ -144,10 +175,10 @@ impl Target for PgTarget {
         let id: i64 = client
             .query_one(
                 "INSERT INTO migrations (version_major, version_minor, version_patch, build_number, \
-                     file_name, file_hash, start_time, state) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+                     file_name, file_hash, start_time, state, breaking) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
                  ON CONFLICT (version_major, version_minor, version_patch, build_number) \
-                 DO UPDATE SET file_name = $5, file_hash = $6, start_time = $7, finish_time = NULL, state = $8 \
+                 DO UPDATE SET file_name = $5, file_hash = $6, start_time = $7, finish_time = NULL, state = $8, breaking = $9 \
                  RETURNING id",
                 &[
                     &version_part(version.major),
@@ -158,6 +189,7 @@ impl Target for PgTarget {
                     &migration.file_hash,
                     &Local::now(),
                     &(MigrationState::Started as i64),
+                    &i64::from(migration.breaking),
                 ],
             )
             .await

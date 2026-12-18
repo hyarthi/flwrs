@@ -1,5 +1,7 @@
 use crate::modules::plugin::service::{NewPlugin, Plugin};
+use crate::storage::PageQuery;
 use chrono::Local;
+use flwrs_core::postgres::tokio_postgres::types::ToSql;
 
 use super::rows;
 use super::{Client, Result, all, exec, one};
@@ -16,6 +18,33 @@ pub(super) async fn get(c: &impl Client, id: &str) -> Result<Plugin> {
 
 pub(super) async fn list(c: &impl Client) -> Result<Vec<Plugin>> {
     all(c, "SELECT * FROM plugins ORDER BY id", &[], rows::plugin).await
+}
+
+const SEARCHED: [&str; 3] = ["id", "\"name\"", "\"type\""];
+
+pub(super) async fn page(c: &impl Client, query: &PageQuery) -> Result<Vec<Plugin>> {
+    let patterns = query.like_patterns();
+    let n = patterns.len();
+    let sql = format!(
+        "SELECT * FROM plugins WHERE {} ORDER BY id LIMIT ${} OFFSET ${}",
+        super::search_cond(&SEARCHED, n, 1),
+        n + 1,
+        n + 2
+    );
+    let mut params: Vec<&(dyn ToSql + Sync)> = patterns.iter().map(|p| p as _).collect();
+    params.push(&query.limit);
+    params.push(&query.offset);
+    all(c, &sql, &params, rows::plugin).await
+}
+
+pub(super) async fn count(c: &impl Client, query: &PageQuery) -> Result<i64> {
+    let patterns = query.like_patterns();
+    let sql = format!(
+        "SELECT COUNT(*) FROM plugins WHERE {}",
+        super::search_cond(&SEARCHED, patterns.len(), 1)
+    );
+    let params: Vec<&(dyn ToSql + Sync)> = patterns.iter().map(|p| p as _).collect();
+    one(c, &sql, &params, |r| Ok(r.try_get(0)?)).await
 }
 
 pub(super) async fn insert(c: &impl Client, p: &NewPlugin) -> Result<Plugin> {

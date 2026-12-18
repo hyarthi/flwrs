@@ -27,6 +27,10 @@ pub(crate) trait Target {
     /// Highest version whose migration completed successfully, or `0.0.0-0`.
     async fn current_version(&self) -> Result<Version, DbError>;
 
+    /// The schema's compatibility floor: the highest version whose
+    /// completed migration was breaking, or `0.0.0-0`.
+    async fn compat_floor(&self) -> Result<Version, DbError>;
+
     /// Runs one script in a transaction and records the outcome (`state` on
     /// success, `Error` on failure).
     async fn run_migration(
@@ -34,6 +38,33 @@ pub(crate) trait Target {
         migration: &MigrationDef,
         state: MigrationState,
     ) -> Result<(), DbError>;
+}
+
+/// Whether a binary whose migrations end at `known` may work on a schema at
+/// `current` with compatibility floor `floor`: refused below the floor; a
+/// newer schema above it is used as it is (an instance of a newer version
+/// migrated it; its changes are expand-only).
+pub(crate) fn check_compatible(
+    database: &str,
+    known: Version,
+    current: Version,
+    floor: Version,
+) -> Result<(), DbError> {
+    if known < floor {
+        return Err(DbError::Incompatible {
+            database: database.to_string(),
+            known,
+            current,
+            floor,
+        });
+    }
+    if current > known {
+        log::info!(
+            "Migrator [{database}]: the schema is at [{current}], newer than this build's \
+             [{known}] (compatible from [{floor}]): used as it is."
+        );
+    }
+    Ok(())
 }
 
 /// Applies versioned migrations and records them in the `migrations` table.
@@ -81,6 +112,12 @@ impl Migrator {
             .last()
             .map(MigrationDef::version)
             .unwrap_or_default();
+        check_compatible(
+            database,
+            max_version,
+            db.current_version().await?,
+            db.compat_floor().await?,
+        )?;
         log::debug!("Migrator for database [{database}] created.");
 
         Ok(Self {

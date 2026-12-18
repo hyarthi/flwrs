@@ -1,0 +1,43 @@
+# flwrs in a container: everything it writes goes to /data (a volume).
+# Replace this file by mounting your own at /etc/flwrs/config.toml (cluster
+# mode: see docs/cluster.md and deploy/kubernetes/). Every key:
+# https://github.com/hyarthi/flwrs/blob/main/docs/configuration.md
+
+[http]
+host = "0.0.0.0"
+port = 8080
+# From outside the container the API and the web UI need a secret key:
+# FLWRS_SECRET_KEY (16 bytes or more), or secret_key_file in [http.auth].
+# Without one, only loopback clients are answered (inside the container).
+
+[logging]
+format = "PLAIN"
+level = "INFO"
+
+[[logging.sinks]]
+sink_type = "CONSOLE"
+
+[db.main]
+filename = "/data/main.db"
+
+[hub]
+# Local plugins connect over loopback; remote ones (with their token) here.
+host = "0.0.0.0"
+port = 7400
+
+[plugins]
+dir = "/data/plugins"
+# The image's plugin packages, installed (or upgraded to newer versions) at
+# each start.
+install_dir = "/opt/flwrs/plugins"
+# Uploads run code on this server: they need [plugins] admin_token (or a
+# loopback client).
+allow_upload = true
+
+[director]
+spool_dir = "/data/scenes"
+nodes_dir = "/data/nodes"
+files_dir = "/data/files"
+
+[capabilities]
+probes_dir = "/opt/flwrs/probes"

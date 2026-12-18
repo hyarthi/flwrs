@@ -1,11 +1,14 @@
 use crate::modules::node_config::SceneDefaults;
 use crate::modules::scene::service::{EdgeRow, ListFilters, NodeRow, NodeUpload, PluginUse, Scene};
-use crate::storage::{Store, TunnelNodeRow};
+use crate::storage::{ScenePageRow, Store, TunnelNodeRow};
 
 use super::rows::{self, all};
 use super::{EdgeVals, NodeVals, TableNames};
 use chrono::Local;
-use flwrs_core::sqlite::rusqlite::{Connection, OptionalExtension, Result, params};
+use flwrs_core::sqlite::rusqlite::types::Value;
+use flwrs_core::sqlite::rusqlite::{
+    Connection, OptionalExtension, Result, params, params_from_iter,
+};
 use flwrs_core::sqlite::{Json, SqlTime};
 use flwrs_types::groups::Group;
 
@@ -173,15 +176,6 @@ pub(super) fn delete_scene(c: &Connection, id: &str) -> Result<u64> {
     Ok(c.execute("DELETE FROM scenes WHERE id = ?1", [id])? as u64)
 }
 
-pub(super) fn list_scenes(c: &Connection, filters: &ListFilters) -> Result<Vec<Scene>> {
-    all(
-        c,
-        "SELECT * FROM scenes ORDER BY create_time DESC LIMIT ?1 OFFSET ?2",
-        [filters.limit, filters.offset],
-        rows::scene,
-    )
-}
-
 /// Every scene, newest first (ids are ULIDs: within a second, too; the live
 /// list; no paging).
 pub(super) fn all_scenes(c: &Connection) -> Result<Vec<Scene>> {
@@ -193,17 +187,66 @@ pub(super) fn all_scenes(c: &Connection) -> Result<Vec<Scene>> {
     )
 }
 
-/// `(scene id, nodes, edges)` for every scene.
-pub(super) fn graph_sizes(c: &Connection) -> Result<Vec<(String, i64, i64)>> {
-    all(
-        c,
-        "SELECT s.id, \
-             (SELECT COUNT(*) FROM scene_nodes n WHERE n.scene_id = s.id), \
-             (SELECT COUNT(*) FROM scene_edges e WHERE e.scene_id = s.id) \
-         FROM scenes s",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )
+/// The search's condition on `s` (name, id), numbered from `?1`.
+fn search_where(filters: &ListFilters) -> (String, Vec<Value>) {
+    let patterns = filters.like_patterns();
+    let mut sql = rows::search_cond(&["s.name", "s.id"], patterns.len(), 1);
+    let mut values: Vec<Value> = patterns.into_iter().map(Value::Text).collect();
+    if let Some(enabled) = filters.enabled {
+        values.push(Value::Integer(i64::from(enabled)));
+        sql.push_str(&format!(" AND s.enabled = ?{}", values.len()));
+    }
+    (sql, values)
+}
+
+pub(super) fn scene_page(c: &Connection, filters: &ListFilters) -> Result<Vec<ScenePageRow>> {
+    let (cond, mut values) = search_where(filters);
+    let n = values.len();
+    let sql = format!(
+        "SELECT s.*, \
+             (SELECT COUNT(*) FROM scene_nodes n WHERE n.scene_id = s.id) AS node_count, \
+             (SELECT COUNT(*) FROM scene_edges e WHERE e.scene_id = s.id) AS edge_count, \
+             c.problems AS check_problems, c.warnings AS check_warnings \
+         FROM scenes s LEFT JOIN scene_checks c ON c.scene_id = s.id \
+         WHERE {cond} ORDER BY s.create_time DESC, s.id DESC LIMIT ?{} OFFSET ?{}",
+        n + 1,
+        n + 2
+    );
+    values.push(Value::Integer(filters.limit));
+    values.push(Value::Integer(filters.offset));
+    all(c, &sql, params_from_iter(values), |r| {
+        Ok(ScenePageRow {
+            scene: rows::scene(r)?,
+            nodes: r.get("node_count")?,
+            edges: r.get("edge_count")?,
+            check: super::checks::stored_check(r)?,
+        })
+    })
+}
+
+#[cfg_attr(
+    not(feature = "cluster"),
+    allow(dead_code, reason = "the cluster page's placements")
+)]
+pub(super) fn scene_names(c: &Connection, ids: &[String]) -> Result<Vec<(String, String)>> {
+    let mut out = vec![];
+    for chunk in ids.chunks(500) {
+        let marks: Vec<String> = (1..=chunk.len()).map(|i| format!("?{i}")).collect();
+        let sql = format!(
+            "SELECT id, \"name\" FROM scenes WHERE id IN ({})",
+            marks.join(", ")
+        );
+        out.extend(all(c, &sql, params_from_iter(chunk), |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?);
+    }
+    Ok(out)
+}
+
+pub(super) fn count_scenes(c: &Connection, filters: &ListFilters) -> Result<i64> {
+    let (cond, values) = search_where(filters);
+    c.prepare_cached(&format!("SELECT COUNT(*) FROM scenes s WHERE {cond}"))?
+        .query_row(params_from_iter(values), |r| r.get(0))
 }
 
 pub(super) fn enabled_scene_ids(c: &Connection) -> Result<Vec<String>> {
@@ -446,18 +489,28 @@ pub(super) fn delete_edge(c: &Connection, store: Store, scene_id: &str, id: &str
 }
 
 /// Which nodes use which plugins: live ones, and nodes only in a draft.
-pub(super) fn plugin_usage(c: &Connection) -> Result<Vec<PluginUse>> {
+pub(super) fn plugin_usage(c: &Connection, plugin_ids: &[String]) -> Result<Vec<PluginUse>> {
+    let among = |column: &str| {
+        if plugin_ids.is_empty() {
+            return "TRUE".to_string();
+        }
+        let marks: Vec<String> = (1..=plugin_ids.len()).map(|i| format!("?{i}")).collect();
+        format!("{column} IN ({})", marks.join(", "))
+    };
+    let (live, draft) = (among("n.plugin_id"), among("d.plugin_id"));
     all(
         c,
-        "SELECT n.plugin_id, n.scene_id, s.\"name\" AS scene_name, n.id AS node_id, n.\"name\" AS node_name, \
-             FALSE AS draft_only \
-         FROM scene_nodes n JOIN scenes s ON s.id = n.scene_id \
-         UNION ALL \
-         SELECT d.plugin_id, d.scene_id, s.\"name\", d.id, d.\"name\", TRUE \
-         FROM scene_draft_nodes d JOIN scenes s ON s.id = d.scene_id \
-         WHERE d.removed = FALSE AND NOT EXISTS (SELECT 1 FROM scene_nodes n WHERE n.id = d.id) \
-         ORDER BY 3, 2, 5, 4",
-        [],
+        &format!(
+            "SELECT n.plugin_id, n.scene_id, s.\"name\" AS scene_name, n.id AS node_id, n.\"name\" AS node_name, \
+                 FALSE AS draft_only \
+             FROM scene_nodes n JOIN scenes s ON s.id = n.scene_id WHERE {live} \
+             UNION ALL \
+             SELECT d.plugin_id, d.scene_id, s.\"name\", d.id, d.\"name\", TRUE \
+             FROM scene_draft_nodes d JOIN scenes s ON s.id = d.scene_id \
+             WHERE d.removed = FALSE AND NOT EXISTS (SELECT 1 FROM scene_nodes n WHERE n.id = d.id) AND {draft} \
+             ORDER BY 3, 2, 5, 4"
+        ),
+        params_from_iter(plugin_ids),
         rows::plugin_use,
     )
 }

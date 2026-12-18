@@ -545,23 +545,26 @@ pub fn sql_value(v: &Value) -> Result<mysql_async::Value, String> {
 
 /// Tests: the servers `FLWRS_TEST_MYSQL` and `FLWRS_TEST_MARIADB` name
 /// (URLs; plain TCP), each as a fresh database `test_<ulid>` (made here;
-/// the server's user needs CREATE), named in the URL returned.
+/// the server's user needs CREATE), named in the URL returned, each with
+/// the clean-up that drops it: keep it as long as the database is used.
 #[doc(hidden)]
-pub async fn test_configs() -> Vec<(String, MysqlConfig)> {
+pub async fn test_configs() -> Vec<(String, MysqlConfig, super::testing::Cleanup)> {
     let mut out = vec![];
     for var in ["FLWRS_TEST_MYSQL", "FLWRS_TEST_MARIADB"] {
         let Ok(url) = std::env::var(var) else {
             continue;
         };
-        out.push((var.to_string(), test_database(&url).await));
+        let (config, cleanup) = test_database(&url).await;
+        out.push((var.to_string(), config, cleanup));
     }
     out
 }
 
-/// Tests: a fresh database on the server at `url`, as a config.
+/// Tests: a fresh database on the server at `url`, as a config, and the
+/// clean-up that drops it.
 #[doc(hidden)]
-pub async fn test_database(url: &str) -> MysqlConfig {
-    let name = format!("test_{}", ulid::Ulid::generate().to_string().to_lowercase());
+pub async fn test_database(url: &str) -> (MysqlConfig, super::testing::Cleanup) {
+    let name = super::testing::test_name();
     let opts = Opts::from_url(url).expect("a MySQL URL");
     let mut conn = Conn::new(OptsBuilder::from_opts(opts.clone()).prefer_socket(false))
         .await
@@ -572,13 +575,55 @@ pub async fn test_database(url: &str) -> MysqlConfig {
     let _ = conn.disconnect().await;
     let mut parsed = url::Url::parse(url).expect("a MySQL URL");
     parsed.set_path(&format!("/{name}"));
-    MysqlConfig {
-        url: parsed.to_string(),
-        tls: TlsMode::Disable,
-        max_connections: None,
-        connect_timeout_ms: None,
-        statement_timeout_ms: None,
-    }
+    (
+        MysqlConfig {
+            url: parsed.to_string(),
+            tls: TlsMode::Disable,
+            max_connections: None,
+            connect_timeout_ms: None,
+            statement_timeout_ms: None,
+        },
+        drop_later(url, &name),
+    )
+}
+
+/// Tests: drops the database `name` on the server at `url` when the
+/// returned clean-up is dropped, and what tests killed before their end
+/// left ([`super::testing::stale`]).
+#[doc(hidden)]
+pub fn drop_later(url: &str, name: &str) -> super::testing::Cleanup {
+    let url = url.to_string();
+    let name = name.to_string();
+    super::testing::Cleanup::new(move || async move {
+        let Ok(opts) = Opts::from_url(&url) else {
+            return;
+        };
+        let opts = OptsBuilder::from_opts(opts)
+            .db_name(None::<String>)
+            .prefer_socket(false);
+        let Ok(mut conn) = Conn::new(opts).await else {
+            return;
+        };
+        let _ = conn.query_drop("SET SESSION lock_wait_timeout = 5").await;
+        let mut names = vec![name];
+        if let Ok(found) = conn
+            .query::<String, _>(
+                "SELECT schema_name FROM information_schema.schemata \
+                 WHERE schema_name LIKE 'test!_%' ESCAPE '!'",
+            )
+            .await
+        {
+            names.extend(found.into_iter().filter(|n| super::testing::stale(n)));
+        }
+        for name in names {
+            if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                let _ = conn
+                    .query_drop(format!("DROP DATABASE IF EXISTS `{name}`"))
+                    .await;
+            }
+        }
+        let _ = conn.disconnect().await;
+    })
 }
 
 #[cfg(feature = "sql-mysql-cdc")]

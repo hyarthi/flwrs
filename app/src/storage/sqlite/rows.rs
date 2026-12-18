@@ -9,6 +9,20 @@ use flwrs_core::sqlite::rusqlite::{Connection, Params, Result, Row};
 use flwrs_core::sqlite::{Json, SqlTime};
 
 /// Every row `sql` answers, mapped by `f`.
+/// `TRUE AND …`: each of `words` search patterns (`?first`, `?first + 1`, …)
+/// in one of `columns` (lowercased), `!` escaping.
+pub(super) fn search_cond(columns: &[&str], words: usize, first: usize) -> String {
+    let mut sql = String::from("TRUE");
+    for i in first..first + words {
+        let any: Vec<String> = columns
+            .iter()
+            .map(|c| format!("LOWER({c}) LIKE ?{i} ESCAPE '!'"))
+            .collect();
+        sql.push_str(&format!(" AND ({})", any.join(" OR ")));
+    }
+    sql
+}
+
 pub(super) fn all<T>(
     c: &Connection,
     sql: &str,

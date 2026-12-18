@@ -4,6 +4,7 @@
   import Sidebar from './components/Sidebar.svelte';
   import { sidebar } from './lib/sidebar.svelte';
   import Topbar from './components/Topbar.svelte';
+  import Tooltips from './components/Tooltips.svelte';
   import NotFoundPage from './pages/NotFoundPage.svelte';
   import AccessPage from './pages/AccessPage.svelte';
   import LoginPage from './pages/LoginPage.svelte';
@@ -52,6 +53,7 @@
 </script>
 
 <svelte:document {onclick} />
+<Tooltips />
 
 {#if session.status === 'loading'}
   <!-- The first check is quick: nothing rather than a flash of the frame. -->

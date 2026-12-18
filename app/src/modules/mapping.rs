@@ -362,6 +362,30 @@ impl MappingSpec {
         }
     }
 
+    /// The server build features it needs (`flwrs-app`'s cargo features, as
+    /// instances advertise them): `mapping-lua`, `mapping-template`,
+    /// `mapping-formats` (YAML, MessagePack, CSV, XML rules).
+    pub(crate) fn features(&self) -> Vec<&'static str> {
+        let mut out = vec![];
+        let rules = || self.rules.iter().flatten();
+        if self.uses_lua() {
+            out.push("mapping-lua");
+        }
+        if rules().any(|r| r.template.is_some()) {
+            out.push("mapping-template");
+        }
+        let format = |c: &Option<Codec>| {
+            matches!(
+                c,
+                Some(Codec::Yaml | Codec::Msgpack | Codec::Csv | Codec::Xml)
+            )
+        };
+        if rules().any(|r| format(&r.decode) || format(&r.encode)) {
+            out.push("mapping-formats");
+        }
+        out
+    }
+
     /// Whether any part of the mapping is Lua (filter, script or a rule).
     pub(crate) fn uses_lua(&self) -> bool {
         self.filter.is_some()
@@ -530,6 +554,27 @@ impl MappingSpec {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_mapping_names_the_build_features_it_needs() {
+        let features = |v: serde_json::Value| MappingSpec::parse(&v).unwrap().unwrap().features();
+        assert!(
+            features(serde_json::json!({"rules": [{"target": "a", "source": "b"}]})).is_empty()
+        );
+        assert_eq!(
+            features(serde_json::json!({"filter": {"lua": "return true"}})),
+            ["mapping-lua"]
+        );
+        assert_eq!(
+            features(serde_json::json!({"rules": [
+                {"target": "a", "template": "{{ b }}"},
+                {"target": "c", "source": "d", "encode": "yaml"},
+                {"target": "e", "source": "f", "encode": "base64"},
+            ]})),
+            ["mapping-template", "mapping-formats"]
+        );
+    }
+
     use super::*;
     use serde_json::json;
 

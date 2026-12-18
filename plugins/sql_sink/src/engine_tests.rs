@@ -80,7 +80,7 @@ async fn a_refused_event_fails_alone_in_sqlite() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_event_fails_alone_in_mysql() {
-    for (server, config) in flwrs_plugin_kit::sql::mysql::test_configs().await {
+    for (server, config, _drop) in flwrs_plugin_kit::sql::mysql::test_configs().await {
         let args = json!({
             "connection": {"type": "mysql", "url": config.url, "tls": "disable"},
             "statement": "INSERT INTO batch VALUES (:id, :name)",

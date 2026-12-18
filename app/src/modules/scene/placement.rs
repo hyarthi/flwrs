@@ -66,7 +66,15 @@ pub(crate) struct Needs {
     /// The broadcast ids of its tunnel nodes: scenes sharing one run
     /// together, for now.
     pub tunnels: BTreeSet<String>,
+    /// The server's build features it uses (`mapping-lua` for Lua in its
+    /// mappings or inject presets, `mapping-template`, `mapping-formats`,
+    /// `remote` for remote nodes): in a cluster of mixed builds (an
+    /// upgrade, flavours), only instances advertising them run it.
+    pub features: BTreeSet<String>,
 }
+
+/// The build features each live instance advertises, by instance id.
+pub(crate) type Features = BTreeMap<String, BTreeSet<String>>;
 
 impl Needs {
     /// What `caps` lacks to run it; empty = it can. `devices`: whether
@@ -103,6 +111,19 @@ impl Needs {
         unmet
     }
 
+    /// The build features it uses that `have` lacks (`None`: not known, as
+    /// on a single server, whose build refuses what it lacks when saving).
+    pub(crate) fn missing_features(&self, have: Option<&BTreeSet<String>>) -> Vec<String> {
+        let Some(have) = have else {
+            return vec![];
+        };
+        self.features
+            .iter()
+            .filter(|f| !have.contains(*f))
+            .map(|f| format!("a build with feature {f}"))
+            .collect()
+    }
+
     /// How many of its preferred (not required) selectors `caps` matches.
     #[cfg_attr(not(feature = "cluster"), allow(dead_code, reason = "the assigner's"))]
     pub(crate) fn preference(&self, caps: &Capabilities) -> usize {
@@ -133,6 +154,7 @@ impl Needs {
             }
         }
         self.tunnels.extend(other.tunnels.iter().cloned());
+        self.features.extend(other.features.iter().cloned());
     }
 }
 
@@ -159,10 +181,16 @@ pub(crate) fn exclusive_clash(
 }
 
 /// Why none of `members` can run it, in one line; `None` when one can.
-pub(crate) fn nowhere(needs: &Needs, members: &[(String, Capabilities)]) -> Option<String> {
+/// `features`: what each advertises (none: not checked).
+pub(crate) fn nowhere(
+    needs: &Needs,
+    members: &[(String, Capabilities)],
+    features: Option<&Features>,
+) -> Option<String> {
     let mut why = vec![];
     for (id, caps) in members {
-        let unmet = needs.unmet(caps, true);
+        let mut unmet = needs.unmet(caps, true);
+        unmet.extend(needs.missing_features(features.map(|f| f.get(id).unwrap_or(&EMPTY))));
         if unmet.is_empty() {
             return None;
         }
@@ -177,6 +205,8 @@ pub(crate) fn nowhere(needs: &Needs, members: &[(String, Capabilities)]) -> Opti
         )
     })
 }
+
+static EMPTY: BTreeSet<String> = BTreeSet::new();
 
 /// The scenes `needs`' scene runs together with among `others` (enabled
 /// scenes): those sharing a tunnel's broadcast id with it, or with one of
@@ -214,9 +244,10 @@ pub(crate) fn nowhere_together(
     needs: &Needs,
     others: &[Needs],
     members: &[(String, Capabilities)],
+    features: Option<&Features>,
 ) -> Option<String> {
     let (all, partners) = together(needs, others)?;
-    let why = nowhere(&all, members)?;
+    let why = nowhere(&all, members, features)?;
     Some(format!(
         "it shares tunnels with scene(s) {}, and they run on one instance: {}",
         partners.join(", "),
@@ -262,6 +293,7 @@ mod tests {
             devices: BTreeSet::from([("camera".to_string(), "/dev/video0".to_string())]),
             exclusive: vec![],
             settings: vec![],
+            features: BTreeSet::new(),
             selectors: vec![
                 Selector {
                     group: "site".into(),
@@ -291,8 +323,8 @@ mod tests {
         // Devices needn't be declared where they aren't asked for.
         assert_eq!(needs.unmet(&bare, false).len(), 2);
         let members = vec![("a".to_string(), bare.clone()), ("b".to_string(), good)];
-        assert_eq!(nowhere(&needs, &members), None);
-        let why = nowhere(&needs, &members[..1]).unwrap();
+        assert_eq!(nowhere(&needs, &members, None), None);
+        let why = nowhere(&needs, &members[..1], None).unwrap();
         assert!(
             why.starts_with("no live instance") && why.contains("a: plugin gpu"),
             "{why}"
@@ -331,8 +363,8 @@ mod tests {
             ("b".to_string(), caps(&[("site", "a"), ("zone", "y")], &[])),
         ];
         // Each fits somewhere alone, not together.
-        assert_eq!(nowhere(&mine, &members), None);
-        let why = nowhere_together(&mine, &others, &members).unwrap();
+        assert_eq!(nowhere(&mine, &members, None), None);
+        let why = nowhere_together(&mine, &others, &members, None).unwrap();
         assert!(
             why.starts_with("it shares tunnels with scene(s) s2, s3")
                 && why.contains("can run them all")
@@ -341,6 +373,9 @@ mod tests {
             "{why}"
         );
         let all_three = vec![("c".to_string(), caps(&[("site", "a"), ("zone", "x")], &[]))];
-        assert_eq!(nowhere_together(&mine, &others[..2], &all_three), None);
+        assert_eq!(
+            nowhere_together(&mine, &others[..2], &all_three, None),
+            None
+        );
     }
 }

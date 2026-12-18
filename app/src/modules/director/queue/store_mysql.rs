@@ -990,8 +990,14 @@ mod tests {
         }
     }
 
-    fn fresh_database() -> String {
-        format!("test_{}", ulid::Ulid::generate().to_string().to_lowercase())
+    /// A fresh database's name on the server `var` names, dropped with it.
+    fn fresh_database(var: &str) -> flwrs_core::testing::Named {
+        match flwrs_core::mysql::test_store_from(var) {
+            Some(store) => {
+                flwrs_core::testing::Named::new(flwrs_core::mysql::test_database(&store))
+            }
+            None => flwrs_core::testing::Named::plain(flwrs_core::testing::test_name()),
+        }
     }
 
     async fn backend(
@@ -1038,7 +1044,8 @@ mod tests {
     async fn rows_are_stored_listed_read_and_deleted() {
         for var in SERVERS {
             for tables in LAYOUTS {
-                let Some(q) = backend(var, "a", &fresh_database(), tables).await else {
+                let database = fresh_database(var);
+                let Some(q) = backend(var, "a", &database, tables).await else {
                     continue;
                 };
                 for durability in [Durability::Spill, Durability::Durable] {
@@ -1083,7 +1090,8 @@ mod tests {
     #[tokio::test]
     async fn an_emptied_table_is_truncated_and_seqs_go_on() {
         for var in SERVERS {
-            let Some(q) = backend(var, "a", &fresh_database(), QueueTables::PerQueue).await else {
+            let database = fresh_database(var);
+            let Some(q) = backend(var, "a", &database, QueueTables::PerQueue).await else {
                 continue;
             };
             let opened = q
@@ -1111,7 +1119,8 @@ mod tests {
     async fn adopting_merges_a_nodes_queues_in_order() {
         for var in SERVERS {
             for tables in LAYOUTS {
-                let Some(q) = backend(var, "a", &fresh_database(), tables).await else {
+                let database = fresh_database(var);
+                let Some(q) = backend(var, "a", &database, tables).await else {
                     continue;
                 };
                 keep(&q, "scene", "n", 2).await;
@@ -1144,7 +1153,7 @@ mod tests {
     async fn writes_of_a_previous_owner_are_fenced() {
         for var in SERVERS {
             for tables in LAYOUTS {
-                let database = fresh_database();
+                let database = fresh_database(var);
                 let Some(old) = backend(var, "s", &database, tables).await else {
                     continue;
                 };
@@ -1158,7 +1167,7 @@ mod tests {
     async fn collection_drops_only_what_was_listed() {
         for var in SERVERS {
             for tables in LAYOUTS {
-                let database = fresh_database();
+                let database = fresh_database(var);
                 let Some(old) = backend(var, "s", &database, tables).await else {
                     continue;
                 };
@@ -1171,7 +1180,7 @@ mod tests {
     #[tokio::test]
     async fn a_durable_queue_survives_a_change_of_layout() {
         for var in SERVERS {
-            let database = fresh_database();
+            let database = fresh_database(var);
             for (from, to) in [
                 (QueueTables::Shared, QueueTables::PerQueue),
                 (QueueTables::PerQueue, QueueTables::Shared),
@@ -1199,7 +1208,7 @@ mod tests {
             let Some(store) = flwrs_core::mysql::test_store_from(var) else {
                 continue;
             };
-            let database = fresh_database();
+            let database = fresh_database(var);
             let user = format!("u_{}", &database[5..]);
             // The README's script, as it's written there, run by an
             // administrator for a user that may only use the tables.
@@ -1270,7 +1279,7 @@ mod tests {
     #[tokio::test]
     async fn orphaned_tables_are_dropped_at_init() {
         for var in SERVERS {
-            let database = fresh_database();
+            let database = fresh_database(var);
             let Some(q) = backend(var, "a", &database, QueueTables::PerQueue).await else {
                 continue;
             };
@@ -1292,7 +1301,7 @@ mod tests {
     async fn stores_sharing_a_database_keep_to_their_own_queues() {
         for var in SERVERS {
             for tables in LAYOUTS {
-                let database = fresh_database();
+                let database = fresh_database(var);
                 let Some(a) = backend(var, "a", &database, tables).await else {
                     continue;
                 };

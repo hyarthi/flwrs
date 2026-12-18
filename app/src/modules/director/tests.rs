@@ -1173,7 +1173,7 @@ async fn a_durable_scene_keeps_its_events_across_a_restart_in_postgres() {
         );
         let stores =
             flwrs_core::store::Stores::parse(&text.parse::<toml::Table>().unwrap()).unwrap();
-        let schema = format!("test_{}", ulid::Ulid::generate().to_string().to_lowercase());
+        let (schema, _drop) = flwrs_core::postgres::test_schema(&store);
         s.queue_stores = Some(
             super::queue::QueueStores::new(
                 &stores,
@@ -1215,7 +1215,7 @@ async fn a_durable_scene_keeps_its_events_across_a_restart_in_mysql() {
             );
             let stores =
                 flwrs_core::store::Stores::parse(&text.parse::<toml::Table>().unwrap()).unwrap();
-            let database = format!("test_{}", ulid::Ulid::generate().to_string().to_lowercase());
+            let (database, _drop) = flwrs_core::mysql::test_database(&store);
             s.queue_stores = Some(
                 super::queue::QueueStores::new(
                     &stores,

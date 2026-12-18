@@ -484,18 +484,21 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    async fn state(allow_upload: bool) -> ProbesState {
+    async fn state(allow_upload: bool) -> (ProbesState, flwrs_core::testing::Cleanup) {
         let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
-        let db = crate::db::test_db(&dir.path().join("main.db")).await;
+        let (db, cleanup) = crate::db::test_db(&dir.path().join("main.db")).await;
         let plugins = Box::leak(Box::new(
             crate::modules::plugin::config::PluginsConfig::default(),
         ));
-        ProbesState {
-            db: Some(db),
-            plugins,
-            allow_upload,
-            max_bytes: 64,
-        }
+        (
+            ProbesState {
+                db: Some(db),
+                plugins,
+                allow_upload,
+                max_bytes: 64,
+            },
+            cleanup,
+        )
     }
 
     async fn call(
@@ -523,7 +526,7 @@ mod tests {
 
     #[tokio::test]
     async fn uploads_are_gated() {
-        let off = state(false).await;
+        let (off, _db) = state(false).await;
         let (status, body) = call(off, "GET", "/server/capabilities/settings", b"", LOCAL).await;
         assert_eq!(status, StatusCode::OK);
         let settings: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -534,7 +537,7 @@ mod tests {
         let (status, _) = call(off, "PUT", "/probes/gst.sh", b"echo", LOCAL).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
 
-        let on = state(true).await;
+        let (on, _db) = state(true).await;
         let (status, _) = call(on, "PUT", "/probes/gst.sh", b"echo", "10.0.0.2:5000").await;
         assert_eq!(status, StatusCode::FORBIDDEN, "remote without a token");
         let (status, _) = call(on, "PUT", "/probes/.x", b"echo", LOCAL).await;
@@ -547,7 +550,7 @@ mod tests {
 
     #[tokio::test]
     async fn probes_are_kept_replaced_and_deleted() {
-        let s = state(true).await;
+        let (s, _db) = state(true).await;
         let (status, body) = call(s, "PUT", "/probes/gst.sh?os=linux", b"echo one", LOCAL).await;
         assert_eq!(
             status,

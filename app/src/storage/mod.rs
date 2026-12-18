@@ -124,6 +124,62 @@ pub(crate) struct RunNotes {
 }
 
 /// The main database, whatever its backend.
+#[derive(Clone, Debug)]
+/// A page of a list (offset, limit) and its search: words that must each
+/// be in one of the list's searched columns (case aside).
+pub(crate) struct PageQuery {
+    pub(crate) offset: i64,
+    pub(crate) limit: i64,
+    /// Lowercase words; none = every row.
+    pub(crate) search: Vec<String>,
+    /// Scenes only: enabled ones, or disabled ones (none: both).
+    pub(crate) enabled: Option<bool>,
+}
+
+impl PageQuery {
+    /// At most this many search words count (the rest are ignored).
+    pub(crate) const MAX_WORDS: usize = 8;
+
+    pub(crate) fn new(offset: i64, limit: i64) -> Self {
+        Self {
+            offset,
+            limit,
+            search: vec![],
+            enabled: None,
+        }
+    }
+
+    /// The same, searching for the words of `query`.
+    pub(crate) fn searching(mut self, query: &str) -> Self {
+        self.search = query
+            .split_whitespace()
+            .take(Self::MAX_WORDS)
+            .map(str::to_lowercase)
+            .collect();
+        self
+    }
+
+    /// The search words as `LIKE` patterns (`%word%`, lowercase), with `!` as
+    /// the escape character for `%`, `_` and `!` in them.
+    pub(crate) fn like_patterns(&self) -> Vec<String> {
+        self.search
+            .iter()
+            .map(|w| {
+                let mut p = String::with_capacity(w.len() + 2);
+                p.push('%');
+                for c in w.chars() {
+                    if matches!(c, '%' | '_' | '!') {
+                        p.push('!');
+                    }
+                    p.push(c);
+                }
+                p.push('%');
+                p
+            })
+            .collect()
+    }
+}
+
 #[async_trait]
 pub(crate) trait MainStore: Send + Sync {
     /// A connection (each call stands alone, unless in a transaction from
@@ -313,7 +369,16 @@ fn postgres_form(
 /// A connection to the main database: every entity's operations.
 #[async_trait]
 pub(crate) trait Ops:
-    SceneOps + GraphOps + UploadOps + DraftOps + HistoryOps + NotesOps + PluginOps + ProbeOps + Send
+    SceneOps
+    + GraphOps
+    + UploadOps
+    + DraftOps
+    + HistoryOps
+    + NotesOps
+    + PluginOps
+    + ProbeOps
+    + CheckOps
+    + Send
 {
     /// A write transaction on this connection: its changes apply together at
     /// [`WriteTx::commit`], or not at all if it's dropped. It takes the
@@ -422,19 +487,30 @@ pub(crate) trait SceneOps: Send {
 
     async fn delete_scene(&mut self, id: &str) -> Result<u64, StoreError>;
 
-    async fn list_scenes(&mut self, filters: &ListFilters) -> Result<Vec<Scene>, StoreError>;
-
     /// Every scene, newest first (ids are ULIDs: within a second, too; the live
     /// list; no paging).
     async fn all_scenes(&mut self) -> Result<Vec<Scene>, StoreError>;
 
-    /// `(scene id, nodes, edges)` for every scene.
-    async fn graph_sizes(&mut self) -> Result<Vec<(String, i64, i64)>, StoreError>;
+    /// One page of scenes, newest first, matching `filters.search` (every
+    /// word in the name or the id, case aside): each with its node and edge
+    /// counts and its stored check.
+    async fn scene_page(&mut self, filters: &ListFilters) -> Result<Vec<ScenePageRow>, StoreError>;
+
+    /// `(id, name)` of the scenes named (the ones there are).
+    #[cfg_attr(
+        not(feature = "cluster"),
+        allow(dead_code, reason = "the cluster page's placements")
+    )]
+    async fn scene_names(&mut self, ids: &[String]) -> Result<Vec<(String, String)>, StoreError>;
+
+    /// How many scenes match `filters.search` (its offset and limit aside).
+    async fn count_scenes(&mut self, filters: &ListFilters) -> Result<i64, StoreError>;
 
     async fn enabled_scene_ids(&mut self) -> Result<Vec<String>, StoreError>;
 
     /// Which nodes use which plugins: live ones, and nodes only in a draft.
-    async fn plugin_usage(&mut self) -> Result<Vec<PluginUse>, StoreError>;
+    /// `plugin_ids`: only nodes of these plugins (none: every node).
+    async fn plugin_usage(&mut self, plugin_ids: &[String]) -> Result<Vec<PluginUse>, StoreError>;
 
     /// Every live tunnel node (`modules/tunnel.rs`), in every scene.
     async fn tunnel_nodes(&mut self) -> Result<Vec<TunnelNodeRow>, StoreError>;
@@ -825,6 +901,144 @@ pub(crate) struct NewProbe<'a> {
     pub sha256: &'a str,
 }
 
+/// A scene on a page of the list.
+#[derive(Debug, Clone)]
+pub(crate) struct ScenePageRow {
+    pub scene: Scene,
+    pub nodes: i64,
+    pub edges: i64,
+    /// Its check as last stored (`None`: not checked yet).
+    pub check: Option<StoredCheck>,
+}
+
+/// A scene's check as stored: what lists show of it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct StoredCheck {
+    pub problems: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// A scene's check to store.
+#[derive(Debug, Clone)]
+pub(crate) struct CheckRow {
+    pub scene_id: String,
+    /// The scene's revision and enabled state as checked.
+    pub revision: i64,
+    pub enabled: bool,
+    pub problems: Vec<String>,
+    pub warnings: Vec<String>,
+    /// `2 problems: <the first>`; none without problems.
+    pub summary: Option<String>,
+}
+
+/// What the director reports of a scene it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StateRow {
+    pub scene_id: String,
+    /// `""` on a single server.
+    pub instance_id: String,
+    /// `RUNNING`, `WAITING` or `FAILED`.
+    pub state: String,
+    /// `danger` / `warn`: why it needs attention (none: it doesn't).
+    pub level: Option<String>,
+    pub reason: Option<String>,
+}
+
+/// Something about a scene that needs a look.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttentionRow {
+    pub scene_id: String,
+    pub scene_name: String,
+    /// `danger` or `warn`.
+    pub level: String,
+    pub reason: String,
+    /// The instance the state comes from (cluster mode).
+    pub instance_id: Option<String>,
+}
+
+/// Scenes by state: running, waiting, failed as their instances last
+/// reported them; the rest enabled but not running, or disabled.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct StateCounts {
+    pub total: i64,
+    pub running: i64,
+    pub waiting: i64,
+    pub failed: i64,
+    pub not_running: i64,
+    pub disabled: i64,
+}
+
+/// Which instances' states count: every one (a single server), or the live
+/// ones (cluster mode; a dead instance's scenes count as not running).
+pub(crate) type Alive = Option<Vec<String>>;
+
+/// `s` as a `LIKE` pattern matching what starts with it (`!` escapes).
+pub(crate) fn like_prefix(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 1);
+    for c in s.chars() {
+        if matches!(c, '%' | '_' | '!') {
+            out.push('!');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    out
+}
+
+/// Stored checks, the keys checks compare scenes by, and the director's
+/// scene states: written as things change, read by the lists and the
+/// overview, so nothing checks a scene to show it.
+#[async_trait]
+pub(crate) trait CheckOps: Send {
+    /// Scenes without a stored check, or checked at another revision or
+    /// enabled state.
+    async fn stale_checks(&mut self) -> Result<Vec<String>, StoreError>;
+
+    async fn all_scene_ids(&mut self) -> Result<Vec<String>, StoreError>;
+
+    async fn check_keys(&mut self, scene_id: &str) -> Result<Vec<String>, StoreError>;
+
+    /// Replaces the scene's keys (none if the scene is gone).
+    async fn set_check_keys(&mut self, scene_id: &str, keys: &[String]) -> Result<(), StoreError>;
+
+    /// The scenes but `except` holding a key in `exact`, or one starting
+    /// with an entry of `prefixes` (enabled ones only, if asked).
+    async fn scenes_with_keys(
+        &mut self,
+        except: &str,
+        exact: &[String],
+        prefixes: &[String],
+        enabled_only: bool,
+    ) -> Result<Vec<String>, StoreError>;
+
+    /// Stores a check (nothing if the scene is gone).
+    /// Marks the scenes' stored checks out of date (something they
+    /// depend on changed); they're kept until checked again.
+    async fn mark_checks_stale(&mut self, scene_ids: &[String]) -> Result<(), StoreError>;
+    async fn put_check(&mut self, row: &CheckRow) -> Result<(), StoreError>;
+
+    async fn put_state(&mut self, row: &StateRow) -> Result<(), StoreError>;
+
+    /// Removes the scene's state if `instance_id` wrote it.
+    async fn delete_state(&mut self, scene_id: &str, instance_id: &str) -> Result<(), StoreError>;
+
+    /// Removes the instance's states (`None`: every one).
+    async fn clear_states(&mut self, instance_id: Option<&str>) -> Result<(), StoreError>;
+
+    async fn state_counts(&mut self, alive: Alive) -> Result<StateCounts, StoreError>;
+
+    /// A page of what needs attention, errors first, then by scene name,
+    /// matching `q.search` (scene name, reason, `error` / `warning`), and
+    /// how many match: stored problems (errors of enabled scenes, warnings
+    /// of disabled ones), reported states, states of instances not alive,
+    /// enabled scenes nothing runs.
+    async fn attention_page(
+        &mut self,
+        q: &PageQuery,
+        alive: Alive,
+    ) -> Result<(Vec<AttentionRow>, i64), StoreError>;
+}
+
 /// Probes uploaded through the API.
 #[async_trait]
 pub(crate) trait ProbeOps: Send {
@@ -844,6 +1058,13 @@ pub(crate) trait PluginOps: Send {
     async fn get_plugin(&mut self, id: &str) -> Result<Plugin, StoreError>;
 
     async fn list_plugins(&mut self) -> Result<Vec<Plugin>, StoreError>;
+
+    /// One page of plugins by id, matching `query.search` (each word in the
+    /// id, the name or the type).
+    async fn plugin_page(&mut self, query: &PageQuery) -> Result<Vec<Plugin>, StoreError>;
+
+    /// How many plugins match `query.search`.
+    async fn count_plugins(&mut self, query: &PageQuery) -> Result<i64, StoreError>;
 
     async fn insert_plugin(&mut self, p: &NewPlugin) -> Result<Plugin, StoreError>;
 

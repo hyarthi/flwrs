@@ -1,0 +1,22 @@
+# A three-instance flwrs cluster: kubectl apply -k deploy/kubernetes/
+# (after filling in config.toml, secret.yaml and the image below).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+labels:
+  - pairs:
+      app.kubernetes.io/name: flwrs
+    includeSelectors: true
+resources:
+  - secret.yaml
+  - services.yaml
+  - statefulset.yaml
+configMapGenerator:
+  - name: flwrs-config
+    files:
+      - config.toml
+images:
+  # The release's image (flwrs-cluster-<version>-image.oci.tar), pushed to
+  # a registry the cluster pulls from.
+  - name: flwrs-cluster
+    newName: registry.example.com/flwrs-cluster
+    newTag: 0.0.1

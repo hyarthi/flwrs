@@ -3,6 +3,7 @@
 // if the server has one, the admin token (`X-Flwrs-Admin-Token`): asked for
 // when needed and kept in memory for this tab only (never stored).
 
+import { idBatches, type Paged } from './paging';
 import { api, ApiError } from './api';
 import type { NodeType, SchemaField } from './sceneView';
 
@@ -82,10 +83,18 @@ export interface PluginUse {
 
 const byId = (id: string) => `/plugins/by-id/${encodeURIComponent(id)}`;
 
-export const listPlugins = () => api<PluginInfo[]>('/plugins');
+/** A page of the plugins (`offset`, `limit`, `q`: id, name or type; the built-ins first). */
+export const listPlugins = (params: string) => api<{ plugins: PluginInfo[] } & Paged>(`/plugins?${params}`);
+/** The plugins named (the ones there are). */
+export async function pluginsByIds(ids: string[]): Promise<PluginInfo[]> {
+  const pages = await Promise.all(idBatches(ids).map((b) => api<{ plugins: PluginInfo[] }>(`/plugins?ids=${b.map(encodeURIComponent).join(',')}`)));
+  return pages.flatMap((p) => p.plugins);
+}
 export const getPluginInfo = (id: string) => api<PluginInfo>(byId(id));
 export const getPluginSettings = () => api<PluginSettings>('/plugins/settings');
-export const getUsage = () => api<PluginUse[]>('/plugins/usage');
+/** The nodes of the plugins named. */
+export const getUsage = (pluginIds: string[]) =>
+  pluginIds.length ? api<PluginUse[]>(`/plugins/usage?plugin_ids=${pluginIds.map(encodeURIComponent).join(',')}`) : Promise.resolve([]);
 export const getLaunchArgsSchema = (id: string) => api<Record<string, unknown>>(`${byId(id)}/launch-args-schema`);
 export const getNodeSchemas = (id: string) =>
   api<{ in: SchemaField[] | null; out: SchemaField[] | null }>(`${byId(id)}/node-schemas`, { method: 'POST', json: { launch_args: {} } });

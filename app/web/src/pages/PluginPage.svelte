@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { pluginIcon } from '../lib/pluginIcon';
   // One plugin: its manifest at a glance, its docs (Markdown from the
   // package, sanitized), the settings its nodes take (from the launch-args
   // schema), its payload schemas, and the nodes using it. Upgrade = a new
@@ -9,9 +10,6 @@
   import Pencil from '@lucide/svelte/icons/pencil';
   import Download from '@lucide/svelte/icons/download';
   import X from '@lucide/svelte/icons/x';
-  import Zap from '@lucide/svelte/icons/zap';
-  import Shuffle from '@lucide/svelte/icons/shuffle';
-  import Inbox from '@lucide/svelte/icons/inbox';
   import Page from '../components/Page.svelte';
   import Tabs from '../components/Tabs.svelte';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
@@ -51,7 +49,7 @@
 
   async function load() {
     try {
-      const [p, s, u] = await Promise.all([getPluginInfo(id), getPluginSettings(), getUsage()]);
+      const [p, s, u] = await Promise.all([getPluginInfo(id), getPluginSettings(), getUsage([id])]);
       plugin = p;
       settings = s;
       usage = u.filter((x) => x.plugin_id === id);
@@ -123,7 +121,6 @@
     }
   }
 
-  const TYPE_ICON = { SOURCE: Zap, TRANSFORM: Shuffle, SINK: Inbox };
   let iconFailed = $state(false);
   const fmtTime = (ms: number) => new Date(ms).toLocaleString();
 </script>
@@ -173,7 +170,7 @@
   {:else if !plugin}
     <div class="card gone muted">Loading…</div>
   {:else}
-    {@const Icon = TYPE_ICON[plugin.type]}
+    {@const Icon = pluginIcon(plugin.id, plugin.type)}
     <header style:--plugin-color={plugin.ui?.color ?? undefined}>
       <a class="btn ghost icon" href="/plugins" aria-label="All plugins" title="All plugins"><ArrowLeft size={16} strokeWidth={1.75} /></a>
       <span class="icon">

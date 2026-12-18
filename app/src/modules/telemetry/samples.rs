@@ -85,6 +85,11 @@ metrics! {
     CLUSTER_LEASES_LOST = "flwrs.cluster.leases.lost", Counter, "{lease}", "Leases this instance lost (not renewed in time, refused, replaced)";
     CLUSTER_BACKBONE_ERRORS = "flwrs.cluster.backbone.errors", Counter, "{error}", "Calls to the cluster database that failed or didn't answer in time";
     CLUSTER_GOSSIP_REFUSED = "flwrs.cluster.gossip.refused", Counter, "{datagram}", "Datagrams on the internal channel not signed with the cluster's secret";
+    CLUSTER_SCENES_OWNED = "flwrs.cluster.scenes.owned", Gauge, "{scene}", "Scenes this instance runs (holds the lease of, and is assigned)";
+    CLUSTER_SCENES_TAKEN = "flwrs.cluster.scenes.taken", Counter, "{scene}", "Scenes that came to run on this instance (their lease taken)";
+    CLUSTER_SCENES_RELEASED = "flwrs.cluster.scenes.released", Counter, "{scene}", "Scenes this instance let go of after stopping them";
+    CLUSTER_HANDOVER = "flwrs.cluster.scenes.handover", Counter, "ms", "Time from a scene's assignment here to its lease taken (the previous owner stopping it), summed; divided by flwrs.cluster.scenes.taken, the average handover";
+    CLUSTER_SCENES_UNPLACED = "flwrs.cluster.scenes.unplaced", Gauge, "{scene}", "Enabled scenes no live instance can run (reported by the assigner only)";
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -198,6 +203,13 @@ pub(crate) fn from_snapshot(snapshot: &StatsSnapshot, time: SystemTime) -> Sampl
         push(CLUSTER_LEASES_LOST, vec![], c.leases_lost);
         push(CLUSTER_BACKBONE_ERRORS, vec![], c.backbone_errors);
         push(CLUSTER_GOSSIP_REFUSED, vec![], c.gossip_refused);
+        push(CLUSTER_SCENES_OWNED, vec![], c.scenes_owned);
+        push(CLUSTER_SCENES_TAKEN, vec![], c.scenes_taken);
+        push(CLUSTER_SCENES_RELEASED, vec![], c.scenes_released);
+        push(CLUSTER_HANDOVER, vec![], c.handover_ms);
+        if let Some(unplaced) = c.scenes_unplaced {
+            push(CLUSTER_SCENES_UNPLACED, vec![], unplaced);
+        }
     }
     // Only nodes whose plugin answered a ping have a round trip.
     for (labels, rtt) in rtts {
@@ -291,6 +303,7 @@ mod tests {
                 spill_memory: usage(0),
                 spill_disk: usage(0),
                 scenes: vec![],
+                instances: None,
             },
             scenes: vec![(
                 "s1".into(),
@@ -354,6 +367,9 @@ mod tests {
             assigner: true,
             members_alive: 3,
             leases_lost: 1,
+            scenes_taken: 2,
+            handover_ms: 900,
+            scenes_unplaced: Some(1),
             ..Default::default()
         });
         let samples = from_snapshot(&snapshot, SystemTime::UNIX_EPOCH).samples;
@@ -368,5 +384,16 @@ mod tests {
         assert_eq!(value("flwrs.cluster.assigner").unwrap().1, 1.0);
         assert_eq!(value("flwrs.cluster.leases.lost").unwrap().1, 1.0);
         assert_eq!(value("flwrs.cluster.gossip.refused").unwrap().1, 0.0);
+        assert_eq!(value("flwrs.cluster.scenes.taken").unwrap().1, 2.0);
+        assert_eq!(value("flwrs.cluster.scenes.handover").unwrap().1, 900.0);
+        assert_eq!(value("flwrs.cluster.scenes.unplaced").unwrap().1, 1.0);
+        snapshot.cluster.as_mut().unwrap().scenes_unplaced = None;
+        let samples = from_snapshot(&snapshot, SystemTime::UNIX_EPOCH).samples;
+        assert!(
+            !samples
+                .iter()
+                .any(|s| s.metric.name == "flwrs.cluster.scenes.unplaced"),
+            "only the assigner reports it"
+        );
     }
 }

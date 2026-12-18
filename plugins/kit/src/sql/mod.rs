@@ -29,6 +29,8 @@ pub mod params;
 pub mod postgres;
 #[cfg(feature = "sql-sqlite")]
 pub mod sqlite;
+#[doc(hidden)]
+pub mod testing;
 
 use columns::Column;
 use params::ParamRef;

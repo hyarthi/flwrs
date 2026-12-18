@@ -1,10 +1,11 @@
 use crate::modules::node_config::SceneDefaults;
 use crate::modules::scene::service::{EdgeRow, ListFilters, NodeRow, NodeUpload, PluginUse, Scene};
-use crate::storage::{EdgeValues, NodeValues, Store, TunnelNodeRow};
+use crate::storage::{EdgeValues, NodeValues, ScenePageRow, Store, TunnelNodeRow};
 
 use super::rows;
 use super::{Client, Result, TableNames, all, exec, json_text, one, opt};
 use chrono::Local;
+use flwrs_core::postgres::tokio_postgres::types::ToSql;
 use flwrs_types::groups::Group;
 
 // --- uploaded node files ---
@@ -199,16 +200,6 @@ pub(super) async fn delete_scene(c: &impl Client, id: &str) -> Result<u64> {
     exec(c, "DELETE FROM scenes WHERE id = $1", &[&id]).await
 }
 
-pub(super) async fn list_scenes(c: &impl Client, filters: &ListFilters) -> Result<Vec<Scene>> {
-    all(
-        c,
-        "SELECT * FROM scenes ORDER BY create_time DESC, id DESC LIMIT $1 OFFSET $2",
-        &[&filters.limit, &filters.offset],
-        rows::scene,
-    )
-    .await
-}
-
 /// Every scene, newest first.
 pub(super) async fn all_scenes(c: &impl Client) -> Result<Vec<Scene>> {
     all(
@@ -220,18 +211,72 @@ pub(super) async fn all_scenes(c: &impl Client) -> Result<Vec<Scene>> {
     .await
 }
 
-/// `(scene id, nodes, edges)` for every scene.
-pub(super) async fn graph_sizes(c: &impl Client) -> Result<Vec<(String, i64, i64)>> {
+/// The search's condition on `s` (name, id), numbered from `$1`; `enabled`
+/// (if any) the parameter after the patterns.
+fn search_where(patterns: &[String], enabled: Option<bool>) -> String {
+    let mut sql = super::search_cond(&["s.\"name\"", "s.id"], patterns.len(), 1);
+    if enabled.is_some() {
+        sql.push_str(&format!(" AND s.enabled = ${}", patterns.len() + 1));
+    }
+    sql
+}
+
+pub(super) async fn scene_page(
+    c: &impl Client,
+    filters: &ListFilters,
+) -> Result<Vec<ScenePageRow>> {
+    let patterns = filters.like_patterns();
+    let n = patterns.len() + usize::from(filters.enabled.is_some());
+    let sql = format!(
+        "SELECT s.*, \
+             (SELECT COUNT(*) FROM scene_nodes n WHERE n.scene_id = s.id) AS node_count, \
+             (SELECT COUNT(*) FROM scene_edges e WHERE e.scene_id = s.id) AS edge_count, \
+             c.problems AS check_problems, c.warnings AS check_warnings \
+         FROM scenes s LEFT JOIN scene_checks c ON c.scene_id = s.id \
+         WHERE {} ORDER BY s.create_time DESC, s.id DESC LIMIT ${} OFFSET ${}",
+        search_where(&patterns, filters.enabled),
+        n + 1,
+        n + 2
+    );
+    let mut params: Vec<&(dyn ToSql + Sync)> = patterns.iter().map(|p| p as _).collect();
+    if let Some(enabled) = &filters.enabled {
+        params.push(enabled);
+    }
+    params.push(&filters.limit);
+    params.push(&filters.offset);
+    all(c, &sql, &params, |r| {
+        Ok(ScenePageRow {
+            scene: rows::scene(r)?,
+            nodes: r.try_get("node_count")?,
+            edges: r.try_get("edge_count")?,
+            check: super::checks::stored_check(r)?,
+        })
+    })
+    .await
+}
+
+pub(super) async fn scene_names(c: &impl Client, ids: &[String]) -> Result<Vec<(String, String)>> {
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     all(
         c,
-        "SELECT s.id, \
-             (SELECT COUNT(*) FROM scene_nodes n WHERE n.scene_id = s.id), \
-             (SELECT COUNT(*) FROM scene_edges e WHERE e.scene_id = s.id) \
-         FROM scenes s",
-        &[],
-        |r| Ok((r.try_get(0)?, r.try_get(1)?, r.try_get(2)?)),
+        "SELECT id, \"name\" FROM scenes WHERE id = ANY($1)",
+        &[&ids],
+        |r| Ok((r.try_get(0)?, r.try_get(1)?)),
     )
     .await
+}
+
+pub(super) async fn count_scenes(c: &impl Client, filters: &ListFilters) -> Result<i64> {
+    let patterns = filters.like_patterns();
+    let sql = format!(
+        "SELECT COUNT(*) FROM scenes s WHERE {}",
+        search_where(&patterns, filters.enabled)
+    );
+    let mut params: Vec<&(dyn ToSql + Sync)> = patterns.iter().map(|p| p as _).collect();
+    if let Some(enabled) = &filters.enabled {
+        params.push(enabled);
+    }
+    one(c, &sql, &params, |r| Ok(r.try_get(0)?)).await
 }
 
 pub(super) async fn enabled_scene_ids(c: &impl Client) -> Result<Vec<String>> {
@@ -534,18 +579,26 @@ pub(super) async fn delete_edge(
 }
 
 /// Which nodes use which plugins: live ones, and nodes only in a draft.
-pub(super) async fn plugin_usage(c: &impl Client) -> Result<Vec<PluginUse>> {
+pub(super) async fn plugin_usage(c: &impl Client, plugin_ids: &[String]) -> Result<Vec<PluginUse>> {
+    let ids: Vec<&str> = plugin_ids.iter().map(String::as_str).collect();
+    let all_of = ids.is_empty();
+    let (live, draft) = (
+        "($2 OR n.plugin_id = ANY($1))",
+        "($2 OR d.plugin_id = ANY($1))",
+    );
     all(
         c,
-        "SELECT n.plugin_id, n.scene_id, s.\"name\" AS scene_name, n.id AS node_id, n.\"name\" AS node_name, \
-             FALSE AS draft_only \
-         FROM scene_nodes n JOIN scenes s ON s.id = n.scene_id \
-         UNION ALL \
-         SELECT d.plugin_id, d.scene_id, s.\"name\", d.id, d.\"name\", TRUE \
-         FROM scene_draft_nodes d JOIN scenes s ON s.id = d.scene_id \
-         WHERE d.removed = FALSE AND NOT EXISTS (SELECT 1 FROM scene_nodes n WHERE n.id = d.id) \
-         ORDER BY 3, 2, 5 NULLS FIRST, 4",
-        &[],
+        &format!(
+            "SELECT n.plugin_id, n.scene_id, s.\"name\" AS scene_name, n.id AS node_id, n.\"name\" AS node_name, \
+                 FALSE AS draft_only \
+             FROM scene_nodes n JOIN scenes s ON s.id = n.scene_id WHERE {live} \
+             UNION ALL \
+             SELECT d.plugin_id, d.scene_id, s.\"name\", d.id, d.\"name\", TRUE \
+             FROM scene_draft_nodes d JOIN scenes s ON s.id = d.scene_id \
+             WHERE d.removed = FALSE AND NOT EXISTS (SELECT 1 FROM scene_nodes n WHERE n.id = d.id) AND {draft} \
+             ORDER BY 3, 2, 5 NULLS FIRST, 4"
+        ),
+        &[&ids, &all_of],
         rows::plugin_use,
     )
     .await

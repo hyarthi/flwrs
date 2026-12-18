@@ -601,6 +601,7 @@ impl Service {
                 scene_id,
                 &draft.row.defaults,
                 &draft.row.groups,
+                &mut super::Enabled::default(),
             )
             .await?;
         check.problems.extend(

@@ -1,0 +1,73 @@
+# Every instance of the StatefulSet runs this file (a ConfigMap, made by
+# kustomization.yaml). Each takes its id from its pod's name
+# (FLWRS_INSTANCE_ID) and its address from the pod's IP
+# (FLWRS_CLUSTER_ADVERTISE); secrets are files from the flwrs-secrets Secret.
+# Every key: https://github.com/hyarthi/flwrs/blob/main/docs/configuration.md
+
+[http]
+host = "0.0.0.0"
+port = 8080
+
+[http.auth]
+secret_key_file = "/etc/flwrs/secrets/secret-key"
+
+[logging]
+format = "PLAIN"
+level = "INFO"
+
+[[logging.sinks]]
+sink_type = "CONSOLE"
+
+# Postgres outside the Kubernetes cluster (or in it, from its own chart):
+# the main database, the cluster's own, and the nodes' queues.
+[stores.pg]
+backend = "postgres"
+url = "postgres://flwrs@postgres.example.com:5432/flwrs"
+password_file = "/etc/flwrs/secrets/postgres-password"
+tls = "verify_full"            # the server's certificate checked against webpki roots,
+# ca = "/etc/flwrs/secrets/postgres-ca.pem"   # or this CA; tls = "disable" for plain TCP
+
+[db.main]
+store = "pg"
+
+[director]
+queue_store = "pg"
+spool_dir = "/data/scenes"
+nodes_dir = "/data/nodes"
+files_dir = "/data/files"
+
+[hub]
+host = "0.0.0.0"
+port = 7400
+
+[plugins]
+dir = "/data/plugins"
+install_dir = "/opt/flwrs/plugins"   # the image's plugin packages, installed at start
+allow_upload = true                  # needs admin_token from outside loopback
+# admin_token = "…"
+
+[capabilities]
+probes_dir = "/opt/flwrs/probes"
+
+[cluster]
+enabled = true
+secret_file = "/etc/flwrs/secrets/cluster-secret"
+drain_timeout = "60s"          # keep terminationGracePeriodSeconds above it
+
+[cluster.internal]
+host = "0.0.0.0"
+port = 7402
+
+# Remote plugins reach the hub through the flwrs-hub Service, a shared
+# address: plugins whose node runs on another instance are passed through to
+# it (pod addresses aren't reachable from outside).
+[cluster.remote_plugins]
+redirect = false
+
+[cluster.files]                # uploaded files and plugin packages, shared
+type = "s3"
+provider = "aws"
+region = "eu-central-1"
+bucket = "flwrs-files"
+access_key_id = "AKIA…"
+secret_file = "/etc/flwrs/secrets/files-secret"

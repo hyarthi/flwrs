@@ -6,7 +6,7 @@
     title: string;
     subtitle: string;
     /** A tunnel end: its broadcast id and the other end(s), with a link. */
-    tunnel?: { text: string; title: string; href: string | null; missing: boolean } | null;
+    tunnel?: { text: string; title: string; href: string | null; missing: boolean; loading?: boolean } | null;
     nodeType: NodeType;
     pluginId: string;
     color: string | null;
@@ -31,10 +31,8 @@
 </script>
 
 <script lang="ts">
+  import { pluginIcon } from '../../lib/pluginIcon';
   import { Handle, Position as Side } from '@xyflow/svelte';
-  import Zap from '@lucide/svelte/icons/zap';
-  import Shuffle from '@lucide/svelte/icons/shuffle';
-  import Inbox from '@lucide/svelte/icons/inbox';
   import CircleAlert from '@lucide/svelte/icons/circle-alert';
   import TriangleAlert from '@lucide/svelte/icons/triangle-alert';
   import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
@@ -46,7 +44,7 @@
   let { id, data, selected }: { id: string; data: FlowNodeData; selected?: boolean } = $props();
 
   const removed = $derived(data.change === 'removed');
-  const TypeIcon = $derived(data.nodeType === 'SOURCE' ? Zap : data.nodeType === 'SINK' ? Inbox : Shuffle);
+  const TypeIcon = $derived(pluginIcon(data.pluginId, data.nodeType));
   let iconFailed = $state(false);
 
   const focus = useGroupFocus();
@@ -122,7 +120,9 @@
       {#if data.tunnel.href}
         <a class="tunnel nodrag" class:missing={data.tunnel.missing} href={data.tunnel.href} title={data.tunnel.title}>{data.tunnel.text}</a>
       {:else}
-        <span class="tunnel" class:missing={data.tunnel.missing} title={data.tunnel.title}>{data.tunnel.text}</span>
+        <span class="tunnel" class:missing={data.tunnel.missing} title={data.tunnel.title}>
+          {data.tunnel.text}{#if data.tunnel.loading}<span class="spinner" aria-label="Looking for the other end"></span>{/if}
+        </span>
       {/if}
     {/if}
   </span>
@@ -360,6 +360,11 @@
     white-space: nowrap;
     font-size: var(--text-xs);
     color: var(--node-color, var(--text-muted));
+  }
+
+  .tunnel .spinner {
+    margin-left: var(--space-2);
+    vertical-align: -0.1em;
   }
 
   .tunnel.missing {

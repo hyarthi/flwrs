@@ -1,25 +1,31 @@
 //! `GET /api/scenes/stream`: the scenes list, live (Server-Sent Events).
 //!
-//! - `scenes`: every scene with its graph's size and its check, sent first
-//!   and again after each change to scenes or plugins (bursts coalesced).
-//! - `status`: the director's summary of the scenes it runs (state, nodes,
-//!   event counters), every `[scenes] stream_interval_ms`.
+//! - `scenes`: one page of scenes (`?offset`, `limit`, `q`: words each in
+//!   the name or the id) with their graphs' size and checks, and how many
+//!   match in all; sent first and again after each change to scenes or
+//!   plugins (bursts coalesced). Only the page's scenes are read and checked.
+//! - `status`: the director's summary of the page's scenes it runs (state,
+//!   nodes, event counters), every `[scenes] stream_interval_ms`.
 //! - `stream_error`: the list couldn't be read (`{error, details}`); the
 //!   stream goes on.
 //!
 //! The stream ends when the HTTP server starts shutting down.
 //!
-//! `GET /api/status/stream` (the overview page's) is the same feed, with
-//! `overview` events (the director's whole `Overview`: hub connections,
-//! memory and disk use, every scene's summary) in place of `status`.
+//! `GET /api/status/stream` (the overview page's) is the same feed: the
+//! scenes are read and checked after each change but not sent, and every
+//! interval an `overview` event (`api_overview.rs`) sums them up with the
+//! director's figures: counts by state, event rates, and a page each of
+//! what needs attention and (cluster mode) of the instances.
 
 use crate::modules::api_error::ErrorBody;
-use crate::modules::director::handle::{Overview, SceneState, SceneSummary, Usage};
+use crate::modules::director::handle::{SceneState, SceneSummary, Usage};
 use crate::modules::hub::HubConnections;
+use crate::modules::paging::PageParams;
 use crate::modules::scene::api::Svc;
-use crate::modules::scene::service::SceneRow;
+use crate::modules::scene::api_overview::{self, OverviewEvent, Pages, RateTracker};
+use crate::modules::scene::service::{ListFilters, SceneRow};
 use axum::Router;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::get;
 use futures_util::Stream;
@@ -55,7 +61,11 @@ pub(crate) struct SceneListRow {
     pub update_time: i64,
     pub nodes: usize,
     pub edges: usize,
-    /// Why it can't be enabled (`…/check`); empty = it can run.
+    /// Whether its check is stored yet (false: `problems` and `warnings`
+    /// are empty until the checker gets to it).
+    pub checked: bool,
+    /// Why it can't be enabled (`…/check`), as last checked; empty = it
+    /// can run.
     pub problems: Vec<String>,
     pub warnings: Vec<String>,
 }
@@ -71,8 +81,13 @@ impl From<SceneRow> for SceneListRow {
             update_time: row.scene.update_time.timestamp_millis(),
             nodes: row.nodes,
             edges: row.edges,
-            problems: row.check.problems,
-            warnings: row.check.warnings,
+            checked: row.check.is_some(),
+            problems: row
+                .check
+                .as_ref()
+                .map(|c| c.problems.clone())
+                .unwrap_or_default(),
+            warnings: row.check.map(|c| c.warnings).unwrap_or_default(),
         }
     }
 }
@@ -81,6 +96,11 @@ impl From<SceneRow> for SceneListRow {
 #[derive(Serialize, ToSchema)]
 pub(crate) struct ScenesEvent {
     pub scenes: Vec<SceneListRow>,
+    /// How many scenes match the search in all (the page is
+    /// `offset`..`offset + limit` of them).
+    pub total: u64,
+    pub offset: i64,
+    pub limit: i64,
 }
 
 /// The `status` event.
@@ -93,22 +113,28 @@ pub(crate) struct StatusEvent {
     pub scenes: Vec<SceneSummary>,
 }
 
-/// The `overview` event (`GET /api/status/stream`).
-#[derive(Serialize, ToSchema)]
-pub(crate) struct OverviewEvent {
-    /// When it was taken (Unix milliseconds), for rates.
-    pub time: i64,
-    #[serde(flatten)]
-    pub overview: Overview,
+/// Which periodic event a feed sends.
+enum Periodic {
+    /// `scenes` and `status`: a page of the scenes list.
+    Status(ListFilters),
+    /// `overview`: the overview page's figures and pages.
+    Overview(Pages),
 }
 
-/// Which periodic event a feed sends.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Periodic {
-    /// `status`: the scenes' summaries (the scenes list).
-    Status,
-    /// `overview`: everything (the overview page).
-    Overview,
+/// `GET /api/status/stream`'s pages (their own fields: urlencoded queries
+/// don't parse numbers in flattened ones).
+#[derive(serde::Deserialize, utoipa::IntoParams, Debug, Default)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct OverviewParams {
+    /// What needs attention: rows to skip, rows (1–200, default 50), search
+    /// (scene name, reason, `error` / `warning`).
+    pub attention_offset: Option<i64>,
+    pub attention_limit: Option<i64>,
+    pub attention_q: Option<String>,
+    /// Cluster mode's instances: the same (search: id, `stale`).
+    pub instances_offset: Option<i64>,
+    pub instances_limit: Option<i64>,
+    pub instances_q: Option<String>,
 }
 
 #[utoipa::path(
@@ -116,15 +142,30 @@ enum Periodic {
     path = "/stream",
     operation_id = "status-stream",
     summary = "The server at a glance, live (Server-Sent Events)",
-    description = "Events: `scenes` (`ScenesEvent`, as in `GET /api/scenes/stream`: every scene with its check; first, and after each change to scenes or plugins), `overview` (`OverviewEvent`: `GET /api/status` with the time it was taken, every `[scenes] stream_interval_ms`), `stream_error`. Keep-alive comments every 15 s. No history: a client keeps its own samples.",
+    description = "Events: `overview` (`OverviewEvent`, first, every `[scenes] stream_interval_ms` and after each change to scenes or plugins: the hub's connections, memory and disk use, the scenes counted by state, event rates over every scene since the previous event, a page of what needs attention (`attention_offset` / `_limit` / `_q`) and in cluster mode of the instances (`instances_…`)), `stream_error`. Another page or search: a new stream. Keep-alive comments every 15 s. No history: a client keeps its own samples.",
+    params(OverviewParams),
     responses(
         (status = 200, description = "An event stream", content_type = "text/event-stream", body = String),
     )
 )]
 async fn status_stream(
     State(state): State<StreamState>,
+    Query(params): Query<OverviewParams>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    Sse::new(feed(state, Periodic::Overview)).keep_alive(KeepAlive::default())
+    let page = |offset, limit, q| PageParams { offset, limit, q }.query();
+    let pages = Pages {
+        attention: page(
+            params.attention_offset,
+            params.attention_limit,
+            params.attention_q,
+        ),
+        instances: page(
+            params.instances_offset,
+            params.instances_limit,
+            params.instances_q,
+        ),
+    };
+    Sse::new(feed(state, Periodic::Overview(pages))).keep_alive(KeepAlive::default())
 }
 
 #[utoipa::path(
@@ -132,19 +173,24 @@ async fn status_stream(
     path = "/stream",
     operation_id = "scenes-stream",
     summary = "The scenes list, live (Server-Sent Events)",
-    description = "Events: `scenes` (`ScenesEvent`: every scene with its node and edge counts and its check; first, and after each change to scenes or plugins), `status` (`StatusEvent`: the director's per-scene state and event counters, every `[scenes] stream_interval_ms`), `stream_error` (`ErrorBody`: the list couldn't be read). Keep-alive comments every 15 s.",
+    description = "One page of the scenes list (`offset`, `limit` ≤ 200, `q`; newest first). Events: `scenes` (`ScenesEvent`: the page's scenes with their node and edge counts and checks, and `total`: how many match; first, and after each change to scenes or plugins), `status` (`StatusEvent`: the director's state and event counters for the page's scenes, every `[scenes] stream_interval_ms`), `stream_error` (`ErrorBody`: the list couldn't be read). Another page or search: a new stream. Keep-alive comments every 15 s.",
+    params(PageParams),
     responses(
         (status = 200, description = "An event stream", content_type = "text/event-stream", body = String),
     )
 )]
 async fn stream(
     State(state): State<StreamState>,
+    Query(params): Query<PageParams>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    Sse::new(feed(state, Periodic::Status)).keep_alive(KeepAlive::default())
+    Sse::new(feed(state, Periodic::Status(params.query()))).keep_alive(KeepAlive::default())
 }
 
 struct Feed {
     periodic: Periodic,
+    /// The scenes on the page last sent: the ones `status` is about.
+    page_ids: std::collections::HashSet<String>,
+    rates: RateTracker,
     state: StreamState,
     scene_changes: watch::Receiver<u64>,
     plugin_changes: watch::Receiver<u64>,
@@ -157,6 +203,8 @@ fn feed(state: StreamState, periodic: Periodic) -> impl Stream<Item = Result<Eve
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let feed = Feed {
         periodic,
+        page_ids: Default::default(),
+        rates: RateTracker::default(),
         scene_changes: state.scenes.changes(),
         plugin_changes: state.scenes.plugin_changes(),
         state,
@@ -175,7 +223,9 @@ impl Feed {
             self.first = false;
             self.scene_changes.mark_unchanged();
             self.plugin_changes.mark_unchanged();
-            return Some(self.scenes().await);
+            if let Some(event) = self.scenes().await {
+                return Some(event);
+            }
         }
         loop {
             let stopping = self.state.stopping.clone();
@@ -186,13 +236,17 @@ impl Feed {
                     if changed.is_err() {
                         return None;
                     }
-                    return self.after_change().await;
+                    if let Some(event) = self.after_change().await? {
+                        return Some(event);
+                    }
                 }
                 changed = self.plugin_changes.changed() => {
                     if changed.is_err() {
                         return None;
                     }
-                    return self.after_change().await;
+                    if let Some(event) = self.after_change().await? {
+                        return Some(event);
+                    }
                 }
                 _ = self.ticker.tick() => {
                     if let Some(event) = self.status().await {
@@ -203,8 +257,9 @@ impl Feed {
         }
     }
 
-    /// Waits for the rest of a burst, then sends the list once.
-    async fn after_change(&mut self) -> Option<Event> {
+    /// Waits for the rest of a burst, then reads the scenes once: `None`
+    /// when the stream ends, `Some(None)` when there's nothing to send.
+    async fn after_change(&mut self) -> Option<Option<Event>> {
         let stopping = self.state.stopping.clone();
         tokio::select! {
             () = stopping.cancelled() => return None,
@@ -215,14 +270,37 @@ impl Feed {
         Some(self.scenes().await)
     }
 
-    async fn scenes(&self) -> Event {
-        match self.state.scenes.overview_rows().await {
-            Ok(rows) => json_event(
-                "scenes",
-                &ScenesEvent {
-                    scenes: rows.into_iter().map(SceneListRow::from).collect(),
-                },
-            ),
+    /// Reads the scenes: the list's page as a `scenes` event, or for the
+    /// overview kept, then an `overview` event (none if the director
+    /// doesn't answer in time).
+    async fn scenes(&mut self) -> Option<Event> {
+        let read = match &self.periodic {
+            Periodic::Status(filters) => {
+                self.state
+                    .scenes
+                    .overview_page(filters)
+                    .await
+                    .map(|(rows, total)| {
+                        self.page_ids = rows.iter().map(|r| r.scene.id.clone()).collect();
+                        json_event(
+                            "scenes",
+                            &ScenesEvent {
+                                scenes: rows.into_iter().map(SceneListRow::from).collect(),
+                                total,
+                                offset: filters.offset,
+                                limit: filters.limit,
+                            },
+                        )
+                    })
+            }
+            Periodic::Overview(_) => {
+                // The next one an interval after this one (rates need it).
+                self.ticker.reset();
+                return self.status().await;
+            }
+        };
+        Some(match read {
+            Ok(event) => event,
             Err(e) => {
                 log::warn!("Scenes stream: couldn't read the scenes: {e}");
                 json_event(
@@ -233,26 +311,64 @@ impl Feed {
                     },
                 )
             }
-        }
+        })
     }
 
     /// `None` if the director doesn't answer within an interval (skipped).
-    async fn status(&self) -> Option<Event> {
+    /// In cluster mode, the cluster's (every live instance's scenes).
+    async fn status(&mut self) -> Option<Event> {
         let overview =
             tokio::time::timeout(self.state.interval, self.state.scenes.director().overview())
                 .await
                 .ok()?
                 .ok()?;
+        let overview = crate::modules::cluster::overview(overview).await;
         let time = chrono::Utc::now().timestamp_millis();
-        Some(match self.periodic {
-            Periodic::Status => json_event(
+        Some(match &self.periodic {
+            Periodic::Status(_) => json_event(
                 "status",
                 &StatusEvent {
                     time,
-                    scenes: overview.scenes,
+                    // The page's only: the list shows nothing else.
+                    scenes: overview
+                        .scenes
+                        .into_iter()
+                        .filter(|s| self.page_ids.contains(&s.scene_id))
+                        .collect(),
                 },
             ),
-            Periodic::Overview => json_event("overview", &OverviewEvent { time, overview }),
+            Periodic::Overview(pages) => {
+                let service = self.state.scenes;
+                let stored = async {
+                    Ok::<_, super::service::ServiceError>((
+                        service.state_counts().await?,
+                        service.attention_page(&pages.attention).await?,
+                    ))
+                };
+                match stored.await {
+                    Ok((counts, attention)) => json_event(
+                        "overview",
+                        &api_overview::build(
+                            time,
+                            overview,
+                            counts,
+                            attention,
+                            pages,
+                            &mut self.rates,
+                        ),
+                    ),
+                    Err(e) => {
+                        log::warn!("Status stream: couldn't read the scenes' states: {e}");
+                        json_event(
+                            "stream_error",
+                            &ErrorBody {
+                                error: "couldn't read the scenes' states".into(),
+                                details: vec![],
+                            },
+                        )
+                    }
+                }
+            }
         })
     }
 }
@@ -267,7 +383,13 @@ pub(super) fn json_event(name: &str, data: &impl Serialize) -> Event {
     paths(status_stream),
     components(schemas(
         OverviewEvent,
-        Overview,
+        api_overview::SceneCounts,
+        api_overview::Rates,
+        api_overview::Attention,
+        api_overview::Level,
+        api_overview::AttentionPage,
+        api_overview::InstancesPage,
+        crate::modules::director::handle::InstanceOverview,
         Usage,
         HubConnections,
         ScenesEvent,
@@ -389,6 +511,72 @@ pub(super) mod tests {
         }
     }
 
+    /// The list a page at a time: `offset`, `limit`, `q` (each word in the
+    /// name or the id), with the total matching; limits clamped.
+    #[tokio::test]
+    async fn sends_one_page_with_the_total() {
+        let f = fixture().await;
+        for name in ["Alpha one", "Beta two", "alpha 50%", "Gamma"] {
+            f.service
+                .create_scene(&SceneInput::named(name))
+                .await
+                .unwrap();
+        }
+        let app = router(StreamState {
+            scenes: f.service,
+            stopping: CancellationToken::new(),
+            interval: Duration::from_secs(60),
+            spill_default: false,
+        });
+        let page = |query: &str| {
+            let app = app.clone();
+            let uri = format!("/scenes/stream?{query}");
+            async move {
+                let response = app
+                    .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let event = Reader::new(response).next("scenes").await;
+                let names: Vec<String> = event["scenes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r["name"].as_str().unwrap().to_string())
+                    .collect();
+                (names, event["total"].clone(), event["limit"].clone())
+            }
+        };
+        // Pages of the one order (newest first; scenes made within one
+        // instant in any order, the same every time).
+        let (all, total, _) = page("limit=4").await;
+        assert_eq!((all.len(), total), (4, json!(4)));
+        assert_eq!(
+            page("limit=2").await,
+            (all[..2].to_vec(), json!(4), json!(2))
+        );
+        assert_eq!(
+            page("offset=2&limit=2").await,
+            (all[2..].to_vec(), json!(4), json!(2))
+        );
+        // Past the end: nothing, but the total.
+        assert_eq!(page("offset=10&limit=2").await.1, json!(4));
+        assert!(page("offset=10&limit=2").await.0.is_empty());
+        // Search: case aside, every word; `%` and `_` are plain characters.
+        let mut alphas = page("q=ALPHA").await.0;
+        alphas.sort();
+        assert_eq!(alphas, ["Alpha one", "alpha 50%"]);
+        assert_eq!(page("q=alpha%20one").await.0, vec!["Alpha one".to_string()]);
+        assert_eq!(
+            page("q=50%25").await,
+            (vec!["alpha 50%".into()], json!(1), json!(50))
+        );
+        assert_eq!(page("q=%25").await.0, vec!["alpha 50%".to_string()]);
+        assert_eq!(page("q=_").await.1, json!(0));
+        // Limits clamped to 1–200.
+        assert_eq!(page("limit=0").await.2, json!(1));
+        assert_eq!(page("limit=100000").await.2, json!(200));
+    }
+
     #[tokio::test]
     async fn sends_the_list_then_changes_and_status_and_ends_on_stopping() {
         let f = fixture().await;
@@ -422,13 +610,19 @@ pub(super) mod tests {
         );
         let mut reader = Reader::new(response);
 
-        // First: the list, with sizes and the check.
+        // First: the list, with sizes; not checked yet.
         let first = reader.next("scenes").await;
         let row = &first["scenes"][0];
         assert_eq!(row["id"], s.id.as_str());
         assert_eq!(row["nodes"], 2);
         assert_eq!(row["edges"], 0);
         assert_eq!(row["enabled"], false);
+        assert_eq!(row["checked"], false);
+        // The checker stores its check: the list again, with it.
+        assert_eq!(f.service.recheck_round(false, &[]).await.unwrap(), 1);
+        let first = reader.next("scenes").await;
+        let row = &first["scenes"][0];
+        assert_eq!(row["checked"], true);
         assert!(
             row["problems"][0]
                 .as_str()
@@ -484,7 +678,11 @@ pub(super) mod tests {
                             emitted: 10,
                             received: 9,
                             dropped: 1,
+                            instance_id: None,
+                            sample_time: None,
+                            stale: false,
                         }],
+                        instances: None,
                     });
                 }
             }
@@ -507,9 +705,9 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn the_status_stream_sends_scenes_and_the_whole_overview() {
+    async fn the_status_stream_sends_figures_and_pages() {
         let f = fixture().await;
-        let s = f.scene().await;
+        f.scene().await;
         let app = router(StreamState {
             scenes: f.service,
             stopping: CancellationToken::new(),
@@ -517,15 +715,15 @@ pub(super) mod tests {
             spill_default: false,
         });
         let response = app
-            .oneshot(Request::get("/status/stream").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/status/stream?attention_limit=5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let mut reader = Reader::new(response);
-        assert_eq!(
-            reader.next("scenes").await["scenes"][0]["id"],
-            s.id.as_str()
-        );
         let mut commands = f.director.lock().await;
         let answer = async {
             while let Some(command) = commands.recv().await {
@@ -546,20 +744,34 @@ pub(super) mod tests {
                             limit_bytes: 1,
                         },
                         scenes: vec![],
+                        instances: None,
                     });
                 }
             }
         };
-        let overview = tokio::select! {
-            o = reader.next("overview") => o,
+        let (first, second) = tokio::select! {
+            o = async { (reader.next("overview").await, reader.next("overview").await) } => o,
             () = answer => panic!("the director's channel closed"),
         };
-        assert!(overview["time"].as_i64().unwrap() > 0);
-        assert_eq!(overview["hub_address"], "127.0.0.1:7400");
+        assert!(first["time"].as_i64().unwrap() > 0);
+        assert_eq!(first["hub_address"], "127.0.0.1:7400");
         assert_eq!(
-            overview["queued_memory"],
+            first["queued_memory"],
             json!({"used_bytes": 5, "limit_bytes": 10})
         );
-        assert_eq!(overview["hub_connections"]["connected"], 0);
+        assert_eq!(first["hub_connections"]["connected"], 0);
+        // Counted (the scene is disabled), nothing needs attention; no
+        // scenes sent; rates from the second event on.
+        assert_eq!(
+            first["counts"],
+            json!({"total": 1, "running": 0, "waiting": 0, "failed": 0, "not_running": 0, "disabled": 1})
+        );
+        assert_eq!(
+            first["attention"],
+            json!({"rows": [], "total": 0, "offset": 0, "limit": 5})
+        );
+        assert!(first.get("scenes").is_none() && first.get("instances").is_none());
+        assert!(first["rates"].is_null());
+        assert_eq!(second["rates"]["produced"], 0.0);
     }
 }

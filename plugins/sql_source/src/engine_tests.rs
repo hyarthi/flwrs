@@ -44,6 +44,8 @@ struct Db {
     /// Postgres: the schema.
     schema: Option<String>,
     _dir: Option<tempfile::TempDir>,
+    /// Drops what the test made on a server when it ends.
+    _cleanup: flwrs_plugin_kit::sql::testing::Cleanup,
 }
 
 impl Db {
@@ -54,11 +56,7 @@ impl Db {
                 .await
                 .unwrap(),
         );
-        let schema = format!(
-            "src_{}_{}",
-            std::process::id(),
-            jiff::Timestamp::now().as_nanosecond()
-        );
+        let schema = flwrs_plugin_kit::sql::testing::test_name();
         exec(&db, &format!("CREATE SCHEMA {schema}")).await;
         exec(
             &db,
@@ -67,6 +65,7 @@ impl Db {
         .await;
         Some(Db {
             db,
+            _cleanup: flwrs_plugin_kit::sql::postgres::drop_later(&config, &schema),
             connection: json!({"type": "postgres", "url": config.url, "tls": "disable"}),
             schema: Some(schema),
             _dir: None,
@@ -84,13 +83,19 @@ impl Db {
             connection: json!({"type": "sqlite", "path": config.path}),
             schema: None,
             _dir: Some(dir),
+            _cleanup: Default::default(),
         }
     }
 
     /// A fresh database on each MySQL / MariaDB server named.
     async fn mysql() -> Vec<Db> {
         let mut out = vec![];
-        for (_, config) in flwrs_plugin_kit::sql::mysql::test_configs().await {
+        for var in ["FLWRS_TEST_MYSQL", "FLWRS_TEST_MARIADB"] {
+            let Ok(url) = std::env::var(var) else {
+                continue;
+            };
+            // Each its own clean-up: they outlive this loop.
+            let (config, cleanup) = flwrs_plugin_kit::sql::mysql::test_database(&url).await;
             let db = Database::new(
                 &flwrs_plugin_kit::sql::ConnectionConfig::Mysql(config.clone()),
                 &Credentials::default(),
@@ -102,6 +107,7 @@ impl Db {
                 connection: json!({"type": "mysql", "url": config.url, "tls": "disable"}),
                 schema: None,
                 _dir: None,
+                _cleanup: cleanup,
             });
         }
         out

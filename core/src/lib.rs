@@ -10,3 +10,5 @@ pub mod postgres;
 pub mod registry;
 pub mod sqlite;
 pub mod store;
+#[doc(hidden)]
+pub mod testing;

@@ -3,6 +3,10 @@ use rust_embed::EmbeddedFile;
 use std::borrow::Cow;
 use std::fmt::{Display, Formatter};
 
+/// The line that marks an up script as breaking: binaries that don't know
+/// it can't work on the schema it leaves (see [`MigrationDef::breaking`]).
+pub const BREAKING_MARK: &str = "-- flwrs:breaking";
+
 /// One migration script. File names follow `MAJOR.MINOR.PATCH-BUILD.<up|down>.sql`.
 #[derive(Clone)]
 pub struct MigrationDef {
@@ -10,6 +14,11 @@ pub struct MigrationDef {
     pub file_name: String,
     pub file_hash: String,
     pub version: Version,
+    /// Whether the script has a line [`BREAKING_MARK`]: binaries whose
+    /// migrations end before it refuse a schema it was applied to (the
+    /// schema's *compatibility floor*). Migrations are expand-only (older
+    /// binaries keep working) unless marked.
+    pub breaking: bool,
 }
 
 impl MigrationDef {
@@ -24,11 +33,15 @@ impl MigrationDef {
         let version = Version::parse_file_name(&file_name)?;
         let data = data.into();
         let file_hash = sha256::digest(data.as_ref());
+        let breaking = String::from_utf8_lossy(data.as_ref())
+            .lines()
+            .any(|line| line.trim() == BREAKING_MARK);
         Ok(Self {
             data,
             file_name,
             file_hash,
             version,
+            breaking,
         })
     }
 
@@ -131,6 +144,13 @@ mod tests {
             MigrationDef::from_bytes("1.2.3-4.up.sql".into(), b"SELECT 1;".as_slice()).unwrap();
         assert_eq!(def.version(), Version::new(1, 2, 3, 4));
         assert_eq!(def.file_hash, sha256::digest("SELECT 1;"));
+        assert!(!def.breaking);
+        let marked = MigrationDef::from_bytes(
+            "1.2.3-5.up.sql".into(),
+            b"-- drops a column\n  -- flwrs:breaking  \nALTER TABLE a DROP COLUMN b;".as_slice(),
+        )
+        .unwrap();
+        assert!(marked.breaking);
         assert_eq!(
             Version::parse_file_name("10.0.0-12.down.sql").unwrap(),
             Version::new(10, 0, 0, 12)

@@ -696,7 +696,7 @@ mod tests {
         .unwrap();
         std::fs::write(probes.join("broken.sh"), "#!/bin/sh\necho nope\n").unwrap();
         std::fs::write(probes.join("win.ps1"), "Write-Output '{}'").unwrap();
-        let db = crate::db::test_db(&dir.path().join("main.db")).await;
+        let (db, _db) = crate::db::test_db(&dir.path().join("main.db")).await;
         let mut config = CapabilitiesConfig {
             probes_dir: Some(probes.clone()),
             ..CapabilitiesConfig::default()

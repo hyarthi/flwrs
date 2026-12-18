@@ -8,7 +8,8 @@
 //! The refusals and the single-server probes always run. The backbone tests
 //! run when `FLWRS_TEST_POSTGRES`, `FLWRS_TEST_MYSQL` or `FLWRS_TEST_MARIADB`
 //! names a server (as the other database tests; MySQL / MariaDB: a user that
-//! may create databases), and leave `cl_…` schemas / databases behind.
+//! may create databases); their `cl_…` schemas / databases are dropped when
+//! each test ends (also when it fails).
 
 mod common;
 
@@ -84,6 +85,31 @@ struct Backbone {
     backend: &'static str,
     url: String,
     tls: &'static str,
+}
+
+/// Drops the schemas / databases the cluster made under `prefix` (main,
+/// cluster, queues) when dropped: declared before the servers, so they're
+/// stopped first.
+fn dropped_after(backbone: &Backbone, prefix: &str) -> flwrs_core::testing::Cleanup {
+    let names = ["main", "cluster", "queues"].map(|n| format!("{prefix}_{n}"));
+    let mut all = flwrs_core::testing::Cleanup::none();
+    for name in names {
+        all = all.and(match backbone.backend {
+            "postgres" => {
+                let mut store = flwrs_core::store::PostgresStore::at(&backbone.url);
+                if backbone.tls == "disable" {
+                    store.tls = flwrs_core::store::PostgresTls::Disable;
+                }
+                flwrs_core::postgres::drop_schema_later(&store, &name)
+            }
+            _ => {
+                let mut store = flwrs_core::store::MysqlStore::at(&backbone.url);
+                store.tls = flwrs_core::store::PostgresTls::Disable;
+                flwrs_core::mysql::drop_database_later(&store, &name)
+            }
+        });
+    }
+    all
 }
 
 fn postgres() -> Option<Backbone> {
@@ -181,7 +207,23 @@ async fn get(client: &reqwest::Client, server: &Server, path: &str) -> (u16, Val
     call(client, Method::GET, &format!("{}{path}", server.base), None).await
 }
 
-/// Polls `server`'s `/cluster/instances` until `check` holds; the answer.
+/// The cluster as `server` lists it: `/cluster/instances` with every
+/// scene's placement under `placements` (`/cluster/placements`).
+async fn cluster_view(client: &reqwest::Client, server: &Server) -> (u16, Value) {
+    let (status, mut body) = get(client, server, "/cluster/instances?limit=200").await;
+    if status != 200 {
+        return (status, body);
+    }
+    let (status, placements) = get(client, server, "/cluster/placements?limit=200").await;
+    if status != 200 {
+        return (status, placements);
+    }
+    body["placements"] = placements["placements"].clone();
+    (status, body)
+}
+
+/// Polls `server`'s cluster view ([`cluster_view`]) until `check` holds;
+/// the answer.
 async fn until_instances(
     client: &reqwest::Client,
     server: &Server,
@@ -190,7 +232,7 @@ async fn until_instances(
 ) -> Value {
     let deadline = Instant::now() + FAILOVER;
     loop {
-        let (status, body) = get(client, server, "/cluster/instances").await;
+        let (status, body) = cluster_view(client, server).await;
         if status == 200 && check(&body) {
             return body;
         }
@@ -226,6 +268,7 @@ fn live(body: &Value) -> (Vec<String>, Vec<String>) {
 async fn three_instances_share(backbone: Backbone) {
     let binary = server_binary();
     let prefix = unique_name("cl");
+    let _dropped = dropped_after(&backbone, &prefix);
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let mut servers = vec![];
     for (i, dir) in dirs.iter().enumerate() {
@@ -293,6 +336,54 @@ async fn three_instances_share(backbone: Backbone) {
     .await;
 }
 
+/// The server page pinned to an instance (`X-Flwrs-Instance`): whichever
+/// instance takes the call, the pinned one answers (and says so); an
+/// instance that isn't live is a 404.
+async fn pinned_server_page(client: &reqwest::Client, servers: &[Server]) {
+    for (i, server) in servers.iter().enumerate() {
+        for j in 0..servers.len() {
+            let target = format!("node-{j}");
+            for path in ["/server/info", "/server/capabilities"] {
+                let response = client
+                    .get(format!("{}{path}", server.base))
+                    .header("x-flwrs-instance", &target)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 200, "node-{i} asked for {target}{path}");
+                assert_eq!(
+                    response.headers()["x-flwrs-instance"],
+                    target.as_str(),
+                    "node-{i} asked for {target}{path}"
+                );
+                let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+                if path == "/server/info" {
+                    assert_eq!(body["instance_id"], json!(target), "via node-{i}");
+                }
+            }
+        }
+        let response = client
+            .get(format!("{}/server/info", server.base))
+            .header("x-flwrs-instance", "nobody")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404, "node-{i}");
+        // Only the server page is pinned: other calls are answered here.
+        let response = client
+            .get(format!("{}/scenes", server.base))
+            .header("x-flwrs-instance", "nobody")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "node-{i}");
+        assert_eq!(
+            response.headers()["x-flwrs-instance"],
+            format!("node-{i}").as_str()
+        );
+    }
+}
+
 /// With three instances running: all see each other and one assigner; a
 /// fourth with a live instance's id waits (not ready, the issue listed);
 /// the assigner killed, the others see it dead and another takes over; one
@@ -316,6 +407,7 @@ async fn cluster_life(
         })
         .await;
     }
+    pinned_server_page(client, &servers).await;
     // The change feed: a scene made on one instance shows up in another's
     // live list.
     let mut stream = client
@@ -471,7 +563,7 @@ async fn cluster_life(
     let (status, issues) = get(client, &servers[0], "/cluster/issues").await;
     assert_eq!(status, 200, "{issues}");
     assert!(
-        issues
+        issues["issues"]
             .as_array()
             .unwrap()
             .iter()
@@ -542,7 +634,7 @@ async fn cluster_life(
 /// An instance drained through another's API: its scenes move to the
 /// others, it stays ready and says it's draining; undrained, it's active.
 async fn drained(client: &reqwest::Client, servers: &[Server], scenes: &[String]) {
-    let (_, body) = get(client, &servers[0], "/cluster/instances").await;
+    let (_, body) = cluster_view(client, &servers[0]).await;
     let assigner = live(&body).1[0].clone();
     let on = placed(&body, scenes).expect("placed");
     // One running scenes, not the assigner.
@@ -596,17 +688,14 @@ async fn drained(client: &reqwest::Client, servers: &[Server], scenes: &[String]
 /// Where each of `scenes` runs: assigned and its lease held by the same
 /// instance; `None` while any isn't.
 fn placed(body: &Value, scenes: &[String]) -> Option<std::collections::BTreeMap<String, String>> {
-    let leases = body["scene_leases"].as_array()?;
+    let rows = body["placements"].as_array()?;
     let mut on = std::collections::BTreeMap::new();
     for scene in scenes {
-        let row = body["assignments"]
-            .as_array()?
-            .iter()
-            .find(|a| a["scene_id"] == json!(scene))?;
+        let row = rows.iter().find(|p| p["scene_id"] == json!(scene))?;
         let to = row["instance_id"].as_str()?;
-        leases
-            .iter()
-            .find(|l| l["scene_id"] == json!(scene) && l["owner"] == json!(to))?;
+        if row["running_on"] != json!(to) {
+            return None;
+        }
         on.insert(scene.clone(), to.to_string());
     }
     Some(on)
@@ -617,6 +706,36 @@ async fn scene_status(client: &reqwest::Client, server: &Server, scene: &str) ->
     let (status, body) = get(client, server, &format!("/scenes/by-id/{scene}/status")).await;
     assert_eq!(status, 200, "{body}");
     body
+}
+
+/// Polls until `server`'s overview (the cluster's, merged from every
+/// instance's reports) shows `scene` once, running on `owner`, and lists
+/// every instance.
+async fn overview_shows_on(client: &reqwest::Client, server: &Server, scene: &str, owner: &str) {
+    let deadline = Instant::now() + FAILOVER;
+    loop {
+        let (status, body) = get(client, server, "/status").await;
+        assert_eq!(status, 200, "{body}");
+        let rows: Vec<&Value> = body["scenes"]
+            .as_array()
+            .map(|scenes| {
+                scenes
+                    .iter()
+                    .filter(|s| s["scene_id"] == json!(scene))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let instances = body["instances"].as_array().map_or(0, Vec::len);
+        if rows.len() == 1
+            && rows[0]["state"] == "RUNNING"
+            && rows[0]["instance_id"] == json!(owner)
+            && instances == 3
+        {
+            return;
+        }
+        assert!(Instant::now() < deadline, "not shown on {owner}: {body:#}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 /// Polls until `server` reports `scene`'s status as `check` wants it.
@@ -691,8 +810,10 @@ async fn scenes_spread(client: &reqwest::Client, servers: &[Server]) -> Vec<Stri
         b["state"] == "RUNNING" && b["placement"]["here"] == json!(true)
     })
     .await;
+    // Asked of another instance, the owner answers (the request passed on).
     let elsewhere = scene_status(client, other, scene).await;
-    assert_eq!(elsewhere["state"], "STOPPED", "{elsewhere:#}");
+    assert_eq!(elsewhere["state"], "RUNNING", "{elsewhere:#}");
+    assert_eq!(elsewhere["answered_by"], json!(on[scene]), "{elsewhere:#}");
     assert_eq!(
         elsewhere["placement"]["instance_id"],
         json!(on[scene]),
@@ -763,8 +884,7 @@ async fn scenes_spread(client: &reqwest::Client, servers: &[Server]) -> Vec<Stri
     .await;
     assert!(status < 300, "{status} {body}");
     until_instances(client, &servers[0], "the disabled scene let go", |b| {
-        let named = |list: &str| b[list].to_string().contains(&scenes[1]);
-        b["scene_leases"].is_array() && !named("assignments") && !named("scene_leases")
+        b["placements"].is_array() && !b["placements"].to_string().contains(&scenes[1])
     })
     .await;
     scenes.remove(1);
@@ -963,24 +1083,28 @@ async fn paused_owner(client: &reqwest::Client, servers: &[Server]) -> String {
     )
     .await;
 
-    // Going on, the stalled one finds its lease gone and stops the scene.
+    // Going on, the stalled one finds its lease gone and stops the scene:
+    // asked about it, it passes the request on to the new owner.
     common::pause(stalled, false);
-    until_status(client, stalled, &scene, "stopped where it stalled", |b| {
-        b["state"] == "STOPPED" && b["placement"]["instance_id"] == json!(second)
-    })
+    until_status(
+        client,
+        stalled,
+        &scene,
+        "passed on by where it stalled",
+        |b| b["answered_by"] == json!(second) && durable_here(b),
+    )
     .await;
-    let running = scene_status(client, server_of(&second), &scene).await;
-    assert!(durable_here(&running), "{running:#}");
+    overview_shows_on(client, stalled, &scene, &second).await;
 
-    // A purge sent to an instance that doesn't run the scene is refused
-    // (it would drop the owner's queue).
+    // A purge sent to an instance that doesn't run the scene goes to the
+    // owner, which starts its queues over.
     let other = servers
         .iter()
         .find(|s| s.base != server_of(&second).base)
         .unwrap();
     let spool = format!("{}/scenes/by-id/{scene}/spool", other.base);
     let (status, body) = call(client, Method::DELETE, &spool, None).await;
-    assert_eq!(status, 409, "{body}");
+    assert_eq!(status, 200, "{body}");
 
     let (status, body) = call(client, Method::POST, &format!("{base}/disable"), None).await;
     assert!(status < 300, "{status} {body}");
@@ -1052,6 +1176,7 @@ async fn remote_plugins_follow_their_scene(backbone: Backbone, redirect: bool) {
         move || package("ticker", &out)
     });
     let prefix = unique_name("cl");
+    let _dropped = dropped_after(&backbone, &prefix);
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let mut servers = vec![];
     for (i, dir) in dirs.iter().enumerate() {
@@ -1173,6 +1298,7 @@ async fn remote_plugins_follow_their_scene(backbone: Backbone, redirect: bool) {
         ticking,
     )
     .await;
+    forwarded_alongside(&client, &servers, &owner, &scene, &node).await;
 
     // The owner dies: the scene moves, and the plugin finds it there (its
     // connection lost, the redirect's hub gone: back to the hub it was given,
@@ -1192,6 +1318,65 @@ async fn remote_plugins_follow_their_scene(backbone: Backbone, redirect: bool) {
         &scene,
         "the plugin running on the new owner",
         ticking,
+    )
+    .await;
+}
+
+/// Requests about the scene sent to the instances that don't run it, many
+/// at once and a node's log stream among them, are answered by its owner,
+/// while the plugin keeps going (with redirects off, its own connection is
+/// passed through one of those instances to the owner beside them).
+async fn forwarded_alongside(
+    client: &reqwest::Client,
+    servers: &std::collections::BTreeMap<String, Server>,
+    owner: &str,
+    scene: &str,
+    node: &str,
+) {
+    let emitted = |b: &Value| {
+        b["nodes"]
+            .as_array()
+            .and_then(|nodes| nodes.iter().find(|n| n["node_id"] == json!(node)))
+            .and_then(|n| n["counters"]["emitted"].as_u64())
+            .unwrap_or(0)
+    };
+    let before = emitted(&scene_status(client, &servers[owner], scene).await);
+    let others: Vec<&Server> = servers
+        .iter()
+        .filter(|(id, _)| id.as_str() != owner)
+        .map(|(_, s)| s)
+        .collect();
+    let stream = async {
+        let url = format!(
+            "{}/scenes/by-id/{scene}/nodes/by-id/{node}/logs/stream",
+            others[0].base
+        );
+        let mut response = client.get(&url).send().await.unwrap();
+        assert_eq!(response.status(), 200, "{url}");
+        let mut seen = String::new();
+        while !seen.contains("event: logs") {
+            let chunk = tokio::time::timeout(FAILOVER, response.chunk())
+                .await
+                .expect("the log stream said nothing")
+                .unwrap()
+                .expect("the log stream ended");
+            seen.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    };
+    let calls = others.iter().flat_map(|server| {
+        (0..10).map(move |_| async move {
+            let body = scene_status(client, server, scene).await;
+            assert_eq!(body["answered_by"], json!(owner), "{body:#}");
+            assert_eq!(body["state"], "RUNNING", "{body:#}");
+        })
+    });
+    tokio::join!(stream, futures_util::future::join_all(calls));
+    until_status(
+        client,
+        &servers[owner],
+        scene,
+        "the plugin still going",
+        |b| emitted(b) > before + 2,
     )
     .await;
 }
@@ -1225,6 +1410,7 @@ async fn durable_events_survive_a_move(backbone: Backbone) {
         move || package("debug_sink", &out)
     });
     let prefix = unique_name("cl");
+    let _dropped = dropped_after(&backbone, &prefix);
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let mut servers = vec![];
     for (i, dir) in dirs.iter().enumerate() {
@@ -1316,9 +1502,11 @@ async fn durable_events_survive_a_move(backbone: Backbone) {
         }
     };
     until_status(&client, &servers[&owner], &scene, "running", waiting(0)).await;
+    // Injected through another instance: passed on to the owner.
+    let entry = servers.keys().find(|id| **id != owner).unwrap().clone();
     let inject = format!(
         "{}/scenes/by-id/{scene}/nodes/by-id/{source}/inject",
-        servers[&owner].base
+        servers[&entry].base
     );
     for i in 0..EVENTS {
         let (status, report) = call(

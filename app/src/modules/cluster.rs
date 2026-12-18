@@ -21,6 +21,8 @@ pub(crate) mod config;
 #[cfg(feature = "cluster")]
 pub(crate) mod files;
 #[cfg(feature = "cluster")]
+pub(crate) mod forward;
+#[cfg(feature = "cluster")]
 pub(crate) mod gossip;
 #[cfg(feature = "cluster")]
 pub(crate) mod locations;
@@ -32,6 +34,8 @@ pub(crate) mod proxy;
 pub(crate) mod redirect;
 #[cfg(feature = "cluster")]
 pub(crate) mod runtime;
+#[cfg(feature = "cluster")]
+pub(crate) mod status;
 
 use config::{ClusterSettings, StoreUse};
 use flwrs_core::store::{BUILT_IN, stores};
@@ -80,6 +84,8 @@ pub(crate) async fn init() -> Result<(), String> {
         .map_err(|problems| format!("cluster mode: {}", problems.join("; ")))?;
     #[cfg(feature = "cluster")]
     if let Some(settings) = &settings {
+        // Every server log line from here on names this instance.
+        flwrs_core::logging::set_tag(&settings.instance_id);
         let db = flwrs_core::db::build_db_or(
             "cluster",
             &main_store(),
@@ -149,6 +155,14 @@ pub(crate) fn instance_id() -> Option<&'static str> {
         .get()
         .and_then(Option::as_ref)
         .map(|s| s.instance_id.as_str())
+}
+
+/// In cluster mode: this instance's id and labels (`[cluster] labels`).
+pub(crate) fn identity() -> Option<(String, std::collections::BTreeMap<String, String>)> {
+    SETTINGS
+        .get()
+        .and_then(Option::as_ref)
+        .map(|s| (s.instance_id.clone(), s.labels.clone()))
 }
 
 /// Whether the cluster database answers: `None` with cluster mode off.
@@ -233,6 +247,87 @@ pub(crate) fn assignment(scene_id: &str) -> Option<(Option<String>, Option<Strin
     None
 }
 
+/// How long finding a scene's instance may take before the request is
+/// answered here.
+#[cfg(feature = "cluster")]
+const PEER_LOOKUP: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The other instance a request about `scene_id` goes to: the one holding
+/// its lease, else, while nobody does, the one it's assigned to; `None`
+/// when that's this instance or none (or not a live member with an
+/// internal address, or the cluster database didn't answer in time).
+#[cfg(feature = "cluster")]
+pub(crate) async fn scene_peer(scene_id: &str) -> Option<forward::Peer> {
+    let rt = RUNTIME.get()?;
+    let me = &rt.settings().instance_id;
+    if rt.owned().borrow().contains_key(scene_id) {
+        return None;
+    }
+    let resource = format!("{}{scene_id}", runtime::SCENE_PREFIX);
+    let holder = tokio::time::timeout(PEER_LOOKUP, rt.backbone().holder(&resource)).await;
+    let owner = match holder {
+        Ok(Ok(Some(holder))) => holder.owner,
+        Ok(Ok(None)) => rt
+            .assignments()
+            .into_iter()
+            .find(|a| a.scene_id == scene_id)
+            .and_then(|a| a.instance_id)?,
+        Ok(Err(err)) => {
+            log::debug!("Cluster mode: who runs scene {scene_id}? {err}");
+            return None;
+        }
+        Err(_) => return None,
+    };
+    if &owner == me {
+        return None;
+    }
+    let address = rt
+        .view()
+        .addresses
+        .get(&owner)?
+        .get("internal")?
+        .as_str()
+        .and_then(redirect::parse_address)?;
+    Some(forward::Peer {
+        instance_id: owner,
+        address,
+    })
+}
+
+/// Where a request pinned to instance `id` (`forward::INSTANCE_HEADER`)
+/// goes: `Ok(None)` for this one, else a live instance's internal address;
+/// `Err` when no live instance has that id.
+#[cfg(feature = "cluster")]
+pub(crate) fn instance_peer(id: &str) -> Result<Option<forward::Peer>, String> {
+    let rt = RUNTIME.get().ok_or("cluster mode is off")?;
+    if id == rt.settings().instance_id {
+        return Ok(None);
+    }
+    let address = rt
+        .view()
+        .addresses
+        .get(id)
+        .and_then(|a| a.get("internal"))
+        .and_then(|a| a.as_str())
+        .and_then(redirect::parse_address)
+        .ok_or_else(|| format!("no live instance \"{id}\""))?;
+    Ok(Some(forward::Peer {
+        instance_id: id.to_string(),
+        address,
+    }))
+}
+
+/// The cluster secret and this instance's id, for opening internal
+/// connections (cluster mode).
+#[cfg(feature = "cluster")]
+pub(crate) fn internal_identity() -> Option<(std::sync::Arc<Vec<u8>>, String)> {
+    let rt = RUNTIME.get()?;
+    Some((
+        std::sync::Arc::new(rt.settings().secret.clone()),
+        rt.settings().instance_id.clone(),
+    ))
+}
+
 /// Why a purge of a scene that doesn't run here can't go ahead.
 #[derive(Debug)]
 #[cfg_attr(not(feature = "cluster"), allow(dead_code, reason = "cluster mode"))]
@@ -280,6 +375,18 @@ pub(crate) async fn purge_fence(scene_id: &str) -> Result<Option<i64>, PurgeRefu
     }
     let _ = scene_id;
     Ok(None)
+}
+
+/// The overview to show: this server's `local` one, or in cluster mode the
+/// cluster's (every live instance's last report merged in).
+pub(crate) async fn overview(
+    local: crate::modules::director::handle::Overview,
+) -> crate::modules::director::handle::Overview {
+    #[cfg(feature = "cluster")]
+    if let Some(rt) = RUNTIME.get() {
+        return status::merged(rt, local).await;
+    }
+    local
 }
 
 /// Whether this instance is the assigner now (never with cluster mode off).
@@ -412,7 +519,8 @@ async fn assign_once(
         .filter_map(|(id, caps)| {
             Some(assign::Candidate {
                 id: id.clone(),
-                caps: serde_json::from_value(caps.clone()).ok()?,
+                caps: read_caps(caps)?,
+                features: read_features(caps),
             })
         })
         .collect();
@@ -456,11 +564,74 @@ async fn assign_once(
     Ok(())
 }
 
+/// A member's capabilities as its row holds them, read leniently: instances
+/// of different versions share a cluster during an upgrade, and a newer one
+/// may write what this build doesn't know (new keys, a device's new field).
+/// What doesn't read is left out, field by field and device by device; only
+/// a row without its OS and architecture isn't a member to place on.
+#[cfg_attr(not(feature = "cluster"), allow(dead_code, reason = "cluster mode's"))]
+fn read_caps(value: &serde_json::Value) -> Option<flwrs_plugin::package::Capabilities> {
+    use flwrs_plugin::package::{Capabilities, Device};
+    if let Ok(caps) = serde_json::from_value::<Capabilities>(value.clone()) {
+        return Some(caps);
+    }
+    let map = value.as_object()?;
+    fn field<T: serde::de::DeserializeOwned + Default>(
+        map: &serde_json::Map<String, serde_json::Value>,
+        key: &str,
+    ) -> T {
+        map.get(key)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default()
+    }
+    let device = |v: &serde_json::Value| -> Option<Device> {
+        let d = v.as_object()?;
+        let text = |key: &str| d.get(key).and_then(|v| v.as_str()).map(str::to_string);
+        Some(Device {
+            class: text("class")?,
+            name: text("name")?,
+            label: text("label"),
+        })
+    };
+    Some(Capabilities {
+        os: map.get("os")?.as_str()?.to_string(),
+        arch: map.get("arch")?.as_str()?.to_string(),
+        libc: field(map, "libc"),
+        cpu_features: field(map, "cpu_features"),
+        cores: field(map, "cores"),
+        libraries: field(map, "libraries"),
+        accelerators: field(map, "accelerators"),
+        devices: map
+            .get("devices")
+            .and_then(|v| v.as_array())
+            .map(|list| list.iter().filter_map(device).collect())
+            .unwrap_or_default(),
+        labels: field(map, "labels"),
+    })
+}
+
+/// The build features a member's row advertises (`features`, beside its
+/// capabilities).
+#[cfg_attr(not(feature = "cluster"), allow(dead_code, reason = "cluster mode's"))]
+fn read_features(value: &serde_json::Value) -> std::collections::BTreeSet<String> {
+    value
+        .get("features")
+        .and_then(|f| f.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|f| f.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Where scenes could run, as this instance last read the cluster: the live
 /// members' capabilities (those whose rows hold readable ones). `None` with
 /// cluster mode off.
 pub(crate) struct Placement {
     pub members: Vec<(String, flwrs_plugin::package::Capabilities)>,
+    /// The build features each advertises.
+    pub features: crate::modules::scene::placement::Features,
 }
 
 pub(crate) fn placement() -> Option<Placement> {
@@ -468,10 +639,15 @@ pub(crate) fn placement() -> Option<Placement> {
     if let Some(rt) = RUNTIME.get() {
         let view = rt.view();
         return Some(Placement {
+            features: view
+                .members
+                .iter()
+                .map(|(id, caps)| (id.clone(), read_features(caps)))
+                .collect(),
             members: view
                 .members
                 .into_iter()
-                .filter_map(|(id, caps)| Some((id, serde_json::from_value(caps).ok()?)))
+                .filter_map(|(id, caps)| Some((id, read_caps(&caps)?)))
                 .collect(),
         });
     }
@@ -502,6 +678,13 @@ pub(crate) struct ClusterStats {
     pub leases_lost: u64,
     pub backbone_errors: u64,
     pub gossip_refused: u64,
+    /// Scenes it runs now.
+    pub scenes_owned: u64,
+    pub scenes_taken: u64,
+    pub scenes_released: u64,
+    pub handover_ms: u64,
+    /// On the assigner: enabled scenes no live instance can run.
+    pub scenes_unplaced: Option<u64>,
 }
 
 /// The counters and state for telemetry: `None` with cluster mode off.
@@ -521,6 +704,16 @@ pub(crate) fn stats() -> Option<ClusterStats> {
             leases_lost: c.leases_lost.load(Relaxed),
             backbone_errors: c.backbone_errors.load(Relaxed),
             gossip_refused: c.gossip_refused.load(Relaxed),
+            scenes_owned: status.scenes as u64,
+            scenes_taken: c.scenes_taken.load(Relaxed),
+            scenes_released: c.scenes_released.load(Relaxed),
+            handover_ms: c.handover_ms.load(Relaxed),
+            scenes_unplaced: status.assigner.then(|| {
+                rt.assignments()
+                    .iter()
+                    .filter(|a| a.instance_id.is_none())
+                    .count() as u64
+            }),
         });
     }
     None
@@ -748,20 +941,23 @@ mod feed {
         /// the change counter; rolled back, nothing.
         #[tokio::test]
         async fn bumps_move_the_counters_with_the_transaction() {
-            let name = || format!("test_{}", ulid::Ulid::generate().to_string().to_lowercase());
             let migrations = || crate::db::cluster_migrations().unwrap();
             let mut ran = 0;
             if let Some(store) = flwrs_core::postgres::test_store() {
+                let (name, _drop) = flwrs_core::postgres::test_schema(&store);
+                let (other_name, _drop_other) = flwrs_core::postgres::test_schema(&store);
                 let cluster = flwrs_core::db::build_db_in_postgres(
                     "cluster",
                     &store,
-                    &name(),
+                    &name,
                     migrations(),
                     None,
                 )
                 .await
                 .unwrap();
-                let other = flwrs_core::postgres::open(&store, &name()).await.unwrap();
+                let other = flwrs_core::postgres::open(&store, &other_name)
+                    .await
+                    .unwrap();
                 let bumps = bumps(&cluster).unwrap();
                 let run = async |statement: &str, commit: bool| {
                     let mut c = other.get().await.unwrap();
@@ -778,16 +974,13 @@ mod feed {
                 let Some(store) = flwrs_core::mysql::test_store_from(var) else {
                     continue;
                 };
-                let cluster = flwrs_core::db::build_db_in_mysql(
-                    "cluster",
-                    &store,
-                    &name(),
-                    migrations(),
-                    None,
-                )
-                .await
-                .unwrap();
-                let other = flwrs_core::mysql::open(&store, &name()).await.unwrap();
+                let (name, _drop) = flwrs_core::mysql::test_database(&store);
+                let (other_name, _drop_other) = flwrs_core::mysql::test_database(&store);
+                let cluster =
+                    flwrs_core::db::build_db_in_mysql("cluster", &store, &name, migrations(), None)
+                        .await
+                        .unwrap();
+                let other = flwrs_core::mysql::open(&store, &other_name).await.unwrap();
                 let bumps = bumps(&cluster).unwrap();
                 let run = async |statement: &str, commit: bool| {
                     use flwrs_core::mysql::mysql_async::prelude::Queryable;
@@ -865,6 +1058,9 @@ impl flwrs_core::registry::Service for Member {
             )));
             hub.reservations()
                 .set_shared(std::sync::Arc::new(locations::ClusterLocations::new(rt)));
+            // The API routes forwarded requests are served by (set up with
+            // the HTTP server's, also when `[http]` is off).
+            let _ = crate::http::server();
             if let Some(listener) = PROXY_LISTENER.lock().take() {
                 tokio::spawn(proxy::serve(
                     listener,
@@ -874,10 +1070,11 @@ impl flwrs_core::registry::Service for Member {
                     shutdown.clone(),
                 ));
             }
+            status::report(rt, shutdown.clone());
             collect_files(rt, shutdown.clone());
             sweep_caches(shutdown.clone());
             assign_scenes(rt, shutdown.clone());
-            rt.run(addresses(rt), capabilities(), conditions(), shutdown)
+            rt.run(addresses(rt), capabilities(), conditions(rt), shutdown)
                 .await;
         }
         Ok(())
@@ -972,35 +1169,41 @@ fn capabilities() -> tokio::sync::watch::Receiver<serde_json::Value> {
 }
 
 /// The issues this instance keeps open while they hold: installed plugins
-/// it can't run (re-checked when its capabilities or the plugins change).
+/// it can't run (re-checked when its capabilities or the plugins change),
+/// and databases whose schema moved past this build's compatibility floor
+/// (checked every `check_every`; the runtime then stands aside).
 #[cfg(feature = "cluster")]
-fn conditions() -> tokio::sync::watch::Receiver<std::collections::BTreeMap<String, String>> {
+fn conditions(
+    rt: &'static runtime::Runtime,
+) -> tokio::sync::watch::Receiver<std::collections::BTreeMap<String, String>> {
     use std::collections::BTreeMap;
-    const MAX_MESSAGE: usize = 4000;
     let (tx, rx) = tokio::sync::watch::channel(BTreeMap::new());
     tokio::spawn(async move {
         let mut caps = crate::modules::capabilities::subscribe();
         let mut plugins = crate::modules::plugin::service().changes();
+        let mut schema_check = tokio::time::interval(rt.settings().check_every);
+        schema_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut unrunnable: Option<String> = None;
+        let mut schema: Option<String> = None;
+        let mut plugins_moved = true;
         loop {
-            caps.borrow_and_update();
-            plugins.borrow_and_update();
-            let unrunnable = crate::modules::capabilities::unrunnable_plugins().await;
+            if plugins_moved {
+                caps.borrow_and_update();
+                plugins.borrow_and_update();
+                unrunnable = unrunnable_message().await;
+            }
             let mut open = BTreeMap::new();
-            if !unrunnable.is_empty() {
-                let mut message = format!(
-                    "this instance can't run {} installed plugin(s): {}",
-                    unrunnable.len(),
-                    unrunnable.join("; ")
+            if let Some(message) = &unrunnable {
+                open.insert(
+                    runtime::kind::PLUGIN_UNRUNNABLE.to_string(),
+                    message.clone(),
                 );
-                if message.len() > MAX_MESSAGE {
-                    let mut cut = MAX_MESSAGE;
-                    while !message.is_char_boundary(cut) {
-                        cut -= 1;
-                    }
-                    message.truncate(cut);
-                    message.push('…');
-                }
-                open.insert(runtime::kind::PLUGIN_UNRUNNABLE.to_string(), message);
+            }
+            if let Some(message) = &schema {
+                open.insert(
+                    runtime::kind::SCHEMA_INCOMPATIBLE.to_string(),
+                    message.clone(),
+                );
             }
             tx.send_if_modified(|old| {
                 let changed = *old != open;
@@ -1008,13 +1211,68 @@ fn conditions() -> tokio::sync::watch::Receiver<std::collections::BTreeMap<Strin
                 changed
             });
             tokio::select! {
-                changed = caps.changed() => if changed.is_err() { break },
-                changed = plugins.changed() => if changed.is_err() { break },
+                changed = caps.changed() => if changed.is_err() { break } else { plugins_moved = true },
+                changed = plugins.changed() => if changed.is_err() { break } else { plugins_moved = true },
+                _ = schema_check.tick() => {
+                    plugins_moved = false;
+                    schema = schema_problem().await;
+                    rt.set_incompatible(schema.clone());
+                }
                 _ = tx.closed() => break,
             }
         }
     });
     rx
+}
+
+/// Installed plugins this instance can't run, as an issue's message.
+#[cfg(feature = "cluster")]
+async fn unrunnable_message() -> Option<String> {
+    const MAX_MESSAGE: usize = 4000;
+    let unrunnable = crate::modules::capabilities::unrunnable_plugins().await;
+    if unrunnable.is_empty() {
+        return None;
+    }
+    let mut message = format!(
+        "this instance can't run {} installed plugin(s): {}",
+        unrunnable.len(),
+        unrunnable.join("; ")
+    );
+    if message.len() > MAX_MESSAGE {
+        let mut cut = MAX_MESSAGE;
+        while !message.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        message.truncate(cut);
+        message.push('…');
+    }
+    Some(message)
+}
+
+/// Databases whose schema a newer version moved past this build's
+/// compatibility floor (a breaking migration), as an issue's message. A
+/// database that doesn't answer isn't a schema problem (its outage is
+/// reported apart).
+#[cfg(feature = "cluster")]
+async fn schema_problem() -> Option<String> {
+    let mut problems = Vec::new();
+    let mut check =
+        |name: &str, compat: Result<flwrs_core::db::Compat, flwrs_core::db::DbError>| match compat {
+            Ok(c) if !c.compatible() => problems.push(format!(
+                "the {name} database's schema is at {} and needs a build knowing its migrations \
+                 up to {} (this one knows {})",
+                c.current, c.floor, c.known
+            )),
+            Ok(_) => {}
+            Err(e) => log::debug!("Cluster: the {name} database's schema: {e}"),
+        };
+    if let Some(main) = crate::db::main_compat().await {
+        check("main", main);
+    }
+    if let Some(db) = DB.get() {
+        check("cluster", db.compat().await);
+    }
+    (!problems.is_empty()).then(|| problems.join("; "))
 }
 
 /// The store the main database is in.
@@ -1044,4 +1302,41 @@ fn store_uses() -> Vec<StoreUse> {
         store,
     })
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A newer instance's row: new keys, a device with a new field, a libc
+    /// this build reads differently. Still a member to place on.
+    #[test]
+    fn a_newer_instances_capabilities_read_leniently() {
+        let caps = read_caps(&json!({
+            "os": "linux",
+            "arch": "x86_64",
+            "cores": 8,
+            "libc": "a shape this build doesn't know",
+            "labels": {"zone": "a"},
+            "devices": [
+                {"class": "camera", "name": "/dev/video0", "bus": "usb"},
+                {"class": "serial"},
+            ],
+            "memory_bytes": 17179869184u64,
+            "version": "9.0.0",
+        }))
+        .expect("readable");
+        assert_eq!(caps.platform(), "linux-x86_64");
+        assert_eq!(caps.cores, 8);
+        assert!(caps.libc.is_none());
+        assert_eq!(caps.labels.get("zone").map(String::as_str), Some("a"));
+        assert_eq!(
+            caps.devices.len(),
+            1,
+            "the device without a name is left out"
+        );
+        assert_eq!(caps.devices[0].name, "/dev/video0");
+        assert!(read_caps(&json!({"arch": "x86_64"})).is_none());
+    }
 }

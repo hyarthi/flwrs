@@ -1,0 +1,37 @@
+# /etc/flwrs/config.toml for flwrs.service: a single server whose data is in
+# /var/lib/flwrs (the service's StateDirectory). For a cluster instance, add
+# the [stores], [db.main], [director] queue_store and [cluster] sections of
+# docs/config-examples/cluster.toml.
+# Every key: https://github.com/hyarthi/flwrs/blob/main/docs/configuration.md
+
+[http]
+host = "0.0.0.0"
+port = 8080
+# The API and web UI need FLWRS_SECRET_KEY (in /etc/flwrs/flwrs.env) from
+# other machines; without it only loopback clients are answered.
+
+[logging]
+format = "PLAIN"
+level = "INFO"
+
+[[logging.sinks]]
+sink_type = "CONSOLE"   # into the journal: journalctl -u flwrs
+
+[db.main]
+filename = "/var/lib/flwrs/main.db"
+
+[plugins]
+dir = "/var/lib/flwrs/plugins"
+install_dir = "/opt/flwrs/plugins"   # the bundle's packages, installed (or upgraded) at start
+allow_upload = true                  # needs admin_token from outside loopback
+
+[director]
+spool_dir = "/var/lib/flwrs/scenes"
+nodes_dir = "/var/lib/flwrs/nodes"
+files_dir = "/var/lib/flwrs/files"
+
+[capabilities]
+probes_dir = "/opt/flwrs/probes"
+
+[server]
+restart = "exit"        # systemd restarts it (RestartForceExitStatus=75)

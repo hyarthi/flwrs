@@ -5,10 +5,12 @@ database server: Postgres, or MySQL / MariaDB. It's for data centres: more
 capacity than one machine, and scenes that keep running when an instance
 goes away. A single server (the default) needs none of it.
 
-**Status: in progress.** What works today is listed under
-[What's there](#whats-there): scenes are spread over the instances and move
-when one dies, but some of what makes that safe and smooth is still to come
-(see [Not yet](#not-yet)).
+Scenes are spread over the instances and move when one dies, stops or is
+drained; any instance answers the API for the whole cluster; instances of
+different versions run side by side during an upgrade. What isn't there yet
+is under [Not yet](#not-yet). To run one: [Deploying](#deploying) (a
+container image, Kubernetes and systemd examples), [what the database must
+offer](#the-database-server) and [how many instances](#sizing).
 
 ## Builds
 
@@ -396,24 +398,40 @@ Every other instance leaves the scene alone: its status there is
 
 ## Seeing the cluster
 
-- `GET /api/cluster/instances` (with the API's auth): every instance (live,
-  dead and left ones, until pruned) with its addresses, labels, heartbeat
-  age, capabilities (what its machine offers, as
+Every list below comes a page at a time (`offset`, `limit` up to 200,
+`q`: words to search for); each answer says how many rows match in all
+(`total`).
+
+- `GET /api/cluster/instances` (with the API's auth): the instances (live,
+  dead and left ones, until pruned; live first) with their addresses,
+  labels, heartbeat age, capabilities (what its machine offers, as
   `GET /api/server/capabilities` shows it on the instance itself, with its
-  server version and build features; kept up to date as its probes run)
-  and open issues; who holds the assigner lease; where each enabled scene
-  is assigned (`assignments`: the instance, or none and the `problem`) and
-  who holds its lease now (`scene_leases`); the remote locations nodes
-  hold (`locations`: scene, node, location, whether the running plugin
-  asked for it, the instance); the instance's view of itself
-  (`self`: `starting`, `waiting`, `active`, `draining`, …, and how many
-  scenes it runs).
+  server version and build features; kept up to date as its probes run),
+  open issues and how many scenes each is assigned and runs; who holds the
+  assigner lease; the instance's view of itself (`self`: `starting`,
+  `waiting`, `active`, `draining`, …, and how many scenes it runs).
+  `alive=true` lists the live ones only.
+- `GET /api/cluster/placements`: where each enabled scene is placed
+  (`instance_id`, or none and the `problem`) and which instance runs it now
+  (`running_on`: its lease's holder); a scene no longer placed whose old
+  owner still stops it is listed with `assigned: false`.
+- `GET /api/cluster/locations`: the remote locations nodes hold (scene,
+  node, location, whether the running plugin asked for it, the instance).
 - `POST` / `DELETE /api/cluster/instances/by-id/{id}/drain`: drain an
   instance or make it active again ([above](#how-instances-work-together));
   the answer says how many scenes it still holds.
-- `GET /api/scenes/by-id/{id}/status` on any instance: `placement` (the
-  instance running the scene, or why none can, and whether it's this one);
-  the rest of the status is this instance's.
+- `GET /api/cluster/stream`: a page each of the instances, placements and
+  issues as Server-Sent Events (`instances`, `placements`, `issues`, every
+  `[scenes] stream_interval_ms`; `instances_offset`, `placements_q`, … pick
+  the pages), for the web UI's Cluster page
+  (instances, labels, heartbeats, scenes per instance, drain and take back,
+  where each scene is placed, open issues and closing them).
+- `GET /api/scenes/by-id/{id}/status` on any instance: the scene as the
+  instance running it reports it ([below](#any-instance-answers)), with
+  `answered_by` (that instance) and `placement` (the instance it's placed
+  on, or why none can, and whether it's this one).
+- `GET /api/status` and the overview's stream on any instance: the whole
+  cluster ([below](#any-instance-answers)).
 - `GET /api/cluster/issues?open=true&limit=100`: what instances ran into,
   newest first, one row per instance and kind while open, counted:
   `duplicate_id`, `replaced`, `database_unreachable` (recorded once it
@@ -421,11 +439,76 @@ Every other instance leaves the scene alone: its status there is
   channel not signed with the cluster's secret, e.g. an instance with
   another secret), `plugin_unrunnable` (installed plugins none of whose
   targets this instance meets; open while that holds, resolved when a
-  fitting target is installed or a probe finds what was missing).
+  fitting target is installed or a probe finds what was missing),
+  `schema_incompatible` (a newer build changed a database's schema in a way
+  this build can't follow: it stands aside, see [Upgrades](#upgrades)).
+  Each issue has an `id`.
+- `POST /api/cluster/issues/by-id/{id}/close`: close an open issue by hand,
+  from any instance, once it's dealt with or over (say, leases lost while
+  the machine slept). It stays listed with `open=false` until pruned. The
+  next occurrence of its kind on that instance opens a new issue. A
+  `plugin_unrunnable` issue closed while it still holds comes back when
+  what's missing changes or the instance restarts.
 - Telemetry (`[telemetry]`): `flwrs.cluster.member.up`,
-  `flwrs.cluster.members`, `flwrs.cluster.assigner`, and counters of
-  membership and assigner changes, failed renewals, lost leases, database
-  errors and refused datagrams.
+  `flwrs.cluster.members`, `flwrs.cluster.assigner`,
+  `flwrs.cluster.scenes.owned`, counters of membership and assigner changes,
+  failed renewals, lost leases, database errors and refused datagrams, of
+  scenes taken and released (`flwrs.cluster.scenes.taken` /
+  `.released`) and the time their handovers took
+  (`flwrs.cluster.scenes.handover`, ms summed: divided by `taken`, the
+  average), and on the assigner `flwrs.cluster.scenes.unplaced` (enabled
+  scenes no instance can run). Each instance exports with its instance id
+  as `service.instance.id` (unless `[telemetry.otlp]` sets one) and
+  `flwrs.cluster.instance.id`, and its labels as `flwrs.label.<key>`
+  resource attributes.
+- Logs: every server log line names the instance (`[<instance id>]` before
+  the message), and a node's log records carry the `instance_id` that ran
+  it.
+
+## Any instance answers
+
+The API can be called on any instance (behind one address, a load
+balancer): what concerns a running scene is answered by the instance
+running it.
+
+- **Passed on:** a scene's status, purges (`…/spool`), inject, its nodes'
+  live feeds, event logs and log streams, and pre-flight checks
+  (`…/preflight`) go to the instance holding the scene's lease (during a
+  move, the previous owner until it has stopped the scene), else to the one
+  it's placed on. That instance answers as if it had been asked itself
+  (streams included), after the first one has checked the caller's
+  credentials; they aren't passed on. If it doesn't answer, the call gets
+  a 502 naming it. A scene placed nowhere, or running here, is answered
+  here. The scene view's status events come from the running instance
+  too.
+- **Merged:** `GET /api/status` (and the overview's live stream) shows the
+  whole cluster: each instance writes its own figures to the cluster
+  database every 2 s, and the instance asked adds them up: queue budget,
+  spill memory and disk, hub connections; each running scene once, from the
+  instance running it (`instance_id`, `sample_time`; `stale` when that
+  instance's report is older than 6 s, e.g. while it's unreachable), and
+  each instance's own figures in `instances`. Event rates are taken per
+  scene from its own samples.
+- **Stored checks and states:** the scenes list and the overview don't
+  check scenes or ask every instance about every scene. The assigner keeps
+  each scene's check in the main database, rechecking a scene when it, a
+  plugin it uses, the members or a scene sharing a port, a reservation or a
+  tunnel with it changes; each instance writes its own scenes' run states
+  there (only changes, and every row again each 30 s). The overview counts
+  and pages those rows; a scene whose instance is no longer live counts as
+  not running and is listed as having no recent report. Enabling a scene
+  and the scene view still check it as it is then.
+- **One instance's own page:** a request for the server page
+  (`/api/server/…`: info, config, capabilities, probes run, restart) may
+  name the instance it's for in an `X-Flwrs-Instance` header; whichever
+  instance takes it passes it there (404 when no live instance has that
+  id). The web UI's Server page does it with an instance picker
+  (searchable by id, state and labels): in a cluster, any instance may
+  answer each call, so the page stays on the instance first answering, or
+  the one picked. Every answer names the instance that gave it in the same
+  header. The config is read-only in cluster mode either way.
+- Everything else (scenes, drafts, plugins, uploads) is in the shared
+  databases and file stores, the same on every instance.
 
 ## What's there
 
@@ -440,6 +523,8 @@ Every other instance leaves the scene alone: its status there is
   what a lost instance leaves in shared stores cleaned up.
 - Shared files and shared plugin packages, as above: uploads and installed
   plugins are on every instance.
+- Rolling upgrades ([Upgrades](#upgrades)), a container image and
+  Kubernetes and systemd examples ([Deploying](#deploying)).
 - Health probes on every server, clustered or not, without auth:
   `GET /api/health/live` (the process answers) and `GET /api/health/ready`
   (the main database and the director answer, and in cluster mode the
@@ -489,7 +574,9 @@ a failover).
   node runs on an instance taking none): the instance it reached has
   checked its credentials (and, over TLS, its client certificate), and
   opens a connection to the node's instance on its `[cluster.internal]`
-  address (TCP). Both prove they hold the cluster secret, and everything
+  address (TCP; the same channel carries the API calls passed on between
+  instances, each on a connection of its own, so a plugin's traffic and
+  API calls never share one). Both prove they hold the cluster secret, and everything
   between them is encrypted with keys derived from it and fresh for each
   connection (ChaCha20-Poly1305). The node's instance takes the other's
   word for how the plugin connected (TLS, its certificate), and serves it
@@ -504,6 +591,183 @@ a failover).
   it tries the other hubs the redirect named, then the address it was
   given, and is sent on to wherever the scene runs by then. A hub it was
   sent to that no longer runs its node sends it back the same way.
+
+## Failover, and what a move loses
+
+**How long a scene is down.** When an instance stops gracefully (SIGTERM,
+a restart, a drain), each of its scenes is released as soon as it has
+stopped, and its next instance starts it at once: the gap is the stop and
+the start. When an instance dies (killed, crashed, cut off), its scenes
+wait for its leases to run out on the database's clock: `lease_ttl`
+(15 s), then up to `check_every` (5 s) until the assigner sees it gone and
+places them elsewhere (if the dead instance was the assigner, another takes
+that role meanwhile), then their start: about 20 s plus the plugins' start
+by default. A shorter `lease_ttl` (3 s at least) narrows the window, at the
+price of more database writes and an instance more easily taken for dead
+when the database is slow.
+
+**What a move keeps and loses.** The new instance starts the scene as a
+restart would:
+
+- **Durable queues** are kept: the new instance takes them over from the
+  shared queue store, and what wasn't acked is delivered again (at least
+  once).
+- **Memory and spill queues** start empty: the events they held are lost.
+  Use durable queues where an event must not be.
+- **Node folders** are each instance's own: what a plugin keeps there
+  stays behind. That includes the file source's progress, the SQL source's
+  cursor, the script transform's and accumulator's state, a kv store or a
+  debug sink on SQLite, a MySQL change stream's position. On the new
+  instance they start over (a source may send again what it had sent, or,
+  started from "now", skip what happened in between). Keep state that must
+  move with the scene outside the node folder: kv on Redis, a database the
+  SQL plugins write to, PostgreSQL's change stream (its replication slot is
+  its checkpoint).
+- **Plugins** start fresh: events inside a plugin that weren't acked are
+  redelivered from durable queues; counters and live feeds start over.
+- **Devices and local paths** are a machine's own: a scene that needs one
+  only one instance declares (a camera, a serial port) has nowhere to go
+  while that instance is down.
+- Sources' outside clients reconnect: an HTTP client's request in flight
+  fails and is retried by the client, MQTT brokers redeliver to persistent
+  sessions, remote plugins reconnect to wherever the scene runs then.
+
+## Upgrades
+
+Instances of different versions may run side by side, so a cluster is
+upgraded one instance at a time, without stopping it: stop one (a graceful
+stop drains it first: its scenes move to the others), replace its binary or
+image, start it, wait until it's ready (`/api/health/ready`), go on with
+the next. A Kubernetes StatefulSet's rolling update does exactly this,
+given a termination grace period longer than `drain_timeout`.
+
+What makes it safe:
+
+- **Database schemas.** The first instance of a newer build migrates the
+  main and the cluster database (one instance at a time; the others wait).
+  Migrations only add (tables, columns with defaults), so older instances
+  keep working on the newer schema: they log that it's newer than they
+  know, and go on. A release that must change a schema in a way older
+  builds can't follow says so in its notes: its migration raises the
+  schema's **compatibility floor**, the oldest build that can use it.
+  A build below the floor refuses to start ("needs a newer build"), and
+  instances already running such a build notice within `check_every`: each
+  records a `schema_incompatible` issue, stops being ready, gives up the
+  assigner role and drains itself, so its scenes move to the upgraded ones.
+  Upgrade them next. (With such a release, plan for the old instances
+  standing aside as soon as the first new one has started.)
+- **Between instances.** The internal channel's handshake names the
+  versions of it each side speaks, and the highest both do is used; two
+  instances with none in common refuse each other, naming both. A change
+  notice in a format an instance doesn't know is taken as a change (it
+  reads the tables again). What instances read of each other in the
+  database (status reports, capabilities) is read leniently: what's
+  unknown is skipped, what's missing taken as empty. API calls passed to
+  another instance carry the asking instance's version
+  (`x-flwrs-version`).
+- **Build features.** A scene runs only on an instance whose build has the
+  server features it uses: Lua in mappings or inject presets
+  (`mapping-lua`), template rules (`mapping-template`), YAML, MessagePack,
+  CSV or XML rules (`mapping-formats`), remote nodes (`remote`). Each
+  instance advertises its build's features with its capabilities
+  (`GET /api/cluster/instances`); one that lacks a feature isn't picked,
+  and a scene no live instance can run says why in its `placement`, as for
+  any other need. So instances of different builds (or flavours) can make
+  one cluster.
+- Plugins are upgraded through the plugin registry, as on a single server,
+  not with the server (a bundle's `[plugins] install_dir` installs newer
+  packages it brings at start-up).
+
+Going back to an older build works as long as the schema's floor allows
+it; migrations aren't undone by an older build.
+
+## Deploying
+
+**The container image.** Each release has an image per server flavour
+(`single`, `cluster`), for x86_64 and aarch64, as OCI archives:
+`flwrs-<flavour>-<version>-image.oci.tar`. Load one with
+`podman load -i …`, or push it to a registry with
+`skopeo copy --all oci-archive:flwrs-cluster-<version>-image.oci.tar docker://registry.example.com/flwrs-cluster:<version>`.
+It's Debian (bookworm-slim) with the server and its plugin bundle
+(installed or upgraded at each start, `[plugins] install_dir`), running as
+user 10001:
+
+| | |
+|---|---|
+| `/etc/flwrs/config.toml` | The config: a single server on SQLite. Mount your own (cluster mode: as below). |
+| `/data` | A volume: everything the server writes. |
+| `8080` | The API and web UI. From outside the container they need a secret key: `FLWRS_SECRET_KEY` (16 bytes or more). |
+| `7400` | The hub, for remote plugins. |
+| `7402` (TCP and UDP) | Cluster mode's internal channel. |
+| `/opt/flwrs/` | The server, `plugins/`, `probes/`, the licences. |
+
+The image has a health check on `/api/health/ready`. Plugins are the
+server's child processes; if a plugin dies leaving processes of its own,
+only an init reaps them (`podman run --init`).
+
+**Kubernetes:** [`deploy/kubernetes/`](../deploy/kubernetes/), applied with
+`kubectl apply -k`: a StatefulSet of three instances, each taking its id
+from its pod's name (`FLWRS_INSTANCE_ID`) and its address from its IP
+(`FLWRS_CLUSTER_ADVERTISE`); a headless service for the instances' own
+channel, services for the API and the hub, the config as a ConfigMap and
+the secrets as files from a Secret; readiness, liveness and start-up probes;
+Postgres and the shared file store outside. Fill in `config.toml`,
+`secret.yaml` and the image, then apply. The hub service is a shared
+address, so the config sets `[cluster.remote_plugins] redirect = false`.
+
+**systemd:** [`deploy/systemd/`](../deploy/systemd/): a unit for a release
+bundle unpacked into `/opt/flwrs`, its data in `/var/lib/flwrs`, secrets
+from an environment file; restarts from the web UI use
+`[server] restart = "exit"` and `RestartForceExitStatus=75`. For a cluster
+instance, add the cluster sections of
+[`config-examples/cluster.toml`](config-examples/cluster.toml) and its id,
+secret and address to the environment file.
+
+## The database server
+
+A cluster's instances agree through one database server: Postgres (12 or
+later; tested with 17) or MySQL / MariaDB (tested with MySQL 8.4 and
+MariaDB 11.4).
+
+- **One writable primary,** reached by every instance. Leases expire by
+  the database's clock, not the instances'.
+- **Replication for failover.** With asynchronous replication, a failover
+  of the database can lose a lease write it had acknowledged, so for a
+  moment two instances may each think they run a scene. Durable queues are
+  fenced by the lease's epoch, so they stay consistent; what plugins did
+  outside (a sink's request) may happen twice, as with any redelivery.
+  Synchronous (Postgres), semi-synchronous (MySQL) replication or Group
+  Replication narrow that window.
+- **Galera / MariaDB Cluster and multi-primary Group Replication:** send
+  every instance to one writer node (single-primary mode, or a proxy such
+  as ProxySQL, MaxScale or HAProxy routing to one node). Writers take turns
+  through a locked row, which several primaries only check at commit (as
+  deadlocks to retry), and migrations take a `GET_LOCK`, which isn't
+  replicated between nodes.
+- **Poolers** (PgBouncer, ProxySQL) in session mode: a connection sets its
+  schema when it opens, and migrations hold a session lock.
+- **Load:** small. Each instance writes a heartbeat every
+  `lease_renew_every`, its status every 2 s and its scenes' leases, and
+  reads the counters every `check_every`; each change to scenes or plugins
+  is a few rows more. Each instance opens up to `max_connections` per
+  feature using the store (main database, cluster database, queues): 30 by
+  default.
+
+## Sizing
+
+- **Three instances or more.** Two work, but while one is being upgraded
+  or drained the other carries everything with no spare; with three, one
+  can be down for maintenance and another can still fail.
+- **Room for one missing:** size each instance so the others can run its
+  scenes: with N instances, plan each for about (N−1)/N of its capacity.
+  The assigner places by what scenes need, not by load, and doesn't move
+  running scenes to balance it.
+- Scenes pinned to one machine (a device, a required label only one
+  instance has) don't fail over; give them a second machine with the same
+  device or label where that matters.
+- The database server and the shared file store are the cluster's single
+  points of failure: run them highly available (above), and back them up
+  ([what's shared](#how-a-cluster-is-laid-out)).
 
 ## Not yet
 

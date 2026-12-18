@@ -217,6 +217,9 @@ impl Backbone for Fake {
         self.resolved.lock().push(kind.into());
         Ok(())
     }
+    async fn close_issue(&self, _: i64) -> Result<bool, StoreError> {
+        Ok(false)
+    }
     async fn issues(&self, _: bool, _: u32) -> Result<Vec<IssueRow>, StoreError> {
         Ok(vec![])
     }
@@ -241,6 +244,19 @@ impl Backbone for Fake {
         Ok(())
     }
     async fn locations(&self) -> Result<Vec<super::super::backbone::LocationRow>, StoreError> {
+        Ok(vec![])
+    }
+    async fn report_status(
+        &self,
+        _: &str,
+        _: &str,
+        _: &serde_json::Value,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+    async fn status_reports(
+        &self,
+    ) -> Result<Vec<super::super::backbone::StatusReport>, StoreError> {
         Ok(vec![])
     }
 }
@@ -333,6 +349,33 @@ async fn follows_its_row_draining() {
     assert!(rt.ready());
     fake.set_draining("me", false).await.unwrap();
     until("active again", || rt.status().state == MemberState::Active).await;
+    stop.cancel();
+    task.await.unwrap();
+}
+
+/// A schema moved past this build's floor: it drains itself, gives up the
+/// assigner role (and doesn't take it again) and isn't ready; once it may go
+/// on, it's ready again (still drained: undrained by hand).
+#[tokio::test(start_paused = true)]
+async fn an_incompatible_build_stands_aside() {
+    let fake = Arc::new(Fake::default());
+    let (rt, stop, task) = start(fake.clone()).await;
+    until("assigner", || rt.status().assigner).await;
+    rt.set_incompatible(Some("the main database's schema is past this build".into()));
+    assert!(!rt.ready());
+    until("off the assigner role", || !rt.status().assigner).await;
+    until("draining", || rt.status().state == MemberState::Draining).await;
+    assert!(fake.released.lock().iter().any(|r| r == ASSIGNER));
+    assert_eq!(*fake.drains.lock(), vec![true]);
+    tokio::time::sleep(TTL * 2).await;
+    assert!(
+        !rt.status().assigner,
+        "never takes the role again meanwhile"
+    );
+    assert!(!rt.ready());
+    rt.set_incompatible(None);
+    assert!(rt.ready());
+    until("assigner again", || rt.status().assigner).await;
     stop.cancel();
     task.await.unwrap();
 }

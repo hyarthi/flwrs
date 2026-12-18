@@ -53,6 +53,10 @@ pub(crate) struct Record {
     /// Structured key-values the plugin sent.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub details: BTreeMap<String, String>,
+    /// Cluster mode: the instance that ran the node (the log book is the
+    /// running instance's, read through any).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<&'static str>,
 }
 
 struct NodeLog {
@@ -118,6 +122,7 @@ pub(crate) fn push(
         source,
         message: cut(message.into()),
         details,
+        instance_id: crate::modules::cluster::instance_id(),
     };
     node.next_seq += 1;
     node.last_push = std::time::Instant::now();

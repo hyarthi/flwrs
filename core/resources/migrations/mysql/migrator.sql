@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS migrations
     start_time    DATETIME(6)  NOT NULL,
     finish_time   DATETIME(6)  NULL,
     state         BIGINT       NOT NULL, -- ENUM
+    breaking      BIGINT       NOT NULL DEFAULT 0, -- 1: raises the schema's compatibility floor
     UNIQUE KEY migrations__uniq_idx (version_major, version_minor, version_patch, build_number),
     KEY migrations__file_name_idx (file_name),
     KEY migrations__state_idx (state)

@@ -4,7 +4,7 @@ use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::get;
 use axum::{Json, Router};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use tokio::io::AsyncWriteExt;
@@ -742,21 +742,80 @@ pub(crate) struct PluginUpload {
     file: Vec<u8>,
 }
 
+/// A page of the plugins.
+#[derive(Serialize, ToSchema)]
+pub(crate) struct PluginPage {
+    pub plugins: Vec<PluginInfo>,
+    #[serde(flatten)]
+    pub page: crate::modules::paging::PageOf,
+}
+
+/// `GET /api/plugins`'s parameters: a page, or the plugins named. (Its
+/// own fields: urlencoded queries don't parse numbers in flattened ones.)
+#[derive(Deserialize, Debug, Default)]
+pub(crate) struct ListParams {
+    pub offset: Option<i64>,
+    pub limit: Option<i64>,
+    pub q: Option<String>,
+    /// Comma-separated plugin ids (at most 200): those plugins (the ones
+    /// there are), in that order, instead of a page.
+    pub ids: Option<String>,
+}
+
 #[utoipa::path(
     get,
     path = "",
     operation_id = "list-plugins",
-    summary = "List registered plugins",
-    responses((status = 200, description = "Registered plugins", body = [PluginInfo]))
+    summary = "List registered plugins, a page at a time",
+    description = "By id, the built-in node types first; `q` searches the id, the name and the type. With `ids`: the plugins named (a canvas' node types), `total` = how many were found.",
+    params(crate::modules::paging::PageParams, ("ids" = Option<String>, Query, description = "Comma-separated plugin ids: those plugins instead of a page")),
+    responses((status = 200, description = "A page of the registered plugins", body = PluginPage))
 )]
-async fn list_plugins(State(service): State<Svc>) -> Result<Json<Vec<PluginInfo>>, ApiError> {
-    let plugins = service.list().await?;
-    Ok(Json(
-        plugins
+async fn list_plugins(
+    State(service): State<Svc>,
+    axum::extract::Query(params): axum::extract::Query<ListParams>,
+) -> Result<Json<PluginPage>, ApiError> {
+    let query = crate::modules::paging::PageParams {
+        offset: params.offset,
+        limit: params.limit,
+        q: params.q.clone(),
+    }
+    .query();
+    let (plugins, total) = match &params.ids {
+        Some(ids) => {
+            let mut found = vec![];
+            for id in ids
+                .split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .take(crate::modules::paging::MAX_LIMIT as usize)
+            {
+                match service.get(id).await {
+                    Ok(plugin) => found.push(plugin),
+                    Err(ServiceError::NotFound) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let total = found.len() as u64;
+            (found, total)
+        }
+        None => service.page(&query).await?,
+    };
+    let page = match &params.ids {
+        Some(_) => crate::modules::paging::PageOf {
+            total,
+            offset: 0,
+            limit: total as i64,
+        },
+        None => crate::modules::paging::PageOf::new(&query, total),
+    };
+    Ok(Json(PluginPage {
+        plugins: plugins
             .into_iter()
             .map(|p| PluginInfo::new(p, service))
             .collect(),
-    ))
+        page,
+    }))
 }
 
 #[utoipa::path(
@@ -1032,6 +1091,8 @@ async fn replace_definition(
     ),
     components(schemas(
         PluginInfo,
+        PluginPage,
+        crate::modules::paging::PageOf,
         PluginUi,
         NodeSchemaSources,
         TargetInfo,
@@ -1583,13 +1644,56 @@ mod tests {
 
         let get = |uri: &str| Request::builder().uri(uri).body(Body::empty()).unwrap();
         let (status, json) = call(&f, REMOTE, get("/plugins")).await;
+        let builtins = crate::modules::builtin::builtins().len();
         assert_eq!(
-            (status, json.as_array().unwrap().len()),
-            (
-                StatusCode::OK,
-                1 + crate::modules::builtin::builtins().len()
-            )
+            (status, json["plugins"].as_array().unwrap().len()),
+            (StatusCode::OK, 1 + builtins)
         );
+        assert_eq!(json["total"], 1 + builtins);
+        // A page: the built-ins first, then the stored ones by id.
+        let (_, json) = call(
+            &f,
+            REMOTE,
+            get(&format!("/plugins?offset={builtins}&limit=1")),
+        )
+        .await;
+        assert_eq!(json["plugins"][0]["id"], "test-sink");
+        assert_eq!(
+            (json["total"].clone(), json["offset"].clone()),
+            (serde_json::json!(1 + builtins), serde_json::json!(builtins))
+        );
+        let (_, json) = call(&f, REMOTE, get("/plugins?offset=1&limit=1")).await;
+        assert_eq!(json["plugins"].as_array().unwrap().len(), 1);
+        assert_ne!(json["plugins"][0]["id"], "test-sink");
+        // Search: id, name, type.
+        let (_, json) = call(&f, REMOTE, get("/plugins?q=TEST%20sink")).await;
+        assert_eq!(
+            (json["total"].clone(), json["plugins"][0]["id"].clone()),
+            (serde_json::json!(1), serde_json::json!("test-sink"))
+        );
+        let (_, json) = call(&f, REMOTE, get("/plugins?q=tunnel")).await;
+        assert_eq!(json["total"], 2);
+        // By id: the ones there are, in order.
+        let (_, json) = call(
+            &f,
+            REMOTE,
+            get("/plugins?ids=test-sink,nope,flwrs.error-catch"),
+        )
+        .await;
+        let ids: Vec<_> = json["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].clone())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                serde_json::json!("test-sink"),
+                serde_json::json!("flwrs.error-catch")
+            ]
+        );
+        assert_eq!(json["total"], 2);
         let (status, json) = call(
             &f,
             REMOTE,

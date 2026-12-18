@@ -368,11 +368,14 @@ impl Service {
         }
         // Edge direction by node type, no `block` on a cycle.
         check_graph(&mut *tx, Store::Live, &scene_id).await?;
+        self.index_keys(&mut *tx, &scene_id).await?;
         tx.commit().await?;
         // Files stored for an import that failed above go here too.
         self.collect_garbage(&mut *conn).await?;
 
-        let mut check = self.check_nodes(&mut *conn, &scene_id).await?;
+        let mut check = self
+            .check_nodes(&mut *conn, &scene_id, &mut super::Enabled::default())
+            .await?;
         check.warnings.extend(missing);
         for node in &plan.nodes {
             if !node.omitted_secrets.is_empty() {

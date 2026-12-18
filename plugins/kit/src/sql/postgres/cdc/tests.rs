@@ -11,6 +11,8 @@ struct Db {
     pg: Postgres,
     config: PostgresConfig,
     schema: String,
+    /// Drops the slot, publication and schema if the test ends early.
+    _cleanup: crate::sql::testing::Cleanup,
 }
 
 impl Db {
@@ -19,16 +21,13 @@ impl Db {
         let pg = Postgres::connect(&config, &Credentials::default())
             .await
             .unwrap();
-        let schema = format!(
-            "cdc_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-                % 1_000_000_000
-        );
-        let db = Db { pg, config, schema };
+        let schema = crate::sql::testing::test_name();
+        let db = Db {
+            pg,
+            _cleanup: crate::sql::postgres::drop_later(&config, &schema),
+            config,
+            schema,
+        };
         db.exec(
             "CREATE SCHEMA $s; \
              CREATE TYPE $s.mood AS ENUM ('ok', 'sad'); \

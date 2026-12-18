@@ -20,14 +20,24 @@ export function setUnauthorizedHandler(handler: () => void) {
   onUnauthorized = handler;
 }
 
+/**
+ * Cluster mode: the instance the server page's calls (`/server/…`) go to,
+ * whichever instance a load balancer hands them to (null: any).
+ */
+let serverInstance: string | null = null;
+export const setServerInstance = (id: string | null) => (serverInstance = id);
+export const getServerInstance = () => serverInstance;
+
 export async function api<T>(path: string, init: RequestInit & { json?: unknown } = {}): Promise<T> {
   const { json, headers, ...rest } = init;
+  const pinned: Record<string, string> = serverInstance && path.startsWith('/server/') ? { 'X-Flwrs-Instance': serverInstance } : {};
   const request: RequestInit = {
     credentials: 'same-origin',
     ...rest,
     headers: {
       Accept: 'application/json',
       ...(json !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...pinned,
       ...headers,
     },
     body: json !== undefined ? JSON.stringify(json) : rest.body,

@@ -64,9 +64,12 @@ pub(crate) mod kind {
     pub(crate) const GOSSIP_REFUSED: &str = "gossip_refused";
     /// Installed plugins this instance can't run (no target fits it).
     pub(crate) const PLUGIN_UNRUNNABLE: &str = "plugin_unrunnable";
+    /// A database schema moved past this build's compatibility floor (a
+    /// newer version's breaking migration): it drains itself.
+    pub(crate) const SCHEMA_INCOMPATIBLE: &str = "schema_incompatible";
     /// Issues the rest of the server reports as conditions (open while
     /// present in `run`'s `conditions`, resolved when gone).
-    pub(crate) const CONDITIONS: [&str; 1] = [PLUGIN_UNRUNNABLE];
+    pub(crate) const CONDITIONS: [&str; 2] = [PLUGIN_UNRUNNABLE, SCHEMA_INCOMPATIBLE];
 }
 
 /// What this instance last read of the cluster: the live members'
@@ -130,6 +133,13 @@ pub(crate) struct Counters {
     pub leases_lost: AtomicU64,
     pub backbone_errors: AtomicU64,
     pub gossip_refused: AtomicU64,
+    /// Scene leases taken (scenes that came to run here).
+    pub scenes_taken: AtomicU64,
+    /// Scene leases let go after the scene stopped here.
+    pub scenes_released: AtomicU64,
+    /// Milliseconds from a scene's assignment here being seen to its lease
+    /// being taken (the previous owner stopping it), summed over takes.
+    pub handover_ms: AtomicU64,
 }
 
 fn bump(c: &AtomicU64) {
@@ -153,6 +163,10 @@ pub(crate) struct Runtime {
     /// Scenes the director stopped, for the run loop.
     stopped_tx: tokio::sync::mpsc::UnboundedSender<String>,
     stopped_rx: parking_lot::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<String>>>,
+    /// Why this build can't go on with the cluster's databases (a schema
+    /// past its compatibility floor): it drains itself, gives up the
+    /// assigner role and isn't ready. `None` while it can.
+    incompatible: watch::Sender<Option<String>>,
     pub(crate) counters: Counters,
 }
 
@@ -186,6 +200,7 @@ impl Runtime {
             owned: watch::channel(BTreeMap::new()).0,
             stopped_tx,
             stopped_rx: parking_lot::Mutex::new(Some(stopped_rx)),
+            incompatible: watch::channel(None).0,
             counters: Counters::default(),
         }
     }
@@ -246,10 +261,24 @@ impl Runtime {
         self.committed.notify_one();
     }
 
-    /// Joined, and the cluster database answers.
+    /// Joined, the cluster database answers, and this build may still work
+    /// on the databases' schemas.
     pub(crate) fn ready(&self) -> bool {
         let s = self.status.borrow();
-        matches!(s.state, MemberState::Active | MemberState::Draining) && s.backbone_ok
+        matches!(s.state, MemberState::Active | MemberState::Draining)
+            && s.backbone_ok
+            && self.incompatible.borrow().is_none()
+    }
+
+    /// Sets why this build can't go on with the cluster's databases (`None`:
+    /// it can again). While set, the run loop keeps it drained and off the
+    /// assigner role.
+    pub(crate) fn set_incompatible(&self, why: Option<String>) {
+        self.incompatible.send_if_modified(|had| {
+            let changed = *had != why;
+            *had = why;
+            changed
+        });
     }
 
     /// The internal channel's address (where notices arrive).
@@ -313,6 +342,11 @@ impl Runtime {
                             work.refresh().await;
                         }
                     }
+                    Ok(Received::Changed) => {
+                        if work.joined {
+                            work.refresh().await;
+                        }
+                    }
                     Ok(Received::Refused(from)) => work.refused(from).await,
                     Err(e) => log::debug!("Cluster: internal channel: {e}"),
                 },
@@ -373,6 +407,8 @@ struct Work<'a> {
     assigner_holder: Option<Option<String>>,
     /// The scenes assigned to this instance, as last read.
     assigned: BTreeSet<String>,
+    /// Scenes assigned here whose lease it doesn't hold yet, since when.
+    waiting: BTreeMap<String, Instant>,
     /// Shutting down: no scene is taken any more.
     stopping: bool,
     /// The highest change counter seen.
@@ -401,6 +437,7 @@ impl<'a> Work<'a> {
             alive: None,
             assigner_holder: None,
             assigned: BTreeSet::new(),
+            waiting: BTreeMap::new(),
             stopping: false,
             seen: 0,
             outage: None,
@@ -544,9 +581,40 @@ impl<'a> Work<'a> {
             self.sync_conditions().await;
         }
         self.renew_leases().await;
-        self.take_assigner().await;
+        if self.rt.incompatible.borrow().is_some() {
+            self.stand_aside().await;
+        } else {
+            self.take_assigner().await;
+        }
         self.take_scenes().await;
         self.prune().await;
+    }
+
+    /// This build can't go on with the databases' schemas: drained (again,
+    /// if someone undrained it), so its scenes move to newer instances, and
+    /// off the assigner role, which a newer instance takes.
+    async fn stand_aside(&mut self) {
+        if self.rt.status.borrow().state == MemberState::Active {
+            log::error!(
+                "Cluster: {}; draining this instance",
+                self.rt.incompatible.borrow().as_deref().unwrap_or_default()
+            );
+            self.drain().await;
+        }
+        if let Some(held) = self.leases.remove(ASSIGNER) {
+            self.rt.status.send_modify(|s| {
+                s.assigner = false;
+                s.assigner_epoch = None;
+            });
+            let b = self.rt.backbone.clone();
+            let (id, inc) = (self.id().to_string(), self.incarnation.clone());
+            if let Some(Some(version)) = self
+                .call("release", b.release(ASSIGNER, &id, &inc, held.epoch))
+                .await
+            {
+                self.announce(version).await;
+            }
+        }
     }
 
     /// Writes changed capabilities into this incarnation's row (a join
@@ -939,6 +1007,11 @@ impl<'a> Work<'a> {
             .filter(|id| !self.leases.contains_key(&format!("{SCENE_PREFIX}{id}")))
             .cloned()
             .collect();
+        let now = Instant::now();
+        self.waiting.retain(|id, _| missing.contains(id));
+        for scene in &missing {
+            self.waiting.entry(scene.clone()).or_insert(now);
+        }
         let mut announce = None;
         for scene in missing {
             let resource = format!("{SCENE_PREFIX}{scene}");
@@ -955,6 +1028,14 @@ impl<'a> Work<'a> {
                 "Cluster: running scene [{scene}] here (epoch {})",
                 grant.epoch
             );
+            bump(&self.rt.counters.scenes_taken);
+            if let Some(since) = self.waiting.remove(&scene) {
+                let waited = since.elapsed().as_millis() as u64;
+                self.rt
+                    .counters
+                    .handover_ms
+                    .fetch_add(waited, Ordering::Relaxed);
+            }
             self.leases.insert(
                 resource,
                 Held {
@@ -1013,6 +1094,7 @@ impl<'a> Work<'a> {
             return;
         };
         log::info!("Cluster: scene [{scene}] stopped here; releasing it");
+        bump(&self.rt.counters.scenes_released);
         let b = self.rt.backbone.clone();
         let (id, inc) = (self.id().to_string(), self.incarnation.clone());
         if let Some(Some(version)) = self
@@ -1024,7 +1106,8 @@ impl<'a> Work<'a> {
         self.publish_owned();
     }
 
-    /// At shutdown: marked draining, so the assigner places its scenes
+    /// At shutdown (and when this build can't go on with the schemas):
+    /// marked draining, so the assigner places its scenes
     /// elsewhere while they stop here, and their next owners take them as
     /// each lease goes, not once this instance has left.
     async fn drain(&mut self) {

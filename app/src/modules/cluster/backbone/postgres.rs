@@ -2,7 +2,7 @@
 
 use super::{
     Assignment, Backbone, Grant, Holder, IssueRow, Joined, LocationClash, LocationHolder,
-    LocationRow, Member, MemberRow, clashes, json, ms, not_holder,
+    LocationRow, Member, MemberRow, StatusReport, clashes, json, ms, not_holder,
 };
 use async_trait::async_trait;
 use flwrs_core::postgres::deadpool_postgres::GenericClient;
@@ -167,6 +167,11 @@ impl Backbone for PostgresBackbone {
         tx.execute(
             "UPDATE leases SET owner = NULL, owner_incarnation = NULL, expire_time = now()
              WHERE owner = $1 AND owner_incarnation = $2",
+            &[&id, &incarnation],
+        )
+        .await?;
+        tx.execute(
+            "DELETE FROM status_reports WHERE instance_id = $1 AND incarnation = $2",
             &[&id, &incarnation],
         )
         .await?;
@@ -681,12 +686,24 @@ impl Backbone for PostgresBackbone {
         Ok(())
     }
 
+    async fn close_issue(&self, issue_id: i64) -> Result<bool, StoreError> {
+        let c = self.pool.get().await?;
+        let n = c
+            .execute(
+                "UPDATE issues SET resolve_time = now()
+                 WHERE id = $1 AND resolve_time IS NULL",
+                &[&issue_id],
+            )
+            .await?;
+        Ok(n == 1)
+    }
+
     async fn issues(&self, open_only: bool, limit: u32) -> Result<Vec<IssueRow>, StoreError> {
         let c = self.pool.get().await?;
         let rows = c
             .query(
                 concat!(
-                    "SELECT instance_id, incarnation, kind, message, ",
+                    "SELECT id, instance_id, incarnation, kind, message, ",
                     t!("first_time"),
                     ", ",
                     t!("last_time"),
@@ -701,14 +718,15 @@ impl Backbone for PostgresBackbone {
         Ok(rows
             .iter()
             .map(|r| IssueRow {
-                instance_id: r.get(0),
-                incarnation: r.get(1),
-                kind: r.get(2),
-                message: r.get(3),
-                first_time: r.get(4),
-                last_time: r.get(5),
-                count: r.get(6),
-                resolve_time: r.get(7),
+                id: r.get(0),
+                instance_id: r.get(1),
+                incarnation: r.get(2),
+                kind: r.get(3),
+                message: r.get(4),
+                first_time: r.get(5),
+                last_time: r.get(6),
+                count: r.get(7),
+                resolve_time: r.get(8),
             })
             .collect())
     }
@@ -728,7 +746,54 @@ impl Backbone for PostgresBackbone {
             &[&keep],
         )
         .await?;
+        c.execute(
+            "DELETE FROM status_reports WHERE report_time < now() - $1::float8 * interval '1 millisecond'",
+            &[&keep],
+        )
+        .await?;
         Ok(())
+    }
+
+    async fn report_status(
+        &self,
+        id: &str,
+        incarnation: &str,
+        report: &serde_json::Value,
+    ) -> Result<(), StoreError> {
+        let c = self.pool.get().await?;
+        c.execute(
+            "INSERT INTO status_reports (instance_id, incarnation, report, report_time)
+             VALUES ($1, $2, $3, now())
+             ON CONFLICT (instance_id) DO UPDATE
+             SET incarnation = EXCLUDED.incarnation, report = EXCLUDED.report,
+                 report_time = EXCLUDED.report_time",
+            &[&id, &incarnation, &report.to_string()],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn status_reports(&self) -> Result<Vec<StatusReport>, StoreError> {
+        let c = self.pool.get().await?;
+        let rows = c
+            .query(
+                concat!(
+                    "SELECT instance_id, incarnation, report, ",
+                    age!("report_time"),
+                    " FROM status_reports ORDER BY instance_id"
+                ),
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| StatusReport {
+                instance_id: r.get(0),
+                incarnation: r.get(1),
+                report: serde_json::from_str(r.get::<_, &str>(2)).unwrap_or_default(),
+                age_ms: r.get(3),
+            })
+            .collect())
     }
 }
 

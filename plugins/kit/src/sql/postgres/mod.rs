@@ -438,6 +438,75 @@ pub(crate) fn tls_config(credentials: &Credentials) -> Result<rustls::ClientConf
     }
 }
 
+/// Tests: drops what a test made under `name` on the server `config` names
+/// (a schema with what's in it, a publication and an inactive replication
+/// slot of that name) when the returned clean-up is dropped, and what tests
+/// killed before their end left ([`super::testing::stale`]).
+#[doc(hidden)]
+pub fn drop_later(config: &PostgresConfig, name: &str) -> super::testing::Cleanup {
+    let config = config.clone();
+    let name = name.to_string();
+    super::testing::Cleanup::new(move || async move {
+        let Ok(pg) = Postgres::connect(&config, &Credentials::default()).await else {
+            return;
+        };
+        let Ok(client) = pg.client().await else {
+            return;
+        };
+        let _ = client.batch_execute("SET lock_timeout = '5s'").await;
+        let mut names = std::collections::BTreeSet::from([name]);
+        for sql in [
+            "SELECT nspname FROM pg_namespace WHERE nspname LIKE 'test!_%' ESCAPE '!'",
+            "SELECT slot_name::text FROM pg_replication_slots WHERE slot_name LIKE 'test!_%' ESCAPE '!'",
+            "SELECT pubname::text FROM pg_publication WHERE pubname LIKE 'test!_%' ESCAPE '!'",
+        ] {
+            if let Ok(rows) = client.query(sql, &[]).await {
+                names.extend(
+                    rows.iter()
+                        .map(|r| r.get::<_, String>(0))
+                        .filter(|n| super::testing::stale(n)),
+                );
+            }
+        }
+        for name in names {
+            if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            // A slot a session still holds is let go of for a while.
+            for _ in 0..50 {
+                match client
+                    .query(
+                        "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots \
+                         WHERE slot_name = $1 AND NOT active",
+                        &[&name],
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+                let held = client
+                    .query_one(
+                        "SELECT count(*) FROM pg_replication_slots WHERE slot_name = $1",
+                        &[&name],
+                    )
+                    .await
+                    .map(|r| r.get::<_, i64>(0))
+                    .unwrap_or(0);
+                if held == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            let _ = client
+                .batch_execute(&format!(
+                    "DROP PUBLICATION IF EXISTS {name}; DROP SCHEMA IF EXISTS {name} CASCADE"
+                ))
+                .await;
+        }
+    })
+}
+
 /// Tests: the server `FLWRS_TEST_POSTGRES` names (plain TCP unless the URL
 /// says `sslmode=require`), if set.
 pub fn test_config() -> Option<PostgresConfig> {

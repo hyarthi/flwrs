@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { pluginIcon } from '../lib/pluginIcon';
   // The installed plugins: icon, name, version, type, platforms, what uses
   // them. Upload (the button, or a package dropped on the page), delete
   // (refused while live nodes use it), and new remote plugin definitions.
@@ -8,13 +9,12 @@
   import Download from '@lucide/svelte/icons/download';
   import Puzzle from '@lucide/svelte/icons/puzzle';
   import X from '@lucide/svelte/icons/x';
-  import Zap from '@lucide/svelte/icons/zap';
-  import Shuffle from '@lucide/svelte/icons/shuffle';
-  import Inbox from '@lucide/svelte/icons/inbox';
   import { SvelteSet } from 'svelte/reactivity';
   import Page from '../components/Page.svelte';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import TokenPrompt from '../components/plugins/TokenPrompt.svelte';
+  import Pager from '../components/Pager.svelte';
+  import { RemotePaging } from '../lib/paging.svelte';
   import { ApiError } from '../lib/api';
   import { pluginIconUrl } from '../lib/sceneView';
   import {
@@ -35,15 +35,32 @@
   let settings = $state<PluginSettings | null>(null);
   let loadError = $state<string | null>(null);
 
+  // A page at a time from the server (its search: id, name, type), with
+  // the nodes of that page's plugins only.
+  const list = new RemotePaging(20, { sizes: [20, 50, 100, 200], key: 'flwrs.plugins.pageSize' });
+  /** Answers to an older page or search are dropped. */
+  let asked = 0;
+
   async function load() {
+    const ask = ++asked;
     try {
-      [plugins, usage, settings] = await Promise.all([listPlugins(), getUsage(), getPluginSettings()]);
+      const [page, s] = await Promise.all([listPlugins(list.params), settings ? Promise.resolve(settings) : getPluginSettings()]);
+      const u = await getUsage(page.plugins.map((p) => p.id));
+      if (ask !== asked) return;
+      plugins = page.plugins;
+      list.answered(page.total);
+      usage = u;
+      settings = s;
       loadError = null;
     } catch (e) {
-      loadError = e instanceof Error ? e.message : String(e);
+      if (ask === asked) loadError = e instanceof Error ? e.message : String(e);
     }
   }
-  load();
+  $effect(() => {
+    void list.params;
+    load();
+  });
+  const page = $derived(list.info(plugins?.length ?? 0));
 
   const usedBy = $derived.by(() => {
     const map = new Map<string, { live: number; draft: number; scenes: Set<string> }>();
@@ -57,13 +74,6 @@
     return map;
   });
 
-  let filter = $state('');
-  const shown = $derived(
-    (plugins ?? []).filter((p) => {
-      const q = filter.trim().toLowerCase();
-      return !q || p.name.toLowerCase().includes(q) || p.id.toLowerCase().includes(q) || (p.ui?.categories ?? []).some((c) => c.toLowerCase().includes(q));
-    }),
-  );
 
   // ---- notices ----
 
@@ -121,7 +131,6 @@
 
   let deleting = $state<PluginInfo | null>(null);
   const failedIcons = new SvelteSet<string>();
-  const TYPE_ICON = { SOURCE: Zap, TRANSFORM: Shuffle, SINK: Inbox };
 </script>
 
 <TokenPrompt />
@@ -151,7 +160,7 @@
 >
   <Page>
     {#snippet actions()}
-      <input class="input filter" type="search" placeholder="Filter" aria-label="Filter plugins" bind:value={filter} />
+      <input class="input filter" type="search" placeholder="Id, name or type" aria-label="Search the plugins by id, name or type" value={list.query} oninput={(e) => (list.query = e.currentTarget.value)} />
       <a class="btn" href="/plugins/new-remote"><Plus size={16} strokeWidth={1.75} />New remote plugin</a>
       <button
         class="btn primary"
@@ -191,7 +200,7 @@
 
     {#if plugins === null}
       <div class="card empty muted">Loading plugins…</div>
-    {:else if plugins.length === 0}
+    {:else if plugins.length === 0 && list.total === 0 && !list.query.trim()}
       <div class="card empty">
         <Puzzle size={32} strokeWidth={1.5} />
         <h2>No plugins yet</h2>
@@ -204,9 +213,9 @@
             <tr><th>Plugin</th><th>Version</th><th>Type</th><th>Platforms</th><th>Used by</th><th><span class="sr-only">Actions</span></th></tr>
           </thead>
           <tbody>
-            {#each shown as p (p.id)}
+            {#each plugins as p (p.id)}
               {@const use = usedBy.get(p.id)}
-              {@const Icon = TYPE_ICON[p.type]}
+              {@const Icon = pluginIcon(p.id, p.type)}
               <tr>
                 <td>
                   <a class="name" href={`/plugins/by-id/${encodeURIComponent(p.id)}`} style:--plugin-color={p.ui?.color ?? undefined}>
@@ -251,10 +260,11 @@
                 </td>
               </tr>
             {:else}
-              <tr><td colspan="6" class="muted">No plugin matches “{filter}”.</td></tr>
+              <tr><td colspan="6" class="muted">No plugin matches “{list.query}”.</td></tr>
             {/each}
           </tbody>
         </table>
+        <Pager {page} onpage={(n) => (list.page = n)} label="plugins" sizes={list.sizes} size={list.size} onsize={(n) => (list.size = n)} />
       </div>
     {/if}
   </Page>

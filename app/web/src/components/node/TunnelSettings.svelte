@@ -80,6 +80,8 @@
 
   {#if loadError}
     <p class="error">Couldn't list the tunnels: {loadError}</p>
+  {:else if id && !tunnels}
+    <p class="muted small loading" aria-live="polite"><span class="spinner" aria-hidden="true"></span>Looking for the other end…</p>
   {:else if id && tunnels}
     {#if sink}
       {#if otherSinks.length}
@@ -126,6 +128,52 @@
 </div>
 
 <style>
+  /* Its own: the settings form's styles are scoped to NodeSettings. */
+  .fields {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    padding: 0 var(--space-3) var(--space-3);
+  }
+
+  .fields > p {
+    margin: 0;
+  }
+
+  .row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .grow {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .hint {
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    font-weight: 400;
+  }
+
+  .error {
+    margin: 0;
+    color: var(--danger);
+    font-size: var(--text-xs);
+    font-weight: 400;
+  }
+
+  .small {
+    font-size: var(--text-sm);
+  }
+
+  .loading {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
   .ends {
     margin: 0;
     padding-left: var(--space-4, 1rem);

@@ -3,6 +3,7 @@
   // tabs, fed by the scene's stream (`…/by-id/{id}/stream`).
   import { SvelteFlowProvider } from '@xyflow/svelte';
   import ArrowLeft from '@lucide/svelte/icons/arrow-left';
+  import Server from '@lucide/svelte/icons/server';
   import MonitorCheck from '@lucide/svelte/icons/monitor-check';
   import Page from '../components/Page.svelte';
   import SceneStats from '../components/scene/SceneStats.svelte';
@@ -113,6 +114,11 @@
         {#if shownState}
           <span class="badge {shownState.tone}" title={shownState.detail}>{shownState.label}</span>
         {/if}
+        {#if status?.answered_by}
+          <a class="badge owner" href="/cluster" title="The cluster instance running this scene">
+            <Server size={12} strokeWidth={2} />{status.answered_by}
+          </a>
+        {/if}
       </div>
       <div class="enable">
         <button class="btn" type="button" onclick={() => (checking = true)}>
@@ -179,6 +185,13 @@
 {/if}
 
 <style>
+  .owner {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    text-decoration: none;
+  }
+
   header {
     display: flex;
     flex-wrap: wrap;

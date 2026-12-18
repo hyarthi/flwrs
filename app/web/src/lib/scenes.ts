@@ -13,6 +13,9 @@ export interface SceneRow {
   update_time: number;
   nodes: number;
   edges: number;
+  /** Whether its check is stored yet (the server checks scenes as they change). */
+  checked: boolean;
+  /** As last checked. */
   problems: string[];
   warnings: string[];
 }
@@ -29,6 +32,12 @@ export interface SceneSummary {
   emitted: number;
   received: number;
   dropped: number;
+  /** Cluster mode: the instance whose summary it is. */
+  instance_id?: string;
+  /** Cluster mode: when it was taken (ms); reports come every few seconds, so rates go by it. */
+  sample_time?: number;
+  /** Cluster mode: its instance's last report is old. */
+  stale?: boolean;
 }
 
 export interface StatusEvent {
@@ -87,12 +96,16 @@ export class Rates {
     const seen = new Set<string>();
     for (const s of event.scenes) {
       seen.add(s.scene_id);
+      const time = s.sample_time ?? event.time;
       const before = this.last.get(s.scene_id);
-      if (before && event.time > before.time) {
+      // A sample not newer than the last (another instance's, reported
+      // every few seconds) keeps the rate as it was.
+      if (before && time <= before.time) continue;
+      if (before) {
         const delta = s.emitted >= before.emitted ? s.emitted - before.emitted : s.emitted;
-        this.current.set(s.scene_id, (delta * 1000) / (event.time - before.time));
+        this.current.set(s.scene_id, (delta * 1000) / (time - before.time));
       }
-      this.last.set(s.scene_id, { time: event.time, emitted: s.emitted });
+      this.last.set(s.scene_id, { time, emitted: s.emitted });
     }
     for (const id of [...this.last.keys()]) {
       if (!seen.has(id)) {

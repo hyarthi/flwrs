@@ -9,6 +9,7 @@
 //! rollback, which runs before the connection's next statement (a
 //! connection dropped meanwhile is reset by the pool, which rolls back).
 
+mod checks;
 mod drafts;
 mod history;
 mod notes;
@@ -27,6 +28,22 @@ type Result<T, E = StoreError> = std::result::Result<T, E>;
 
 /// Query parameters, in the order of the statement's `?`s.
 type Params = Vec<Value>;
+
+/// `TRUE AND …`: each search pattern in one of `columns` (lowercased), `!`
+/// escaping; its values (`?` is positional: each pattern once per column).
+fn search_cond(columns: &[&str], patterns: &[String]) -> (String, Params) {
+    let mut sql = String::from("TRUE");
+    let mut values = vec![];
+    for p in patterns {
+        let any: Vec<String> = columns
+            .iter()
+            .map(|c| format!("LOWER({c}) LIKE ? ESCAPE '!'"))
+            .collect();
+        sql.push_str(&format!(" AND ({})", any.join(" OR ")));
+        values.extend(columns.iter().map(|_| v(p.clone())));
+    }
+    (sql, values)
+}
 
 /// Every row `sql` answers, mapped by `f`.
 async fn all<T>(
@@ -342,24 +359,28 @@ impl SceneOps for Handle<'_> {
         my!(self, scenes::delete_scene, id)
     }
 
-    async fn list_scenes(&mut self, filters: &ListFilters) -> Result<Vec<Scene>, StoreError> {
-        my!(self, scenes::list_scenes, filters)
-    }
-
     async fn all_scenes(&mut self) -> Result<Vec<Scene>, StoreError> {
         my!(self, scenes::all_scenes)
     }
 
-    async fn graph_sizes(&mut self) -> Result<Vec<(String, i64, i64)>, StoreError> {
-        my!(self, scenes::graph_sizes)
+    async fn scene_page(&mut self, filters: &ListFilters) -> Result<Vec<ScenePageRow>> {
+        my!(self, scenes::scene_page, filters)
+    }
+
+    async fn scene_names(&mut self, ids: &[String]) -> Result<Vec<(String, String)>, StoreError> {
+        my!(self, scenes::scene_names, ids)
+    }
+
+    async fn count_scenes(&mut self, filters: &ListFilters) -> Result<i64, StoreError> {
+        my!(self, scenes::count_scenes, filters)
     }
 
     async fn enabled_scene_ids(&mut self) -> Result<Vec<String>, StoreError> {
         my!(self, scenes::enabled_scene_ids)
     }
 
-    async fn plugin_usage(&mut self) -> Result<Vec<PluginUse>, StoreError> {
-        my!(self, scenes::plugin_usage)
+    async fn plugin_usage(&mut self, plugin_ids: &[String]) -> Result<Vec<PluginUse>, StoreError> {
+        my!(self, scenes::plugin_usage, plugin_ids)
     }
 
     async fn tunnel_nodes(&mut self) -> Result<Vec<crate::storage::TunnelNodeRow>, StoreError> {
@@ -841,6 +862,14 @@ impl PluginOps for Handle<'_> {
         my!(self, plugins::get, id)
     }
 
+    async fn plugin_page(&mut self, query: &PageQuery) -> Result<Vec<Plugin>, StoreError> {
+        my!(self, plugins::page, query)
+    }
+
+    async fn count_plugins(&mut self, query: &PageQuery) -> Result<i64, StoreError> {
+        my!(self, plugins::count, query)
+    }
+
     async fn list_plugins(&mut self) -> Result<Vec<Plugin>, StoreError> {
         my!(self, plugins::list)
     }
@@ -875,6 +904,74 @@ impl PluginOps for Handle<'_> {
 
     async fn enabled_scenes_using(&mut self, plugin_id: &str) -> Result<Vec<String>, StoreError> {
         my!(self, plugins::enabled_scenes_using, plugin_id)
+    }
+}
+
+#[async_trait]
+impl CheckOps for Handle<'_> {
+    async fn stale_checks(&mut self) -> Result<Vec<String>> {
+        my!(self, checks::stale_checks)
+    }
+
+    async fn all_scene_ids(&mut self) -> Result<Vec<String>> {
+        my!(self, checks::all_scene_ids)
+    }
+
+    async fn check_keys(&mut self, scene_id: &str) -> Result<Vec<String>> {
+        my!(self, checks::check_keys, scene_id)
+    }
+
+    async fn set_check_keys(&mut self, scene_id: &str, keys: &[String]) -> Result<()> {
+        my!(self, checks::set_check_keys, scene_id, keys)
+    }
+
+    async fn scenes_with_keys(
+        &mut self,
+        except: &str,
+        exact: &[String],
+        prefixes: &[String],
+        enabled_only: bool,
+    ) -> Result<Vec<String>> {
+        my!(
+            self,
+            checks::scenes_with_keys,
+            except,
+            exact,
+            prefixes,
+            enabled_only
+        )
+    }
+
+    async fn mark_checks_stale(&mut self, scene_ids: &[String]) -> Result<()> {
+        my!(self, checks::mark_checks_stale, scene_ids)
+    }
+
+    async fn put_check(&mut self, row: &CheckRow) -> Result<()> {
+        my!(self, checks::put_check, row)
+    }
+
+    async fn put_state(&mut self, row: &StateRow) -> Result<()> {
+        my!(self, checks::put_state, row)
+    }
+
+    async fn delete_state(&mut self, scene_id: &str, instance_id: &str) -> Result<()> {
+        my!(self, checks::delete_state, scene_id, instance_id)
+    }
+
+    async fn clear_states(&mut self, instance_id: Option<&str>) -> Result<()> {
+        my!(self, checks::clear_states, instance_id)
+    }
+
+    async fn state_counts(&mut self, alive: Alive) -> Result<StateCounts> {
+        my!(self, checks::state_counts, alive)
+    }
+
+    async fn attention_page(
+        &mut self,
+        q: &PageQuery,
+        alive: Alive,
+    ) -> Result<(Vec<AttentionRow>, i64)> {
+        my!(self, checks::attention_page, q, alive)
     }
 }
 

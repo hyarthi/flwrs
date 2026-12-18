@@ -1,0 +1,34 @@
+# The flwrs server image: a release bundle (the server with its plugins) on
+# Debian. Built by release/image.sh from the release artefacts, once per
+# server flavour and architecture; no RUN steps, so the other architecture's
+# image builds without emulation.
+FROM docker.io/library/debian:bookworm-slim
+
+ARG VERSION
+ARG FLAVOUR
+LABEL org.opencontainers.image.title="flwrs ($FLAVOUR)" \
+      org.opencontainers.image.version="$VERSION" \
+      org.opencontainers.image.source="https://github.com/hyarthi/flwrs" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="flwrs: pluggable workflows, the server with its plugins"
+
+# The bundle: flwrs-app, plugins/ (installed or upgraded at each start),
+# probes/, licenses/.
+COPY bundle/ /opt/flwrs/
+COPY config.toml /etc/flwrs/config.toml
+# Everything the server writes: the main database (SQLite), installed
+# plugins, queues, node folders, uploaded files.
+COPY --chown=10001:10001 data/ /data/
+
+USER 10001:10001
+WORKDIR /data
+VOLUME /data
+# The API and web UI, the hub (plugins), cluster mode's internal channel
+# (TCP and UDP).
+EXPOSE 8080/tcp 7400/tcp 7402/tcp 7402/udp
+# Ready: the main database answers, the director runs, in cluster mode the
+# instance has joined (podman and docker run it; Kubernetes uses its own
+# probes on the same path). Bash's /dev/tcp: the image has no HTTP client.
+HEALTHCHECK --interval=15s --timeout=3s --start-period=30s --retries=3 \
+  CMD ["/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /api/health/ready HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q ' 200 '"]
+ENTRYPOINT ["/opt/flwrs/flwrs-app", "--config", "/etc/flwrs/config.toml"]

@@ -3,7 +3,7 @@
 
 use super::{
     Assignment, Backbone, Grant, Holder, IssueRow, Joined, LocationClash, LocationHolder,
-    LocationRow, Member, MemberRow, clashes, json, ms, not_holder,
+    LocationRow, Member, MemberRow, StatusReport, clashes, json, ms, not_holder,
 };
 use async_trait::async_trait;
 use flwrs_core::mysql::Pool;
@@ -178,6 +178,11 @@ impl Backbone for MysqlBackbone {
         tx.exec_drop(
             "UPDATE leases SET owner = NULL, owner_incarnation = NULL, expire_time = NOW(6)
              WHERE owner = ? AND owner_incarnation = ?",
+            (id, incarnation),
+        )
+        .await?;
+        tx.exec_drop(
+            "DELETE FROM status_reports WHERE instance_id = ? AND incarnation = ?",
             (id, incarnation),
         )
         .await?;
@@ -717,10 +722,22 @@ impl Backbone for MysqlBackbone {
         Ok(())
     }
 
+    async fn close_issue(&self, issue_id: i64) -> Result<bool, StoreError> {
+        let mut c = self.pool.get().await?;
+        c.exec_drop(
+            "UPDATE issues SET resolve_time = NOW(6)
+             WHERE id = ? AND resolve_time IS NULL",
+            (issue_id,),
+        )
+        .await?;
+        Ok(c.affected_rows() == 1)
+    }
+
     async fn issues(&self, open_only: bool, limit: u32) -> Result<Vec<IssueRow>, StoreError> {
         let mut c = self.pool.get().await?;
         #[allow(clippy::type_complexity)]
         let rows: Vec<(
+            i64,
             String,
             String,
             String,
@@ -732,7 +749,7 @@ impl Backbone for MysqlBackbone {
         )> = c
             .exec(
                 concat!(
-                    "SELECT instance_id, incarnation, kind, message, ",
+                    "SELECT id, instance_id, incarnation, kind, message, ",
                     t!("first_time"),
                     ", ",
                     t!("last_time"),
@@ -747,8 +764,9 @@ impl Backbone for MysqlBackbone {
         Ok(rows
             .into_iter()
             .map(
-                |(instance_id, incarnation, kind, message, first, last, count, resolved)| {
+                |(id, instance_id, incarnation, kind, message, first, last, count, resolved)| {
                     IssueRow {
+                        id,
                         instance_id,
                         incarnation,
                         kind,
@@ -778,7 +796,50 @@ impl Backbone for MysqlBackbone {
             (keep,),
         )
         .await?;
+        c.exec_drop(
+            "DELETE FROM status_reports WHERE report_time < DATE_SUB(NOW(6), INTERVAL ? MICROSECOND)",
+            (keep,),
+        )
+        .await?;
         Ok(())
+    }
+
+    async fn report_status(
+        &self,
+        id: &str,
+        incarnation: &str,
+        report: &serde_json::Value,
+    ) -> Result<(), StoreError> {
+        let mut c = self.pool.get().await?;
+        c.exec_drop(
+            "INSERT INTO status_reports (instance_id, incarnation, report, report_time)
+             VALUES (?, ?, ?, NOW(6))
+             ON DUPLICATE KEY UPDATE incarnation = VALUES(incarnation),
+                 report = VALUES(report), report_time = VALUES(report_time)",
+            (id, incarnation, report.to_string()),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn status_reports(&self) -> Result<Vec<StatusReport>, StoreError> {
+        let mut c = self.pool.get().await?;
+        let rows: Vec<(String, String, String, i64)> = c
+            .query(concat!(
+                "SELECT instance_id, incarnation, report, ",
+                age!("report_time"),
+                " FROM status_reports ORDER BY instance_id"
+            ))
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(instance_id, incarnation, report, age_ms)| StatusReport {
+                instance_id,
+                incarnation,
+                report: serde_json::from_str(&report).unwrap_or_default(),
+                age_ms,
+            })
+            .collect())
     }
 }
 

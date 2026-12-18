@@ -16,10 +16,14 @@ pub(crate) struct SceneStatusResponse {
     pub enabled: bool,
     #[serde(flatten)]
     pub status: SceneStatus,
-    /// Cluster mode: where the scene runs (the status above is this
-    /// instance's view; elsewhere it's STOPPED here).
+    /// Cluster mode: where the scene runs. The request goes to the
+    /// instance running it (or, while none does, the one it's assigned
+    /// to), so the status above is that instance's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement: Option<Placement>,
+    /// Cluster mode: the instance that answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<String>,
 }
 
 /// Where the cluster's assigner placed an enabled scene.
@@ -37,7 +41,7 @@ pub(crate) struct Placement {
     path = "/by-id/{id}/status",
     operation_id = "scene-status",
     summary = "What the scene is doing: its state, and each node's state, queue and counters",
-    description = "In cluster mode the status is the answering instance's: `placement` says which instance runs the scene (or why none can). `state` is RUNNING, STOPPED (disabled, or not started since the server started), WAITING (a pre-flight check is running or waiting out retryable problems: `preflight`, `preflight_retry`; on a reload, the nodes keep running the old graph meanwhile) or FAILED (with `errors`). Per node: the plugin's state (LAUNCHING, WAITING, RUNNING, DISCONNECTED, UNHEALTHY, STOPPING, STOPPED, FAILED), launches and the last error; `counters` (emitted, received, dropped, mapping errors, restarts); and the inbound queue (depth, drops by reason, time blocked, spill).",
+    description = "In cluster mode any instance takes the request and passes it to the instance running the scene (or, while none does, the one it's assigned to): the status is that instance's (`answered_by`), and `placement` says which instance runs the scene (or why none can). `state` is RUNNING, STOPPED (disabled, or not started since the server started), WAITING (a pre-flight check is running or waiting out retryable problems: `preflight`, `preflight_retry`; on a reload, the nodes keep running the old graph meanwhile) or FAILED (with `errors`). Per node: the plugin's state (LAUNCHING, WAITING, RUNNING, DISCONNECTED, UNHEALTHY, STOPPING, STOPPED, FAILED), launches and the last error; `counters` (emitted, received, dropped, mapping errors, restarts); and the inbound queue (depth, drops by reason, time blocked, spill).",
     params(("id" = String, Path, description = "Scene ID")),
     responses(
         (status = 200, description = "Status", body = SceneStatusResponse),
@@ -62,6 +66,7 @@ pub(super) async fn scene_status(
         enabled: scene.enabled,
         status,
         placement,
+        answered_by: crate::modules::cluster::instance_id().map(str::to_string),
     }))
 }
 

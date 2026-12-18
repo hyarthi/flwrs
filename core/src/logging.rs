@@ -150,6 +150,13 @@ pub fn main_logger() -> &'static dyn log::Log {
 }
 
 /// Installs [`main_logger`] as the global `log` logger and sets the max level.
+/// Tags every record logged from now on with `[<tag>]` (cluster mode: the
+/// instance id, so the lines of several instances can be told apart). Set
+/// once; later calls are ignored.
+pub fn set_tag(tag: impl Into<String>) {
+    let _ = loglog::TAG.set(tag.into());
+}
+
 pub fn init_main_logger() -> Result<(), log::SetLoggerError> {
     let logger = &*MAIN_LOGGER;
     log::set_logger(logger)?;

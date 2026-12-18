@@ -288,12 +288,24 @@ impl OtlpConfig {
             .unwrap_or_else(|| "flwrs".into());
         resource.insert("service.name".into(), service_name);
         resource.insert("service.version".into(), env!("CARGO_PKG_VERSION").into());
+        // In cluster mode: the cluster's instance id (unless configured), and
+        // the instance's labels, as `flwrs.label.<key>`.
+        let cluster = crate::modules::cluster::identity();
         let instance = self
             .service_instance_id
             .clone()
             .or_else(|| resource.get("service.instance.id").cloned())
+            .or_else(|| cluster.as_ref().map(|(id, _)| id.clone()))
             .unwrap_or_else(|| ulid::Ulid::generate().to_string());
         resource.insert("service.instance.id".into(), instance);
+        if let Some((id, labels)) = cluster {
+            resource.insert("flwrs.cluster.instance.id".into(), id);
+            for (key, value) in labels {
+                resource
+                    .entry(format!("flwrs.label.{key}"))
+                    .or_insert(value);
+            }
+        }
         Otlp {
             endpoint,
             headers,

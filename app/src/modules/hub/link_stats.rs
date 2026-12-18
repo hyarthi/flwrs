@@ -123,7 +123,8 @@ impl LinkStats {
 
 /// The hub's connections right now, and its refusals so far (connections
 /// not tied to a node).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, ToSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize, ToSchema)]
+#[serde(default)]
 pub(crate) struct HubConnections {
     /// Connections past the handshake (at most one per node).
     pub connected: u64,

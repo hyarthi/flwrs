@@ -1,0 +1,40 @@
+# The instances' own channel (change notices over UDP, plugins and API calls
+# passed between them over TCP). Headless: each pod advertises its IP; the
+# StatefulSet needs it as its serviceName.
+apiVersion: v1
+kind: Service
+metadata:
+  name: flwrs-internal
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: internal-tcp
+      port: 7402
+      protocol: TCP
+    - name: internal-udp
+      port: 7402
+      protocol: UDP
+---
+# The API and web UI: any ready instance answers for the whole cluster.
+apiVersion: v1
+kind: Service
+metadata:
+  name: flwrs
+spec:
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+# The hub, for remote plugins (local ones connect over loopback). Make it a
+# LoadBalancer (or NodePort) for plugins outside the Kubernetes cluster.
+apiVersion: v1
+kind: Service
+metadata:
+  name: flwrs-hub
+spec:
+  ports:
+    - name: hub
+      port: 7400
+      targetPort: hub

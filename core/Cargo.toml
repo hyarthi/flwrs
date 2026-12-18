@@ -19,6 +19,7 @@ flexi_logger.workspace = true
 clap.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+ulid.workspace = true
 rusqlite.workspace = true
 deadpool.workspace = true
 serde_json.workspace = true
@@ -51,7 +52,6 @@ syslog.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-ulid.workspace = true
 
 [lib]
 # No doc examples to run: rustdoc would still take seconds per crate.

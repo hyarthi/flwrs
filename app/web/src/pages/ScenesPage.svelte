@@ -10,6 +10,9 @@
   import Switch from '../components/Switch.svelte';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import NewSceneDialog from '../components/scenes/NewSceneDialog.svelte';
+  import Pager from '../components/Pager.svelte';
+  import { fitRows } from '../lib/fitRows';
+  import { RemotePaging } from '../lib/paging.svelte';
   import ExportDialog from '../components/scenes/ExportDialog.svelte';
   import { ApiError } from '../lib/api';
   import { navigate } from '../lib/router.svelte';
@@ -34,9 +37,14 @@
   const rateTracker = new Rates();
   let rates = $state(new Map<string, number>());
 
-  const stream = openStream('/scenes/stream', {
-    scenes: (event: { scenes: SceneRow[] }) => {
+  // One page at a time: the server reads, checks and sends only that page,
+  // with the total matching the search. Another page, size or search opens
+  // a new stream.
+  const list = new RemotePaging(20, { sizes: [20, 50, 100, 200], key: 'flwrs.scenes.rowsPerPage', fit: true });
+  const handlers = {
+    scenes: (event: { scenes: SceneRow[]; total: number }) => {
       rows = event.scenes;
+      list.answered(event.total);
       listError = null;
     },
     status: (event: StatusEvent) => {
@@ -48,15 +56,14 @@
     stream_error: (event: { error: string }) => {
       listError = event.error;
     },
+  };
+  let stream = $state<ReturnType<typeof openStream> | null>(null);
+  $effect(() => {
+    const opened = openStream(`/scenes/stream?${list.params}`, handlers);
+    stream = opened;
+    return () => opened.close();
   });
-  $effect(() => () => stream.close());
-
-  // ---- filter ----
-
-  let filter = $state('');
-  const shown = $derived(
-    (rows ?? []).filter((r) => !filter.trim() || r.name.toLowerCase().includes(filter.trim().toLowerCase())),
-  );
+  const page = $derived(list.info(rows?.length ?? 0));
 
   // ---- notices ----
 
@@ -168,9 +175,9 @@
 >
   <Page>
     {#snippet actions()}
-      <input class="input filter" type="search" placeholder="Filter by name" aria-label="Filter scenes by name" bind:value={filter} />
-      <span class="live" class:on={stream.state === 'live'} title={stream.state === 'live' ? 'Live updates' : 'Reconnecting…'}>
-        <span class="dot"></span>{stream.state === 'live' ? 'Live' : 'Reconnecting…'}
+      <input class="input filter" type="search" placeholder="Name or id" aria-label="Search the scenes by name or id" value={list.query} oninput={(e) => (list.query = e.currentTarget.value)} />
+      <span class="live" class:on={stream?.state === 'live'} title={stream?.state === 'live' ? 'Live updates' : 'Reconnecting…'}>
+        <span class="dot"></span>{stream?.state === 'live' ? 'Live' : 'Reconnecting…'}
       </span>
       <button class="btn" type="button" onclick={() => picker.click()} disabled={importing}>
         <Upload size={16} strokeWidth={1.75} />{importing ? 'Importing…' : 'Import'}
@@ -202,7 +209,7 @@
 
     {#if rows === null}
       <div class="card empty muted">Loading scenes…</div>
-    {:else if rows.length === 0}
+    {:else if rows.length === 0 && list.total === 0 && !list.query.trim()}
       <div class="card empty">
         <Workflow size={32} strokeWidth={1.5} />
         <h2>No scenes yet</h2>
@@ -213,7 +220,7 @@
         </div>
       </div>
     {:else}
-      <div class="card table-card">
+      <div class="card table-card" use:fitRows={{ paging: list, row: 50 }}>
         <table class="table">
           <thead>
             <tr>
@@ -227,7 +234,7 @@
             </tr>
           </thead>
           <tbody>
-            {#each shown as row (row.id)}
+            {#each rows ?? [] as row (row.id)}
               {@const state = stateOf(row)}
               <tr>
                 <td>
@@ -248,7 +255,9 @@
                       {row.warnings.length} {row.warnings.length === 1 ? 'warning' : 'warnings'}
                     </span>
                   {/if}
-                  {#if !row.problems.length && !row.warnings.length}
+                  {#if !row.checked}
+                    <span class="muted">Checking…</span>
+                  {:else if !row.problems.length && !row.warnings.length}
                     <span class="muted">OK</span>
                   {/if}
                 </td>
@@ -271,10 +280,11 @@
                 </td>
               </tr>
             {:else}
-              <tr><td colspan="7" class="muted">No scene matches “{filter}”.</td></tr>
+              <tr><td colspan="7" class="muted">No scene matches “{list.query}”.</td></tr>
             {/each}
           </tbody>
         </table>
+        <Pager {page} onpage={(n) => (list.page = n)} label="scenes" sizes={list.sizes} size={list.choice} onsize={(n) => (list.size = n)} />
       </div>
     {/if}
   </Page>

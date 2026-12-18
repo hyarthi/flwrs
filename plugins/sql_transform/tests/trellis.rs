@@ -28,6 +28,8 @@ struct Db {
     pg: Postgres,
     url: String,
     schema: String,
+    /// Drops the schema when the test ends.
+    _cleanup: flwrs_plugin_kit::sql::testing::Cleanup,
 }
 
 impl Db {
@@ -39,14 +41,7 @@ impl Db {
         let pg = Postgres::connect(&config, &Credentials::default())
             .await
             .unwrap();
-        let schema = format!(
-            "trellis_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
+        let schema = flwrs_plugin_kit::sql::testing::test_name();
         let client = pg.client().await.unwrap();
         for sql in [
             format!("CREATE SCHEMA {schema}"),
@@ -64,6 +59,7 @@ impl Db {
         }
         Some(Db {
             pg,
+            _cleanup: flwrs_plugin_kit::sql::postgres::drop_later(&config, &schema),
             url: config.url,
             schema,
         })
@@ -204,9 +200,9 @@ const MYSQL_SETUP: &[&str] = &[
 /// A fresh database on each MySQL / MariaDB server named
 /// (`FLWRS_TEST_MYSQL`, `FLWRS_TEST_MARIADB`; none without them), `setup`
 /// run in it: (server, its URL as test files take it, `${mysql}`).
-async fn mysql(setup: &[&str]) -> Vec<(String, String)> {
+async fn mysql(setup: &[&str]) -> Vec<(String, String, flwrs_plugin_kit::sql::testing::Cleanup)> {
     let mut out = vec![];
-    for (server, config) in flwrs_plugin_kit::sql::mysql::test_configs().await {
+    for (server, config, cleanup) in flwrs_plugin_kit::sql::mysql::test_configs().await {
         let my = flwrs_plugin_kit::sql::mysql::Mysql::connect(
             &config,
             &flwrs_plugin_kit::sql::Credentials::default(),
@@ -216,14 +212,14 @@ async fn mysql(setup: &[&str]) -> Vec<(String, String)> {
         for sql in setup {
             my.execute(sql, vec![]).await.unwrap();
         }
-        out.push((server, config.url));
+        out.push((server, config.url, cleanup));
     }
     out
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn follows_the_plugin_protocol_with_mysql() {
-    for (server, url) in mysql(MYSQL_SETUP).await {
+    for (server, url, _drop) in mysql(MYSQL_SETUP).await {
         let text = std::fs::read_to_string(dir().join("mysql_lookup.json"))
             .unwrap()
             .replace("${mysql}", &url);
@@ -241,7 +237,7 @@ async fn follows_the_plugin_protocol_with_mysql() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn behaves_with_mysql() {
-    for (server, url) in mysql(MYSQL_SETUP).await {
+    for (server, url, _drop) in mysql(MYSQL_SETUP).await {
         for file in [
             "mysql_lookup.test.toml",
             "mysql_insert.test.toml",

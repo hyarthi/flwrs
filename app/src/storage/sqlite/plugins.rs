@@ -1,7 +1,9 @@
 use crate::modules::plugin::service::{NewPlugin, Plugin};
+use crate::storage::PageQuery;
 use chrono::Local;
 use flwrs_core::sqlite::SqlTime;
-use flwrs_core::sqlite::rusqlite::{Connection, Result, params};
+use flwrs_core::sqlite::rusqlite::types::Value;
+use flwrs_core::sqlite::rusqlite::{Connection, Result, params, params_from_iter};
 
 use super::rows::{self, all};
 
@@ -12,6 +14,32 @@ pub(super) fn get(c: &Connection, id: &str) -> Result<Plugin> {
 
 pub(super) fn list(c: &Connection) -> Result<Vec<Plugin>> {
     all(c, "SELECT * FROM plugins ORDER BY id", [], rows::plugin)
+}
+
+/// The search's condition (id, name, type) and its values, from `?1`.
+fn search_where(query: &PageQuery) -> (String, Vec<Value>) {
+    let patterns = query.like_patterns();
+    let sql = rows::search_cond(&["id", "name", "\"type\""], patterns.len(), 1);
+    (sql, patterns.into_iter().map(Value::Text).collect())
+}
+
+pub(super) fn page(c: &Connection, query: &PageQuery) -> Result<Vec<Plugin>> {
+    let (cond, mut values) = search_where(query);
+    let n = values.len();
+    let sql = format!(
+        "SELECT * FROM plugins WHERE {cond} ORDER BY id LIMIT ?{} OFFSET ?{}",
+        n + 1,
+        n + 2
+    );
+    values.push(Value::Integer(query.limit));
+    values.push(Value::Integer(query.offset));
+    all(c, &sql, params_from_iter(values), rows::plugin)
+}
+
+pub(super) fn count(c: &Connection, query: &PageQuery) -> Result<i64> {
+    let (cond, values) = search_where(query);
+    c.prepare_cached(&format!("SELECT COUNT(*) FROM plugins WHERE {cond}"))?
+        .query_row(params_from_iter(values), |r| r.get(0))
 }
 
 pub(super) fn insert(c: &Connection, p: &NewPlugin) -> Result<Plugin> {

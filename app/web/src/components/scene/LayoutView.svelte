@@ -42,7 +42,7 @@
     createDraftEdge,
     createDraftNode,
     edgeMessages,
-    listPlugins,
+    pluginsByIds,
     messagesFor,
     pluginIconUrl,
     removeDraftEdge,
@@ -68,30 +68,43 @@
   const sceneId = $derived(view.scene.id);
   const flow = useSvelteFlow();
 
-  // ---- plugins (the palette, node icons and colours) ----
+  // ---- plugins (node icons and colours) ----
 
-  let plugins = $state<Plugin[] | null>(null);
-  let pluginsError = $state<string | null>(null);
-  listPlugins()
-    .then((list) => (plugins = list))
-    .catch((e) => (pluginsError = `Couldn't load the plugins: ${e instanceof Error ? e.message : e}`));
-  const pluginById = $derived(new Map((plugins ?? []).map((p) => [p.id, p])));
+  // The plugins this canvas' nodes use, asked for by id as nodes show up;
+  // the palette pages through the rest and adds what it loaded.
+  let pluginById = $state(new Map<string, Plugin>());
+  /** Ids asked for already (one that isn't installed stays unknown). */
+  const askedPlugins = new Set<string>();
+  function knowPlugins(list: Plugin[]) {
+    if (list.length) pluginById = new Map([...pluginById, ...list.map((p) => [p.id, p] as const)]);
+  }
 
   // ---- tunnels (the other ends of this scene's tunnel nodes) ----
 
-  let tunnels = $state<TunnelInfo[]>([]);
+  /** null until the first answer: the other ends aren't known yet (not "none"). */
+  let tunnels = $state<TunnelInfo[] | null>(null);
+  let tunnelsError = $state<string | null>(null);
   $effect(() => {
     void view.scene.revision;
     void view.draft;
     listTunnels()
-      .then((list) => (tunnels = list))
-      .catch(() => {});
+      .then((list) => {
+        tunnels = list;
+        tunnelsError = null;
+      })
+      .catch((e) => (tunnelsError = e instanceof Error ? e.message : String(e)));
   });
 
   function tunnelOf(n: GraphNode): FlowNodeData['tunnel'] {
     if (!isTunnel(n.plugin_id)) return null;
     const id = broadcastIdOf(n.config);
     if (!id) return { text: 'no broadcast id', title: 'Set its broadcast id in its settings', href: null, missing: true };
+    const arrow = n.plugin_id === TUNNEL_SINK ? '⇢' : '⇠';
+    if (!tunnels) {
+      return tunnelsError
+        ? { text: `${arrow} ${id} · ?`, title: `Couldn't list the tunnels: ${tunnelsError}`, href: null, missing: false }
+        : { text: `${arrow} ${id}`, title: 'Looking for the other end…', href: null, missing: false, loading: true };
+    }
     const info = tunnels.find((t) => t.broadcast_id === id);
     if (n.plugin_id === TUNNEL_SINK) {
       const sources = (info?.sources ?? []).filter((s) => s.node_id !== n.id);
@@ -135,6 +148,18 @@
   const focus = provideGroupFocus();
   const sceneGroups = $derived<SceneGroup[]>((view.draft?.settings ?? view.scene).groups ?? []);
   const groupMembers = $derived(membersByGroup(graphNodes));
+
+  $effect(() => {
+    const missing = [...new Set(graphNodes.map((n) => n.plugin_id))].filter((id) => !askedPlugins.has(id));
+    if (!missing.length) return;
+    for (const id of missing) askedPlugins.add(id);
+    pluginsByIds(missing)
+      .then(knowPlugins)
+      .catch(() => {
+        // Asked again with the next change.
+        for (const id of missing) askedPlugins.delete(id);
+      });
+  });
   const groupColor = $derived(groupColors(sceneGroups.map((g) => g.id)));
   const groupLevels = $derived(nesting(sceneGroups, groupMembers));
   /** Whose frames show; `null` = none. */
@@ -812,7 +837,7 @@
 <svelte:window {onkeydown} {oncopy} {onpaste} />
 
 <div class="layout">
-  <Palette bind:this={palette} {plugins} error={pluginsError} onadd={addAtCenter} />
+  <Palette bind:this={palette} onloaded={knowPlugins} onadd={addAtCenter} />
   <div class="main">
     <DraftBar bind:this={draftBar} {view} {check} onfocus={(id) => flow.fitView({ nodes: [{ id }], padding: 0.6, maxZoom: 1.25, duration: 300 })} onerror={fail} />
     {#if notice}

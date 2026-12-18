@@ -19,6 +19,8 @@ pub(crate) fn features() -> Vec<&'static str> {
     for (on, name) in [
         (cfg!(feature = "web-ui"), "web-ui"),
         (cfg!(feature = "mapping-lua"), "mapping-lua"),
+        (cfg!(feature = "mapping-template"), "mapping-template"),
+        (cfg!(feature = "mapping-formats"), "mapping-formats"),
         (cfg!(feature = "otel"), "otel"),
         (cfg!(feature = "telemetry-file"), "telemetry-file"),
         (cfg!(feature = "remote"), "remote"),

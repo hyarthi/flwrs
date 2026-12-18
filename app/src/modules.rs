@@ -15,6 +15,7 @@ pub(crate) mod lua_api;
 pub(crate) mod mapping;
 pub(crate) mod node_config;
 pub(crate) mod node_logs;
+pub(crate) mod paging;
 pub(crate) mod plugin;
 pub(crate) mod rate_limit;
 pub(crate) mod reservations;

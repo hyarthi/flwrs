@@ -229,6 +229,72 @@ pub fn test_store() -> Option<MysqlStore> {
     test_store_from("FLWRS_TEST_MYSQL")
 }
 
+/// Tests: a fresh database name on `store` and the clean-up that drops it
+/// when the test ends, and the databases of tests killed before their end
+/// ([`crate::testing::stale`]).
+#[doc(hidden)]
+pub fn test_database(store: &MysqlStore) -> (String, crate::testing::Cleanup) {
+    let name = crate::testing::test_name();
+    let cleanup = drop_database_later(store, &name);
+    (name, cleanup)
+}
+
+/// Tests: drops `database` when the returned clean-up is dropped (and stale
+/// test databases with it).
+#[doc(hidden)]
+pub fn drop_database_later(store: &MysqlStore, database: &str) -> crate::testing::Cleanup {
+    let store = store.clone();
+    let database = database.to_string();
+    crate::testing::Cleanup::new(async move {
+        let Ok(opts) = options(&store) else {
+            return;
+        };
+        let Ok(mut conn) = Conn::new(opts).await else {
+            return;
+        };
+        let _ = conn.query_drop("SET SESSION lock_wait_timeout = 2").await;
+        let mut names = vec![database];
+        if let Ok(found) = conn
+            .query::<String, _>(
+                "SELECT schema_name FROM information_schema.schemata \
+                 WHERE schema_name LIKE 'test!_%' ESCAPE '!'",
+            )
+            .await
+        {
+            names.extend(found.into_iter().filter(|n| crate::testing::stale(n)));
+        }
+        for name in names {
+            if !valid_database(&name) {
+                continue;
+            }
+            // The test is over: sessions still in that database (holding
+            // its metadata locks) are ended first.
+            for _ in 0..3 {
+                if let Ok(ids) = conn
+                    .exec::<u64, _, _>(
+                        "SELECT id FROM information_schema.processlist \
+                         WHERE db = ? AND id <> CONNECTION_ID()",
+                        (name.as_str(),),
+                    )
+                    .await
+                {
+                    for id in ids {
+                        let _ = conn.query_drop(format!("KILL {id}")).await;
+                    }
+                }
+                if conn
+                    .query_drop(format!("DROP DATABASE IF EXISTS `{name}`"))
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+        }
+        let _ = conn.disconnect().await;
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

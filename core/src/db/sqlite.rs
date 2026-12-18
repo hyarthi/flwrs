@@ -67,6 +67,8 @@ impl DbConfig {
 pub struct Database {
     id: String,
     pub pool: Pool,
+    /// The last migration this build has for it.
+    pub(crate) known: Version,
 }
 
 pub async fn build_db(name: &str, config: DbConfig) -> Result<Database, DbError> {
@@ -91,12 +93,18 @@ pub async fn build_db(name: &str, config: DbConfig) -> Result<Database, DbError>
     Ok(Database {
         id: name.to_string(),
         pool,
+        known: Version::default(),
     })
 }
 
 #[derive(Embed)]
 #[folder = "resources/migrations/sqlite/"]
 struct MigrationDefs;
+
+const FLOOR_QUERY_SQLITE: &str = "SELECT version_major, version_minor, version_patch, build_number \
+     FROM migrations WHERE state = ?1 AND breaking = 1 \
+     ORDER BY version_major DESC, version_minor DESC, version_patch DESC, build_number DESC \
+     LIMIT 1";
 
 /// SQLite stores a migration's state as its number.
 struct State(MigrationState);
@@ -115,8 +123,42 @@ impl Target for Database {
     async fn init(&self) -> Result<(), DbError> {
         let migrations_file = MigrationDefs::get("migrator.sql").ok_or(DbError::MigratorNoFile)?;
         let script = str::from_utf8(migrations_file.data.as_ref())?.to_string();
-        self.pool.call(move |c| c.execute_batch(&script)).await?;
+        self.pool
+            .call(move |c| {
+                c.execute_batch(&script)?;
+                // Tables made before the column existed.
+                let has: bool = c.query_row(
+                    "SELECT count(*) > 0 FROM pragma_table_info('migrations') WHERE name = 'breaking'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if !has {
+                    c.execute_batch(
+                        "ALTER TABLE migrations ADD COLUMN breaking INTEGER NOT NULL DEFAULT 0",
+                    )?;
+                }
+                Ok(())
+            })
+            .await?;
         Ok(())
+    }
+
+    async fn compat_floor(&self) -> Result<Version, DbError> {
+        let row = self
+            .pool
+            .call(|c| {
+                c.query_row(FLOOR_QUERY_SQLITE, [State(MigrationState::Done)], |r| {
+                    Ok(Version {
+                        major: r.get(0)?,
+                        minor: r.get(1)?,
+                        patch: r.get(2)?,
+                        build_number: r.get(3)?,
+                    })
+                })
+                .optional()
+            })
+            .await?;
+        Ok(row.unwrap_or_default())
     }
 
     /// Highest version whose migration completed successfully, or `0.0.0-0`.
@@ -157,19 +199,20 @@ impl Target for Database {
         let mut conn = db.pool.get().await?;
 
         log::trace!("Migrator [{database}]: [{version}]: recording start.");
-        let (file_name, file_hash) = (
+        let (file_name, file_hash, breaking) = (
             migration_def.file_name.clone(),
             migration_def.file_hash.clone(),
+            migration_def.breaking,
         );
         let id: i64 = conn
             .call(move |c| {
                 c.query_row(
                     "INSERT INTO migrations (\
                         version_major, version_minor, version_patch, build_number, \
-                        file_name, file_hash, start_time, state) \
-                     VALUES ( ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 ) \
+                        file_name, file_hash, start_time, state, breaking) \
+                     VALUES ( ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 ) \
                      ON CONFLICT (version_major, version_minor, version_patch, build_number) \
-                     DO UPDATE SET file_name = ?5, file_hash = ?6, start_time = ?7, finish_time = NULL, state = ?8 \
+                     DO UPDATE SET file_name = ?5, file_hash = ?6, start_time = ?7, finish_time = NULL, state = ?8, breaking = ?9 \
                      RETURNING id",
                     params![
                         version.major,
@@ -180,6 +223,7 @@ impl Target for Database {
                         file_hash,
                         SqlTime(Local::now()),
                         State(MigrationState::Started),
+                        breaking,
                     ],
                     |r| r.get(0),
                 )
@@ -264,6 +308,85 @@ mod tests {
             def("0.9.0-1.down.sql", "DROP TABLE a;"),
             def("0.10.0-1.down.sql", "DROP TABLE b;"),
         ]
+    }
+
+    /// Rolling upgrades: a newer build's expand-only migrations leave the
+    /// schema usable by an older one; a breaking one raises the floor past
+    /// it, and the older build refuses the schema.
+    #[tokio::test]
+    async fn an_older_build_works_on_a_newer_schema_down_to_its_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let path = path.to_string_lossy().into_owned();
+        let migrations = |ups: Vec<MigrationDef>| {
+            crate::db::Migrations::default().with("sqlite", ups, Vec::new())
+        };
+        let v1 = || vec![def("1.0.0-1.up.sql", "CREATE TABLE a (id INTEGER);")];
+        let v2 = || {
+            let mut ups = v1();
+            ups.push(def("1.0.0-2.up.sql", "ALTER TABLE a ADD COLUMN b TEXT;"));
+            ups
+        };
+        let v3 = || {
+            let mut ups = v2();
+            ups.push(def(
+                "1.0.0-3.up.sql",
+                "-- flwrs:breaking\nALTER TABLE a DROP COLUMN b;",
+            ));
+            ups
+        };
+        let open = |ups| crate::db::build_db_at("test", &path, migrations(ups), None);
+
+        let old = open(v1()).await.unwrap();
+        let newer = open(v2()).await.unwrap();
+        let state = newer.compat().await.unwrap();
+        assert_eq!(state.current, Version::new(1, 0, 0, 2));
+        assert_eq!(state.floor, Version::default());
+        // The older build, already running and started again: still fine.
+        let seen = old.compat().await.unwrap();
+        assert_eq!(seen.known, Version::new(1, 0, 0, 1));
+        assert!(seen.compatible());
+        open(v1()).await.unwrap();
+
+        open(v3()).await.unwrap();
+        let seen = old.compat().await.unwrap();
+        assert_eq!(seen.floor, Version::new(1, 0, 0, 3));
+        assert!(
+            !seen.compatible(),
+            "the running older build sees it can't go on"
+        );
+        let refused = open(v2()).await.err().expect("refused below the floor");
+        assert!(
+            matches!(refused, DbError::Incompatible { known, floor, .. }
+                if known == Version::new(1, 0, 0, 2) && floor == Version::new(1, 0, 0, 3)),
+            "{refused}"
+        );
+    }
+
+    /// A `migrations` table made before the `breaking` column gets it.
+    #[tokio::test]
+    async fn an_old_migrations_table_gets_the_breaking_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = temp_db(&dir).await;
+        db.pool
+            .call(|c| {
+                c.execute_batch(
+                    "CREATE TABLE migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                     version_major INTEGER NOT NULL, version_minor INTEGER NOT NULL, \
+                     version_patch INTEGER NOT NULL, build_number INTEGER NOT NULL, \
+                     file_name TEXT NOT NULL, file_hash TEXT NOT NULL, start_time DATETIME NOT NULL, \
+                     finish_time DATETIME NULL, state INTEGER NOT NULL)",
+                )
+            })
+            .await
+            .unwrap();
+        let migrator = Migrator::new(&db, ups(), downs()).await.unwrap();
+        migrator.migrate_up(&db, None).await.unwrap();
+        assert_eq!(db.compat_floor().await.unwrap(), Version::default());
+        assert_eq!(
+            db.current_version().await.unwrap(),
+            Version::new(0, 10, 0, 1)
+        );
     }
 
     #[test]

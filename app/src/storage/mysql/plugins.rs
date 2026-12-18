@@ -2,6 +2,7 @@ use crate::modules::plugin::service::{NewPlugin, Plugin};
 
 use super::rows::{self, at};
 use super::{Result, all, exec, now, one, v};
+use crate::storage::PageQuery;
 use flwrs_core::mysql::mysql_async::Conn;
 use flwrs_core::store::StoreError;
 
@@ -17,6 +18,32 @@ pub(super) async fn get(c: &mut Conn, id: &str) -> Result<Plugin> {
 
 pub(super) async fn list(c: &mut Conn) -> Result<Vec<Plugin>> {
     all(c, "SELECT * FROM plugins ORDER BY id", vec![], rows::plugin).await
+}
+
+const SEARCHED: [&str; 3] = ["id", "\"name\"", "\"type\""];
+
+pub(super) async fn page(c: &mut Conn, query: &PageQuery) -> Result<Vec<Plugin>> {
+    let (cond, mut values) = super::search_cond(&SEARCHED, &query.like_patterns());
+    values.push(v(query.limit));
+    values.push(v(query.offset));
+    all(
+        c,
+        &format!("SELECT * FROM plugins WHERE {cond} ORDER BY id LIMIT ? OFFSET ?"),
+        values,
+        rows::plugin,
+    )
+    .await
+}
+
+pub(super) async fn count(c: &mut Conn, query: &PageQuery) -> Result<i64> {
+    let (cond, values) = super::search_cond(&SEARCHED, &query.like_patterns());
+    one(
+        c,
+        &format!("SELECT COUNT(*) FROM plugins WHERE {cond}"),
+        values,
+        |r| at(r, 0),
+    )
+    .await
 }
 
 pub(super) async fn insert(c: &mut Conn, p: &NewPlugin) -> Result<Plugin> {

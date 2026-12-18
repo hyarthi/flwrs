@@ -7,8 +7,13 @@
 //! Every datagram is signed with the cluster secret (HMAC-SHA256); unsigned
 //! or wrongly signed ones are refused and counted.
 //!
-//! Layout: `FLWG` · version byte (1) · counter (i64, big-endian) · sender id
+//! Layout: `FLWG` · format byte (1) · counter (i64, big-endian) · sender id
 //! length (u8) · sender id · tag (32 bytes, over everything before it).
+//!
+//! Instances of different versions share a cluster during an upgrade: a
+//! correctly signed datagram of a format this build doesn't know (a newer
+//! one's) is taken as a notice of some change ([`Received::Changed`]), never
+//! refused. A new format must keep the tag last, over everything before it.
 
 use aws_lc_rs::hmac;
 use std::net::SocketAddr;
@@ -17,14 +22,18 @@ use tokio::net::UdpSocket;
 const MAGIC: &[u8; 4] = b"FLWG";
 const FORMAT: u8 = 1;
 const TAG_LEN: usize = 32;
-/// The largest datagram this format makes (an id is at most 128 bytes).
-const MAX_LEN: usize = 4 + 1 + 8 + 1 + 255 + TAG_LEN;
+/// The largest datagram read: this format's are under 300 bytes; newer
+/// formats' up to this still verify.
+const MAX_LEN: usize = 2048;
 
 /// A notice received.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Received {
     /// Signed by a member.
     Notice { sender: String, version: i64 },
+    /// Signed by a member, in a format this build doesn't know (a newer
+    /// version's): something changed, read again.
+    Changed,
     /// Not a notice of this cluster (bad format or signature), and where it
     /// came from.
     Refused(SocketAddr),
@@ -75,10 +84,16 @@ impl Gossip {
         let mut buf = [0u8; MAX_LEN + 1];
         loop {
             let (n, from) = self.socket.recv_from(&mut buf).await?;
+            if n > MAX_LEN {
+                return Ok(Received::Refused(from));
+            }
             match decode(&self.key, &buf[..n]) {
-                Some((sender, _)) if sender == self.me => continue,
-                Some((sender, version)) => return Ok(Received::Notice { sender, version }),
-                None => return Ok(Received::Refused(from)),
+                Decoded::Notice(sender, _) if sender == self.me => continue,
+                Decoded::Notice(sender, version) => {
+                    return Ok(Received::Notice { sender, version });
+                }
+                Decoded::OtherFormat => return Ok(Received::Changed),
+                Decoded::Refused => return Ok(Received::Refused(from)),
             }
         }
     }
@@ -86,7 +101,7 @@ impl Gossip {
 
 fn encode(key: &hmac::Key, me: &str, version: i64) -> Vec<u8> {
     let id = &me.as_bytes()[..me.len().min(255)];
-    let mut out = Vec::with_capacity(MAX_LEN);
+    let mut out = Vec::with_capacity(4 + 1 + 8 + 1 + id.len() + TAG_LEN);
     out.extend_from_slice(MAGIC);
     out.push(FORMAT);
     out.extend_from_slice(&version.to_be_bytes());
@@ -97,15 +112,36 @@ fn encode(key: &hmac::Key, me: &str, version: i64) -> Vec<u8> {
     out
 }
 
-/// The sender and counter of a well-formed, correctly signed datagram.
-fn decode(key: &hmac::Key, datagram: &[u8]) -> Option<(String, i64)> {
-    let (body, tag) = datagram.split_at_checked(datagram.len().checked_sub(TAG_LEN)?)?;
-    hmac::verify(key, body, tag).ok()?;
-    let rest = body.strip_prefix(MAGIC)?;
-    let (&format, rest) = rest.split_first()?;
-    if format != FORMAT {
-        return None;
+/// What a datagram is.
+#[derive(Debug, PartialEq)]
+enum Decoded {
+    /// Well-formed and correctly signed: the sender and counter.
+    Notice(String, i64),
+    /// Correctly signed, another format.
+    OtherFormat,
+    Refused,
+}
+
+fn decode(key: &hmac::Key, datagram: &[u8]) -> Decoded {
+    let Some(at) = datagram.len().checked_sub(TAG_LEN) else {
+        return Decoded::Refused;
+    };
+    let (body, tag) = datagram.split_at(at);
+    if hmac::verify(key, body, tag).is_err() {
+        return Decoded::Refused;
     }
+    match body.strip_prefix(MAGIC).and_then(|rest| rest.split_first()) {
+        Some((&FORMAT, rest)) => match notice(rest) {
+            Some((sender, version)) => Decoded::Notice(sender, version),
+            None => Decoded::Refused,
+        },
+        Some(_) => Decoded::OtherFormat,
+        None => Decoded::Refused,
+    }
+}
+
+/// Format 1 after its byte: the counter and the sender.
+fn notice(rest: &[u8]) -> Option<(String, i64)> {
     let (version, rest) = rest.split_at_checked(8)?;
     let version = i64::from_be_bytes(version.try_into().ok()?);
     let (&len, id) = rest.split_first()?;
@@ -126,16 +162,40 @@ mod tests {
     fn datagrams_round_trip_and_tampering_is_refused() {
         let key = hmac::Key::new(hmac::HMAC_SHA256, SECRET);
         let datagram = encode(&key, "node-1", 42);
-        assert_eq!(decode(&key, &datagram), Some(("node-1".into(), 42)));
+        assert_eq!(
+            decode(&key, &datagram),
+            Decoded::Notice("node-1".into(), 42)
+        );
         let other = hmac::Key::new(hmac::HMAC_SHA256, b"another secret, 16+");
-        assert_eq!(decode(&other, &datagram), None, "another cluster's secret");
+        assert_eq!(
+            decode(&other, &datagram),
+            Decoded::Refused,
+            "another cluster's secret"
+        );
         for i in 0..datagram.len() {
             let mut bad = datagram.clone();
             bad[i] ^= 1;
-            assert_eq!(decode(&key, &bad), None, "byte {i} flipped");
+            assert_eq!(decode(&key, &bad), Decoded::Refused, "byte {i} flipped");
         }
-        assert_eq!(decode(&key, &datagram[..datagram.len() - 1]), None);
-        assert_eq!(decode(&key, b""), None);
+        assert_eq!(
+            decode(&key, &datagram[..datagram.len() - 1]),
+            Decoded::Refused
+        );
+        assert_eq!(decode(&key, b""), Decoded::Refused);
+    }
+
+    /// A newer version's format, signed: a change, not a forgery.
+    #[test]
+    fn a_signed_datagram_of_another_format_is_a_change() {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, SECRET);
+        let mut newer = MAGIC.to_vec();
+        newer.push(2);
+        newer.extend_from_slice(b"whatever format 2 carries, of any length");
+        let tag = hmac::sign(&key, &newer);
+        newer.extend_from_slice(tag.as_ref());
+        assert_eq!(decode(&key, &newer), Decoded::OtherFormat);
+        let other = hmac::Key::new(hmac::HMAC_SHA256, b"another secret, 16+");
+        assert_eq!(decode(&other, &newer), Decoded::Refused);
     }
 
     #[tokio::test]

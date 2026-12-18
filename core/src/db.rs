@@ -39,6 +39,33 @@ pub enum DbError {
         store: String,
         backend: &'static str,
     },
+    #[error(
+        "database \"{database}\": its schema ({current}) needs a newer build: this one knows \
+         migrations up to {known}, the schema works only with builds that know {floor} or later"
+    )]
+    Incompatible {
+        database: String,
+        known: Version,
+        current: Version,
+        floor: Version,
+    },
+}
+
+/// Where a database's schema stands for this build (rolling upgrades):
+/// `known`, the last migration this build has; `current`, the schema's;
+/// `floor`, the oldest migration a build must know to work on it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Compat {
+    pub known: Version,
+    pub current: Version,
+    pub floor: Version,
+}
+
+impl Compat {
+    /// Whether this build may still work on the schema.
+    pub fn compatible(&self) -> bool {
+        self.known >= self.floor
+    }
 }
 
 /// A database's migrations, per backend: each backend has its own chain
@@ -83,6 +110,42 @@ pub enum Database {
 }
 
 impl Database {
+    /// Where its schema stands for this build: the last migration this build
+    /// has, the schema's version and its compatibility floor (read again).
+    pub async fn compat(&self) -> Result<Compat, DbError> {
+        use migrator::Target;
+        let (known, current, floor) = match self {
+            Database::SQLite(db) => (
+                db.known,
+                db.current_version().await?,
+                db.compat_floor().await?,
+            ),
+            #[cfg(feature = "postgres")]
+            Database::Postgres(db) => {
+                let target = db.target().await?;
+                (
+                    db.known,
+                    target.current_version().await?,
+                    target.compat_floor().await?,
+                )
+            }
+            #[cfg(feature = "mysql")]
+            Database::Mysql(db) => {
+                let target = db.target().await?;
+                (
+                    db.known,
+                    target.current_version().await?,
+                    target.compat_floor().await?,
+                )
+            }
+        };
+        Ok(Compat {
+            known,
+            current,
+            floor,
+        })
+    }
+
     /// Checks that the database answers (a trivial query).
     pub async fn ping(&self) -> Result<(), StoreError> {
         match self {
@@ -127,12 +190,14 @@ pub async fn build_db_or(
         .unwrap_or_else(|| default_store.to_string());
     let store = stores().get(&store_name)?;
     let (up, down) = migrations.take(&store_name, store.backend())?;
+    let known = latest(&up);
     match store {
         StoreConfig::Sqlite(sqlite_store) => {
             let config = config.placed(name, sqlite_store);
-            let db = sqlite::build_db(name, config).await?;
+            let mut db = sqlite::build_db(name, config).await?;
             let migrator = Migrator::new(&db, up, down).await?;
             migrator.migrate_up(&db, schema_version).await?;
+            db.known = known;
             Ok(Database::SQLite(db))
         }
         #[cfg(feature = "postgres")]
@@ -170,6 +235,14 @@ pub async fn build_db_or(
 )]
 fn default_database(name: &str) -> String {
     format!("flwrs_{name}")
+}
+
+/// The last migration of a chain.
+fn latest(up: &[MigrationDef]) -> Version {
+    up.iter()
+        .map(MigrationDef::version)
+        .max()
+        .unwrap_or_default()
 }
 
 /// Like [`build_db`], in `database` of the MySQL / MariaDB store `store`
@@ -211,8 +284,133 @@ pub async fn build_db_at(
     schema_version: Option<Version>,
 ) -> Result<Database, DbError> {
     let (up, down) = migrations.take(BUILT_IN, "sqlite")?;
-    let db = sqlite::build_db(name, sqlite::DbConfig::at(filename)).await?;
+    let known = latest(&up);
+    let mut db = sqlite::build_db(name, sqlite::DbConfig::at(filename)).await?;
     let migrator = Migrator::new(&db, up, down).await?;
     migrator.migrate_up(&db, schema_version).await?;
+    db.known = known;
     Ok(Database::SQLite(db))
+}
+
+/// The compatibility floor on the database backends (the SQLite case is in
+/// `sqlite.rs`): an older build refuses a schema a breaking migration moved
+/// past it, and a `migrations` table made before the `breaking` column gets it.
+#[cfg(all(test, any(feature = "postgres", feature = "mysql")))]
+mod compat_tests {
+    use super::*;
+
+    fn def(name: &str, sql: &'static str) -> MigrationDef {
+        MigrationDef::from_bytes(name.to_string(), sql.as_bytes()).unwrap()
+    }
+
+    fn chain(n: usize) -> Migrations {
+        let all = [
+            def("1.0.0-1.up.sql", "CREATE TABLE a (id BIGINT);"),
+            def("1.0.0-2.up.sql", "ALTER TABLE a ADD COLUMN b BIGINT;"),
+            def(
+                "1.0.0-3.up.sql",
+                "-- flwrs:breaking\nALTER TABLE a DROP COLUMN b;",
+            ),
+        ];
+        let ups = all[..n].to_vec();
+        Migrations::default()
+            .with("postgres", ups.clone(), Vec::new())
+            .with("mysql", ups, Vec::new())
+    }
+
+    /// Runs the scenario through `open(chain)`: expand-only migrations keep
+    /// the older build working, a breaking one refuses it.
+    async fn scenario<F, Fut>(open: F)
+    where
+        F: Fn(Migrations) -> Fut,
+        Fut: std::future::Future<Output = Result<Database, DbError>>,
+    {
+        let old = open(chain(1)).await.unwrap();
+        open(chain(2)).await.unwrap();
+        let seen = old.compat().await.unwrap();
+        assert_eq!(seen.current, Version::new(1, 0, 0, 2));
+        assert!(seen.compatible());
+        open(chain(1))
+            .await
+            .expect("an older build on an expand-only schema");
+
+        open(chain(3)).await.unwrap();
+        let seen = old.compat().await.unwrap();
+        assert_eq!(seen.floor, Version::new(1, 0, 0, 3));
+        assert!(!seen.compatible());
+        let refused = open(chain(2)).await.err().expect("refused below the floor");
+        assert!(matches!(refused, DbError::Incompatible { .. }), "{refused}");
+    }
+
+    const OLD_TABLE: &str = "CREATE TABLE migrations (id BIGINT NOT NULL PRIMARY KEY, \
+         version_major BIGINT NOT NULL, version_minor BIGINT NOT NULL, \
+         version_patch BIGINT NOT NULL, build_number BIGINT NOT NULL, \
+         file_name VARCHAR(255) NOT NULL, file_hash VARCHAR(255) NOT NULL, \
+         start_time TIMESTAMP NULL, finish_time TIMESTAMP NULL, state BIGINT NOT NULL)";
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn the_floor_holds_on_postgres() {
+        let Some(store) = crate::postgres::test_store() else {
+            return;
+        };
+        let (schema, _cleanup) = crate::postgres::test_schema(&store);
+        scenario(|m| build_db_in_postgres("compat", &store, &schema, m, None)).await;
+
+        // A table from before the column: given it on the next start.
+        let (schema, _cleanup2) = crate::postgres::test_schema(&store);
+        let pool = crate::postgres::open(&store, &schema).await.unwrap();
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute(OLD_TABLE)
+            .await
+            .unwrap();
+        let db = build_db_in_postgres(
+            "compat",
+            &store,
+            &schema,
+            Migrations::default().with("postgres", Vec::new(), Vec::new()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.compat().await.unwrap().floor, Version::default());
+    }
+
+    #[cfg(feature = "mysql")]
+    #[tokio::test]
+    async fn the_floor_holds_on_mysql_and_mariadb() {
+        use crate::mysql::mysql_async::prelude::Queryable;
+        for var in ["FLWRS_TEST_MYSQL", "FLWRS_TEST_MARIADB"] {
+            let Some(store) = crate::mysql::test_store_from(var) else {
+                continue;
+            };
+            let (database, _cleanup) = crate::mysql::test_database(&store);
+            scenario(|m| build_db_in_mysql("compat", &store, &database, m, None)).await;
+
+            let (database, _cleanup2) = crate::mysql::test_database(&store);
+            let pool = crate::mysql::open(&store, &database).await.unwrap();
+            pool.get()
+                .await
+                .unwrap()
+                .query_drop(OLD_TABLE.replace("TIMESTAMP", "DATETIME(6)"))
+                .await
+                .unwrap();
+            let db = build_db_in_mysql(
+                "compat",
+                &store,
+                &database,
+                Migrations::default().with("mysql", Vec::new(), Vec::new()),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                db.compat().await.unwrap().floor,
+                Version::default(),
+                "{var}"
+            );
+        }
+    }
 }

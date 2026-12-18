@@ -175,6 +175,72 @@ pub fn test_store() -> Option<PostgresStore> {
     Some(store)
 }
 
+/// Tests: a fresh schema name on `store` and the clean-up that drops it
+/// (with what's in it) when the test ends, and the schemas of tests killed
+/// before their end ([`crate::testing::stale`]).
+#[doc(hidden)]
+pub fn test_schema(store: &PostgresStore) -> (String, crate::testing::Cleanup) {
+    let name = crate::testing::test_name();
+    let cleanup = drop_schema_later(store, &name);
+    (name, cleanup)
+}
+
+/// Tests: drops `schema` when the returned clean-up is dropped (and stale
+/// test schemas with it).
+#[doc(hidden)]
+pub fn drop_schema_later(store: &PostgresStore, schema: &str) -> crate::testing::Cleanup {
+    let store = store.clone();
+    let schema = schema.to_string();
+    crate::testing::Cleanup::new(async move {
+        let Ok(pool) = open(&store, "public").await else {
+            return;
+        };
+        let Ok(client) = pool.get().await else {
+            return;
+        };
+        let _ = client.batch_execute("SET lock_timeout = '2s'").await;
+        let mut names = vec![schema];
+        if let Ok(rows) = client
+            .query(
+                "SELECT nspname FROM pg_namespace WHERE nspname LIKE 'test!_%' ESCAPE '!'",
+                &[],
+            )
+            .await
+        {
+            names.extend(
+                rows.iter()
+                    .map(|r| r.get::<_, String>(0))
+                    .filter(|n| crate::testing::stale(n)),
+            );
+        }
+        for name in names {
+            if !valid_schema(&name) {
+                continue;
+            }
+            // The test is over: sessions still holding locks there (a
+            // transaction its runtime never finished) are ended first.
+            for _ in 0..3 {
+                let _ = client
+                    .execute(
+                        "SELECT pg_terminate_backend(l.pid) FROM pg_locks l \
+                         JOIN pg_class c ON c.oid = l.relation \
+                         JOIN pg_namespace n ON n.oid = c.relnamespace \
+                         WHERE n.nspname = $1 AND l.pid <> pg_backend_pid()",
+                        &[&name],
+                    )
+                    .await;
+                if client
+                    .batch_execute(&format!("DROP SCHEMA IF EXISTS {name} CASCADE"))
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

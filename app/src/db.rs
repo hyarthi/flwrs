@@ -19,6 +19,8 @@ struct PostgresMigrations;
 struct MysqlMigrations;
 
 static DB: OnceCell<Arc<dyn MainStore>> = OnceCell::const_new();
+/// The main database as the core layer opened it (its schema's state).
+static MAIN: std::sync::OnceLock<Database> = std::sync::OnceLock::new();
 
 /// The main database (`[db.main]`, in the store it names), set up (migrated)
 /// on first use. The process stops if it can't be.
@@ -31,20 +33,34 @@ pub(crate) async fn main_db() -> &'static dyn MainStore {
                 std::process::exit(1);
             }
         };
-        store_of(db)
+        let store = store_of(&db);
+        let _ = MAIN.set(db);
+        store
     })
     .await
     .as_ref()
 }
 
+/// Where the main database's schema stands for this build (rolling
+/// upgrades: a newer instance may have migrated it); `None` before it's open.
+#[cfg_attr(
+    not(feature = "cluster"),
+    allow(dead_code, reason = "checked while running in cluster mode")
+)]
+pub(crate) async fn main_compat() -> Option<Result<flwrs_core::db::Compat, DbError>> {
+    Some(MAIN.get()?.compat().await)
+}
+
 /// The storage traits over a database the core layer opened.
-fn store_of(db: Database) -> Arc<dyn MainStore> {
+fn store_of(db: &Database) -> Arc<dyn MainStore> {
     match db {
-        Database::SQLite(db) => Arc::new(SqliteMain::new(db.pool)),
+        Database::SQLite(db) => Arc::new(SqliteMain::new(db.pool.clone())),
         #[cfg(feature = "postgres")]
-        Database::Postgres(db) => Arc::new(crate::storage::postgres::PostgresMain::new(db.pool)),
+        Database::Postgres(db) => {
+            Arc::new(crate::storage::postgres::PostgresMain::new(db.pool.clone()))
+        }
         #[cfg(feature = "mysql")]
-        Database::Mysql(db) => Arc::new(crate::storage::mysql::MysqlMain::new(db.pool)),
+        Database::Mysql(db) => Arc::new(crate::storage::mysql::MysqlMain::new(db.pool.clone())),
     }
 }
 
@@ -115,15 +131,19 @@ pub(crate) fn cluster_migrations() -> Result<Migrations, DbError> {
 /// `FLWRS_TEST_POSTGRES` names, or with `FLWRS_TEST_MAIN_DB=mysql` /
 /// `mariadb` a fresh database on the server `FLWRS_TEST_MYSQL` /
 /// `FLWRS_TEST_MARIADB` names (so the whole suite runs on any). Leaked so it
-/// can be handed to services that expect `&'static dyn MainStore`.
+/// can be handed to services that expect `&'static dyn MainStore`; the
+/// schema or database goes when the returned clean-up is dropped (keep it
+/// for the test's length).
 #[cfg(test)]
-pub(crate) async fn test_db(path: &std::path::Path) -> &'static dyn MainStore {
+pub(crate) async fn test_db(
+    path: &std::path::Path,
+) -> (&'static dyn MainStore, flwrs_core::testing::Cleanup) {
     #[cfg(feature = "mysql")]
     if let Ok(which @ ("mysql" | "mariadb")) = std::env::var("FLWRS_TEST_MAIN_DB").as_deref() {
         let var = format!("FLWRS_TEST_{}", which.to_ascii_uppercase());
         let store = flwrs_core::mysql::test_store_from(&var)
             .unwrap_or_else(|| panic!("FLWRS_TEST_MAIN_DB={which} needs {var}"));
-        let database = format!("test_{}", ulid::Ulid::generate().to_string().to_lowercase());
+        let (database, cleanup) = flwrs_core::mysql::test_database(&store);
         let db = flwrs_core::db::build_db_in_mysql(
             "main",
             &store,
@@ -133,14 +153,14 @@ pub(crate) async fn test_db(path: &std::path::Path) -> &'static dyn MainStore {
         )
         .await
         .unwrap();
-        let store: &'static Arc<dyn MainStore> = Box::leak(Box::new(store_of(db)));
-        return store.as_ref();
+        let store: &'static Arc<dyn MainStore> = Box::leak(Box::new(store_of(&db)));
+        return (store.as_ref(), cleanup);
     }
     #[cfg(feature = "postgres")]
     if std::env::var("FLWRS_TEST_MAIN_DB").as_deref() == Ok("postgres") {
         let store = flwrs_core::postgres::test_store()
             .expect("FLWRS_TEST_MAIN_DB=postgres needs FLWRS_TEST_POSTGRES");
-        let schema = format!("test_{}", ulid::Ulid::generate().to_string().to_lowercase());
+        let (schema, cleanup) = flwrs_core::postgres::test_schema(&store);
         let db = flwrs_core::db::build_db_in_postgres(
             "main",
             &store,
@@ -150,10 +170,13 @@ pub(crate) async fn test_db(path: &std::path::Path) -> &'static dyn MainStore {
         )
         .await
         .unwrap();
-        let store: &'static Arc<dyn MainStore> = Box::leak(Box::new(store_of(db)));
-        return store.as_ref();
+        let store: &'static Arc<dyn MainStore> = Box::leak(Box::new(store_of(&db)));
+        return (store.as_ref(), cleanup);
     }
-    test_sqlite_db(path).await
+    (
+        test_sqlite_db(path).await,
+        flwrs_core::testing::Cleanup::none(),
+    )
 }
 
 /// [`test_db`] in SQLite, whatever the tests run on (SQLite-only tests).
@@ -163,6 +186,6 @@ pub(crate) async fn test_sqlite_db(path: &std::path::Path) -> &'static dyn MainS
         flwrs_core::db::build_db_at("main", &path.to_string_lossy(), migrations().unwrap(), None)
             .await
             .unwrap();
-    let store: &'static Arc<dyn MainStore> = Box::leak(Box::new(store_of(db)));
+    let store: &'static Arc<dyn MainStore> = Box::leak(Box::new(store_of(&db)));
     store.as_ref()
 }

@@ -1,0 +1,60 @@
+# flwrs as a systemd service. Install (as root):
+#   useradd --system --home-dir /var/lib/flwrs --shell /usr/sbin/nologin flwrs
+#   unpack a release bundle (flwrs-<single|cluster>-with-plugins-…) into /opt/flwrs
+#   install -D -m 0644 config.toml /etc/flwrs/config.toml
+#   install -m 0600 /dev/null /etc/flwrs/flwrs.env   # then FLWRS_SECRET_KEY=… in it
+#   install -m 0644 flwrs.service /etc/systemd/system/flwrs.service
+#   systemctl daemon-reload && systemctl enable --now flwrs
+
+[Unit]
+Description=flwrs server
+Documentation=https://github.com/hyarthi/flwrs
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=flwrs
+Group=flwrs
+# Serial ports and cameras for the plugins that use them:
+# SupplementaryGroups=dialout video
+ExecStart=/opt/flwrs/flwrs-app --config /etc/flwrs/config.toml
+WorkingDirectory=/var/lib/flwrs
+StateDirectory=flwrs
+StateDirectoryMode=0750
+# FLWRS_SECRET_KEY, and in cluster mode FLWRS_INSTANCE_ID,
+# FLWRS_CLUSTER_SECRET, FLWRS_CLUSTER_ADVERTISE.
+EnvironmentFile=-/etc/flwrs/flwrs.env
+
+# A restart from the web UI's server page ([server] restart = "exit") ends
+# with status 75; systemd starts the server again.
+Restart=on-failure
+RestartForceExitStatus=75
+RestartSec=2s
+
+# The server stops its plugins itself (Shutdown, then their process groups):
+# SIGTERM to it alone, the rest killed only if it's still there at the end.
+KillMode=mixed
+KillSignal=SIGTERM
+# Above [cluster] drain_timeout in cluster mode.
+TimeoutStopSec=90s
+LimitNOFILE=65536
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+# Not MemoryDenyWriteExecute: plugins on a JIT (Java, Node.js) need it.
+
+[Install]
+WantedBy=multi-user.target

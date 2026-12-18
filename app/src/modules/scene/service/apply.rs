@@ -326,7 +326,7 @@ impl Service {
         }
         check_graph(tx, Store::Live, id).await?;
         tunnels::refuse_new_duplicates(&mut *tx, &duplicates).await?;
-        tx.bump_revision(id).await?;
+        self.revised(&mut *tx, id).await?;
         applied.revision = scene.revision + 1;
         Ok(applied)
     }

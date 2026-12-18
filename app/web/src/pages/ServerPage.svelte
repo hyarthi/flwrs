@@ -13,7 +13,8 @@
   import CodeEditor from '../components/form/CodeEditor.svelte';
   import ConfigForms from '../components/server/ConfigForms.svelte';
   import CapabilitiesView from '../components/server/CapabilitiesView.svelte';
-  import { ApiError } from '../lib/api';
+  import InstancePicker from '../components/server/InstancePicker.svelte';
+  import { ApiError, getServerInstance, setServerInstance } from '../lib/api';
   import { diffLines, hunks } from '../lib/diff';
   import {
     applyForm,
@@ -46,14 +47,57 @@
 
   const message = (e: unknown) => (e instanceof ApiError ? e : new ApiError(0, String(e)));
 
+  // ---- cluster mode: which instance the page shows ----
+
+  // Behind a load balancer any instance may answer; once one has, every
+  // call of this page goes to it (or to the one picked), until another is
+  // picked. Kept for the tab's session.
+  const PIN_KEY = 'flwrs.serverInstance';
+  /** Bumped when the instance changes: the capabilities view reads it again. */
+  let shown = $state(0);
+  /** The instance the page's calls go to (null: whichever answers). */
+  let pinned = $state<string | null>(null);
+  try {
+    const kept = sessionStorage.getItem(PIN_KEY);
+    pinned = kept;
+    setServerInstance(kept);
+  } catch {
+    // storage unavailable: whichever answers first
+  }
+
+  function pin(id: string | null) {
+    pinned = id;
+    setServerInstance(id);
+    try {
+      if (id) sessionStorage.setItem(PIN_KEY, id);
+      else sessionStorage.removeItem(PIN_KEY);
+    } catch {
+      // not remembered
+    }
+  }
+
+  async function choose(id: string) {
+    pin(id);
+    info = null;
+    view = null;
+    shown++;
+    await load();
+  }
+
   async function load() {
     try {
       [info, view] = await Promise.all([getInfo(), getConfig()]);
+      if (info.instance_id && getServerInstance() !== info.instance_id) pin(info.instance_id);
       formValues = Object.fromEntries(view.sections.map((s) => [s.key, s.values]));
       draft = null;
       checked = null;
       loadError = null;
     } catch (e) {
+      // The pinned instance is gone (stopped, replaced): whichever answers.
+      if (getServerInstance() && e instanceof ApiError && e.status === 404) {
+        pin(null);
+        return load();
+      }
       loadError = message(e).message;
     }
   }
@@ -257,6 +301,11 @@
 </script>
 
 <Page>
+  {#snippet actions()}
+    {#if info?.instance_id || pinned}
+      <InstancePicker selected={pinned} onselect={choose} />
+    {/if}
+  {/snippet}
   {#if loadError}
     <div class="notice danger" role="alert">{loadError}</div>
   {/if}
@@ -319,7 +368,7 @@
       <button class="btn" type="button" onclick={() => (restarting = 'ask')}><RotateCw size={16} strokeWidth={1.75} />Restart server…</button>
     </div>
   {:else if tab === 'capabilities'}
-    <CapabilitiesView />
+    {#key shown}<CapabilitiesView />{/key}
   {:else if view}
     <div class="config-bar">
       <div class="seg" role="group" aria-label="Edit as">

@@ -1,6 +1,10 @@
 use super::{FormatType, LogError, LogLevel, LoggerConfig, SinkConfig, SinkType};
 use flexi_logger::{Age, Cleanup, Criterion, FileSpec, LoggerHandle, Naming};
 use log::{Level, Metadata, Record};
+use std::sync::OnceLock;
+
+/// Put before every message once set (`super::set_tag`).
+pub(super) static TAG: OnceLock<String> = OnceLock::new();
 
 /// `log::Log` that fans records out to every configured sink.
 pub(crate) struct LogLogger {
@@ -19,8 +23,18 @@ impl log::Log for LogLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        for sink in &self.sinks {
-            sink.log(record);
+        match TAG.get() {
+            None => self.fan_out(record),
+            Some(tag) => self.fan_out(
+                &Record::builder()
+                    .metadata(record.metadata().clone())
+                    .args(format_args!("[{tag}] {}", record.args()))
+                    .module_path(record.module_path())
+                    .file(record.file())
+                    .line(record.line())
+                    .key_values(record.key_values())
+                    .build(),
+            ),
         }
     }
 
@@ -56,6 +70,12 @@ impl Default for LogLogger {
 }
 
 impl LogLogger {
+    fn fan_out(&self, record: &Record) {
+        for sink in &self.sinks {
+            sink.log(record);
+        }
+    }
+
     pub fn new(config: LoggerConfig) -> Result<Self, LogError> {
         let level: Level = config.level.into();
         let level_spec = config.level.stringify();

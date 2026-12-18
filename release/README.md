@@ -57,6 +57,10 @@ Per CV flavour and architecture: `flwrs-cv-source-<version>-<flavour>-<arch>.zip
 
 Every artefact carries the licences: flwrs' own, the Rust crates' (`cargo about`, `about.toml`), the web UI's npm packages (`web-licenses.mjs`), ONNX Runtime's in the CV source (`notices/onnxruntime/`, from its 1.31.0 release; update them with `ort`), DirectML's in the Windows CV source (`notices/directml/`, from the `Microsoft.AI.DirectML` 1.15.4 NuGet package, the `DirectML.dll` ORT's download carries; its licence allows shipping it inside an application, on Windows only), and C code cargo-about can't see: Lua (`notices/lua/`, compiled in by the build dependency `lua-src`; update with it) and, in the `nix-musl` builds, musl (`notices/musl/`, from zig's copy). The notices are generated at release time from the exact `Cargo.lock` being built (`--all-features`, so every flavour's crates are in), never committed; a dependency under a licence `about.toml` doesn't accept stops the release.
 
+## Container images
+
+With podman on the machine, `release.sh` also makes the server images, from the glibc Linux bundles with plugins (`image.sh`): for each server flavour, one image per architecture built (`linux/amd64`, `linux/arm64`) under a multi-arch manifest, saved as an OCI archive in `dist/`, `flwrs-<server>-<version>-image.oci.tar` (named `flwrs-<server>:<version>` inside; listed in `SHA256SUMS`). `--no-images` skips them. The image (`image/Containerfile`) is Debian bookworm-slim with the bundle in `/opt/flwrs`, its own config (`image/config.toml`: a single server writing to the `/data` volume, the bundle's plugins installed from `/opt/flwrs/plugins`), user 10001, ports 8080 / 7400 / 7402, and a health check on `/api/health/ready`. It has no `RUN` steps, so the other architecture's image needs no emulation. Nothing is pushed: to publish, `skopeo copy --all oci-archive:<archive> docker://<registry>/flwrs-<server>:<version>`. Using it: [docs/cluster.md](../docs/cluster.md#deploying), and the examples in [`deploy/`](../deploy/).
+
 ## Signing and verifying
 
 `SHA256SUMS` lists every artefact's SHA-256 and is signed with [minisign](https://jedisct1.github.io/minisign/) (`SHA256SUMS.minisig`); the public key is `release/minisign.pub` (key ID `1A714A7647E9A639`):
@@ -85,5 +89,6 @@ macOS and Windows code signing (Developer ID and notarisation, Authenticode) isn
 - `build.sh`: one build, inside the container or on a Mac.
 - `cargo-wrap.sh`: stands in for cargo (`$CARGO`), so trellis and the server build go through cargo-zigbuild or cargo-xwin.
 - `bundle.sh`: the artefacts and `SHA256SUMS` (the multi-target bundle with `$TRELLIS`).
+- `image.sh`, `image/`: the container images (OCI archives) from the bundles.
 - `minisign.pub`: the release signing key (public).
 - `config.toml`: the bundles' starting configuration.

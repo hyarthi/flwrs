@@ -32,6 +32,11 @@ fn api(auth: &'static auth::Auth, stopping: CancellationToken) -> Router {
         logs: hub::get().event_logs(),
         stopping: stopping.clone(),
     };
+    #[cfg(feature = "cluster")]
+    let (cluster_stopping, cluster_interval) = (
+        stopping.clone(),
+        scene::config::ScenesConfig::read().stream_interval(),
+    );
     let stream = scene::api_stream::StreamState {
         scenes: scene::service(),
         stopping,
@@ -54,9 +59,20 @@ fn api(auth: &'static auth::Auth, stopping: CancellationToken) -> Router {
         .merge(auth::api::Api::protected_router());
     #[cfg(feature = "cluster")]
     let protected = protected.merge(crate::modules::cluster::api::router(
-        crate::modules::cluster::api::ClusterState::of_server(),
+        crate::modules::cluster::api::ClusterState::of_server(cluster_stopping, cluster_interval),
     ));
     let protected = protected.fallback(api_not_found);
+    // Cluster mode: requests about a scene another instance runs go there,
+    // which serves them with these routes, without the auth guard (the
+    // asking instance checked the caller).
+    #[cfg(feature = "cluster")]
+    let protected = {
+        let protected = protected.layer(axum::middleware::from_fn(
+            crate::modules::cluster::forward::route,
+        ));
+        crate::modules::cluster::forward::set_router(Router::new().nest("/api", protected.clone()));
+        protected
+    };
     auth.protect(protected)
         .merge(auth::api::Api::public_router(auth))
         .merge(health::router(&health::Server))

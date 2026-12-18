@@ -3,7 +3,8 @@
 //! - **Filter:** an instance can run a scene when it meets every one of the
 //!   scene's needs (`scene/placement.rs`): its local nodes' plugins' targets,
 //!   the devices they claim (declared by the instance), its required label
-//!   selectors.
+//!   selectors, the server build features it uses (advertised by the
+//!   instance: a cluster may mix builds during an upgrade).
 //! - **Apart:** devices and local paths are held per instance, so a scene
 //!   doesn't go where a scene placed already holds an overlapping one.
 //! - **Together:** scenes joined by tunnels (a broadcast id in common) run on
@@ -26,6 +27,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct Candidate {
     pub id: String,
     pub caps: Capabilities,
+    /// The build features it advertises.
+    pub features: BTreeSet<String>,
 }
 
 /// What to write.
@@ -107,7 +110,9 @@ pub(crate) fn plan(current: &[Assignment], members: &[Candidate], scenes: &[Need
             .and_then(|h| exclusive_clash(&unit.needs.exclusive, h))
     };
     let fits = |unit: &Unit, m: &Candidate, held: &BTreeMap<&str, Vec<(String, Resource)>>| {
-        unit.needs.unmet(&m.caps, true).is_empty() && clash(unit, m, held).is_none()
+        unit.needs.unmet(&m.caps, true).is_empty()
+            && unit.needs.missing_features(Some(&m.features)).is_empty()
+            && clash(unit, m, held).is_none()
     };
 
     // Sticky: kept where most of the unit's nodes run now, if that still fits.
@@ -175,11 +180,15 @@ pub(crate) fn plan(current: &[Assignment], members: &[Candidate], scenes: &[Need
                     .iter()
                     .map(|m| (m.id.clone(), m.caps.clone()))
                     .collect();
+                let features: crate::modules::scene::placement::Features = members
+                    .iter()
+                    .map(|m| (m.id.clone(), m.features.clone()))
+                    .collect();
                 let problem = if let Some(inner) = &inner {
                     format!(
                         "its tunnels need it on one instance with a scene that holds what it holds ({inner})"
                     )
-                } else if nowhere(&unit.needs, &caps).is_none() {
+                } else if nowhere(&unit.needs, &caps, Some(&features)).is_none() {
                     // Every fitting member runs a scene holding what it holds.
                     let why: Vec<String> = members
                         .iter()
@@ -190,7 +199,7 @@ pub(crate) fn plan(current: &[Assignment], members: &[Candidate], scenes: &[Need
                         why.join("; ")
                     )
                 } else {
-                    nowhere(&unit.needs, &caps)
+                    nowhere(&unit.needs, &caps, Some(&features))
                         .unwrap_or_else(|| "no live instance of the cluster can run it".into())
                 };
                 for s in &unit.scenes {
@@ -274,6 +283,7 @@ mod tests {
         Candidate {
             id: id.into(),
             caps,
+            features: ["mapping-lua".to_string()].into(),
         }
     }
 
@@ -518,6 +528,29 @@ mod tests {
         let problem = d.set[0].problem.clone().unwrap();
         assert!(
             problem.contains("node n: device gpu needs accelerator ort-gpu"),
+            "{problem}"
+        );
+    }
+
+    /// A cluster of mixed builds (an upgrade, or flavours): a scene using a
+    /// build feature goes only where it's advertised, and stays put there;
+    /// with nowhere advertising it, it's unschedulable and says why.
+    #[test]
+    fn build_features_are_needs() {
+        let mut old = member("old", &[], &[]);
+        old.features.clear();
+        let members = [old, member("new", &[], &[])];
+        let mut lua = scene("lua", 1);
+        lua.features.insert("mapping-lua".into());
+        // Sticky on an instance that lacks it: moved.
+        let current = [row("lua", Some("old"))];
+        let rows = after(&current, &plan(&current, &members, &[lua.clone()]));
+        assert_eq!(rows["lua"].as_deref(), Some("new"));
+        let d = plan(&[], &members[..1], &[lua]);
+        assert_eq!(d.set[0].instance_id, None);
+        let problem = d.set[0].problem.clone().unwrap();
+        assert!(
+            problem.contains("old: a build with feature mapping-lua"),
             "{problem}"
         );
     }
