@@ -27,7 +27,7 @@ path = "src/bin/config.rs"
 
 [dependencies]
 flwrs-plugin = { workspace = true, features = ["cli", "tls"] } # TLS for remote use
-flwrs-plugin-kit = { workspace = true, features = ["sql-cdc", "sql-mysql-cdc"] }
+flwrs-plugin-kit = { workspace = true, features = ["sql-cdc", "sql-mysql-cdc", "node-state-postgres", "node-state-mysql"] } # node-state: the checkpoint kept by the server or in a database
 flwrs-types.workspace = true # values
 clap.workspace = true
 log.workspace = true

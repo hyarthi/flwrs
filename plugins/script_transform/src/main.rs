@@ -3,7 +3,7 @@ use flwrs_plugin::transform::runner::{TransformRunner, TransformRunnerConfig};
 use flwrs_script_transform::config::Args;
 use flwrs_script_transform::engine::Engine;
 use flwrs_script_transform::plugin::ScriptTransform;
-use flwrs_script_transform::store::Store;
+use flwrs_script_transform::store::{self, Backend, Store};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -12,17 +12,6 @@ const STATE_FILE: &str = "state.db";
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    // `--threads` (optional, from the server) sizes the runtime.
-    match flwrs_plugin::rt::runtime(args.bootstrap.threads) {
-        Ok(runtime) => runtime.block_on(run(args)),
-        Err(e) => {
-            eprintln!("Failed to start the runtime: {e}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-async fn run(args: Args) -> ExitCode {
     let settings = match args.settings() {
         Ok(settings) => settings,
         Err(problems) => {
@@ -32,14 +21,42 @@ async fn run(args: Args) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let engine = Store::open(Path::new(STATE_FILE), settings.state.clone()).and_then(|store| {
-        Engine::new(
-            &settings.script,
-            settings.output.clone(),
-            settings.limits,
-            store,
-        )
-    });
+    // `--threads` (optional, from the server) sizes the runtime; a state
+    // store the plugin waits on needs a second thread (block_in_place).
+    let threads = match settings.state.backend {
+        Backend::Local => args.bootstrap.threads,
+        _ => args.bootstrap.threads.map(|n| n.max(2)),
+    };
+    match flwrs_plugin::rt::runtime(threads) {
+        Ok(runtime) => runtime.block_on(run(args, settings)),
+        Err(e) => {
+            eprintln!("Failed to start the runtime: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(args: Args, settings: flwrs_script_transform::config::Settings) -> ExitCode {
+    if let Err(e) = store::check_database(&settings.state, &args.state_db).await {
+        eprintln!("{e}");
+        return ExitCode::from(2);
+    }
+    let node = match store::open_node(&settings.state, &args.bootstrap.id, &args.state_db) {
+        Ok(node) => node,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let engine = Store::open_for(Path::new(STATE_FILE), settings.state.clone(), node.clone())
+        .and_then(|store| {
+            Engine::new(
+                &settings.script,
+                settings.output.clone(),
+                settings.limits,
+                store,
+            )
+        });
     let engine = match engine {
         Ok(engine) => engine,
         Err(e) => {
@@ -52,6 +69,7 @@ async fn run(args: Args) -> ExitCode {
         input: settings.input,
         output: settings.output,
         on_error: settings.on_error,
+        node,
     };
     let config = TransformRunnerConfig::new(
         args.bootstrap.id.clone(),
@@ -145,6 +163,16 @@ mod package_tests {
     }
 
     #[test]
+    fn state_parts_match_the_kit() {
+        use flwrs_plugin_kit::state::node;
+        node::check_schema_file(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/schema/launch_args.json"
+        )));
+        assert_eq!(json("manifest.json")["state"], node::manifest_state(false));
+    }
+
+    #[test]
     fn manifest_matches_the_crate() {
         let manifest = json("manifest.json");
         assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
@@ -159,13 +187,23 @@ mod package_tests {
     /// CLI's, and the package is valid manifest v2.
     #[test]
     fn launch_args_schema_matches_the_cli() {
-        use flwrs_plugin::package::{LaunchSpec, Manifest};
+        use flwrs_plugin::package::{LaunchSpec, Manifest, Via};
         let manifest: Manifest = serde_json::from_value(json("manifest.json")).unwrap();
         let schema = json("schema/launch_args.json");
         let (spec, report) = LaunchSpec::new(&manifest, Some(&schema));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
-        let from_schema: BTreeSet<String> = spec.fields().map(|f| f.target.clone()).collect();
+        let from_schema: BTreeSet<String> = spec
+            .fields()
+            .filter(|f| f.via != Via::Env)
+            .map(|f| f.target.clone())
+            .collect();
+        let env: Vec<(&str, bool)> = spec
+            .fields()
+            .filter(|f| f.via == Via::Env)
+            .map(|f| (f.target.as_str(), f.secret))
+            .collect();
+        assert_eq!(env, [(flwrs_plugin_kit::state::node::PASSWORD_ENV, true)]);
         let from_cli: BTreeSet<String> = Args::command()
             .get_arguments()
             .filter_map(|a| a.get_long().map(str::to_string))
@@ -194,7 +232,7 @@ mod package_tests {
                         "out": {"fields": [{"key": "y", "type": "I64"}]}},
             "script": "return { y = payload.x * 2 }",
             "limits": {"timeout_ms": 200},
-            "state": {"backend": "sqlite", "max_keys": 10, "sync": "full"},
+            "state": {"backend": "local", "max_keys": 10, "sync": "full"},
             "on_error": "drop"
         });
         assert!(validator.is_valid(&args));
@@ -220,8 +258,47 @@ mod package_tests {
         assert_eq!(settings.state.max_keys, 10);
         assert_eq!(
             settings.state.backend,
-            flwrs_script_transform::store::Backend::Sqlite
+            flwrs_script_transform::store::Backend::Local
         );
+        // A database backend: its settings and the TLS files reach the CLI.
+        let args = serde_json::json!({
+            "schemas": {"in": {"fields": []}, "out": {"fields": []}},
+            "script": "return nil",
+            "state": {"backend": "database", "database": {
+                "connection": {"type": "postgres", "url": "postgres://u@h/db"},
+                "schema": "flwrs_nodes", "create_schema": false}},
+            "state_tls_ca": "ca.pem"
+        });
+        assert!(
+            validator.is_valid(&args),
+            "{:?}",
+            validator
+                .iter_errors(&args)
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+        );
+        let plan = spec.plan(&args, dir.path()).unwrap();
+        for file in &plan.files {
+            if let ConfigContent::Data(bytes) = &file.content {
+                std::fs::write(dir.path().join(&file.name), bytes).unwrap();
+            }
+        }
+        let mut argv = vec![
+            "script".to_string(),
+            "--id".into(),
+            "n".into(),
+            "--port".into(),
+            "1".into(),
+        ];
+        argv.extend(plan.argv);
+        let parsed = Args::try_parse_from(argv).unwrap();
+        assert!(parsed.state_db.state_tls_ca.is_some());
+        let settings = parsed.settings().unwrap();
+        assert_eq!(
+            settings.state.backend,
+            flwrs_script_transform::store::Backend::Database
+        );
+        assert!(!settings.state.database.unwrap().create_schema);
         for bad in [
             serde_json::json!({"script": "x"}),
             serde_json::json!({"schemas": {"in": {}, "out": {}}, "script": "x", "on_error": "ignore"}),

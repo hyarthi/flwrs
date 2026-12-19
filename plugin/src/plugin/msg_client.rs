@@ -33,6 +33,7 @@ use crate::plugin::frame::{
 };
 use crate::plugin::live::LiveFeedPublisher;
 use crate::plugin::reservations::Reservations;
+use crate::plugin::state::State;
 use crate::schema::payload::PluginPayload;
 use crate::schema::protocol::{
     Ack, Credit, Event, EventLogCancel, EventLogQuery, FrameHeader, InitializeResponse,
@@ -91,6 +92,8 @@ struct Conn {
     event_log: bool,
     /// The hub enabled RESERVATIONS on this connection.
     reservations: bool,
+    /// The hub enabled STATE on this connection.
+    state: bool,
     /// Emitted events waiting for the hub's ACK / NACK.
     confirms: HashMap<u64, oneshot::Sender<Confirmation>>,
 }
@@ -126,6 +129,9 @@ pub(crate) struct HubClient {
     event_log: OnceLock<EventLog>,
     /// The plugin's reservations, if it offers the capability.
     reservations: OnceLock<Reservations>,
+    /// The plugin's state, if it offers the capability.
+    state: OnceLock<State>,
+    fence: OnceLock<crate::plugin::fence::Fence>,
     /// The plugin offered REDIRECT in its `Initialize`.
     follows_redirects: AtomicBool,
     /// The hubs a redirect named, still to try.
@@ -165,6 +171,8 @@ impl HubClient {
             live_conn: watch::Sender::new(None),
             event_log: OnceLock::new(),
             reservations: OnceLock::new(),
+            state: OnceLock::new(),
+            fence: OnceLock::new(),
             follows_redirects: AtomicBool::new(false),
             redirect: parking_lot::Mutex::new(Redirected::default()),
             redirects: AtomicU32::new(0),
@@ -297,6 +305,7 @@ impl HubClient {
             live_feed: false,
             event_log: false,
             reservations: false,
+            state: false,
             confirms: HashMap::new(),
         });
         self.stage.send_replace(Stage::Down);
@@ -521,6 +530,13 @@ impl HubClient {
             }
             conn.reservations = has(Capability::Reservations) && self.reservations.get().is_some();
             conn.event_log = has(Capability::EventLog) && self.event_log.get().is_some();
+            conn.state = has(Capability::State) && self.state.get().is_some();
+            if let Some(state) = self.state.get() {
+                state.accepted(conn.state);
+            }
+            if let Some(fence) = self.fence.get() {
+                fence.accepted(response.fence);
+            }
             if conn.event_log
                 && let Some(log) = self.event_log.get()
             {
@@ -550,6 +566,54 @@ impl HubClient {
     pub(crate) fn attach_reservations(self: &Arc<Self>, reservations: Reservations) {
         reservations.attach(self);
         let _ = self.reservations.set(reservations);
+    }
+
+    /// Connects the plugin's fence: it follows each accepted connection's epoch.
+    pub(crate) fn attach_fence(&self, fence: crate::plugin::fence::Fence) {
+        let _ = self.fence.set(fence);
+    }
+
+    /// Connects the plugin's state: its requests go through this client.
+    pub(crate) fn attach_state(self: &Arc<Self>, state: State) {
+        state.attach(self);
+        let _ = self.state.set(state);
+    }
+
+    /// Sends a state request on the current connection once it's ready.
+    /// `Ok(false)`: the hub didn't enable `STATE` on it.
+    pub(crate) async fn send_state<M: WireMessage>(&self, msg: &M) -> io::Result<bool> {
+        let mut guard = self.conn.lock().await;
+        if self.stage() < Stage::Ready {
+            return Err(not_connected());
+        }
+        let conn = guard.as_mut().ok_or_else(not_connected)?;
+        if !conn.state {
+            return Ok(false);
+        }
+        let result = conn.write(&encode_message(msg)).await;
+        if result.is_err() {
+            self.drop_conn(&mut guard);
+        }
+        result.map(|()| true)
+    }
+
+    /// The hub's answer to a state request. `Err`: it wasn't negotiated.
+    async fn state_result(
+        &self,
+        id: u64,
+        result: crate::schema::protocol::StateResult,
+    ) -> Result<(), String> {
+        let guard = self.conn.lock().await;
+        let Some(conn) = guard.as_ref().filter(|c| c.id == id) else {
+            return Ok(());
+        };
+        if !conn.state {
+            return Err("protocol violation by the hub: StateResult without STATE".into());
+        }
+        if let Some(state) = self.state.get() {
+            state.answered(result);
+        }
+        Ok(())
     }
 
     /// Sends a reservation request on the current connection once it's
@@ -642,6 +706,9 @@ impl HubClient {
         }
         if let Some(reservations) = self.reservations.get() {
             reservations.connection_ended();
+        }
+        if let Some(state) = self.state.get() {
+            state.connection_ended();
         }
     }
 
@@ -773,7 +840,8 @@ fn allowed(plugin_type: PluginType, code: MsgCode) -> bool {
         MsgCode::LiveFeedControl
         | MsgCode::EventLogQuery
         | MsgCode::EventLogCancel
-        | MsgCode::ReserveResult => true,
+        | MsgCode::ReserveResult
+        | MsgCode::StateResult => true,
         _ => false,
     }
 }
@@ -956,6 +1024,10 @@ async fn read_loop(
             }
             MsgCode::ReserveResult => {
                 client.reserve_result(conn_id, decode(&frame)?).await?;
+                None
+            }
+            MsgCode::StateResult => {
+                client.state_result(conn_id, decode(&frame)?).await?;
                 None
             }
             MsgCode::EventLogCancel => {

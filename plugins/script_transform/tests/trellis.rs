@@ -27,10 +27,11 @@ async fn follows_the_plugin_protocol() {
     );
 }
 
-#[tokio::test]
-async fn keeps_state_exactly_once() {
-    let mut tester = Tester::new(target());
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/trellis/counter.test.toml");
+async fn run(tester: Tester, file: &str) {
+    let mut tester = tester;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/trellis")
+        .join(file);
     let result = tester.run_file(&path).await;
     assert_eq!(
         result.outcome,
@@ -38,4 +39,45 @@ async fn keeps_state_exactly_once() {
         "{}",
         flwrs_trellis::testing::report(std::slice::from_ref(&result))
     );
+}
+
+#[tokio::test]
+async fn keeps_state_exactly_once() {
+    run(Tester::new(target()), "counter.test.toml").await;
+}
+
+#[tokio::test]
+async fn keeps_state_on_the_server() {
+    run(Tester::new(target()), "server.test.toml").await;
+}
+
+/// The `database` backend on every server the test variables name: a
+/// schema of the test's own, made by the plugin and dropped afterwards.
+#[tokio::test]
+async fn keeps_state_in_a_database() {
+    use flwrs_plugin_kit::sql::{mysql, postgres, testing::test_name};
+    let mut servers = vec![];
+    if let Some(pg) = postgres::test_config() {
+        let schema = test_name();
+        let cleanup = postgres::drop_later(&pg, &schema);
+        let connection = ("postgres", pg.url.clone());
+        servers.push(("postgres", connection, schema, cleanup));
+    }
+    for var in ["FLWRS_TEST_MYSQL", "FLWRS_TEST_MARIADB"] {
+        let Ok(url) = std::env::var(var) else {
+            continue;
+        };
+        let schema = test_name();
+        let cleanup = mysql::drop_later(&url, &schema);
+        let connection = ("mysql", url.clone());
+        servers.push((var, connection, schema, cleanup));
+    }
+    for (name, connection, schema, _cleanup) in servers {
+        eprintln!("{name}");
+        let tester = Tester::new(target())
+            .var("db_type", connection.0)
+            .var("db_url", connection.1)
+            .var("schema", schema);
+        run(tester, "database.test.toml").await;
+    }
 }

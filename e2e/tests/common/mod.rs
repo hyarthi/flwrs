@@ -258,7 +258,13 @@ pub fn stop_gracefully(server: &mut Server) {
 /// machine or a long pause would.
 #[cfg(unix)]
 pub fn pause(server: &Server, paused: bool) {
-    let pid = server.child.id().to_string();
+    pause_process(server.child.id(), paused);
+}
+
+/// The same for any process, e.g. a plugin a server started.
+#[cfg(unix)]
+pub fn pause_process(pid: u32, paused: bool) {
+    let pid = pid.to_string();
     let signal = if paused { "-STOP" } else { "-CONT" };
     let status = Command::new("kill").args([signal, &pid]).status().unwrap();
     assert!(status.success(), "kill {signal} {pid}");

@@ -1,8 +1,10 @@
 use crate::plugin::event_log::EventLog;
+use crate::plugin::fence::Fence;
 use crate::plugin::frame::PROTOCOL_VERSION;
 use crate::plugin::live::LiveFeedPublisher;
 use crate::plugin::msg_client::{Connector, HubClient};
 use crate::plugin::reservations::Reservations;
+use crate::plugin::state::State;
 use crate::schema::payload::PluginPayload;
 use crate::schema::payload::{
     FieldDefinition as PbFieldDefinition, SchemaDefinition as PbSchemaDefinition,
@@ -75,6 +77,8 @@ pub struct InitializeRequest {
     live_feed: Option<LiveFeedPublisher>,
     event_log: Option<EventLog>,
     reservations: Option<Reservations>,
+    state: Option<State>,
+    fence: Option<Fence>,
 }
 
 impl InitializeRequest {
@@ -87,6 +91,8 @@ impl InitializeRequest {
             live_feed: None,
             event_log: None,
             reservations: None,
+            state: None,
+            fence: None,
         }
     }
 
@@ -154,6 +160,30 @@ impl InitializeRequest {
     pub(crate) fn reservations(&self) -> Option<Reservations> {
         self.reservations.clone()
     }
+
+    /// Offers the `STATE` capability: the node's state kept by the hub,
+    /// through `state`, when the node is set to keep it there.
+    pub fn with_state(mut self, state: State) -> Self {
+        self.state = Some(state);
+        self
+    }
+
+    /// Follows the node's ownership epoch (`InitializeResponse.fence`) in
+    /// `fence`: for a plugin fencing a durable store of its own.
+    pub fn with_fence(mut self, fence: Fence) -> Self {
+        self.fence = Some(fence);
+        self
+    }
+
+    /// The fence the runner connects to the hub client.
+    pub(crate) fn fence(&self) -> Option<Fence> {
+        self.fence.clone()
+    }
+
+    /// The state handle the runner connects to the hub client.
+    pub(crate) fn state(&self) -> Option<State> {
+        self.state.clone()
+    }
 }
 
 impl Default for InitializeRequest {
@@ -183,6 +213,10 @@ impl InitializeRequest {
         if self.reservations.is_some() {
             capabilities.push(Capability::Reservations as i32);
         }
+        let state = self.state.as_ref().map(|state| {
+            capabilities.push(Capability::State as i32);
+            state.options()
+        });
         let event_log = self.event_log.as_ref().map(|log| {
             capabilities.push(Capability::EventLog as i32);
             log.features()
@@ -199,6 +233,7 @@ impl InitializeRequest {
             capabilities,
             max_unacked: 0,
             event_log,
+            state,
         }
     }
 }

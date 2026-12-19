@@ -31,11 +31,15 @@ pub struct Args {
     #[arg(long)]
     pub limits: Option<PathBuf>,
 
-    /// JSON file: where the state lives and its limits (backend, max_keys,
-    /// max_value_bytes, max_bytes, applied_window; SQLite: sync,
-    /// max_file_bytes)
+    /// JSON file: where the state lives and its limits (backend local /
+    /// server / database, max_keys, max_value_bytes, max_bytes,
+    /// applied_window; local: sync, max_file_bytes; database: database)
     #[arg(long)]
     pub state: Option<PathBuf>,
+
+    /// The state database's TLS files (backend database)
+    #[command(flatten)]
+    pub state_db: crate::store::StateArgs,
 
     /// What happens to an event the script fails on
     #[arg(long, value_enum, default_value = "nack")]

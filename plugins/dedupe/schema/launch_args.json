@@ -1,61 +1,95 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Dedupe settings",
-  "type": "object",
   "additionalProperties": false,
   "properties": {
-    "key_field": {
-      "title": "Key",
-      "description": "Dot path of the field that identifies an event (e.g. id). Empty: the whole payload (equal events are repeats).",
+    "finish": {
+      "contentMediaType": "text/x-lua",
+      "description": "Written by the preset from its settings. When a window closes: return its output (or nil). Required with windows.",
+      "minLength": 1,
+      "title": "Finish",
       "type": "string",
-      "x-flwrs-order": 1,
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Generated",
       "x-flwrs-launch": {
-        "via": "none"
-      }
-    },
-    "within": {
-      "title": "Within",
-      "description": "How long a key counts as seen.",
-      "type": "string",
-      "default": "10m",
-      "x-flwrs-widget": "duration",
-      "x-flwrs-order": 2,
-      "x-flwrs-launch": {
-        "via": "none"
-      }
+        "file_name": "finish.lua",
+        "via": "file"
+      },
+      "x-flwrs-order": 104,
+      "x-flwrs-widget": "code"
     },
     "from": {
-      "title": "Counted from",
+      "default": "first",
       "description": "first: the time starts when a key is first seen, and its next event after that passes again. last: every repeat starts it over, so a steady stream of repeats never passes.",
       "enum": [
         "first",
         "last"
       ],
-      "default": "first",
-      "x-flwrs-order": 3,
+      "title": "Counted from",
       "x-flwrs-launch": {
         "via": "none"
-      }
+      },
+      "x-flwrs-order": 3
+    },
+    "init": {
+      "contentMediaType": "text/x-lua",
+      "description": "Written by the preset from its settings. A group's initial state (runs when a group or window starts). Without it, the state starts as nil.",
+      "minLength": 1,
+      "title": "Init",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Generated",
+      "x-flwrs-launch": {
+        "file_name": "init.lua",
+        "via": "file"
+      },
+      "x-flwrs-order": 102,
+      "x-flwrs-widget": "code"
+    },
+    "key": {
+      "description": "Written by the preset from its settings. Dot path of the grouping key in the input (e.g. device, or tags[\"site\"]); . groups by the whole payload (equal payloads are one group). Empty: everything is one group.",
+      "title": "Group by",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Generated",
+      "x-flwrs-order": 101
+    },
+    "key_field": {
+      "description": "Dot path of the field that identifies an event (e.g. id). Empty: the whole payload (equal events are repeats).",
+      "title": "Key",
+      "type": "string",
+      "x-flwrs-launch": {
+        "via": "none"
+      },
+      "x-flwrs-order": 1
+    },
+    "on_timer": {
+      "contentMediaType": "text/x-lua",
+      "description": "Written by the preset from its settings. When a timer set_timer set is due: return the group's new state (nil forgets it) and, optionally, an output. Only without windows.",
+      "minLength": 1,
+      "title": "On timer",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Generated",
+      "x-flwrs-launch": {
+        "file_name": "on_timer.lua",
+        "via": "file"
+      },
+      "x-flwrs-order": 105,
+      "x-flwrs-widget": "code"
     },
     "schema": {
-      "title": "Payload schema",
       "description": "The events' payload schema: they pass as they are. Optional: set it so a mapping after this node can name fields, and so Key is checked.",
+      "title": "Payload schema",
       "type": "object",
-      "x-flwrs-order": 50,
       "x-flwrs-advanced": true,
       "x-flwrs-launch": {
         "via": "none"
-      }
+      },
+      "x-flwrs-order": 50
     },
     "schemas": {
-      "title": "Payload schemas",
-      "description": "Written by the preset from its settings. The schema of the events the accumulator takes (in) and emits (out).",
-      "type": "object",
       "additionalProperties": false,
-      "required": [
-        "in",
-        "out"
-      ],
+      "description": "Written by the preset from its settings. The schema of the events the accumulator takes (in) and emits (out).",
       "properties": {
         "in": {
           "type": "object"
@@ -64,117 +98,339 @@
           "type": "object"
         }
       },
-      "x-flwrs-group": "Generated",
+      "required": [
+        "in",
+        "out"
+      ],
+      "title": "Payload schemas",
+      "type": "object",
       "x-flwrs-advanced": true,
+      "x-flwrs-group": "Generated",
       "x-flwrs-order": 100
     },
-    "key": {
-      "title": "Group by",
-      "description": "Written by the preset from its settings. Dot path of the grouping key in the input (e.g. device, or tags[\"site\"]); . groups by the whole payload (equal payloads are one group). Empty: everything is one group.",
-      "type": "string",
-      "x-flwrs-group": "Generated",
-      "x-flwrs-advanced": true,
-      "x-flwrs-order": 101
-    },
-    "init": {
-      "title": "Init",
-      "description": "Written by the preset from its settings. A group's initial state (runs when a group or window starts). Without it, the state starts as nil.",
-      "type": "string",
-      "minLength": 1,
-      "contentMediaType": "text/x-lua",
-      "x-flwrs-launch": {
-        "via": "file",
-        "file_name": "init.lua"
-      },
-      "x-flwrs-widget": "code",
-      "x-flwrs-group": "Generated",
-      "x-flwrs-advanced": true,
-      "x-flwrs-order": 102
-    },
-    "step": {
-      "title": "Step",
-      "description": "Written by the preset from its settings. For each event (in each window it belongs to): return the new state (nil forgets it) and, optionally, an output for this event.",
-      "type": "string",
-      "minLength": 1,
-      "contentMediaType": "text/x-lua",
-      "x-flwrs-launch": {
-        "via": "file",
-        "file_name": "step.lua"
-      },
-      "x-flwrs-widget": "code",
-      "x-flwrs-group": "Generated",
-      "x-flwrs-advanced": true,
-      "x-flwrs-order": 103
-    },
-    "finish": {
-      "title": "Finish",
-      "description": "Written by the preset from its settings. When a window closes: return its output (or nil). Required with windows.",
-      "type": "string",
-      "minLength": 1,
-      "contentMediaType": "text/x-lua",
-      "x-flwrs-launch": {
-        "via": "file",
-        "file_name": "finish.lua"
-      },
-      "x-flwrs-widget": "code",
-      "x-flwrs-group": "Generated",
-      "x-flwrs-advanced": true,
-      "x-flwrs-order": 104
-    },
-    "on_timer": {
-      "title": "On timer",
-      "description": "Written by the preset from its settings. When a timer set_timer set is due: return the group's new state (nil forgets it) and, optionally, an output. Only without windows.",
-      "type": "string",
-      "minLength": 1,
-      "contentMediaType": "text/x-lua",
-      "x-flwrs-launch": {
-        "via": "file",
-        "file_name": "on_timer.lua"
-      },
-      "x-flwrs-widget": "code",
-      "x-flwrs-group": "Generated",
-      "x-flwrs-advanced": true,
-      "x-flwrs-order": 105
-    },
-    "window": {
-      "title": "Windows",
-      "description": "Written by the preset from its settings. On processing time. none: one running aggregate per key (idle_ttl forgets idle keys); tumbling: back-to-back windows of size; hopping: windows of size every hop; session: open while events come within gap.",
-      "type": "object",
+    "state": {
       "additionalProperties": false,
       "properties": {
+        "applied_window": {
+          "default": 10000,
+          "description": "How many recent events' outputs are kept, to answer a redelivery without running the script again.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "backend": {
+          "default": "local",
+          "description": "Where the node's state lives. local: a file in the node's folder (fast; when the scene moves to another server, the node starts over). server: kept by the server, so it moves with the scene (each access is a round trip through the hub). database: tables of the node's own in a PostgreSQL or MySQL / MariaDB database (Database).",
+          "enum": [
+            "local",
+            "server",
+            "database"
+          ],
+          "title": "Backend"
+        },
+        "database": {
+          "additionalProperties": false,
+          "description": "Backend database: where the node's tables are. Each node has tables of its own (named by a hash of its id, or name), so nodes don't slow each other down.",
+          "properties": {
+            "connection": {
+              "description": "The database: a PostgreSQL, MySQL or MariaDB server (its password is the Password setting, a secret, never part of the URL) or a SQLite file.",
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "application_name": {
+                      "default": "flwrs",
+                      "description": "Shown in the server's pg_stat_activity.",
+                      "title": "Application name",
+                      "type": "string",
+                      "x-flwrs-advanced": true
+                    },
+                    "connect_timeout_ms": {
+                      "default": 10000,
+                      "minimum": 1,
+                      "title": "Connect timeout (ms)",
+                      "type": "integer",
+                      "x-flwrs-advanced": true
+                    },
+                    "max_connections": {
+                      "default": 4,
+                      "description": "Connections kept open at most.",
+                      "maximum": 256,
+                      "minimum": 1,
+                      "title": "Connections",
+                      "type": "integer",
+                      "x-flwrs-advanced": true
+                    },
+                    "statement_timeout_ms": {
+                      "default": 30000,
+                      "description": "The longest a statement may run (0: no limit). A statement that runs longer is cancelled by the server and tried again.",
+                      "minimum": 0,
+                      "title": "Statement timeout (ms)",
+                      "type": "integer",
+                      "x-flwrs-advanced": true
+                    },
+                    "tls": {
+                      "default": "verify_full",
+                      "description": "verify_full: TLS, the server's certificate checked against the CA upload (else the public roots) and its name. disable: plain TCP, for a server on this machine or a private network.",
+                      "enum": [
+                        "verify_full",
+                        "disable"
+                      ],
+                      "title": "TLS"
+                    },
+                    "type": {
+                      "const": "postgres"
+                    },
+                    "url": {
+                      "description": "postgres://user@host:5432/database (or libpq's key=value form). Several hosts are tried in order (host1,host2); target_session_attrs=read-write picks the primary.",
+                      "minLength": 1,
+                      "title": "URL",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "url"
+                  ],
+                  "title": "PostgreSQL",
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "connect_timeout_ms": {
+                      "default": 10000,
+                      "minimum": 1,
+                      "title": "Connect timeout (ms)",
+                      "type": "integer",
+                      "x-flwrs-advanced": true
+                    },
+                    "max_connections": {
+                      "default": 4,
+                      "description": "Connections kept open at most.",
+                      "maximum": 256,
+                      "minimum": 1,
+                      "title": "Connections",
+                      "type": "integer",
+                      "x-flwrs-advanced": true
+                    },
+                    "statement_timeout_ms": {
+                      "default": 30000,
+                      "description": "The longest a statement may run (0: no limit): MariaDB's max_statement_time (every statement), MySQL's max_execution_time (SELECTs only). A statement stopped for it is tried again.",
+                      "minimum": 0,
+                      "title": "Statement timeout (ms)",
+                      "type": "integer",
+                      "x-flwrs-advanced": true
+                    },
+                    "tls": {
+                      "default": "verify_full",
+                      "description": "verify_full: TLS, the server's certificate checked against the CA upload (else the public roots) and its name. disable: plain TCP, for a server on this machine or a private network.",
+                      "enum": [
+                        "verify_full",
+                        "disable"
+                      ],
+                      "title": "TLS"
+                    },
+                    "type": {
+                      "const": "mysql"
+                    },
+                    "url": {
+                      "description": "mysql://user@host:3306/database. Connections work in UTC (time_zone '+00:00'): TIMESTAMP columns read and write as UTC, and DATETIMEs are taken as UTC.",
+                      "minLength": 1,
+                      "pattern": "^mysql://",
+                      "title": "URL",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "url"
+                  ],
+                  "title": "MySQL / MariaDB",
+                  "type": "object"
+                }
+              ],
+              "title": "Database",
+              "type": "object"
+            },
+            "create_schema": {
+              "default": true,
+              "description": "Make the schema when it's missing. Off: a missing schema is a pre-flight problem.",
+              "title": "Create the schema",
+              "type": "boolean"
+            },
+            "name": {
+              "description": "Default: n_ and a hash of the node id. Set it for remote nodes sharing a remote id.",
+              "pattern": "^[a-z_][a-z0-9_]{0,39}$",
+              "title": "Table name prefix",
+              "type": "string"
+            },
+            "schema": {
+              "description": "The schema (MySQL / MariaDB: the database) holding the node's tables.",
+              "maxLength": 63,
+              "minLength": 1,
+              "title": "Schema",
+              "type": "string"
+            }
+          },
+          "required": [
+            "connection",
+            "schema"
+          ],
+          "title": "Database",
+          "type": "object"
+        },
+        "max_bytes": {
+          "default": 268435456,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_file_bytes": {
+          "default": 1073741824,
+          "description": "Local backend only. Largest size on disk of the state file (with its write-ahead log). From 90 % on, the oldest redelivery records are dropped; the node's own keys never are, so when they alone fill it, events that add data fail.",
+          "minimum": 1048576,
+          "type": "integer"
+        },
+        "max_keys": {
+          "default": 100000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_value_bytes": {
+          "default": 65536,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "sync": {
+          "default": "normal",
+          "description": "Local backend only. normal: fast, a power loss may lose the last commits; full: every commit on disk before the event is acknowledged.",
+          "enum": [
+            "normal",
+            "full"
+          ]
+        }
+      },
+      "title": "State",
+      "type": "object",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "State"
+    },
+    "state_password": {
+      "description": "The state database user's password (backend database).",
+      "title": "State database password",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "State",
+      "x-flwrs-launch": {
+        "alias": "STATE_PASSWORD",
+        "via": "env"
+      },
+      "x-flwrs-order": 101
+    },
+    "state_tls_ca": {
+      "description": "An uploaded PEM file: the CA(s) the state database's certificate is checked with (else the public roots).",
+      "title": "State database CA certificate",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "State",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 102
+    },
+    "state_tls_cert": {
+      "description": "An uploaded PEM file: a client certificate, for a state database that asks for one.",
+      "title": "State database client certificate",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "State",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 103
+    },
+    "state_tls_key": {
+      "description": "An uploaded PEM file: the client certificate's key.",
+      "title": "State database client key",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "State",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 104
+    },
+    "step": {
+      "contentMediaType": "text/x-lua",
+      "description": "Written by the preset from its settings. For each event (in each window it belongs to): return the new state (nil forgets it) and, optionally, an output for this event.",
+      "minLength": 1,
+      "title": "Step",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Generated",
+      "x-flwrs-launch": {
+        "file_name": "step.lua",
+        "via": "file"
+      },
+      "x-flwrs-order": 103,
+      "x-flwrs-widget": "code"
+    },
+    "window": {
+      "additionalProperties": false,
+      "description": "Written by the preset from its settings. On processing time. none: one running aggregate per key (idle_ttl forgets idle keys); tumbling: back-to-back windows of size; hopping: windows of size every hop; session: open while events come within gap.",
+      "properties": {
+        "gap": {
+          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
+          "type": "string",
+          "x-flwrs-widget": "duration"
+        },
+        "hop": {
+          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
+          "type": "string",
+          "x-flwrs-widget": "duration"
+        },
+        "idle_ttl": {
+          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
+          "type": "string",
+          "x-flwrs-widget": "duration"
+        },
+        "size": {
+          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
+          "type": "string",
+          "x-flwrs-widget": "duration"
+        },
         "type": {
+          "default": "none",
           "enum": [
             "none",
             "tumbling",
             "hopping",
             "session"
-          ],
-          "default": "none"
-        },
-        "size": {
-          "type": "string",
-          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
-          "x-flwrs-widget": "duration"
-        },
-        "hop": {
-          "type": "string",
-          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
-          "x-flwrs-widget": "duration"
-        },
-        "gap": {
-          "type": "string",
-          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
-          "x-flwrs-widget": "duration"
-        },
-        "idle_ttl": {
-          "type": "string",
-          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
-          "x-flwrs-widget": "duration"
+          ]
         }
       },
-      "x-flwrs-group": "Generated",
+      "title": "Windows",
+      "type": "object",
       "x-flwrs-advanced": true,
+      "x-flwrs-group": "Generated",
       "x-flwrs-order": 106
+    },
+    "within": {
+      "default": "10m",
+      "description": "How long a key counts as seen.",
+      "title": "Within",
+      "type": "string",
+      "x-flwrs-launch": {
+        "via": "none"
+      },
+      "x-flwrs-order": 2,
+      "x-flwrs-widget": "duration"
     }
-  }
+  },
+  "title": "Dedupe settings",
+  "type": "object"
 }

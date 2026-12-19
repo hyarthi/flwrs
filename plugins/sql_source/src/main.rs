@@ -10,7 +10,18 @@ use std::sync::OnceLock;
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    match flwrs_plugin::rt::runtime(args.bootstrap.threads) {
+    // A state kept by the server or a database is waited for on the
+    // runtime (block_in_place): it needs a second thread.
+    let blocks = args
+        .form()
+        .and_then(|f| Form::parse(&f))
+        .and_then(Form::check)
+        .is_ok_and(|s| s.state.blocks());
+    let threads = match blocks {
+        true => Some(args.bootstrap.threads.unwrap_or(0).max(2)),
+        false => args.bootstrap.threads,
+    };
+    match flwrs_plugin::rt::runtime(threads) {
         Ok(runtime) => runtime.block_on(run(args)),
         Err(e) => {
             eprintln!("Failed to start the runtime: {e}");
@@ -41,20 +52,30 @@ async fn run(args: Args) -> ExitCode {
                 },
             })
             .to_string();
-            // The node's folder is the working directory.
-            let (state, reset) =
-                State::open(std::path::Path::new(FILE), &basis).map_err(|e| vec![e])?;
-            if reset {
-                log::warn!("the query or what it emits changed: starting over");
-            }
+            let node = s
+                .state
+                .open(&args.bootstrap.id, &args.state_db.credentials()?)
+                .map_err(|e| vec![e])?;
+            let state = match &node {
+                Some(node) => State::node(node.clone(), &basis),
+                None => {
+                    // The node's folder is the working directory.
+                    let (state, reset) =
+                        State::open(std::path::Path::new(FILE), &basis).map_err(|e| vec![e])?;
+                    if reset {
+                        log::warn!("the query or what it emits changed: starting over");
+                    }
+                    state
+                }
+            };
             let credentials = s.connection.credentials()?;
             // Connected when a run needs it: the plugin starts while the
             // database is down, and its runs are retried meanwhile.
             let db = Database::new(&s.connection.connection, &credentials)
                 .map_err(|e| vec![e.message])?;
-            Ok(Engine::new(db, s, out, state))
+            Ok((Engine::new(db, s, out, state), node))
         });
-    let engine = match ready {
+    let (engine, node) = match ready {
         Ok(r) => r,
         Err(problems) => {
             for problem in problems {
@@ -69,9 +90,13 @@ async fn run(args: Args) -> ExitCode {
         hub_connection: args.bootstrap.connection(),
     };
     log::info!("sql source on {}", engine.describe());
+    if let Some(node) = &node {
+        log::info!("progress kept in {}", node.describe());
+    }
     let plugin = SqlSource {
         engine,
         sink: OnceLock::new(),
+        node,
     };
     let mut runner = match SourceRunner::initialize(plugin, config).await {
         Ok(runner) => runner,
@@ -129,6 +154,17 @@ mod package_tests {
         flwrs_plugin_kit::sql::args::check_schema_file(&path("schema/launch_args.json"));
     }
 
+    /// The state's parts are the kit's (`FLWRS_UPDATE=1` rewrites them), and
+    /// the manifest says where each backend keeps the node's progress.
+    #[test]
+    fn state_parts_are_the_kits() {
+        flwrs_plugin_kit::state::node::check_schema_file(&path("schema/launch_args.json"));
+        assert_eq!(
+            json("manifest.json")["state"],
+            flwrs_plugin_kit::state::node::manifest_state(false)
+        );
+    }
+
     #[test]
     fn launch_args_schema_matches_the_cli() {
         let manifest: Manifest = serde_json::from_value(json("manifest.json")).unwrap();
@@ -146,7 +182,13 @@ mod package_tests {
             .filter(|f| f.via == Via::Env)
             .map(|f| (f.target.as_str(), f.secret))
             .collect();
-        assert_eq!(env, [(flwrs_plugin_kit::sql::PASSWORD_ENV, true)]);
+        assert_eq!(
+            env,
+            [
+                (flwrs_plugin_kit::sql::PASSWORD_ENV, true),
+                (flwrs_plugin_kit::state::node::PASSWORD_ENV, true)
+            ]
+        );
         let from_cli: BTreeSet<String> = Args::command()
             .get_arguments()
             .filter_map(|a| a.get_long().map(str::to_string))

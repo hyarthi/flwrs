@@ -287,7 +287,7 @@ impl SceneOps for Handle<'_> {
         pg!(self, scenes::scene_page, filters)
     }
 
-    async fn scene_names(&mut self, ids: &[String]) -> Result<Vec<(String, String)>, StoreError> {
+    async fn scene_names(&mut self, ids: &[String]) -> Result<Vec<SceneNameRow>, StoreError> {
         pg!(self, scenes::scene_names, ids)
     }
 

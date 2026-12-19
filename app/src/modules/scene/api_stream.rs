@@ -664,6 +664,7 @@ pub(super) mod tests {
                         limit_bytes: 1,
                     };
                     let _ = reply.send(Overview {
+                        process: None,
                         hub_address: "127.0.0.1:1".into(),
                         hub_connections: Default::default(),
                         queued_memory: usage.clone(),
@@ -678,9 +679,7 @@ pub(super) mod tests {
                             emitted: 10,
                             received: 9,
                             dropped: 1,
-                            instance_id: None,
-                            sample_time: None,
-                            stale: false,
+                            ..Default::default()
                         }],
                         instances: None,
                     });
@@ -694,7 +693,7 @@ pub(super) mod tests {
         assert!(status["time"].as_i64().unwrap() > 0);
         assert_eq!(
             status["scenes"][0],
-            json!({"scene_id": s.id, "state": "RUNNING", "nodes": 2, "running_nodes": 2, "errors": 0, "emitted": 10, "received": 9, "dropped": 1})
+            json!({"scene_id": s.id, "state": "RUNNING", "nodes": 2, "running_nodes": 2, "errors": 0, "emitted": 10, "received": 9, "dropped": 1, "emitted_bytes": 0, "received_bytes": 0, "cpu_cores": 0.0, "memory_bytes": 0})
         );
 
         stopping.cancel();
@@ -729,6 +728,7 @@ pub(super) mod tests {
             while let Some(command) = commands.recv().await {
                 if let DirectorCommand::Overview { reply } = command {
                     let _ = reply.send(Overview {
+                        process: None,
                         hub_address: "127.0.0.1:7400".into(),
                         hub_connections: Default::default(),
                         queued_memory: Usage {

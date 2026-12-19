@@ -24,5 +24,7 @@ pub mod serial;
 pub mod server;
 #[cfg(feature = "sql")]
 pub mod sql;
+#[cfg(feature = "state")]
+pub mod state;
 #[cfg(feature = "storage")]
 pub mod storage;

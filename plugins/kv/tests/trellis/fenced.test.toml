@@ -1,0 +1,25 @@
+name = "a previous owner's connection is refused, nothing applied"
+# The launch args are the test's: counter.json with a database backend.
+
+[[steps]]
+fence = 5
+
+[[steps]]
+send = "payloads/a1.json"
+expect_outputs = [{ path = "count", eq = 1 }]
+
+# A connection at an older epoch: rejected for redelivery.
+[[steps]]
+fence = 3
+
+[[steps]]
+send = "payloads/a2.json"
+expect_ack = { nack = { retryable = true } }
+expect_outputs = [{ count = 0 }]
+
+[[steps]]
+fence = 6
+
+[[steps]]
+send = "payloads/a2.json"
+expect_outputs = [{ path = "count", eq = 2 }]

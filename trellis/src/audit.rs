@@ -83,6 +83,10 @@ pub const CASES: &[(&str, &str)] = &[
         "event-log",
         "with EVENT_LOG: pages in order, done, refusals, follow until cancelled",
     ),
+    (
+        "state",
+        "a node keeping its state on the server offers STATE; a plugin sends no state request while the hub hasn't enabled it",
+    ),
 ];
 
 /// A conformance run against one plugin.
@@ -162,6 +166,7 @@ impl Audit {
             "live-feed" => live_feed(&mut fixture).await,
             "reservations" => reservations(&mut fixture).await,
             "event-log" => crate::audit_event_log::event_log(&mut fixture).await,
+            "state" => state(&mut fixture).await,
             other => Err(format!("unknown case {other}")),
         };
         fixture.stop().await;
@@ -658,6 +663,43 @@ async fn reservations(f: &mut Fixture) -> CaseResultInner {
                 Ok(Some(_)) => {}
                 Ok(None) => return Err("the plugin closed the connection".into()),
                 Err(_) => return Ok(Outcome::Pass),
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_millis(500), watch)
+        .await
+        .unwrap_or(Ok(Outcome::Pass))
+}
+
+/// A node set to keep its state on the server (manifest `state`) needs
+/// `STATE` offered. The hub may leave it off (the node set otherwise, an
+/// older hub): a plugin offering it must then send no state request. (When
+/// it's on, the fake hub answers every request in every case.)
+async fn state(f: &mut Fixture) -> CaseResultInner {
+    let server = f.target.keeps_state_on_server();
+    let (mut conn, init, _) = f.accepted_as(&[], false).await?;
+    let offered = init.capabilities.contains(&(Capability::State as i32));
+    if server && !offered {
+        return Err(
+            "the node keeps its state on the server (manifest state), but the plugin doesn't offer STATE"
+                .into(),
+        );
+    }
+    if !offered {
+        return Ok(Outcome::Pass); // nothing to break
+    }
+    let watch = async {
+        loop {
+            match conn.reader.read_next().await {
+                Ok(Some(frame)) if crate::state::is_request(frame.code()) => {
+                    return Err(format!(
+                        "{:?} sent though the hub didn't enable STATE",
+                        frame.code()
+                    ));
+                }
+                Ok(Some(_)) => {}
+                // A plugin that needs the state may stop without it.
+                Ok(None) | Err(_) => return Ok(Outcome::Pass),
             }
         }
     };

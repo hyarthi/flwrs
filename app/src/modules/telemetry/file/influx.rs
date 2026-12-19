@@ -73,7 +73,7 @@ pub(super) fn encode(samples: &Samples, out: &mut String) {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     // Lines in first-seen order; fields in sample order.
-    let mut lines: Vec<(String, Vec<(String, i64)>)> = vec![];
+    let mut lines: Vec<(String, Vec<(String, String)>)> = vec![];
     let mut index: HashMap<String, usize> = HashMap::new();
     for sample in &samples.samples {
         let (measurement, field) = split(sample.metric.name);
@@ -92,7 +92,12 @@ pub(super) fn encode(samples: &Samples, out: &mut String) {
             lines.push((key, vec![]));
             lines.len() - 1
         });
-        lines[at].1.push((field, sample.value as i64));
+        let value = if sample.metric.float {
+            sample.value.to_string()
+        } else {
+            format!("{}i", sample.value as i64)
+        };
+        lines[at].1.push((field, value));
     }
     for (key, fields) in lines {
         out.push_str(&key);
@@ -102,7 +107,7 @@ pub(super) fn encode(samples: &Samples, out: &mut String) {
                 out.push(',');
             }
             escape(field, false, out);
-            let _ = write!(out, "={value}i");
+            let _ = write!(out, "={value}");
         }
         let _ = writeln!(out, " {nanos}");
     }
@@ -123,6 +128,30 @@ mod tests {
              flwrs_node,scene_id=s1,node_id=n1,plugin_id=letters,plugin_version=1.0.0 \
              events_emitted=5i,up=1i,queue_size=512i,queue_blocked_time=3i 1793923200000000000\n"
         );
+    }
+
+    /// A field with fractions is a float, whole values too.
+    #[test]
+    fn fractions_are_floats() {
+        use crate::modules::telemetry::samples::{CLUSTER_LOAD, CLUSTER_MEMBERS, Sample};
+        let sample = |metric, value| Sample {
+            metric,
+            labels: vec![],
+            value,
+        };
+        let mut text = String::new();
+        encode(
+            &Samples {
+                time: UNIX_EPOCH,
+                samples: vec![
+                    sample(CLUSTER_MEMBERS, 3.0),
+                    sample(CLUSTER_LOAD, 0.25),
+                    sample(CLUSTER_LOAD, 1.0),
+                ],
+            },
+            &mut text,
+        );
+        assert_eq!(text, "flwrs_cluster members=3i,load=0.25,load=1 0\n");
     }
 
     #[test]

@@ -69,6 +69,19 @@ pub(crate) struct Rates {
     pub produced: f64,
     pub delivered: f64,
     pub dropped: f64,
+    /// Bytes of the events produced and delivered, per second.
+    pub produced_bytes: f64,
+    pub delivered_bytes: f64,
+}
+
+impl Rates {
+    fn add(&mut self, other: &Rates) {
+        self.produced += other.produced;
+        self.delivered += other.delivered;
+        self.dropped += other.dropped;
+        self.produced_bytes += other.produced_bytes;
+        self.delivered_bytes += other.delivered_bytes;
+    }
 }
 
 /// Something about a scene that needs a look.
@@ -140,6 +153,8 @@ struct Counted {
     emitted: u64,
     received: u64,
     dropped: u64,
+    emitted_bytes: u64,
+    received_bytes: u64,
     rates: Rates,
 }
 
@@ -165,19 +180,21 @@ impl RateTracker {
                         rates.produced = delta(s.emitted, b.emitted) / dt;
                         rates.delivered = delta(s.received, b.received) / dt;
                         rates.dropped = delta(s.dropped, b.dropped) / dt;
+                        rates.produced_bytes = delta(s.emitted_bytes, b.emitted_bytes) / dt;
+                        rates.delivered_bytes = delta(s.received_bytes, b.received_bytes) / dt;
                     }
                     Counted {
                         time: at,
                         emitted: s.emitted,
                         received: s.received,
                         dropped: s.dropped,
+                        emitted_bytes: s.emitted_bytes,
+                        received_bytes: s.received_bytes,
                         rates,
                     }
                 }
             };
-            sum.produced += now.rates.produced;
-            sum.delivered += now.rates.delivered;
-            sum.dropped += now.rates.dropped;
+            sum.add(&now.rates);
             seen.insert(s.scene_id.clone(), now);
         }
         self.last = seen;
@@ -242,9 +259,7 @@ mod tests {
             emitted: counters.0,
             received: counters.1,
             dropped: counters.2,
-            instance_id: None,
-            sample_time: None,
-            stale: false,
+            ..Default::default()
         }
     }
 

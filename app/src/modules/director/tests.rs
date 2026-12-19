@@ -3,6 +3,7 @@
 //! a chosen mode, built on the Rust SDK.
 
 mod catch;
+mod drain;
 mod groups;
 mod inject;
 mod preflight;
@@ -470,11 +471,28 @@ async fn setup() -> Setup {
 impl Setup {
     /// Starts the director (with its own hub). It starts the enabled scenes.
     async fn start_director(&mut self, max_hops: u32) {
+        let ctx = self.context(max_hops).await;
+        let (handle, commands): (DirectorHandle, mpsc::Receiver<DirectorCommand>) =
+            DirectorHandle::channel();
+        self.director = handle;
+        let engine = Engine::new(ctx, self.f.service);
+        self.engine = Some(tokio::spawn(engine.run(commands, self.stop.clone())));
+        // Answered once the engine has started the enabled scenes: a scene a
+        // test builds afterwards isn't caught half-built by that start.
+        tokio::time::timeout(WAIT, self.director.overview())
+            .await
+            .expect("the director starts")
+            .expect("the director answers");
+    }
+
+    /// What scenes run in: a hub of their own (running), this test's
+    /// folders and queue stores.
+    async fn context(&mut self, max_hops: u32) -> Context {
         let hub = Hub::bind(HubConfig::default()).await.unwrap();
         self.hub_addr = Some(hub.local_addr());
         let (running, token) = (hub.clone(), self.hub_stop.clone());
         tokio::spawn(async move { running.run(token).await });
-        let ctx = Context {
+        Context {
             hub,
             budget: Budget::new(64 * 1024 * 1024),
             spill: match &self.queue_stores {
@@ -496,18 +514,16 @@ impl Setup {
             plugin_threads: None,
             preflight_retry: Default::default(),
             tunnels: Default::default(),
-        };
-        let (handle, commands): (DirectorHandle, mpsc::Receiver<DirectorCommand>) =
-            DirectorHandle::channel();
-        self.director = handle;
-        let engine = Engine::new(ctx, self.f.service);
-        self.engine = Some(tokio::spawn(engine.run(commands, self.stop.clone())));
-        // Answered once the engine has started the enabled scenes: a scene a
-        // test builds afterwards isn't caught half-built by that start.
-        tokio::time::timeout(WAIT, self.director.overview())
-            .await
-            .expect("the director starts")
-            .expect("the director answers");
+            tunnel_logs: super::tunnel_log::TunnelLogs::from_backends(vec![std::sync::Arc::new(
+                super::tunnel_log::sqlite::SqliteLogs::new(
+                    "sqlite",
+                    self.dir
+                        .path()
+                        .join("spool")
+                        .join(super::tunnel_log::TUNNELS_DIR),
+                ),
+            )]),
+        }
     }
 
     /// Stops the director (and its hub), as a server shutdown does.
@@ -801,6 +817,18 @@ async fn source_transform_sink_pipeline_with_metadata_status_and_stop() {
     for c in [&s_c, &u_c, &k_c] {
         assert_eq!((c.dropped, c.mapping_errors, c.restarts), (0, 0, 0));
     }
+    // Bytes: what one produced, the next was handed (no mappings on the way).
+    assert!(s_c.emitted_bytes > 0, "{s_c:?}");
+    assert_eq!(
+        u_c.received_bytes, s_c.emitted_bytes,
+        "transform got the source's bytes"
+    );
+    assert!(u_c.emitted_bytes > 0, "{u_c:?}");
+    assert_eq!(
+        k_c.received_bytes, u_c.emitted_bytes,
+        "sink got the transform's bytes"
+    );
+    assert_eq!((s_c.received_bytes, k_c.emitted_bytes), (0, 0));
     // The server overview lists the scene.
     let overview = s.director.overview().await.unwrap();
     let summary = overview
@@ -810,6 +838,13 @@ async fn source_transform_sink_pipeline_with_metadata_status_and_stop() {
         .unwrap();
     assert_eq!(summary.state, SceneState::Running);
     assert_eq!((summary.nodes, summary.running_nodes), (3, 3));
+    assert_eq!(
+        (summary.emitted_bytes, summary.received_bytes),
+        (
+            s_c.emitted_bytes + u_c.emitted_bytes,
+            u_c.received_bytes + k_c.received_bytes
+        )
+    );
     assert_eq!(overview.queued_memory.limit_bytes, 64 * 1024 * 1024);
     assert!(overview.hub_address.starts_with("127.0.0.1:"));
 

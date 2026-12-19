@@ -279,6 +279,12 @@ pub(crate) struct RuntimeConfig {
     /// restart the node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_critical_path: Option<bool>,
+    /// Whether automatic rebalancing may move the node's scene when a move
+    /// loses what the node keeps in its folder. `None`: the scene's
+    /// `defaults.allow_lossy_moves`, else no. Failover and drains move it
+    /// regardless. Changing it doesn't restart the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_lossy_moves: Option<bool>,
 }
 
 /// Redelivery of events to a plugin that acknowledges them (capability ACKS).
@@ -400,9 +406,28 @@ pub(crate) struct SceneDefaults {
     /// left out comes from `[director] preflight_retry`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preflight_retry: Option<PreflightRetryOverride>,
+    /// Whether automatic rebalancing may move the scene when a move loses
+    /// what nodes keep in their folders (a node's
+    /// `runtime.allow_lossy_moves`). Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_lossy_moves: Option<bool>,
+    /// Cluster mode: how long a drain-move may wait for the scene's memory
+    /// and spill queues to empty before it moves on, losing what's left
+    /// (`30s`, `5m`). Default: `[cluster] drain_timeout`; at a shutdown,
+    /// never past what's left of that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_timeout: Option<String>,
 }
 
+/// A scene's `drain_timeout` at most this long.
+const MAX_DRAIN_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
+
 impl SceneDefaults {
+    /// The scene's own drain-move timeout, if it sets a valid one.
+    pub(crate) fn drain_timeout(&self) -> Option<Duration> {
+        parse_duration(self.drain_timeout.as_deref()?).ok()
+    }
+
     pub(crate) fn parse(json: &str) -> Result<Self, String> {
         serde_json::from_str(json).map_err(|e| format!("defaults: {e}"))
     }
@@ -424,6 +449,15 @@ impl SceneDefaults {
         {
             problems
                 .push("defaults.queue_store: a store name is letters, digits, '_' and '-'".into());
+        }
+        if let Some(text) = &self.drain_timeout {
+            match parse_duration(text) {
+                Ok(d) if d < Duration::from_secs(1) || d > MAX_DRAIN_TIMEOUT => {
+                    problems.push("defaults.drain_timeout: between 1s and 1d".into())
+                }
+                Ok(_) => {}
+                Err(e) => problems.push(format!("defaults.drain_timeout: {e}")),
+            }
         }
         problems
     }
@@ -900,6 +934,23 @@ fn is_valid_remote_id(id: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_scenes_drain_timeout_is_checked() {
+        let with = |t: &str| SceneDefaults {
+            drain_timeout: Some(t.into()),
+            ..Default::default()
+        };
+        assert!(with("45s").validate().is_empty());
+        assert_eq!(with("45s").drain_timeout(), Some(Duration::from_secs(45)));
+        assert!(with("0s").validate()[0].starts_with("defaults.drain_timeout: "));
+        assert_eq!(
+            with("25h").validate(),
+            ["defaults.drain_timeout: between 1s and 1d"]
+        );
+        assert!(with("soon").validate()[0].starts_with("defaults.drain_timeout: "));
+        assert_eq!(SceneDefaults::default().drain_timeout(), None);
+    }
 
     #[test]
     fn remote_auth_follows_the_node_then_the_scene_then_the_listener() {

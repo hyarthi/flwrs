@@ -44,6 +44,10 @@ pub(crate) struct Node {
     pub inner_layout: service::InnerLayout,
     pub create_time: i64,
     pub update_time: i64,
+    /// On a save: what it has to say about the change (e.g. the node's state
+    /// starting over somewhere else). Absent elsewhere.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl From<service::Node> for Node {
@@ -67,6 +71,7 @@ impl From<service::Node> for Node {
             inner_layout: n.inner_layout,
             create_time: n.create_time.timestamp_millis(),
             update_time: n.update_time.timestamp_millis(),
+            warnings: n.warnings,
         }
     }
 }

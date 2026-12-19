@@ -2,8 +2,9 @@
 //! Sessions run in UTC with `ANSI_QUOTES` (`flwrs_core::mysql`).
 
 use super::{
-    Assignment, Backbone, Grant, Holder, IssueRow, Joined, LocationClash, LocationHolder,
-    LocationRow, Member, MemberRow, StatusReport, clashes, json, ms, not_holder,
+    AbandonRow, Assignment, Backbone, Grant, Holder, IssueRow, Joined, LocationClash,
+    LocationHolder, LocationRow, Member, MemberRow, MoveOrder, PinRow, SceneLoadRow, StatusReport,
+    clashes, json, ms, not_holder,
 };
 use async_trait::async_trait;
 use flwrs_core::mysql::Pool;
@@ -470,21 +471,37 @@ impl Backbone for MysqlBackbone {
 
     async fn assignments(&self) -> Result<Vec<Assignment>, StoreError> {
         let mut c = self.pool.get().await?;
-        let rows: Vec<(String, Option<String>, Option<String>, String)> = c
+        type Row = (
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+            bool,
+            i64,
+        );
+        let rows: Vec<Row> = c
             .query(concat!(
                 "SELECT scene_id, instance_id, problem, ",
                 t!("assign_time"),
+                ", cause, abandonable, ",
+                age!("assign_time"),
                 " FROM assignments ORDER BY scene_id"
             ))
             .await?;
         Ok(rows
             .into_iter()
-            .map(|(scene_id, instance_id, problem, time)| Assignment {
-                scene_id,
-                instance_id,
-                problem,
-                assign_time: Some(time),
-            })
+            .map(
+                |(scene_id, instance_id, problem, time, cause, abandonable, age)| Assignment {
+                    scene_id,
+                    instance_id,
+                    problem,
+                    assign_time: Some(time),
+                    cause,
+                    abandonable,
+                    age_ms: Some(age),
+                },
+            )
             .collect())
     }
 
@@ -514,13 +531,22 @@ impl Backbone for MysqlBackbone {
         }
         for a in set {
             tx.exec_drop(
-                "INSERT INTO assignments (scene_id, instance_id, problem, assign_time)
-                 VALUES (?, ?, ?, NOW(6))
+                "INSERT INTO assignments
+                     (scene_id, instance_id, problem, cause, abandonable, assign_time)
+                 VALUES (?, ?, ?, ?, ?, NOW(6))
                  ON DUPLICATE KEY UPDATE
                      assign_time = IF(instance_id <=> VALUES(instance_id), assign_time, NOW(6)),
                      instance_id = VALUES(instance_id),
-                     problem = VALUES(problem)",
-                (&a.scene_id, &a.instance_id, &a.problem),
+                     problem = VALUES(problem),
+                     cause = VALUES(cause),
+                     abandonable = VALUES(abandonable)",
+                (
+                    &a.scene_id,
+                    &a.instance_id,
+                    &a.problem,
+                    &a.cause,
+                    a.abandonable,
+                ),
             )
             .await?;
         }
@@ -801,6 +827,11 @@ impl Backbone for MysqlBackbone {
             (keep,),
         )
         .await?;
+        c.exec_drop(
+            "DELETE FROM move_abandons WHERE abandon_time < DATE_SUB(NOW(6), INTERVAL ? MICROSECOND)",
+            (keep,),
+        )
+        .await?;
         Ok(())
     }
 
@@ -822,23 +853,304 @@ impl Backbone for MysqlBackbone {
         Ok(())
     }
 
+    async fn put_loads(&self, loads: &[(String, serde_json::Value)]) -> Result<(), StoreError> {
+        let mut c = self.pool.get().await?;
+        for chunk in loads.chunks(500) {
+            let rows = vec!["(?, ?, NOW(6))"; chunk.len()].join(", ");
+            let params: Vec<flwrs_core::mysql::mysql_async::Value> = chunk
+                .iter()
+                .flat_map(|(id, f)| [id.as_str().into(), f.to_string().into()])
+                .collect();
+            c.exec_drop(
+                format!(
+                    "INSERT INTO scene_loads (scene_id, figures, update_time) VALUES {rows}
+                     ON DUPLICATE KEY UPDATE figures = VALUES(figures),
+                         update_time = VALUES(update_time)"
+                ),
+                params,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn abandon_move(
+        &self,
+        scene_id: &str,
+        id: &str,
+        incarnation: &str,
+        epoch: i64,
+    ) -> Result<bool, StoreError> {
+        let mut c = self.pool.get().await?;
+        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        let lease = format!("scene/{scene_id}");
+        let held: Option<i64> = tx
+            .exec_first(
+                "SELECT 1 FROM leases
+                 WHERE resource = ? AND owner = ? AND owner_incarnation = ? AND epoch = ?
+                   AND expire_time > NOW(6)
+                 LOCK IN SHARE MODE",
+                (&lease, id, incarnation, epoch),
+            )
+            .await?;
+        if held.is_none() {
+            return Ok(false);
+        }
+        tx.exec_drop(
+            "INSERT INTO move_abandons (scene_id, instance_id, epoch, abandon_time)
+             VALUES (?, ?, ?, NOW(6))
+             ON DUPLICATE KEY UPDATE instance_id = VALUES(instance_id),
+                 epoch = VALUES(epoch), abandon_time = VALUES(abandon_time)",
+            (scene_id, id, epoch),
+        )
+        .await?;
+        bump(&mut tx).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn move_abandons(&self) -> Result<Vec<AbandonRow>, StoreError> {
+        let mut c = self.pool.get().await?;
+        let rows: Vec<(String, String, i64, i64)> = c
+            .query(concat!(
+                "SELECT scene_id, instance_id, epoch, ",
+                age!("abandon_time"),
+                " FROM move_abandons ORDER BY scene_id"
+            ))
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(scene_id, instance_id, epoch, age_ms)| AbandonRow {
+                scene_id,
+                instance_id,
+                epoch,
+                age_ms,
+            })
+            .collect())
+    }
+
+    async fn clear_abandons(&self, scene_ids: &[String]) -> Result<(), StoreError> {
+        let mut c = self.pool.get().await?;
+        for id in scene_ids {
+            c.exec_drop("DELETE FROM move_abandons WHERE scene_id = ?", (id,))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn put_rebalance(&self, state: &serde_json::Value) -> Result<(), StoreError> {
+        let mut c = self.pool.get().await?;
+        c.exec_drop(
+            "INSERT INTO rebalance_state (id, state, update_time) VALUES (1, ?, NOW(6))
+             ON DUPLICATE KEY UPDATE state = VALUES(state), update_time = VALUES(update_time)",
+            (state.to_string(),),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn rebalance_state(&self) -> Result<Option<(serde_json::Value, i64)>, StoreError> {
+        let mut c = self.pool.get().await?;
+        let row: Option<(String, i64)> = c
+            .query_first(concat!(
+                "SELECT state, ",
+                age!("update_time"),
+                " FROM rebalance_state WHERE id = 1"
+            ))
+            .await?;
+        Ok(row.map(|(s, age)| (serde_json::from_str(&s).unwrap_or_default(), age)))
+    }
+
+    async fn order_move(&self, order: &MoveOrder, pin: bool) -> Result<i64, StoreError> {
+        let mut c = self.pool.get().await?;
+        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        let target = order.target.to_string();
+        tx.exec_drop(
+            "INSERT INTO move_orders (scene_id, order_id, target, order_time)
+             VALUES (?, ?, ?, NOW(6))
+             ON DUPLICATE KEY UPDATE order_id = VALUES(order_id),
+                 target = VALUES(target), order_time = VALUES(order_time)",
+            (&order.scene_id, &order.order_id, &target),
+        )
+        .await?;
+        if pin {
+            tx.exec_drop(
+                "INSERT INTO scene_pins (scene_id, target, pin_time) VALUES (?, ?, NOW(6))
+                 ON DUPLICATE KEY UPDATE target = VALUES(target), pin_time = VALUES(pin_time)",
+                (&order.scene_id, &target),
+            )
+            .await?;
+        } else {
+            tx.exec_drop(
+                "DELETE FROM scene_pins WHERE scene_id = ?",
+                (&order.scene_id,),
+            )
+            .await?;
+        }
+        let version = bump(&mut tx).await?;
+        tx.commit().await?;
+        Ok(version)
+    }
+
+    async fn move_orders(&self) -> Result<Vec<MoveOrder>, StoreError> {
+        let mut c = self.pool.get().await?;
+        let rows: Vec<(String, String, String)> = c
+            .query("SELECT order_id, scene_id, target FROM move_orders ORDER BY scene_id")
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(order_id, scene_id, target)| MoveOrder {
+                order_id,
+                scene_id,
+                target: json(&target),
+            })
+            .collect())
+    }
+
+    async fn clear_orders(&self, order_ids: &[String]) -> Result<(), StoreError> {
+        if order_ids.is_empty() {
+            return Ok(());
+        }
+        let mut c = self.pool.get().await?;
+        for id in order_ids {
+            c.exec_drop("DELETE FROM move_orders WHERE order_id = ?", (id,))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn pins(&self) -> Result<Vec<PinRow>, StoreError> {
+        let mut c = self.pool.get().await?;
+        let rows: Vec<(String, String)> = c
+            .query("SELECT scene_id, target FROM scene_pins ORDER BY scene_id")
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(scene_id, target)| PinRow {
+                scene_id,
+                target: json(&target),
+            })
+            .collect())
+    }
+
+    async fn unpin(&self, scene_id: &str) -> Result<Option<i64>, StoreError> {
+        let mut c = self.pool.get().await?;
+        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        tx.exec_drop("DELETE FROM scene_pins WHERE scene_id = ?", (scene_id,))
+            .await?;
+        if tx.affected_rows() == 0 {
+            return Ok(None);
+        }
+        let version = bump(&mut tx).await?;
+        tx.commit().await?;
+        Ok(Some(version))
+    }
+
+    async fn prune_pins(
+        &self,
+        keep: &std::collections::HashSet<String>,
+        age: Duration,
+    ) -> Result<u64, StoreError> {
+        let mut c = self.pool.get().await?;
+        let old: Vec<String> = c
+            .exec(
+                "SELECT scene_id FROM scene_pins
+                 WHERE pin_time <= DATE_SUB(NOW(6), INTERVAL ? MICROSECOND)",
+                (age.as_micros() as i64,),
+            )
+            .await?;
+        let mut gone = 0;
+        for id in old.iter().filter(|id| !keep.contains(*id)) {
+            c.exec_drop("DELETE FROM scene_pins WHERE scene_id = ?", (id,))
+                .await?;
+            gone += c.affected_rows();
+        }
+        Ok(gone)
+    }
+
+    async fn order_rebalance(&self, order_id: &str) -> Result<i64, StoreError> {
+        let mut c = self.pool.get().await?;
+        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        tx.exec_drop(
+            "INSERT INTO rebalance_orders (id, order_id, order_time) VALUES (1, ?, NOW(6))
+             ON DUPLICATE KEY UPDATE order_id = VALUES(order_id), order_time = VALUES(order_time)",
+            (order_id,),
+        )
+        .await?;
+        let version = bump(&mut tx).await?;
+        tx.commit().await?;
+        Ok(version)
+    }
+
+    async fn rebalance_order(&self) -> Result<Option<String>, StoreError> {
+        let mut c = self.pool.get().await?;
+        Ok(
+            c.query_first("SELECT order_id FROM rebalance_orders WHERE id = 1")
+                .await?,
+        )
+    }
+
+    async fn clear_rebalance_order(&self, order_id: &str) -> Result<(), StoreError> {
+        let mut c = self.pool.get().await?;
+        c.exec_drop(
+            "DELETE FROM rebalance_orders WHERE order_id = ?",
+            (order_id,),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn scene_loads(&self) -> Result<Vec<SceneLoadRow>, StoreError> {
+        let mut c = self.pool.get().await?;
+        let rows: Vec<(String, String, i64)> = c
+            .query(concat!(
+                "SELECT scene_id, figures, ",
+                age!("update_time"),
+                " FROM scene_loads ORDER BY scene_id"
+            ))
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(scene_id, figures, age_ms)| SceneLoadRow {
+                scene_id,
+                figures: serde_json::from_str(&figures).unwrap_or_default(),
+                age_ms,
+            })
+            .collect())
+    }
+
+    async fn prune_loads(&self, age: Duration) -> Result<u64, StoreError> {
+        let mut c = self.pool.get().await?;
+        c.exec_drop(
+            "DELETE FROM scene_loads WHERE update_time < DATE_SUB(NOW(6), INTERVAL ? MICROSECOND)",
+            (age.as_micros() as i64,),
+        )
+        .await?;
+        Ok(c.affected_rows())
+    }
+
     async fn status_reports(&self) -> Result<Vec<StatusReport>, StoreError> {
         let mut c = self.pool.get().await?;
-        let rows: Vec<(String, String, String, i64)> = c
+        let rows: Vec<(String, String, String, i64, i64)> = c
             .query(concat!(
                 "SELECT instance_id, incarnation, report, ",
                 age!("report_time"),
+                // Sessions run in UTC, and so do the columns.
+                ", TIMESTAMPDIFF(MICROSECOND, '1970-01-01', report_time) DIV 1000",
                 " FROM status_reports ORDER BY instance_id"
             ))
             .await?;
         Ok(rows
             .into_iter()
-            .map(|(instance_id, incarnation, report, age_ms)| StatusReport {
-                instance_id,
-                incarnation,
-                report: serde_json::from_str(&report).unwrap_or_default(),
-                age_ms,
-            })
+            .map(
+                |(instance_id, incarnation, report, age_ms, time_ms)| StatusReport {
+                    instance_id,
+                    incarnation,
+                    report: serde_json::from_str(&report).unwrap_or_default(),
+                    age_ms,
+                    time_ms,
+                },
+            )
             .collect())
     }
 }

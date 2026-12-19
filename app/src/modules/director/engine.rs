@@ -2,8 +2,8 @@
 //! in order and a slow stop of one scene doesn't hold up the others.
 
 use super::handle::{
-    DirectorCommand, DirectorError, FailedUpdate, Overview, PreflightIssue, PreflightRetryStatus,
-    SceneState, SceneStatus, SceneSummary, StatsSnapshot, Usage,
+    DirectorCommand, DirectorError, DrainStatus, FailedUpdate, Overview, PreflightIssue,
+    PreflightRetryStatus, SceneState, SceneStatus, SceneSummary, StatsSnapshot, Usage,
 };
 use super::inject::InjectError;
 use super::preflight::{WaitEnd, WaitProgress, gave_up_line, preflight_loop};
@@ -22,6 +22,9 @@ use tokio_util::sync::CancellationToken;
 pub(crate) struct Engine {
     ctx: Context,
     scenes: &'static SceneService,
+    /// When the shutdown began: drain-moves end in time for the cluster's
+    /// `drain_timeout`.
+    shutdown_at: std::sync::OnceLock<tokio::time::Instant>,
 }
 
 type Done = oneshot::Sender<Result<(), DirectorError>>;
@@ -61,7 +64,21 @@ async fn wait_end(waiting: &mut Option<Waiting>) -> WaitEnd {
 
 impl Engine {
     pub(crate) fn new(ctx: Context, scenes: &'static SceneService) -> Self {
-        Self { ctx, scenes }
+        Self {
+            ctx,
+            scenes,
+            shutdown_at: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Cluster mode, once the shutdown began: when drain-moves must have
+    /// ended, a little before the cluster stops waiting for its scenes
+    /// (`[cluster] drain_timeout`) and gives their leases up.
+    fn shutdown_deadline(&self) -> Option<tokio::time::Instant> {
+        let at = *self.shutdown_at.get()?;
+        let timeout = crate::modules::cluster::drain_timeout()?;
+        let margin = (timeout / 5).min(std::time::Duration::from_secs(5));
+        Some(at + timeout - margin)
     }
 
     /// Starts every enabled scene, then serves `commands` until `shutdown`
@@ -104,6 +121,7 @@ impl Engine {
                 }
             }
             housekeeping.abort();
+            let _ = engine.shutdown_at.set(tokio::time::Instant::now());
             log::info!("Director: stopping this instance's scenes");
             drop(workers);
             tasks.join_all().await;
@@ -267,6 +285,91 @@ async fn init_queue_stores(engine: &Engine) {
             store.collect_garbage(live).await;
         }
     }
+    if let Some(live) = &live {
+        crate::modules::plugin_state::collect_logged(live).await;
+    }
+    for store in engine.ctx.tunnel_logs.all() {
+        if let Err(err) = store.init().await {
+            log::error!(
+                "Director: couldn't set up tunnel log store {}: {err}",
+                store.name()
+            );
+        }
+    }
+    if live.is_some() {
+        collect_tunnel_logs(engine).await;
+    }
+}
+
+/// Drops the logs of tunnels no live log sink names (in that store), and
+/// the places of readers that are gone (no live log source of that scene
+/// and node). What each store keeps is listed before the scenes are read,
+/// so a log opened meanwhile is never picked. On a single server at start;
+/// in cluster mode on the assigner, now and then.
+async fn collect_tunnel_logs(engine: &Engine) {
+    let logs = &engine.ctx.tunnel_logs;
+    let mut listed = vec![];
+    for store in logs.all() {
+        match store.tunnels().await {
+            Ok(ids) => listed.push((store.clone(), ids)),
+            Err(err) => log::warn!(
+                "Director: couldn't list the tunnel logs of store {}: {err}",
+                store.name()
+            ),
+        }
+    }
+    let in_use = match engine.scenes.tunnel_logs_in_use().await {
+        Ok(in_use) => in_use,
+        Err(err) => {
+            log::warn!("Director: couldn't list the tunnels; their logs aren't collected: {err}");
+            return;
+        }
+    };
+    let readers_of = |store: &str, id: &str| {
+        in_use.iter().find_map(|((s, i), readers)| {
+            (logs.store_of(s.as_deref()) == store && i == id).then_some(readers)
+        })
+    };
+    for (store, ids) in listed {
+        for id in ids {
+            let Some(live) = readers_of(store.name(), &id) else {
+                match logs.drop_tunnel(store.name(), &id).await {
+                    Ok(()) => log::info!(
+                        "Director: dropped the log of tunnel {id} (store {}): no sink uses it",
+                        store.name()
+                    ),
+                    Err(err) => log::warn!(
+                        "Director: couldn't drop the log of tunnel {id} (store {}): {err}",
+                        store.name()
+                    ),
+                }
+                continue;
+            };
+            let log = match logs.open(Some(store.name()), &id).await {
+                Ok(log) => log,
+                Err(err) => {
+                    log::warn!("Director: couldn't open the log of tunnel {id}: {err}");
+                    continue;
+                }
+            };
+            let gone: Vec<String> = match log.readers().await {
+                Ok(readers) => readers
+                    .into_iter()
+                    .map(|r| r.reader)
+                    .filter(|r| !live.contains(r))
+                    .collect(),
+                Err(err) => {
+                    log::warn!("Director: couldn't list the readers of tunnel {id}: {err}");
+                    continue;
+                }
+            };
+            if !gone.is_empty()
+                && let Err(err) = log.drop_readers(&gone).await
+            {
+                log::warn!("Director: couldn't drop old readers of tunnel {id}: {err}");
+            }
+        }
+    }
 }
 
 /// Removes the folders of scenes and nodes that no longer exist. A disabled
@@ -361,6 +464,7 @@ async fn housekeeping(engine: Arc<Engine>) {
         clean_nodes_dir(&engine).await;
         if crate::modules::cluster::is_assigner() {
             collect_queues(&engine).await;
+            collect_tunnel_logs(&engine).await;
         }
     }
 }
@@ -415,6 +519,7 @@ async fn collect_queues(engine: &Engine) {
             ),
         }
     }
+    crate::modules::plugin_state::collect_logged(&live).await;
     let scenes = live.into_keys().collect();
     match crate::modules::cluster::prune_scene_leases(&scenes).await {
         Ok(0) => {}
@@ -425,25 +530,52 @@ async fn collect_queues(engine: &Engine) {
 
 /// What [`collect_queues`] drops of what a store keeps: queues of gone
 /// nodes, spill queues of scenes nobody holds, fences of gone scenes.
+/// Outbound queues' scene ids start with this (`tunnel_remote`).
+const OUTBOUND_PREFIX: &str = "~";
+
 fn garbage(
     stored: Stored,
     live: &LiveQueues,
     held: &std::collections::HashSet<String>,
 ) -> (Vec<StoredQueue>, Vec<(String, i64)>) {
+    // A push sink's queues for subscribers elsewhere (cluster mode) go
+    // with their sink or their subscriber, and count as their sink scene's.
+    let outbound = |scene: &str, node: &str| -> Option<(bool, String)> {
+        #[cfg(feature = "cluster")]
+        {
+            let ((sink_scene, _), _) = super::tunnel_remote::parse(scene, node)?;
+            let live = super::tunnel_remote::outbound_is_live(scene, node, live)?;
+            Some((live, sink_scene))
+        }
+        #[cfg(not(feature = "cluster"))]
+        {
+            let _ = (scene, node);
+            None
+        }
+    };
     let queues = stored
         .queues
         .into_iter()
-        .filter(|q| {
-            !live
-                .get(&q.scene)
-                .is_some_and(|nodes| nodes.contains(&q.node))
-                || (!q.durable && !held.contains(&q.scene))
+        .filter(|q| match outbound(&q.scene, &q.node) {
+            Some((is_live, sink_scene)) => !is_live || (!q.durable && !held.contains(&sink_scene)),
+            None => {
+                !live
+                    .get(&q.scene)
+                    .is_some_and(|nodes| nodes.contains(&q.node))
+                    || (!q.durable && !held.contains(&q.scene))
+            }
         })
         .collect();
     let fences = stored
         .fences
         .into_iter()
-        .filter(|(scene, _)| !live.contains_key(scene))
+        .filter(|(scene, _)| {
+            let scene = scene
+                .strip_prefix(OUTBOUND_PREFIX)
+                .and_then(|s| s.split_once('/'))
+                .map_or(scene.as_str(), |(sink_scene, _)| sink_scene);
+            !live.contains_key(scene)
+        })
         .collect();
     (queues, fences)
 }
@@ -585,7 +717,12 @@ async fn scene_worker(
                     dones.extend(wait.cancel());
                 }
                 issues.clear();
-                let result = match load(&engine, &scene_id, &mut running, &mut errors).await {
+                let inbox = Inbox {
+                    commands: &mut commands,
+                    backlog: &mut backlog,
+                };
+                let result = match load(&engine, &scene_id, &mut running, &mut errors, inbox).await
+                {
                     Err(result) => result,
                     Ok(snapshot) => {
                         let targets = preflight_targets(&engine, running.as_ref(), &snapshot);
@@ -706,6 +843,7 @@ async fn scene_worker(
                     },
                     preflight_retry: progress.map(|p| p.retry),
                     failed_update: failed_update.clone(),
+                    drain: None,
                 };
                 let _ = reply.send(Some(status));
             }
@@ -715,10 +853,161 @@ async fn scene_worker(
     if let Some(wait) = waiting.take() {
         wait.cancel();
     }
-    if let Some(scene) = running {
-        scene.stop().await;
+    if let Some(mut scene) = running {
+        if crate::modules::cluster::enabled() {
+            // The scene goes to another instance.
+            drain_move(&engine, &scene_id, &mut scene, None).await;
+            scene.stop_for_move().await;
+        } else {
+            scene.stop().await;
+        }
     }
     crate::modules::cluster::scene_stopped(&scene_id);
+}
+
+/// A scene worker's commands, for a drain-move to answer meanwhile.
+pub(super) struct Inbox<'a> {
+    pub commands: &'a mut mpsc::UnboundedReceiver<DirectorCommand>,
+    pub backlog: &'a mut VecDeque<DirectorCommand>,
+}
+
+/// How often a drain-move looks at the scene's queues.
+const DRAIN_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// How a drain ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DrainOutcome {
+    /// The memory and spill queues emptied.
+    Drained,
+    /// The deadline came first: what's left is lost.
+    TimedOut,
+    /// The scene's lease went (another instance may run it now).
+    LeaseGone,
+    /// The scene is to stop (disabled, deleted).
+    Stopped,
+}
+
+/// Cluster mode: before a scene that's leaving this instance stops, its
+/// ingest stops and its memory and spill queues empty (transforms and sinks
+/// run on), so the move loses none of their events. Durable queues move
+/// with the scene, so a scene with nothing else doesn't wait. Bounded by
+/// the scene's `defaults.drain_timeout`, else `[cluster] drain_timeout`
+/// (at a shutdown, by what's left of the latter): past it the move goes on
+/// and what's left is lost.
+async fn drain_move(
+    engine: &Engine,
+    scene_id: &str,
+    scene: &mut RunningScene,
+    inbox: Option<Inbox<'_>>,
+) -> Option<DrainOutcome> {
+    let timeout = crate::modules::cluster::drain_timeout()?; // a single server: nothing moves
+    if !scene.drains() || !crate::modules::cluster::holds_lease(scene_id) {
+        return None;
+    }
+    let timeout = scene.drain_timeout().unwrap_or(timeout);
+    let started = tokio::time::Instant::now();
+    log::info!("Director: scene [{scene_id}] is moving: its ingest stops while its queues empty");
+    let outcome = drain(
+        scene_id,
+        scene,
+        || {
+            engine
+                .shutdown_deadline()
+                .map_or(started + timeout, |d| d.min(started + timeout))
+        },
+        || crate::modules::cluster::holds_lease(scene_id),
+        inbox,
+    )
+    .await;
+    let gap = started.elapsed();
+    log::info!(
+        "Director: scene [{scene_id}] drain-move ended ({outcome:?}) after {} ms",
+        gap.as_millis()
+    );
+    crate::modules::cluster::drain_moved(gap, outcome == DrainOutcome::TimedOut);
+    Some(outcome)
+}
+
+/// A drain: stops the scene's ingest, then waits until its memory and
+/// spill queues are empty, until `deadline()`, while `holds()` (the lease),
+/// or until a `Stop` comes. Meanwhile it answers `inbox`'s status, inject
+/// and purge requests and keeps the rest for afterwards.
+pub(super) async fn drain(
+    scene_id: &str,
+    scene: &mut RunningScene,
+    deadline: impl Fn() -> tokio::time::Instant,
+    holds: impl Fn() -> bool,
+    mut inbox: Option<Inbox<'_>>,
+) -> DrainOutcome {
+    let started = tokio::time::Instant::now();
+    let start_time = chrono::Utc::now().timestamp_millis();
+    scene.stop_ingest().await;
+    let mut empty_once = false;
+    loop {
+        let deadline = deadline();
+        let pending = scene.undrained();
+        if pending == 0 {
+            // Twice in a row: nothing was on its way between two queues.
+            if empty_once {
+                return DrainOutcome::Drained;
+            }
+            empty_once = true;
+        } else {
+            empty_once = false;
+        }
+        if !holds() {
+            return DrainOutcome::LeaseGone;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            log::warn!(
+                "Director: scene [{scene_id}]: its queues didn't empty in time ({pending} event(s) left)"
+            );
+            return DrainOutcome::TimedOut;
+        }
+        let next = (now + DRAIN_POLL).min(deadline);
+        let open = inbox
+            .as_mut()
+            .filter(|i| !(i.commands.is_closed() && i.commands.is_empty()));
+        let Some(inbox) = open else {
+            tokio::time::sleep_until(next).await;
+            continue;
+        };
+        tokio::select! {
+            _ = tokio::time::sleep_until(next) => {}
+            command = inbox.commands.recv() => match command {
+                None => {} // shutting down: the deadline says how long
+                Some(DirectorCommand::Status { reply, .. }) => {
+                    let allowed = deadline.saturating_duration_since(started);
+                    let _ = reply.send(Some(SceneStatus {
+                        state: SceneState::Running,
+                        errors: vec![],
+                        max_hops: Some(scene.max_hops()),
+                        nodes: scene.reports(),
+                        preflight: vec![],
+                        preflight_retry: None,
+                        failed_update: None,
+                        drain: Some(DrainStatus {
+                            start_time,
+                            deadline_time: start_time + allowed.as_millis() as i64,
+                            pending,
+                        }),
+                    }));
+                }
+                Some(DirectorCommand::Inject { reply, .. }) => {
+                    let _ = reply.send(Err(InjectError::NotRunning));
+                }
+                Some(DirectorCommand::Purge { node_id, reply, .. }) => {
+                    let _ = reply.send(Ok(scene.purge(node_id.as_deref()).await));
+                }
+                Some(stop @ DirectorCommand::Stop { .. }) => {
+                    inbox.backlog.push_back(stop);
+                    return DrainOutcome::Stopped;
+                }
+                Some(other) => inbox.backlog.push_back(other),
+            },
+        }
+    }
 }
 
 /// Drops what's stored for a scene that doesn't run here (or one node's).
@@ -947,6 +1236,20 @@ async fn gather(
                 emitted: status.nodes.iter().map(|n| n.counters.emitted).sum(),
                 received: status.nodes.iter().map(|n| n.counters.received).sum(),
                 dropped: status.nodes.iter().map(|n| n.counters.dropped).sum(),
+                emitted_bytes: status.nodes.iter().map(|n| n.counters.emitted_bytes).sum(),
+                received_bytes: status.nodes.iter().map(|n| n.counters.received_bytes).sum(),
+                cpu_cores: status
+                    .nodes
+                    .iter()
+                    .filter_map(|n| n.usage)
+                    .map(|u| u.cpu_cores)
+                    .sum(),
+                memory_bytes: status
+                    .nodes
+                    .iter()
+                    .filter_map(|n| n.usage)
+                    .map(|u| u.memory_bytes)
+                    .sum(),
                 instance_id: None,
                 sample_time: None,
                 stale: false,
@@ -976,6 +1279,7 @@ async fn gather(
             limit_bytes: spill_disk_limit,
         },
         scenes,
+        process: crate::modules::process_usage::server(),
         instances: None,
     };
     StatsSnapshot {
@@ -993,8 +1297,9 @@ async fn load(
     scene_id: &str,
     running: &mut Option<RunningScene>,
     errors: &mut Vec<String>,
+    inbox: Inbox<'_>,
 ) -> Result<SceneSnapshot, Result<(), DirectorError>> {
-    let loaded = read(engine, scene_id, running, errors).await;
+    let loaded = read(engine, scene_id, running, errors, inbox).await;
     if loaded.is_err() && running.is_none() {
         // Cluster mode: its lease may go.
         crate::modules::cluster::scene_stopped(scene_id);
@@ -1007,30 +1312,45 @@ async fn read(
     scene_id: &str,
     running: &mut Option<RunningScene>,
     errors: &mut Vec<String>,
+    inbox: Inbox<'_>,
 ) -> Result<SceneSnapshot, Result<(), DirectorError>> {
     errors.clear();
     match engine.scenes.snapshot(scene_id).await {
         Ok(snapshot) if snapshot.scene.enabled && !crate::modules::cluster::owns(scene_id) => {
-            if let Some(scene) = running.take() {
-                log::info!(
-                    "Director: scene [{scene_id}] isn't this instance's to run; stopping it"
-                );
-                scene.stop().await;
+            let Some(mut scene) = running.take() else {
+                return Err(Ok(()));
+            };
+            // A move it gave up: it runs on while that's the assignment.
+            let move_now = crate::modules::cluster::optional_move(scene_id);
+            if scene.abandoned.is_some() && scene.abandoned == move_now {
+                *running = Some(scene);
+                return files_of(engine, scene_id, snapshot, errors).await;
             }
+            log::info!("Director: scene [{scene_id}] isn't this instance's to run; stopping it");
+            let outcome = drain_move(engine, scene_id, &mut scene, Some(inbox)).await;
+            if outcome == Some(DrainOutcome::TimedOut)
+                && let Some(this_move) = crate::modules::cluster::optional_move(scene_id)
+                && crate::modules::cluster::abandon_move(scene_id).await
+            {
+                log::warn!(
+                    "Director: scene [{scene_id}] stays here: its move was given up, as its queues didn't empty in time"
+                );
+                scene.resume_ingest();
+                scene.abandoned = Some(this_move);
+                *running = Some(scene);
+                return files_of(engine, scene_id, snapshot, errors).await;
+            }
+            if outcome == Some(DrainOutcome::TimedOut) {
+                log::warn!("Director: scene [{scene_id}] moves on, losing what didn't drain");
+            }
+            scene.stop_for_move().await;
             Err(Ok(()))
         }
         Ok(snapshot) if snapshot.scene.enabled => {
-            // Its nodes' files, from the shared store in a cluster.
-            if let Err(e) =
-                crate::modules::shared_files::ensure_snapshot(&engine.ctx.files_dir, &snapshot)
-                    .await
-            {
-                let message = format!("couldn't fetch its nodes' files: {e}");
-                log::error!("Director: scene [{scene_id}] {message}");
-                *errors = vec![message.clone()];
-                return Err(Err(DirectorError::Failed(message)));
+            if let Some(scene) = running.as_mut() {
+                scene.abandoned = None; // its own again
             }
-            Ok(snapshot)
+            files_of(engine, scene_id, snapshot, errors).await
         }
         Ok(_) => {
             log::debug!("Director: scene [{scene_id}] is disabled; not running it");
@@ -1071,6 +1391,25 @@ async fn read(
             Err(Err(DirectorError::Failed(message)))
         }
     }
+}
+
+/// A scene to run: its nodes' files fetched (from the shared store in a
+/// cluster).
+async fn files_of(
+    engine: &Engine,
+    scene_id: &str,
+    snapshot: SceneSnapshot,
+    errors: &mut Vec<String>,
+) -> Result<SceneSnapshot, Result<(), DirectorError>> {
+    if let Err(e) =
+        crate::modules::shared_files::ensure_snapshot(&engine.ctx.files_dir, &snapshot).await
+    {
+        let message = format!("couldn't fetch its nodes' files: {e}");
+        log::error!("Director: scene [{scene_id}] {message}");
+        *errors = vec![message.clone()];
+        return Err(Err(DirectorError::Failed(message)));
+    }
+    Ok(snapshot)
 }
 
 /// Brings the scene to `snapshot`: a diff against the running graph (see

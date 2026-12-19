@@ -13,6 +13,8 @@
 
 #[cfg(test)]
 pub mod conformance;
+#[cfg(feature = "kv-node")]
+pub mod node;
 #[cfg(feature = "kv-redis")]
 pub mod redis;
 #[cfg(feature = "kv-sqlite")]
@@ -188,6 +190,13 @@ pub enum BackendConfig {
     },
     #[cfg_attr(not(feature = "kv-redis"), allow(dead_code))]
     Redis(RedisConfig),
+    /// Kept by the hub, in the server's state store: the node's own keys,
+    /// moving with its scene.
+    #[cfg(feature = "kv-node")]
+    Server {},
+    /// The node's own tables in a PostgreSQL or MySQL / MariaDB database.
+    #[cfg(feature = "kv-node")]
+    Database(crate::state::node::DatabaseConfig),
 }
 
 fn default_path() -> String {
@@ -244,6 +253,10 @@ impl BackendConfig {
         match self {
             BackendConfig::Sqlite { .. } => "sqlite",
             BackendConfig::Redis(_) => "redis",
+            #[cfg(feature = "kv-node")]
+            BackendConfig::Server {} => "server",
+            #[cfg(feature = "kv-node")]
+            BackendConfig::Database(_) => "database",
         }
     }
 
@@ -287,13 +300,19 @@ impl BackendConfig {
                     problems.push("backend.timeout_ms: at least 1".into());
                 }
             }
+            #[cfg(feature = "kv-node")]
+            BackendConfig::Server {} => {}
+            #[cfg(feature = "kv-node")]
+            BackendConfig::Database(db) => problems.extend(db.check_at("backend")),
         }
         problems
     }
 
     /// Opens the backend; a relative SQLite path is in `base` (the node's
     /// folder). Redis connects lazily: a server that's down is a retryable
-    /// error at the first batch, not here.
+    /// error at the first batch, not here. The node state backends (`server`,
+    /// `database`) open with their [`NodeStore`](crate::state::node::NodeStore):
+    /// `node::NodeKv::new`.
     pub fn open(&self, base: &Path, auth: RedisAuth) -> Result<Box<dyn KvBackend>, KvError> {
         let _ = &auth;
         match self {
@@ -312,5 +331,51 @@ impl BackendConfig {
                 )))
             }
         }
+    }
+}
+
+/// Results as stored for an idempotency key (SQLite, the node state
+/// backends), and read back.
+#[cfg(any(feature = "kv-sqlite", feature = "kv-node"))]
+mod stored {
+    use super::{Number, StepResult};
+    use serde_json::{Value as Json, json};
+
+    pub fn encode(results: &[StepResult]) -> String {
+        use base64::Engine as _;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let items: Vec<Json> = results
+            .iter()
+            .map(|r| match r {
+                StepResult::Value(Some(v)) => json!(["v", b64(v)]),
+                StepResult::Value(None) => json!(["n"]),
+                StepResult::Done(b) => json!(["b", b]),
+                StepResult::Number(Number::Int(n)) => json!(["i", n]),
+                StepResult::Number(Number::Float(f)) => json!(["f", f]),
+                StepResult::Stopped(why) => json!(["s", why]),
+            })
+            .collect();
+        Json::Array(items).to_string()
+    }
+
+    pub fn decode(text: &str) -> Option<Vec<StepResult>> {
+        use base64::Engine as _;
+        let items: Vec<Vec<Json>> = serde_json::from_str(text).ok()?;
+        items
+            .into_iter()
+            .map(|item| {
+                Some(match (item.first()?.as_str()?, item.get(1)) {
+                    ("v", Some(Json::String(s))) => StepResult::Value(Some(
+                        base64::engine::general_purpose::STANDARD.decode(s).ok()?,
+                    )),
+                    ("n", _) => StepResult::Value(None),
+                    ("b", Some(b)) => StepResult::Done(b.as_bool()?),
+                    ("i", Some(n)) => StepResult::Number(Number::Int(n.as_i64()?)),
+                    ("f", Some(n)) => StepResult::Number(Number::Float(n.as_f64()?)),
+                    ("s", Some(Json::String(s))) => StepResult::Stopped(s.clone()),
+                    _ => return None,
+                })
+            })
+            .collect()
     }
 }

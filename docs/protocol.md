@@ -141,6 +141,11 @@ Each code names exactly one body type. The table also says who may send it.
 | 18 | `RESERVE` | `Reserve` | plugin | Only with capability `RESERVATIONS` ([section 20](#20-reservations-capability-reservations)). |
 | 19 | `RESERVE_RESULT` | `ReserveResult` | hub | Only with capability `RESERVATIONS`. |
 | 20 | `RELEASE` | `Release` | plugin | Only with capability `RESERVATIONS`. |
+| 21 | `STATE_GET` | `StateGet` | plugin | Only with capability `STATE` ([section 22](#22-state-capability-state)). |
+| 22 | `STATE_SCAN` | `StateScan` | plugin | Only with capability `STATE`. |
+| 23 | `STATE_OUTBOX` | `StateOutbox` | plugin | Only with capability `STATE`. |
+| 24 | `STATE_COMMIT` | `StateCommit` | plugin | Only with capability `STATE`. |
+| 25 | `STATE_RESULT` | `StateResult` | hub | Only with capability `STATE`. |
 
 Code `0` (`UNDEFINED`) is never valid. What each plugin type may send and receive after the handshake:
 
@@ -201,7 +206,7 @@ The hub may also close a new connection right away, before reading anything, whe
 - `instance_id`, `plugin_version`, `plugin_type` and `token` (empty when the node uses a client certificate instead, [section 14](#14-security));
 - the payload schemas: `in_schema` for sinks and transforms, `out_schema` for sources and transforms ([section 11](#11-payloads-and-schemas));
 - the protocol versions the plugin speaks, `min_protocol_version` ..= `max_protocol_version`. Version 2 is the one described here;
-- the optional `capabilities` it supports (`ACKS`, `CREDITS`, `LIVE_FEED`, `EVENT_LOG`, `RESERVATIONS`, `REDIRECT`), and, for a consumer with `ACKS`, its `max_unacked` window; with `EVENT_LOG`, what its log offers (`event_log`).
+- the optional `capabilities` it supports (`ACKS`, `CREDITS`, `LIVE_FEED`, `EVENT_LOG`, `RESERVATIONS`, `REDIRECT`, `STATE`), and, for a consumer with `ACKS`, its `max_unacked` window; with `EVENT_LOG`, what its log offers (`event_log`); with `STATE`, how its outbox is kept (`state`).
 
 The hub then checks, in order:
 
@@ -415,6 +420,7 @@ Every implementation enforces the same limits, so a frame accepted by one side i
 | `LiveFeed` body, as kept by the hub | 4 MiB by default (`[hub] max_live_feed_bytes`; a node's lower event limit also applies). Larger frames are dropped; the connection stays. |
 | Live feed channels | 16 per connection, names of 1 to 64 characters |
 | Event log queries | 16 open per connection; pages of 1 to 1000 entries; a result at most 4 MiB |
+| State requests | 16 outstanding per connection; keys of 1 to 1024 bytes; values at most 4 MiB; scans of 1 to 10 000 entries; outbox windows up to 1 000 000 records |
 
 Protobuf itself allows messages up to 2 GiB, and most libraries limit decoding to 100 levels of nesting, so these limits are below every library default. Keep events small: results, labels, detections, small crops. For anything over about 1 MiB, pass a reference (a key in an object store, a file name in a shared folder) instead of the data.
 
@@ -565,3 +571,46 @@ A cluster is several servers, each with its own hub, sharing their scenes: each 
 - treats a redirect with no hubs, or a hub without a host or with port 0 or above 65 535, as a protocol violation: it closes the connection and reconnects with backoff.
 
 A redirected connection is a fresh connection in every other way: the handshake, sequence numbers and credit start over.
+
+## 22. State (capability `STATE`)
+
+A node that keeps state (counters, windows, a read position, which records it has seen) loses it when the state lives on the machine it runs on and its scene moves to another server of a cluster. With `STATE`, the **hub keeps the node's state** instead, in a store the server provides (a database every server of a cluster shares), so the state follows the node. It's a small keyed store per node: no other node, not even another node of the same plugin, sees it.
+
+Each request is a round trip to the hub and from there to its store. That is cheap enough for a commit per event at moderate rates, but under load it costs more than a store the plugin talks to itself (Redis, a database): plugins that offer both let the node's settings choose.
+
+**When it's used.** The plugin's manifest says whether its nodes keep state, and which setting chooses where ([plugin specification](plugin-spec.md#23-state)): on the server (this section), in a store of the plugin's own, or in the node's folder (lost when the node moves). A plugin able to keep its state on the server offers `STATE` in `Initialize`, with `state` (`StateOptions`: `outbox_window`, the most recent outbox records to keep, 0 = the hub's default of 10 000, at most 1 000 000; `outbox_ttl_ms`, an age past which records go too, 0 = none). The hub enables `STATE` only for a node set to keep its state on the server. Without it, no state request may be sent: doing so is a protocol violation ([section 13](#13-errors-and-protocol-violations)). A plugin whose node needs `STATE` and didn't get it (an older hub) SHOULD report an `ErrorEvent` and stop. Any plugin type may offer it.
+
+**Requests.** Each request carries a `request_id` the plugin chooses (unique among its outstanding requests); the hub answers each with one `StateResult` carrying the same id, in any order. At most 16 may be outstanding; more is a protocol violation. Credit doesn't apply.
+
+- `StateGet { keys }`: the committed, unexpired values of these keys, as `entries` (`StateEntry { key, value }`); absent keys are left out.
+- `StateScan { from, to, limit }`: the committed, unexpired entries with `from <= key < to` (an empty `to` = no upper bound), in key order, at most `limit` (1 to 10 000); `more` says whether more follow the last one. Keys sort by their UTF-8 bytes.
+- `StateOutbox { id }`: the data recorded with an outbox id (below), if it's still kept: `found` and `outbox_data`.
+- `StateCommit { changes, outbox_id, outbox_data }`: every change applied and the outbox record written at once, or nothing. A `StateChange` sets `key` to `value`, or removes it (`delete`, `value` ignored); a `ttl_ms` above 0 makes the value expire that long after the commit, by the hub's clock (so expiry survives moves). A key changed twice in one commit takes its last change. On success the result carries the node's totals (`usage_keys`, and `usage_bytes`: the bytes of its keys and values), so a plugin can enforce limits of its own.
+
+Keys are UTF-8 text of 1 to 1024 bytes; values are bytes, at most 4 MiB each. Reads see committed state only.
+
+**The outbox: exactly once.** A consumer that changes state per event commits its changes with the event's `event_id` as `outbox_id`, and its outputs (encoded as it likes) as `outbox_data`. When that event is delivered again (after a lost connection, a crash, a move), the commit is refused as `ALREADY_APPLIED`, with the recorded data in `outbox_data`, and nothing is applied: the plugin sends the recorded outputs again instead of computing new ones. A plugin may also ask first (`StateOutbox`). Records are kept for the window the plugin asked for.
+
+**Status.** `StateResult.status` (`StateStatus`):
+
+- `OK`.
+- `ALREADY_APPLIED`: a commit's outbox id was recorded before (above).
+- `REFUSED`: the request is wrong (a key that's empty or too long, a value too large, a scan limit out of range), or the server's limits for a node (keys, bytes) would be exceeded; `message` says which. Nothing changed; the connection stays.
+- `FENCED`: the node's scene runs on another server now (in a cluster, after a failover); nothing changed. The hub then sends `Shutdown`: the plugin MUST stop using the state.
+- `UNAVAILABLE`: the store didn't answer; nothing is known to have changed. Try again later (a consumer NACKs the event with `retry`).
+
+**Lost connections.** A request whose answer was cut off by a lost connection may or may not have been handled. Reads and commits with an outbox id can simply be sent again on the next connection (a commit applied already is answered `ALREADY_APPLIED`); a commit without an outbox id may have been applied, and only the plugin knows whether sending it again is safe.
+
+**Lifetime.** The state belongs to the node: it outlives connections, restarts and moves, and goes when the node is deleted. Changing where a node keeps its state (from the server to its folder, or back) starts it over.
+
+## 23. Fencing a plugin's own store
+
+The hub fences the state it keeps ([section 22](#22-state-capability-state)) itself. A plugin that keeps a node's state in a durable store of its own (a database, Redis) must fence it too: in a cluster, a node's scene can move to another server while the previous one hasn't noticed yet (it was cut off, or paused), and for a moment both run the node. `InitializeResponse.fence` carries the node's **ownership epoch** on that connection: it rises with each move, and stays the same for the connection's life (a move ends the previous owner's connections). 0 means the hub doesn't fence (a single server). It's information only: no capability, and a plugin that keeps no state of its own ignores it.
+
+A plugin fencing its store keeps, beside the node's state, the highest epoch seen for the node (by its instance id):
+
+- once a connection is accepted, before it writes, it raises it to its epoch (`GREATEST`), and stops if it's higher than its own: a newer owner runs the node;
+- every write checks it in the write's own transaction (read with a shared lock, `FOR SHARE`), and is refused, changing nothing, when it's higher than the plugin's epoch. A refused write is the plugin's cue to stop using the store: its node runs elsewhere now.
+
+With epoch 0 it fences nothing (and raises nothing). A plugin that reconnects with a higher epoch than before carries on with the new one.
+

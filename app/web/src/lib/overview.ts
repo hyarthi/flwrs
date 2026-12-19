@@ -28,6 +28,8 @@ export interface InstanceOverview {
   queued_memory: Usage;
   spill_memory: Usage;
   spill_disk: Usage;
+  /** The server process itself, without its plugins. */
+  process?: { cpu_cores: number; memory_bytes: number };
   scenes: number;
 }
 
@@ -47,6 +49,9 @@ export interface Rates {
   produced: number;
   delivered: number;
   dropped: number;
+  /** Bytes of those events per second. */
+  produced_bytes: number;
+  delivered_bytes: number;
 }
 
 /** Something about a scene that needs a look. */
@@ -87,6 +92,21 @@ export interface Sample {
   queued: number;
   spillMemory: number;
   spillDisk: number;
+  /** Cluster mode, one instance's page: percent of its capacity (the largest share, CPU, memory). */
+  load?: number;
+  cpu?: number;
+  memory?: number;
+}
+
+/** What a sample is made of. */
+export interface Figures {
+  time: number;
+  rates: Rates | null;
+  queued_memory: Usage;
+  spill_memory: Usage;
+  spill_disk: Usage;
+  /** Shares of an instance's capacity (1 = full). */
+  load?: { load: number; cpu: number; memory: number };
 }
 
 /** How much history the page keeps: the longest window. */
@@ -105,22 +125,31 @@ export type WindowId = (typeof WINDOWS)[number]['id'];
 /** The narrowest zoom. */
 export const MIN_ZOOM_MS = 30_000;
 
+/** A use as a percentage of its limit, at most 100. */
+export const share = (u: Usage) => Math.min(100, percent(u));
+
+/** A percentage as text: `0%`, `<0.1%`, `4.2%`, `42%`. */
+export const formatShare = (v: number) => (v === 0 ? '0%' : v < 0.1 ? '<0.1%' : v < 10 ? `${v.toFixed(1)}%` : `${Math.round(v)}%`);
+
 const percent = (u: Usage) => (u.limit_bytes > 0 ? (100 * u.used_bytes) / u.limit_bytes : 0);
 
-/** The samples of the last `WINDOW_MS`, from successive overview events. */
+/** The samples of the last `WINDOW_MS`, from successive events. */
 export class History {
   samples: Sample[] = [];
 
   /** Adds an event; returns its sample (none for an event without rates: a stream's first). */
-  add(event: OverviewEvent): Sample | null {
+  add(event: Figures): Sample | null {
     const last = this.samples.at(-1);
     if (!event.rates || (last && event.time <= last.time)) return null;
     const sample: Sample = {
       time: event.time,
-      ...event.rates,
+      produced: event.rates.produced,
+      delivered: event.rates.delivered,
+      dropped: event.rates.dropped,
       queued: percent(event.queued_memory),
       spillMemory: percent(event.spill_memory),
       spillDisk: percent(event.spill_disk),
+      ...(event.load && { load: 100 * event.load.load, cpu: 100 * event.load.cpu, memory: 100 * event.load.memory }),
     };
     this.samples.push(sample);
     const from = event.time - WINDOW_MS;

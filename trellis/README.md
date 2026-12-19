@@ -167,6 +167,8 @@ expect_outputs = [{ match = "subset", payload = "expected/in.json" }]
   - `grant = N`: give N credits.
   - `disconnect`: drop the connection and wait for the plugin to reconnect.
   - `restart`: kill the plugin and start it again.
+  - `fence = N`: as after a takeover in a cluster: connections are accepted with ownership epoch N from now on (`InitializeResponse.fence`; 0 at first), and the current one is dropped, so the plugin reconnects with it. For plugins fencing a store of their own.
+- A node whose manifest `state` (and settings) keep its state on the server gets `STATE` from the fake hub, answered from memory and kept across restarts within a test.
 - **`expect_ack`**: `"ack"`, `{ nack = {} }`, `{ nack = { retryable = … } }`, `"none"` or `"any"`.
 - **`expect_outputs`**:
   - Positional items: the first item checks the first output, and so on.

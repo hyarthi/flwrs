@@ -36,3 +36,4 @@ jsonschema.workspace = true # the launch-args schema against the CLI
 flwrs-plugin = { workspace = true, features = ["package"] }
 flwrs-trellis.workspace = true # tests/trellis.rs: audit and behaviour tests
 tempfile.workspace = true
+flwrs-plugin-kit = { workspace = true, features = ["sql-postgres", "sql-mysql"] } # tests/trellis.rs: a schema per test, dropped after

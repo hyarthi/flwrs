@@ -98,14 +98,14 @@ pub(super) async fn put_check(c: &impl Client, row: &CheckRow) -> Result<()> {
     exec(
         c,
         "INSERT INTO scene_checks (scene_id, revision, enabled, problem_count, warning_count, \
-             problems, warnings, summary, check_time) \
-         SELECT $1, $2, $3, $4, $5, $6, $7, $8, now() \
+             problems, warnings, summary, mobility, check_time) \
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, now() \
          WHERE EXISTS (SELECT 1 FROM scenes WHERE id = $1) \
          ON CONFLICT (scene_id) DO UPDATE SET revision = excluded.revision, \
              enabled = excluded.enabled, problem_count = excluded.problem_count, \
              warning_count = excluded.warning_count, problems = excluded.problems, \
              warnings = excluded.warnings, summary = excluded.summary, \
-             check_time = excluded.check_time",
+             mobility = excluded.mobility, check_time = excluded.check_time",
         &[
             &row.scene_id,
             &row.revision,
@@ -115,6 +115,7 @@ pub(super) async fn put_check(c: &impl Client, row: &CheckRow) -> Result<()> {
             &json_text(&row.problems)?,
             &json_text(&row.warnings)?,
             &row.summary,
+            &row.mobility,
         ],
     )
     .await?;

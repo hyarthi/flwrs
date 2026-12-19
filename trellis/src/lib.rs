@@ -36,6 +36,7 @@ pub mod package;
 pub mod payload;
 pub mod remote;
 pub mod retarget;
+mod state;
 pub mod stimulus;
 pub mod suite;
 pub mod target;

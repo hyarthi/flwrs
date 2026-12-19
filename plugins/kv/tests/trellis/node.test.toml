@@ -1,0 +1,48 @@
+name = "the node's own keys (server or database): exactly once, across restarts, fenced"
+# The launch args are the test's: counter.json with the backend replaced.
+
+[[steps]]
+# The first event also makes the node's tables: slow on a busy database.
+within_ms = 15000
+send = "payloads/a1.json"
+expect_ack = "ack"
+expect_outputs = [{ payload = "expected/a1.json", match = "subset" }]
+
+[[steps]]
+send = "payloads/a2.json"
+expect_ack = "ack"
+expect_outputs = [{ payload = "expected/a2.json", match = "subset" }]
+
+# The hub delivers step 2's event again (same event id): the same answer,
+# and nothing changes.
+[[steps]]
+redeliver = 2
+expect_ack = "ack"
+expect_outputs = [{ payload = "expected/a2.json", match = "subset" }]
+
+[[steps]]
+send = "payloads/b.json"
+expect_outputs = [{ path = "count", eq = 1 }]
+
+# A key field missing: stopped before anything ran.
+[[steps]]
+send = "payloads/nodevice.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "kv_error", eq = "key: the event has no device" }]
+
+# The store outlives the plugin.
+[[steps]]
+restart = true
+
+[[steps]]
+send = "payloads/a2.json"
+expect_outputs = [{ payload = "expected/a3.json", match = "subset" }]
+
+# The hub hands the node over at epoch 5 (a database backend raises its
+# fence; the server fences by itself).
+[[steps]]
+fence = 5
+
+[[steps]]
+send = "payloads/a2.json"
+expect_outputs = [{ path = "count", eq = 4 }]

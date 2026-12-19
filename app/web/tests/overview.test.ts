@@ -22,15 +22,15 @@ function event(time: number, rates: Rates | null): OverviewEvent {
 test('samples take the server’s rates and the shares of each limit', () => {
   const h = new History();
   assert.equal(h.add(event(1000, null)), null);
-  const s = h.add(event(2000, { produced: 10, delivered: 8, dropped: 1 }))!;
+  const s = h.add(event(2000, { produced: 10, delivered: 8, dropped: 1, produced_bytes: 0, delivered_bytes: 0 }))!;
   assert.deepEqual(s, { time: 2000, produced: 10, delivered: 8, dropped: 1, queued: 25, spillMemory: 25, spillDisk: 25 });
   // Not newer than the last: left out.
-  assert.equal(h.add(event(2000, { produced: 1, delivered: 1, dropped: 0 })), null);
+  assert.equal(h.add(event(2000, { produced: 1, delivered: 1, dropped: 0, produced_bytes: 0, delivered_bytes: 0 })), null);
 });
 
 test('samples older than the window go', () => {
   const h = new History();
-  const r = { produced: 1, delivered: 1, dropped: 0 };
+  const r = { produced: 1, delivered: 1, dropped: 0, produced_bytes: 0, delivered_bytes: 0 };
   h.add(event(1000, r));
   h.add(event(1000 + WINDOW_MS + 1, r));
   assert.equal(h.samples.length, 1);

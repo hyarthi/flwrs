@@ -1,22 +1,48 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Script transform settings",
-  "type": "object",
   "additionalProperties": false,
-  "required": [
-    "schemas",
-    "script"
-  ],
   "properties": {
-    "schemas": {
-      "title": "Payload schemas",
-      "description": "The schema of the events the script takes (in) and returns (out).",
-      "type": "object",
+    "limits": {
       "additionalProperties": false,
-      "required": [
-        "in",
-        "out"
+      "properties": {
+        "max_instructions": {
+          "default": 1000000,
+          "maximum": 1000000000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_memory_bytes": {
+          "default": 16777216,
+          "maximum": 1073741824,
+          "minimum": 262144,
+          "type": "integer"
+        },
+        "timeout_ms": {
+          "default": 100,
+          "maximum": 10000,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "title": "Limits per event",
+      "type": "object",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Limits"
+    },
+    "on_error": {
+      "default": "nack",
+      "description": "nack: reject the event (it's dead-lettered); nack_retry: reject it, the hub delivers it again later; drop: acknowledge it with no outputs. The state is left as it was either way.",
+      "enum": [
+        "nack",
+        "nack_retry",
+        "drop"
       ],
+      "title": "When the script fails",
+      "x-flwrs-order": 3
+    },
+    "schemas": {
+      "additionalProperties": false,
+      "description": "The schema of the events the script takes (in) and returns (out).",
       "properties": {
         "in": {
           "type": "object"
@@ -25,120 +51,299 @@
           "type": "object"
         }
       },
+      "required": [
+        "in",
+        "out"
+      ],
+      "title": "Payload schemas",
+      "type": "object",
       "x-flwrs-order": 1,
       "x-flwrs-template": "templates/schemas.json"
     },
     "script": {
-      "title": "Script",
-      "description": "Lua, run as function(payload, meta) for each event. Return a table (one output), nil (none) or emit_all({...}) (several). load(key), store(key, value [, {ttl = \"10m\"}]) and delete(key) keep state per node.",
-      "type": "string",
-      "minLength": 1,
       "contentMediaType": "text/x-lua",
-      "x-flwrs-launch": {
-        "via": "file",
-        "file_name": "script.lua"
-      },
+      "description": "Lua, run as function(payload, meta) for each event. Return a table (one output), nil (none) or emit_all({...}) (several). load(key), store(key, value [, {ttl = \"10m\"}]) and delete(key) keep state per node.",
+      "minLength": 1,
+      "title": "Script",
+      "type": "string",
       "x-flwrs-code": {
+        "definitions": "types/script.d.lua",
         "language": "lua",
         "params": [
           "payload",
           "meta"
         ],
-        "definitions": "types/script.d.lua",
         "signature": "fun(payload: In, meta: Meta): Out|Many|nil"
       },
-      "x-flwrs-widget": "code",
-      "x-flwrs-order": 2,
-      "x-flwrs-template": "templates/script.lua"
-    },
-    "on_error": {
-      "title": "When the script fails",
-      "description": "nack: reject the event (it's dead-lettered); nack_retry: reject it, the hub delivers it again later; drop: acknowledge it with no outputs. The state is left as it was either way.",
-      "enum": [
-        "nack",
-        "nack_retry",
-        "drop"
-      ],
-      "default": "nack",
-      "x-flwrs-order": 3
-    },
-    "limits": {
-      "title": "Limits per event",
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "max_instructions": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 1000000000,
-          "default": 1000000
-        },
-        "timeout_ms": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 10000,
-          "default": 100
-        },
-        "max_memory_bytes": {
-          "type": "integer",
-          "minimum": 262144,
-          "maximum": 1073741824,
-          "default": 16777216
-        }
+      "x-flwrs-launch": {
+        "file_name": "script.lua",
+        "via": "file"
       },
-      "x-flwrs-group": "Limits",
-      "x-flwrs-advanced": true
+      "x-flwrs-order": 2,
+      "x-flwrs-template": "templates/script.lua",
+      "x-flwrs-widget": "code"
     },
     "state": {
-      "title": "State",
-      "type": "object",
       "additionalProperties": false,
       "properties": {
+        "applied_window": {
+          "default": 10000,
+          "description": "How many recent events' outputs are kept, to answer a redelivery without running the script again.",
+          "minimum": 1,
+          "type": "integer"
+        },
         "backend": {
-          "description": "Where the node's state lives. sqlite: a file in the node's folder.",
+          "default": "local",
+          "description": "Where the node's state lives. local: a file in the node's folder (fast; when the scene moves to another server, the node starts over). server: kept by the server, so it moves with the scene (each access is a round trip through the hub). database: tables of the node's own in a PostgreSQL or MySQL / MariaDB database (Database).",
           "enum": [
-            "sqlite"
+            "local",
+            "server",
+            "database"
           ],
-          "default": "sqlite"
+          "title": "Backend"
         },
-        "max_keys": {
-          "type": "integer",
-          "minimum": 1,
-          "default": 100000
-        },
-        "max_value_bytes": {
-          "type": "integer",
-          "minimum": 1,
-          "default": 65536
+        "database": {
+          "additionalProperties": false,
+          "description": "Backend database: where the node's tables are. Each node has tables of its own (named by a hash of its id, or name), so nodes don't slow each other down.",
+          "properties": {
+            "connection": {
+              "description": "The database: a PostgreSQL, MySQL or MariaDB server (its password is the Password setting, a secret, never part of the URL) or a SQLite file.",
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "application_name": {
+                      "default": "flwrs",
+                      "description": "Shown in the server's pg_stat_activity.",
+                      "title": "Application name",
+                      "type": "string",
+                      "x-flwrs-advanced": true
+                    },
+                    "connect_timeout_ms": {
+                      "default": 10000,
+                      "minimum": 1,
+                      "title": "Connect timeout (ms)",
+                      "type": "integer",
+                      "x-flwrs-advanced": true
+                    },
+                    "max_connections": {
+                      "default": 4,
+                      "description": "Connections kept open at most.",
+                      "maximum": 256,
+                      "minimum": 1,
+                      "title": "Connections",
+                      "type": "integer",
+                      "x-flwrs-advanced": true
+                    },
+                    "statement_timeout_ms": {
+                      "default": 30000,
+                      "description": "The longest a statement may run (0: no limit). A statement that runs longer is cancelled by the server and tried again.",
+                      "minimum": 0,
+                      "title": "Statement timeout (ms)",
+                      "type": "integer",
+                      "x-flwrs-advanced": true
+                    },
+                    "tls": {
+                      "default": "verify_full",
+                      "description": "verify_full: TLS, the server's certificate checked against the CA upload (else the public roots) and its name. disable: plain TCP, for a server on this machine or a private network.",
+                      "enum": [
+                        "verify_full",
+                        "disable"
+                      ],
+                      "title": "TLS"
+                    },
+                    "type": {
+                      "const": "postgres"
+                    },
+                    "url": {
+                      "description": "postgres://user@host:5432/database (or libpq's key=value form). Several hosts are tried in order (host1,host2); target_session_attrs=read-write picks the primary.",
+                      "minLength": 1,
+                      "title": "URL",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "url"
+                  ],
+                  "title": "PostgreSQL",
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "connect_timeout_ms": {
+                      "default": 10000,
+                      "minimum": 1,
+                      "title": "Connect timeout (ms)",
+                      "type": "integer",
+                      "x-flwrs-advanced": true
+                    },
+                    "max_connections": {
+                      "default": 4,
+                      "description": "Connections kept open at most.",
+                      "maximum": 256,
+                      "minimum": 1,
+                      "title": "Connections",
+                      "type": "integer",
+                      "x-flwrs-advanced": true
+                    },
+                    "statement_timeout_ms": {
+                      "default": 30000,
+                      "description": "The longest a statement may run (0: no limit): MariaDB's max_statement_time (every statement), MySQL's max_execution_time (SELECTs only). A statement stopped for it is tried again.",
+                      "minimum": 0,
+                      "title": "Statement timeout (ms)",
+                      "type": "integer",
+                      "x-flwrs-advanced": true
+                    },
+                    "tls": {
+                      "default": "verify_full",
+                      "description": "verify_full: TLS, the server's certificate checked against the CA upload (else the public roots) and its name. disable: plain TCP, for a server on this machine or a private network.",
+                      "enum": [
+                        "verify_full",
+                        "disable"
+                      ],
+                      "title": "TLS"
+                    },
+                    "type": {
+                      "const": "mysql"
+                    },
+                    "url": {
+                      "description": "mysql://user@host:3306/database. Connections work in UTC (time_zone '+00:00'): TIMESTAMP columns read and write as UTC, and DATETIMEs are taken as UTC.",
+                      "minLength": 1,
+                      "pattern": "^mysql://",
+                      "title": "URL",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "url"
+                  ],
+                  "title": "MySQL / MariaDB",
+                  "type": "object"
+                }
+              ],
+              "title": "Database",
+              "type": "object"
+            },
+            "create_schema": {
+              "default": true,
+              "description": "Make the schema when it's missing. Off: a missing schema is a pre-flight problem.",
+              "title": "Create the schema",
+              "type": "boolean"
+            },
+            "name": {
+              "description": "Default: n_ and a hash of the node id. Set it for remote nodes sharing a remote id.",
+              "pattern": "^[a-z_][a-z0-9_]{0,39}$",
+              "title": "Table name prefix",
+              "type": "string"
+            },
+            "schema": {
+              "description": "The schema (MySQL / MariaDB: the database) holding the node's tables.",
+              "maxLength": 63,
+              "minLength": 1,
+              "title": "Schema",
+              "type": "string"
+            }
+          },
+          "required": [
+            "connection",
+            "schema"
+          ],
+          "title": "Database",
+          "type": "object"
         },
         "max_bytes": {
-          "type": "integer",
+          "default": 268435456,
           "minimum": 1,
-          "default": 268435456
+          "type": "integer"
+        },
+        "max_file_bytes": {
+          "default": 1073741824,
+          "description": "Local backend only. Largest size on disk of the state file (with its write-ahead log). From 90 % on, the oldest redelivery records are dropped; the node's own keys never are, so when they alone fill it, events that add data fail.",
+          "minimum": 1048576,
+          "type": "integer"
+        },
+        "max_keys": {
+          "default": 100000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_value_bytes": {
+          "default": 65536,
+          "minimum": 1,
+          "type": "integer"
         },
         "sync": {
-          "description": "SQLite only. normal: fast, a power loss may lose the last commits; full: every commit on disk before the event is acknowledged.",
+          "default": "normal",
+          "description": "Local backend only. normal: fast, a power loss may lose the last commits; full: every commit on disk before the event is acknowledged.",
           "enum": [
             "normal",
             "full"
-          ],
-          "default": "normal"
-        },
-        "applied_window": {
-          "description": "How many recent events' outputs are kept, to answer a redelivery without running the script again.",
-          "type": "integer",
-          "minimum": 1,
-          "default": 10000
-        },
-        "max_file_bytes": {
-          "description": "SQLite only. Largest size on disk of the state file (with its write-ahead log). From 90 % on, the oldest redelivery records are dropped; the node's own keys never are, so when they alone fill it, events that add data fail.",
-          "type": "integer",
-          "minimum": 1048576,
-          "default": 1073741824
+          ]
         }
       },
+      "title": "State",
+      "type": "object",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "State"
+    },
+    "state_password": {
+      "description": "The state database user's password (backend database).",
+      "title": "State database password",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-advanced": true,
       "x-flwrs-group": "State",
-      "x-flwrs-advanced": true
+      "x-flwrs-launch": {
+        "alias": "STATE_PASSWORD",
+        "via": "env"
+      },
+      "x-flwrs-order": 101
+    },
+    "state_tls_ca": {
+      "description": "An uploaded PEM file: the CA(s) the state database's certificate is checked with (else the public roots).",
+      "title": "State database CA certificate",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "State",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 102
+    },
+    "state_tls_cert": {
+      "description": "An uploaded PEM file: a client certificate, for a state database that asks for one.",
+      "title": "State database client certificate",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "State",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 103
+    },
+    "state_tls_key": {
+      "description": "An uploaded PEM file: the client certificate's key.",
+      "title": "State database client key",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "State",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 104
     }
-  }
+  },
+  "required": [
+    "schemas",
+    "script"
+  ],
+  "title": "Script transform settings",
+  "type": "object"
 }

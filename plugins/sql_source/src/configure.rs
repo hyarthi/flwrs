@@ -48,6 +48,14 @@ pub fn configure(launch_args: &Json) -> Answer {
 /// The pre-flight check: the database answers (else retryable), and the
 /// query still gives the configured schema.
 pub fn preflight(launch_args: &Json) -> (Vec<Problem>, Vec<String>) {
+    let (mut problems, warnings) = query_preflight(launch_args);
+    // Where the progress is kept: a database answers, its schema is there
+    // or may be made.
+    problems.extend(flwrs_plugin_kit::state::node::preflight_args(launch_args));
+    (problems, warnings)
+}
+
+fn query_preflight(launch_args: &Json) -> (Vec<Problem>, Vec<String>) {
     let settings = match Form::parse(launch_args).and_then(Form::check) {
         Ok(s) => s,
         Err(e) => return (e.into_iter().map(Problem::permanent).collect(), vec![]),

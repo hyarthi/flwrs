@@ -12,14 +12,27 @@
 
   // Events per second from the previous sample (a counter that went down
   // means the node restarted).
-  let previous: { time: number; emitted: number; received: number } | null = null;
-  let rates = $state<{ emitted: number; received: number } | null>(null);
+  type Sample = { time: number; emitted: number; received: number; emittedBytes: number; receivedBytes: number };
+  let previous: Sample | null = null;
+  let rates = $state<Omit<Sample, 'time'> | null>(null);
   $effect(() => {
     if (!report || !status) return;
-    const now = { time: status.time, emitted: report.counters.emitted, received: report.counters.received };
+    const c = report.counters;
+    const now: Sample = {
+      time: status.time,
+      emitted: c.emitted,
+      received: c.received,
+      emittedBytes: c.emitted_bytes ?? 0,
+      receivedBytes: c.received_bytes ?? 0,
+    };
     if (previous && now.time > previous.time) {
       const per = (a: number, b: number) => ((a >= b ? a - b : a) * 1000) / (now.time - previous!.time);
-      rates = { emitted: per(now.emitted, previous.emitted), received: per(now.received, previous.received) };
+      rates = {
+        emitted: per(now.emitted, previous.emitted),
+        received: per(now.received, previous.received),
+        emittedBytes: per(now.emittedBytes, previous.emittedBytes),
+        receivedBytes: per(now.receivedBytes, previous.receivedBytes),
+      };
     }
     previous = now;
   });
@@ -42,10 +55,27 @@
         <dt>Version</dt><dd class="mono">{report.plugin_id} {report.plugin_version}</dd>
         <dt>Launches</dt><dd>{n(report.status.launches)}{report.status.failed_launches ? ` (${report.status.failed_launches} failed in a row)` : ''}</dd>
         {#if report.status.pid}<dt>Process</dt><dd class="mono">pid {report.status.pid}</dd>{/if}
+        {#if report.usage}
+          <dt>CPU</dt><dd title="Cores' worth of CPU used by the plugin and the processes it started">{report.usage.cpu_cores.toFixed(2)} cores</dd>
+          <dt>Memory</dt><dd>{formatBytes(report.usage.memory_bytes)}</dd>
+        {/if}
         {#if report.status.last_error}<dt>Last error</dt><dd class="error">{report.status.last_error}</dd>{/if}
-        {#if report.tunnel && report.plugin_id === 'flwrs.tunnel-sink'}
+        {#if report.tunnel && report.plugin_id === 'flwrs.tunnel-sink' && report.tunnel.transport === 'log'}
           <dt>Tunnel</dt>
-          <dd><span class="mono">{report.tunnel.broadcast_id}</span>: {n(report.tunnel.subscribers)} source{report.tunnel.subscribers === 1 ? '' : 's'} running; {n(report.tunnel.published)} published, {n(report.tunnel.unsubscribed)} with nobody listening</dd>
+          <dd><span class="mono">{report.tunnel.broadcast_id}</span> (log): {n(report.tunnel.published)} appended{report.tunnel.last_seq != null ? `, newest #${n(report.tunnel.last_seq)}` : ''}</dd>
+        {:else if report.tunnel && report.plugin_id === 'flwrs.tunnel-sink'}
+          <dt>Tunnel</dt>
+          <dd><span class="mono">{report.tunnel.broadcast_id}</span>: {n(report.tunnel.subscribers)} source{report.tunnel.subscribers === 1 ? '' : 's'} running here; {n(report.tunnel.published)} published, {n(report.tunnel.unsubscribed)} with nobody listening</dd>
+          {#each report.tunnel.held ?? [] as h (h.scene_id + h.node_id)}
+            <dt>Held for</dt>
+            <dd><a href={`/scenes/by-id/${h.scene_id}/nodes/by-id/${h.node_id}`}>a source</a>{h.instance_id ? ` on ${h.instance_id}` : ''}: {n(h.queued)} waiting, {n(h.sent)} sent</dd>
+          {/each}
+        {:else if report.tunnel && report.tunnel.transport === 'log'}
+          <dt>Tunnel</dt>
+          <dd>
+            <span class="mono">{report.tunnel.broadcast_id}</span> (log):
+            {report.tunnel.position != null ? `read to #${n(report.tunnel.position)}` : 'opening'}{report.tunnel.last_seq != null && report.tunnel.position != null ? `, ${n(Math.max(0, report.tunnel.last_seq - report.tunnel.position))} behind` : ''}{report.tunnel.skipped ? `; ${n(report.tunnel.skipped)} missed (dropped by the log first)` : ''}
+          </dd>
         {:else if report.tunnel}
           <dt>Tunnel</dt><dd class="mono">{report.tunnel.broadcast_id}</dd>
         {/if}
@@ -57,6 +87,8 @@
       <dl>
         <dt>Emitted</dt><dd>{n(report.counters.emitted)} <span class="muted">{rates ? formatRate(rates.emitted) : ''}</span></dd>
         <dt>Received</dt><dd>{n(report.counters.received)} <span class="muted">{rates ? formatRate(rates.received) : ''}</span></dd>
+        {#if report.counters.emitted_bytes}<dt>Bytes emitted</dt><dd>{formatBytes(report.counters.emitted_bytes)} <span class="muted">{rates ? `${formatBytes(Math.round(rates.emittedBytes))}/s` : ''}</span></dd>{/if}
+        {#if report.counters.received_bytes}<dt>Bytes received</dt><dd>{formatBytes(report.counters.received_bytes)} <span class="muted">{rates ? `${formatBytes(Math.round(rates.receivedBytes))}/s` : ''}</span></dd>{/if}
         <dt>Dropped</dt><dd class:warn={report.counters.dropped > 0}>{n(report.counters.dropped)}</dd>
         <dt>Mapping errors</dt><dd class:warn={report.mapping_errors > 0}>{n(report.mapping_errors)}</dd>
         <dt>Over the hop limit</dt><dd>{n(report.dropped_hops)}</dd>

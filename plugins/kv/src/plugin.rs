@@ -17,6 +17,9 @@ pub struct Kv {
     pub engine: Engine,
     pub input: SchemaDefinition,
     pub output: SchemaDefinition,
+    /// The server and database backends' handle (what the hub is asked
+    /// for: the state, or the ownership epoch).
+    pub node: Option<std::sync::Arc<flwrs_plugin_kit::state::node::NodeStore>>,
 }
 
 impl Transform for Kv {
@@ -26,11 +29,15 @@ impl Transform for Kv {
         _: LogLevel,
         _: LocalSink,
     ) -> Result<InitializeRequest, InitializeError> {
-        Ok(InitializeRequest::new()
+        let request = InitializeRequest::new()
             .with_id(plugin_id)
             .with_version(VERSION.to_string())
             .with_in_schema(self.input.clone().into())
-            .with_out_schema(self.output.clone().into()))
+            .with_out_schema(self.output.clone().into());
+        Ok(match &self.node {
+            Some(node) => node.attach(request),
+            None => request,
+        })
     }
 
     fn shutdown(&mut self) -> Result<(), ShutdownError> {

@@ -21,6 +21,7 @@ pub(crate) mod archive;
 pub(crate) mod config;
 pub(crate) mod graph;
 pub(crate) mod groups;
+pub(crate) mod mobility;
 pub(crate) mod placement;
 pub(crate) mod scene_file;
 pub(crate) mod service;

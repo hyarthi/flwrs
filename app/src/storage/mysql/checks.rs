@@ -103,13 +103,14 @@ pub(super) async fn put_check(c: &mut Conn, row: &CheckRow) -> Result<()> {
     exec(
         c,
         "INSERT INTO scene_checks (scene_id, revision, enabled, problem_count, warning_count, \
-             problems, warnings, summary, check_time) \
-         SELECT ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(6) FROM DUAL \
+             problems, warnings, summary, mobility, check_time) \
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(6) FROM DUAL \
          WHERE EXISTS (SELECT 1 FROM scenes WHERE id = ?) \
          ON DUPLICATE KEY UPDATE revision = VALUES(revision), enabled = VALUES(enabled), \
              problem_count = VALUES(problem_count), warning_count = VALUES(warning_count), \
              problems = VALUES(problems), warnings = VALUES(warnings), \
-             summary = VALUES(summary), check_time = VALUES(check_time)",
+             summary = VALUES(summary), mobility = VALUES(mobility), \
+             check_time = VALUES(check_time)",
         vec![
             v(row.scene_id.as_str()),
             v(row.revision),
@@ -119,6 +120,7 @@ pub(super) async fn put_check(c: &mut Conn, row: &CheckRow) -> Result<()> {
             v(json_text(&row.problems)?),
             v(json_text(&row.warnings)?),
             v(row.summary.clone()),
+            v(row.mobility.clone()),
             v(row.scene_id.as_str()),
         ],
     )

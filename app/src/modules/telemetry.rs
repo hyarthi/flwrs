@@ -28,6 +28,13 @@ pub(crate) struct Service {
 
 static SERVICE: OnceLock<Service> = OnceLock::new();
 
+/// Whether any sink is configured (what's only measured for them needn't be
+/// otherwise).
+#[cfg_attr(not(feature = "cluster"), allow(dead_code, reason = "cluster mode"))]
+pub(crate) fn configured() -> bool {
+    TelemetryConfig::read() != TelemetryConfig::default()
+}
+
 /// The telemetry service, if any sink is configured.
 pub(crate) fn service() -> Option<&'static dyn registry::Service> {
     let config = TelemetryConfig::read();

@@ -55,8 +55,12 @@ last event (`event_type: run_end`) says the run has read its files.
 so files still being written wait. Writers that write a temporary name and
 rename it when done are safe with `0s`.
 
-What was read is kept in `.flwrs-file-source.db` in the node's folder, across
-restarts. Wiping the node's folder starts over.
+What was read is kept across restarts, where `state.backend` says: in
+`.flwrs-file-source.db` in the node's folder (`local`, the default; wiping
+the folder starts over), by the server (`server`) or in tables of the node's
+own in a database (`database`, with `state.database`); the last two move with
+the scene to another server of a cluster (see [where a node keeps its
+state](../../docs/plugins.md#where-a-node-keeps-its-state)).
 
 ## What
 

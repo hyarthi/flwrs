@@ -41,6 +41,21 @@ pub(crate) struct SceneStatus {
     /// The stored graph failed its pre-flight check while the scene ran, so
     /// the scene keeps running its previous graph. A later good reload clears it.
     pub failed_update: Option<FailedUpdate>,
+    /// Cluster mode: the scene is leaving this instance by a drain-move
+    /// (its ingest stopped; transforms and sinks still emptying its queues).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drain: Option<DrainStatus>,
+}
+
+/// A drain-move under way.
+#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
+pub(crate) struct DrainStatus {
+    /// When ingest stopped (Unix ms).
+    pub start_time: i64,
+    /// When it moves on whatever is left (Unix ms).
+    pub deadline_time: i64,
+    /// Events still queued or in flight in its memory and spill queues.
+    pub pending: u64,
 }
 
 /// An update a running scene couldn't take.
@@ -116,6 +131,9 @@ pub(crate) struct Overview {
     /// every live instance's, each scene once).
     #[serde(deserialize_with = "readable")]
     pub scenes: Vec<SceneSummary>,
+    /// The server process itself (its plugins not included), as last sampled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<crate::modules::process_usage::ProcessUsage>,
     /// Cluster mode: each live instance's own picture, as it last reported
     /// it (the scenes in `scenes`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,6 +169,9 @@ pub(crate) struct InstanceOverview {
     pub spill_disk: Usage,
     /// The scenes it runs (any state but stopped: waiting and failed ones too).
     pub scenes: usize,
+    /// Its server process, as last sampled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<crate::modules::process_usage::ProcessUsage>,
 }
 
 /// Everything the director knows right now, for telemetry sinks.
@@ -171,7 +192,7 @@ pub(crate) struct Usage {
 }
 
 /// Read leniently, as [`Overview`]; `scene_id` is required.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub(crate) struct SceneSummary {
     pub scene_id: String,
     #[serde(default)]
@@ -193,6 +214,16 @@ pub(crate) struct SceneSummary {
     pub received: u64,
     #[serde(default)]
     pub dropped: u64,
+    /// Bytes its nodes produced and were handed (`NodeCounters`' bytes).
+    #[serde(default)]
+    pub emitted_bytes: u64,
+    #[serde(default)]
+    pub received_bytes: u64,
+    /// Its local nodes' plugin processes: CPU (cores' worth) and memory.
+    #[serde(default)]
+    pub cpu_cores: f64,
+    #[serde(default)]
+    pub memory_bytes: u64,
     /// Cluster mode: the instance whose summary it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,

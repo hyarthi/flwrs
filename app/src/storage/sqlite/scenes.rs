@@ -1,6 +1,6 @@
 use crate::modules::node_config::SceneDefaults;
 use crate::modules::scene::service::{EdgeRow, ListFilters, NodeRow, NodeUpload, PluginUse, Scene};
-use crate::storage::{ScenePageRow, Store, TunnelNodeRow};
+use crate::storage::{SceneNameRow, ScenePageRow, Store, TunnelNodeRow};
 
 use super::rows::{self, all};
 use super::{EdgeVals, NodeVals, TableNames};
@@ -228,16 +228,21 @@ pub(super) fn scene_page(c: &Connection, filters: &ListFilters) -> Result<Vec<Sc
     not(feature = "cluster"),
     allow(dead_code, reason = "the cluster page's placements")
 )]
-pub(super) fn scene_names(c: &Connection, ids: &[String]) -> Result<Vec<(String, String)>> {
+pub(super) fn scene_names(c: &Connection, ids: &[String]) -> Result<Vec<SceneNameRow>> {
     let mut out = vec![];
     for chunk in ids.chunks(500) {
         let marks: Vec<String> = (1..=chunk.len()).map(|i| format!("?{i}")).collect();
         let sql = format!(
-            "SELECT id, \"name\" FROM scenes WHERE id IN ({})",
+            "SELECT s.id, s.\"name\", k.mobility FROM scenes s \
+             LEFT JOIN scene_checks k ON k.scene_id = s.id WHERE s.id IN ({})",
             marks.join(", ")
         );
         out.extend(all(c, &sql, params_from_iter(chunk), |r| {
-            Ok((r.get(0)?, r.get(1)?))
+            Ok(SceneNameRow {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                mobility: r.get(2)?,
+            })
         })?);
     }
     Ok(out)

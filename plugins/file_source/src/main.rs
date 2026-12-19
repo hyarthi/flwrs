@@ -4,14 +4,25 @@ use flwrs_file_source::plugin::FileSource;
 use flwrs_file_source::settings::{Args, Form, Read};
 use flwrs_file_source::state::{self, State};
 use flwrs_plugin::source::runner::{SourceRunner, SourceRunnerConfig};
+use flwrs_plugin_kit::state::node::NodeStore;
 use flwrs_plugin_kit::storage::LocationConfig;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    match flwrs_plugin::rt::runtime(args.bootstrap.threads) {
+    // A state kept by the server or a database is waited for on the
+    // runtime (block_in_place): it needs a second thread.
+    let blocks = args
+        .form()
+        .and_then(|f| Form::parse(&f))
+        .is_ok_and(|f| f.state.blocks());
+    let threads = match blocks {
+        true => Some(args.bootstrap.threads.unwrap_or(0).max(2)),
+        false => args.bootstrap.threads,
+    };
+    match flwrs_plugin::rt::runtime(threads) {
         Ok(runtime) => runtime.block_on(run(args)),
         Err(e) => {
             eprintln!("Failed to start the runtime: {e}");
@@ -20,8 +31,9 @@ fn main() -> ExitCode {
     }
 }
 
-/// The engine from the settings; every problem.
-fn engine(args: &Args) -> Result<Engine, Vec<String>> {
+/// The engine from the settings, and the node's state store (`server`,
+/// `database`); every problem.
+fn engine(args: &Args) -> Result<(Engine, Option<Arc<NodeStore>>), Vec<String>> {
     let settings = args
         .form()
         .and_then(|f| Form::parse(&f))
@@ -57,7 +69,14 @@ fn engine(args: &Args) -> Result<Engine, Vec<String>> {
         .location
         .open_with(Path::new("."), &secrets)
         .map_err(|e| vec![format!("location: {e}")])?;
-    let state = State::open(Path::new(state::FILE)).map_err(|e| vec![e])?;
+    let node = settings
+        .state
+        .open(&args.bootstrap.id, &args.state_db.credentials()?)
+        .map_err(|e| vec![e])?;
+    let state = match &node {
+        Some(node) => State::node(node.clone()),
+        None => State::open(Path::new(state::FILE)).map_err(|e| vec![e])?,
+    };
     let engine = Engine::new(settings.clone(), location, state, record);
     if let Some(out) = &settings.out_schema {
         let diff = flwrs_plugin::schema::rules::diff(out, engine.out_schema());
@@ -68,11 +87,11 @@ fn engine(args: &Args) -> Result<Engine, Vec<String>> {
             )]);
         }
     }
-    Ok(engine)
+    Ok((engine, node))
 }
 
 async fn run(args: Args) -> ExitCode {
-    let engine = match engine(&args) {
+    let (engine, node) = match engine(&args) {
         Ok(e) => e,
         Err(problems) => {
             for problem in problems {
@@ -86,9 +105,13 @@ async fn run(args: Args) -> ExitCode {
         log_level: args.bootstrap.log_level(),
         hub_connection: args.bootstrap.connection(),
     };
+    if let Some(node) = &node {
+        log::info!("progress kept in {}", node.describe());
+    }
     let source = FileSource {
         engine,
         sink: OnceLock::new(),
+        node,
     };
     let mut runner = match SourceRunner::initialize(source, config).await {
         Ok(runner) => runner,
@@ -137,6 +160,20 @@ mod package_tests {
         assert_eq!(
             manifest["configurator"]["fields"],
             serde_json::json!(["out_schema", "reservations"])
+        );
+    }
+
+    /// The state's parts are the kit's (`FLWRS_UPDATE=1` rewrites them), and
+    /// the manifest says where each backend keeps the node's progress.
+    #[test]
+    fn state_parts_are_the_kits() {
+        flwrs_plugin_kit::state::node::check_schema_file(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/schema/launch_args.json"
+        )));
+        assert_eq!(
+            json("manifest.json")["state"],
+            flwrs_plugin_kit::state::node::manifest_state(false)
         );
     }
 

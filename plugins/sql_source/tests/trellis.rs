@@ -254,3 +254,63 @@ async fn behaves_with_mysql() {
         }
     }
 }
+
+/// sqlite_new.json on `path`, its cursor kept by `state`.
+fn sqlite_with_state(path: &str, state: serde_json::Value) -> Target {
+    let text = std::fs::read_to_string(dir().join("sqlite_new.json"))
+        .unwrap()
+        .replace("${sqlite}", path);
+    let mut args: serde_json::Value = serde_json::from_str(&text).unwrap();
+    args["state"] = state;
+    target().with_launch_args(args).unwrap()
+}
+
+async fn run_target(target: Target, file: &str) {
+    let result = Tester::new(target).run_file(&dir().join(file)).await;
+    assert_eq!(
+        result.outcome,
+        Outcome::Pass,
+        "{}",
+        flwrs_trellis::testing::report(std::slice::from_ref(&result))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keeps_its_cursor_on_the_server() {
+    let (_dir, path) = sqlite(SQLITE_SETUP);
+    let target = sqlite_with_state(&path, serde_json::json!({"backend": "server"}));
+    run_target(target, "node_new.test.toml").await;
+}
+
+/// The cursor in the node's own tables, on every database the test
+/// variables name; a node started in a fresh folder goes on from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn keeps_its_cursor_in_a_database() {
+    use flwrs_plugin_kit::sql::{mysql, postgres, testing::test_name};
+    let mut servers = vec![];
+    if let Some(pg) = postgres::test_config() {
+        let schema = test_name();
+        let cleanup = postgres::drop_later(&pg, &schema);
+        servers.push(("postgres", pg.url.clone(), schema, cleanup));
+    }
+    for var in ["FLWRS_TEST_MYSQL", "FLWRS_TEST_MARIADB"] {
+        let Ok(url) = std::env::var(var) else {
+            continue;
+        };
+        let schema = test_name();
+        let cleanup = mysql::drop_later(&url, &schema);
+        servers.push(("mysql", url, schema, cleanup));
+    }
+    for (kind, url, schema, _cleanup) in servers {
+        let (_dir, path) = sqlite(SQLITE_SETUP);
+        let state = serde_json::json!({"backend": "database", "database": {
+            "connection": {"type": kind, "url": url, "tls": "disable"},
+            "schema": schema, "name": "reader"}});
+        run_target(
+            sqlite_with_state(&path, state.clone()),
+            "node_new.test.toml",
+        )
+        .await;
+        run_target(sqlite_with_state(&path, state), "node_moved.test.toml").await;
+    }
+}

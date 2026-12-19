@@ -189,7 +189,11 @@ impl Encoder {
                 attributes,
                 start_time_unix_nano: start,
                 time_unix_nano: now,
-                value: Some(number_data_point::Value::AsInt(value as i64)),
+                value: Some(if metric.float {
+                    number_data_point::Value::AsDouble(value)
+                } else {
+                    number_data_point::Value::AsInt(value as i64)
+                }),
                 ..Default::default()
             };
             let at = *index.entry(metric.name).or_insert_with(|| {
@@ -413,6 +417,31 @@ mod tests {
             }
         }
         out
+    }
+
+    /// A metric with fractions keeps them, and its type when a value is whole.
+    #[test]
+    fn fractions_are_doubles() {
+        let mut e = Exporter::new(config(Temporality::Cumulative, "http://x")).unwrap();
+        for value in [0.25, 1.0] {
+            let r = e.request(&Samples {
+                time: UNIX_EPOCH,
+                samples: vec![Sample {
+                    metric: super::super::samples::CLUSTER_LOAD,
+                    labels: vec![],
+                    value,
+                }],
+            });
+            let Some(metric::Data::Gauge(g)) =
+                &r.resource_metrics[0].scope_metrics[0].metrics[0].data
+            else {
+                panic!()
+            };
+            assert_eq!(
+                g.data_points[0].value,
+                Some(number_data_point::Value::AsDouble(value))
+            );
+        }
     }
 
     #[test]

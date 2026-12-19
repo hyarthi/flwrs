@@ -14,6 +14,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct SqlSource {
     pub engine: Engine,
     pub sink: OnceLock<LocalSink>,
+    /// The node's state store (`server`, `database`): what the hub is asked
+    /// for (the state, or the ownership epoch).
+    pub node: Option<std::sync::Arc<flwrs_plugin_kit::state::node::NodeStore>>,
 }
 
 struct Hub<'a>(&'a LocalSink);
@@ -33,10 +36,14 @@ impl Source for SqlSource {
         sink: LocalSink,
     ) -> Result<InitializeRequest, InitializeError> {
         let _ = self.sink.set(sink);
-        Ok(InitializeRequest::new()
+        let request = InitializeRequest::new()
             .with_id(plugin_id)
             .with_version(VERSION.to_string())
-            .with_out_schema(self.engine.out_schema().clone().into()))
+            .with_out_schema(self.engine.out_schema().clone().into());
+        Ok(match &self.node {
+            Some(node) => node.attach(request),
+            None => request,
+        })
     }
 
     fn shutdown(&mut self) -> Result<(), ShutdownError> {

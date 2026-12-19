@@ -3,6 +3,7 @@ use super::engine::Engine;
 use super::handle::DirectorCommand;
 use super::queue::{Budget, QueueStores, SpillShared};
 use super::running::Context;
+use super::tunnel_log::TunnelLogs;
 use crate::modules::supervisor::server_log_level;
 use async_trait::async_trait;
 use flwrs_core::registry;
@@ -16,13 +17,20 @@ pub(crate) struct Service {
     commands: Mutex<Option<mpsc::Receiver<DirectorCommand>>>,
     /// The node queues' stores.
     stores: QueueStores,
+    /// The tunnel logs' stores.
+    tunnel_logs: TunnelLogs,
 }
 
 impl Service {
-    pub(crate) fn new(commands: mpsc::Receiver<DirectorCommand>, stores: QueueStores) -> Self {
+    pub(crate) fn new(
+        commands: mpsc::Receiver<DirectorCommand>,
+        stores: QueueStores,
+        tunnel_logs: TunnelLogs,
+    ) -> Self {
         Self {
             commands: Mutex::new(Some(commands)),
             stores,
+            tunnel_logs,
         }
     }
 }
@@ -46,6 +54,10 @@ impl registry::Service for Service {
             let (hub, token) = (hub.clone(), hub_stop.clone());
             tokio::spawn(async move { hub.run(token).await })
         };
+        tokio::spawn(crate::modules::process_usage::run(shutdown_token.clone()));
+        tokio::spawn(crate::modules::plugin_state::sweep_now_and_then(
+            shutdown_token.clone(),
+        ));
         let config = DirectorConfig::read();
         let ctx = Context {
             budget: Budget::new(hub.config().max_inflight_bytes),
@@ -72,6 +84,7 @@ impl registry::Service for Service {
                 }
             },
             tunnels: Default::default(),
+            tunnel_logs: self.tunnel_logs.clone(),
         };
         Engine::new(ctx, crate::modules::scene::service())
             .run(commands, shutdown_token)

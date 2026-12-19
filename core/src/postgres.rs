@@ -214,7 +214,8 @@ pub fn drop_schema_later(store: &PostgresStore, schema: &str) -> crate::testing:
             );
         }
         for name in names {
-            if !valid_schema(&name) {
+            // Test names only, which plugin ids may give a `-`; quoted below.
+            if !name.starts_with("test_") || name.contains(['"', '\0']) {
                 continue;
             }
             // The test is over: sessions still holding locks there (a
@@ -230,7 +231,7 @@ pub fn drop_schema_later(store: &PostgresStore, schema: &str) -> crate::testing:
                     )
                     .await;
                 if client
-                    .batch_execute(&format!("DROP SCHEMA IF EXISTS {name} CASCADE"))
+                    .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{name}\" CASCADE"))
                     .await
                     .is_ok()
                 {

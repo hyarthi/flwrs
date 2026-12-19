@@ -1,12 +1,16 @@
 //! What the source has read: per file its size, modify time, first bytes
 //! (to tell a file that grew from one that was replaced), and how far it
-//! got (bytes for lines, records for records), in a SQLite file in the
-//! node's folder. Kept across restarts.
+//! got (bytes for lines, records for records). Kept across restarts: in a
+//! SQLite file in the node's folder (`state.backend` local), by the server
+//! or in the node's own tables in a database (the kit's node state; keys
+//! `f/<file key>`).
 
+use flwrs_plugin_kit::state::node::NodeStore;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 /// The state file's name (in the node's folder; listings skip `.flwrs-*`).
 pub const FILE: &str = ".flwrs-file-source.db";
@@ -54,8 +58,55 @@ pub struct FileState {
     pub line: u64,
 }
 
-pub struct State {
-    conn: Mutex<Connection>,
+pub enum State {
+    Local(Mutex<Connection>),
+    Node(Arc<NodeStore>),
+}
+
+/// The node store's key of a file.
+const KEY: &str = "f/";
+
+/// A file's state as the node store keeps it: size, modify time (+ whether
+/// set), status, position, line, then the prefix.
+fn encode(s: &FileState) -> Vec<u8> {
+    let mut out = Vec::with_capacity(34 + s.prefix.len());
+    out.extend_from_slice(&s.size.to_be_bytes());
+    out.push(u8::from(s.modify_time.is_some()));
+    out.extend_from_slice(&s.modify_time.unwrap_or(0).to_be_bytes());
+    out.push(match s.status {
+        Status::Done => 0,
+        Status::Failed => 1,
+        Status::Partial => 2,
+    });
+    out.extend_from_slice(&s.position.to_be_bytes());
+    out.extend_from_slice(&s.line.to_be_bytes());
+    out.extend_from_slice(&s.prefix);
+    out
+}
+
+fn decode(b: &[u8]) -> Result<FileState, String> {
+    let bad = || "the state store: a file's state unreadable".to_string();
+    if b.len() < 34 {
+        return Err(bad());
+    }
+    let u64_at = |i: usize| u64::from_be_bytes(b[i..i + 8].try_into().expect("8 bytes"));
+    Ok(FileState {
+        size: u64_at(0),
+        modify_time: (b[8] == 1).then(|| u64_at(9) as i64),
+        status: match b[17] {
+            0 => Status::Done,
+            1 => Status::Failed,
+            2 => Status::Partial,
+            _ => return Err(bad()),
+        },
+        position: u64_at(18),
+        line: u64_at(26),
+        prefix: b[34..].to_vec(),
+    })
+}
+
+fn node_err(e: flwrs_plugin_kit::state::node::NodeError) -> String {
+    format!("the state store: {}", e.message)
 }
 
 fn err(e: rusqlite::Error) -> String {
@@ -63,6 +114,11 @@ fn err(e: rusqlite::Error) -> String {
 }
 
 impl State {
+    /// The node's store (`server`, `database`).
+    pub fn node(store: Arc<NodeStore>) -> State {
+        State::Node(store)
+    }
+
     pub fn open(path: &Path) -> Result<State, String> {
         let conn = Connection::open(path).map_err(err)?;
         conn.execute_batch(
@@ -79,13 +135,21 @@ impl State {
              );",
         )
         .map_err(err)?;
-        Ok(State {
-            conn: Mutex::new(conn),
-        })
+        Ok(State::Local(Mutex::new(conn)))
     }
 
     pub fn all(&self) -> Result<HashMap<String, FileState>, String> {
-        let conn = self.conn.lock();
+        let conn = match self {
+            State::Local(conn) => conn.lock(),
+            State::Node(store) => {
+                return store
+                    .load_prefix(KEY)
+                    .map_err(node_err)?
+                    .into_iter()
+                    .map(|(k, v)| Ok((k[KEY.len()..].to_string(), decode(&v)?)))
+                    .collect();
+            }
+        };
         let mut stmt = conn
             .prepare("SELECT key, size, modify_time, prefix, status, position, line FROM files")
             .map_err(err)?;
@@ -108,7 +172,16 @@ impl State {
     }
 
     pub fn get(&self, key: &str) -> Result<Option<FileState>, String> {
-        let conn = self.conn.lock();
+        let conn = match self {
+            State::Local(conn) => conn.lock(),
+            State::Node(store) => {
+                return store
+                    .load(&format!("{KEY}{key}"))
+                    .map_err(node_err)?
+                    .map(|v| decode(&v))
+                    .transpose();
+            }
+        };
         conn.query_row(
             "SELECT size, modify_time, prefix, status, position, line FROM files WHERE key = ?1",
             [key],
@@ -128,8 +201,15 @@ impl State {
     }
 
     pub fn put(&self, key: &str, s: &FileState) -> Result<(), String> {
-        self.conn
-            .lock()
+        let conn = match self {
+            State::Local(conn) => conn,
+            State::Node(store) => {
+                return store
+                    .save(vec![(format!("{KEY}{key}"), Some(encode(s)))])
+                    .map_err(node_err);
+            }
+        };
+        conn.lock()
             .execute(
                 "INSERT INTO files (key, size, modify_time, prefix, status, position, line)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -150,8 +230,15 @@ impl State {
     }
 
     pub fn remove(&self, key: &str) -> Result<(), String> {
-        self.conn
-            .lock()
+        let conn = match self {
+            State::Local(conn) => conn,
+            State::Node(store) => {
+                return store
+                    .save(vec![(format!("{KEY}{key}"), None)])
+                    .map_err(node_err);
+            }
+        };
+        conn.lock()
             .execute("DELETE FROM files WHERE key = ?1", [key])
             .map(|_| ())
             .map_err(err)
@@ -164,6 +251,15 @@ impl State {
             .into_keys()
             .filter(|k| !present.contains(k.as_str()))
             .collect();
+        if let State::Node(store) = self {
+            return store
+                .save(
+                    gone.into_iter()
+                        .map(|k| (format!("{KEY}{k}"), None))
+                        .collect(),
+                )
+                .map_err(node_err);
+        }
         for key in gone {
             self.remove(&key)?;
         }
@@ -206,5 +302,30 @@ mod tests {
         state.retain(&["b"].into_iter().collect()).unwrap();
         assert_eq!(state.get("a/x.log").unwrap(), None);
         assert_eq!(state.get("b").unwrap().unwrap().status, Status::Done);
+    }
+
+    #[test]
+    fn encodes_a_files_state() {
+        for s in [
+            FileState {
+                size: 10,
+                modify_time: Some(-5),
+                prefix: b"ab".to_vec(),
+                status: Status::Partial,
+                position: 4,
+                line: 2,
+            },
+            FileState {
+                size: 0,
+                modify_time: None,
+                prefix: vec![],
+                status: Status::Failed,
+                position: 0,
+                line: 0,
+            },
+        ] {
+            assert_eq!(decode(&encode(&s)).unwrap(), s);
+        }
+        assert!(decode(b"short").is_err());
     }
 }

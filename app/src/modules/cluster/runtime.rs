@@ -160,6 +160,9 @@ pub(crate) struct Runtime {
     assignments: watch::Sender<Vec<Assignment>>,
     /// The scenes this instance runs: id → its lease's epoch.
     owned: watch::Sender<BTreeMap<String, i64>>,
+    /// Every scene whose lease it holds (those it's stopping too): id →
+    /// the lease's epoch.
+    held: watch::Sender<BTreeMap<String, i64>>,
     /// Scenes the director stopped, for the run loop.
     stopped_tx: tokio::sync::mpsc::UnboundedSender<String>,
     stopped_rx: parking_lot::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<String>>>,
@@ -198,6 +201,7 @@ impl Runtime {
             committed: tokio::sync::Notify::new(),
             assignments: watch::channel(vec![]).0,
             owned: watch::channel(BTreeMap::new()).0,
+            held: watch::channel(Default::default()).0,
             stopped_tx,
             stopped_rx: parking_lot::Mutex::new(Some(stopped_rx)),
             incompatible: watch::channel(None).0,
@@ -211,6 +215,22 @@ impl Runtime {
         self.owned.subscribe()
     }
 
+    /// Whether it holds `scene_id`'s lease now (running the scene, or
+    /// stopping it): nobody else can have taken the scene over.
+    pub(crate) fn holds(&self, scene_id: &str) -> bool {
+        self.held.borrow().contains_key(scene_id)
+    }
+
+    /// The scenes whose lease this instance holds, running or stopping them.
+    pub(crate) fn held_scenes(&self) -> Vec<String> {
+        self.held.borrow().keys().cloned().collect()
+    }
+
+    /// The epoch of `scene_id`'s lease, while it holds it.
+    pub(crate) fn held_epoch(&self, scene_id: &str) -> Option<i64> {
+        self.held.borrow().get(scene_id).copied()
+    }
+
     /// The director stopped `scene_id` here: its lease can go, if the scene
     /// is assigned elsewhere now.
     pub(crate) fn stopped(&self, scene_id: &str) {
@@ -220,6 +240,11 @@ impl Runtime {
     /// Every assignment, as last read.
     pub(crate) fn assignments(&self) -> Vec<Assignment> {
         self.assignments.borrow().clone()
+    }
+
+    /// The assignments as they're read.
+    pub(crate) fn assignments_watch(&self) -> watch::Receiver<Vec<Assignment>> {
+        self.assignments.subscribe()
     }
 
     pub(crate) fn backbone(&self) -> &Arc<dyn Backbone> {
@@ -1059,6 +1084,16 @@ impl<'a> Work<'a> {
             .filter_map(|(r, h)| Some((scene_of(r)?.to_string(), h.epoch)))
             .filter(|(id, _)| !self.stopping && self.assigned.contains(id))
             .collect();
+        let held: BTreeMap<String, i64> = self
+            .leases
+            .iter()
+            .filter_map(|(r, h)| Some((scene_of(r)?.to_string(), h.epoch)))
+            .collect();
+        self.rt.held.send_if_modified(|had| {
+            let moved = *had != held;
+            *had = held;
+            moved
+        });
         let count = owned.len();
         self.rt.owned.send_if_modified(|had| {
             let moved = *had != owned;

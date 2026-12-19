@@ -158,6 +158,7 @@ impl Env {
                 &RuntimeConfig::default(),
             ),
             max_event_bytes: None,
+            state: None,
         }
     }
 
@@ -294,6 +295,7 @@ async fn run_raw(mode: &str, id: &str, addr: &str, token: &str) {
         capabilities: vec![],
         max_unacked: 0,
         event_log: None,
+        state: None,
     };
     write_message(&mut stream, &init).await.unwrap();
     // Accept, or Shutdown if rejected (then just exit).

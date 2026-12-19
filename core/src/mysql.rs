@@ -264,7 +264,7 @@ pub fn drop_database_later(store: &MysqlStore, database: &str) -> crate::testing
             names.extend(found.into_iter().filter(|n| crate::testing::stale(n)));
         }
         for name in names {
-            if !valid_database(&name) {
+            if !name.starts_with("test_") || name.contains(['`', '\0']) {
                 continue;
             }
             // The test is over: sessions still in that database (holding

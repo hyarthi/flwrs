@@ -1,0 +1,25 @@
+name = "new rows once each, the cursor the node's own (server or database)"
+# The launch args are the test's: sqlite_new.json with `state` set.
+
+[[steps]]
+wait_ms = 500
+expect_outputs = [{ path = "id", eq = 1 }, { path = "id", eq = 2 }]
+
+[[steps]]
+restart = true
+
+[[steps]]
+wait_ms = 600
+expect_outputs = [{ count = 0 }]
+
+# The hub hands the node over at epoch 5 (a database backend raises its
+# fence): still nothing sent again.
+[[steps]]
+fence = 5
+
+[[steps]]
+restart = true
+
+[[steps]]
+wait_ms = 600
+expect_outputs = [{ count = 0 }]

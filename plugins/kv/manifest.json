@@ -27,6 +27,16 @@
     ],
     "preflight": true
   },
+  "state": {
+    "setting": "/backend/type",
+    "values": {
+      "database": "durable",
+      "redis": "durable",
+      "server": "server",
+      "sqlite": "local"
+    },
+    "default": "local"
+  },
   "runtime_defaults": {
     "is_critical_path": false
   },

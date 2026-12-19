@@ -4,8 +4,9 @@ Turns a SQL query's rows into events, one per row, the columns as its
 fields. The query runs on a schedule, once, or when the database notifies
 the node (`LISTEN` / `NOTIFY`), and sends every row, only the rows past a
 cursor (new orders, new log lines), or only the rows that changed. What the
-hub confirmed is kept in the node's folder, so a restart goes on where it
-left off. PostgreSQL, MySQL, MariaDB or a SQLite file; other databases will
+hub confirmed is kept (in the node's folder, by the server or in a
+database: `state`, see *Where the progress is kept*), so a restart goes on
+where it left off. PostgreSQL, MySQL, MariaDB or a SQLite file; other databases will
 follow behind the same settings.
 
 ## The database
@@ -107,6 +108,16 @@ starts the kept progress over (a WARN says so).
 A time column as cursor needs care: rows committed late with an earlier
 time are missed. A sequence is safer; so is reading only rows older than a
 few seconds (`AND create_time < now() - interval '5 seconds'`).
+
+## Where the progress is kept
+
+The cursor (`new`) or the rows' hashes (`changes`) are kept where
+`state.backend` says: `local` (the default: `.flwrs-sql-source.db` in the
+node's folder), `server` (by the server) or `database` (tables of the
+node's own, with `state.database`). The last two move with the scene to
+another server of a cluster; see [where a node keeps its
+state](../../docs/plugins.md#where-a-node-keeps-its-state). Changing the
+query, `emit`, the cursor or the key columns starts it over.
 
 ## The events
 

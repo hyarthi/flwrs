@@ -182,9 +182,7 @@ async fn problems_and_states_need_attention() {
         emitted: 0,
         received: 0,
         dropped: 0,
-        instance_id: None,
-        sample_time: None,
-        stale: false,
+        ..Default::default()
     };
     let mut last = HashMap::new();
     f.service

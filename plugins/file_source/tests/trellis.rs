@@ -50,10 +50,18 @@ fn log_line(dir: &Path, n: u32) {
 }
 
 async fn run(file: &str, write: fn(&Path, u32)) {
+    run_on(target(), file, write).await
+}
+
+async fn run_on(target: Target, file: &str, write: fn(&Path, u32)) {
     let dir = tempfile::tempdir().unwrap();
-    let mut tester = Tester::new(target())
-        .var("dir", dir.path().to_string_lossy())
-        .stimulus(writer(dir.path().to_path_buf(), write));
+    run_in(target, dir.path(), file, write).await
+}
+
+async fn run_in(target: Target, dir: &Path, file: &str, write: fn(&Path, u32)) {
+    let mut tester = Tester::new(target)
+        .var("dir", dir.to_string_lossy())
+        .stimulus(writer(dir.to_path_buf(), write));
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/trellis")
         .join(file);
@@ -133,5 +141,51 @@ async fn configures() {
             "{}",
             flwrs_trellis::testing::report(std::slice::from_ref(&result))
         );
+    }
+}
+
+/// lines.json in `dir`, its progress kept by `state`.
+fn lines_with(dir: &Path, state: serde_json::Value) -> Target {
+    let args = serde_json::json!({
+        "location": {"type": "local", "root": dir.to_string_lossy()},
+        "read": "lines", "trigger": "interval", "interval": "200ms",
+        "include": ["app.log"], "state": state
+    });
+    target().with_launch_args(args).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keeps_its_progress_on_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = lines_with(dir.path(), serde_json::json!({"backend": "server"}));
+    run_in(target, dir.path(), "lines_node.test.toml", log_line).await;
+    assert!(!dir.path().join(".flwrs-file-source.db").exists());
+}
+
+/// The progress in the node's own tables, on every database the test
+/// variables name.
+#[tokio::test(flavor = "multi_thread")]
+async fn keeps_its_progress_in_a_database() {
+    use flwrs_plugin_kit::sql::{mysql, postgres, testing::test_name};
+    let mut servers = vec![];
+    if let Some(pg) = postgres::test_config() {
+        let schema = test_name();
+        let cleanup = postgres::drop_later(&pg, &schema);
+        servers.push(("postgres", pg.url.clone(), schema, cleanup));
+    }
+    for var in ["FLWRS_TEST_MYSQL", "FLWRS_TEST_MARIADB"] {
+        let Ok(url) = std::env::var(var) else {
+            continue;
+        };
+        let schema = test_name();
+        let cleanup = mysql::drop_later(&url, &schema);
+        servers.push(("mysql", url, schema, cleanup));
+    }
+    for (kind, url, schema, _cleanup) in servers {
+        let dir = tempfile::tempdir().unwrap();
+        let state = serde_json::json!({"backend": "database", "database": {
+            "connection": {"type": kind, "url": url, "tls": "disable"}, "schema": schema}});
+        let target = lines_with(dir.path(), state);
+        run_in(target, dir.path(), "lines_node.test.toml", log_line).await;
     }
 }

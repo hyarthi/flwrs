@@ -4,6 +4,8 @@
 
 import { api } from './api';
 import { getInfo } from './server';
+import type { Capacity, InstanceLoad } from './load';
+import type { InstanceOverview, Rates } from './overview';
 import type { Paged } from './paging';
 
 /** `instanceId`: this instance's id in cluster mode, else null (or not known yet). */
@@ -71,6 +73,32 @@ export interface Instance {
   scenes_assigned: number;
   /** Scenes whose lease it holds (it runs them). */
   scenes_running: number;
+  /** What it runs against its capacity (null: gone, or it advertises none). */
+  load: InstanceLoad | null;
+}
+
+/** The capacity an instance advertises. */
+export const capacityOf = (i: Instance) => (i.capabilities.capacity as Capacity | undefined) ?? null;
+
+/** An instance's page. */
+export const instancePath = (id: string) => `/cluster/instances/by-id/${encodeURIComponent(id)}`;
+
+/** An instance's state as a badge. */
+export function stateOf(i: Instance): { label: string; tone: string } {
+  if (i.state === 'left') return { label: 'left', tone: '' };
+  if (!i.alive) return { label: 'not responding', tone: 'danger' };
+  if (i.state === 'draining') return { label: 'draining', tone: 'warn' };
+  if (i.state === 'active') return { label: 'active', tone: 'ok' };
+  return { label: i.state, tone: '' };
+}
+
+/** How long ago, in words. */
+export function age(ms: number): string {
+  if (ms < 1000) return 'just now';
+  const s = Math.round(ms / 1000);
+  if (s < 120) return `${s} s ago`;
+  const m = Math.round(s / 60);
+  return m < 120 ? `${m} min ago` : `${Math.round(m / 60)} h ago`;
 }
 
 export interface Holder {
@@ -90,6 +118,57 @@ export interface Placement {
   problem: string | null;
   assign_time: string | null;
   running_on: string | null;
+  /** Where an operator pinned it (kept there while it can run there). */
+  pin?: Target | null;
+  /** What it costs, and that against the capacity of the instance running it (null until measured). */
+  load: InstanceLoad | null;
+  /** What moving it would lose, as its last check found (absent until checked). */
+  mobility?: SceneMobility | null;
+}
+
+/** Where an operator sends a scene: an instance, or any instance meeting `requires` (exactly one of the two). */
+export interface Target {
+  instance?: string;
+  requires?: Requires;
+}
+
+/** What a group's instances must have (a plugin target's `requires`). */
+export interface Requires {
+  labels?: Record<string, string>;
+  accelerators?: Record<string, string>;
+  libraries?: Record<string, string>;
+  os?: string;
+  arch?: string;
+  libc?: { name: string; min?: string };
+  cpu_features?: string[];
+}
+
+/** A target as text: `node-2`, or `zone=a, cuda 12`. */
+export function describeTarget(t: Target): string {
+  if (t.instance) return t.instance;
+  const r = t.requires ?? {};
+  const versions = Object.entries({ ...r.accelerators, ...r.libraries }).map(([k, v]) => (v === '*' ? k : `${k} ${v}`));
+  return [
+    ...Object.entries(r.labels ?? {}).map(([k, v]) => `${k}=${v}`),
+    ...versions,
+    ...[r.os, r.arch, r.libc && [r.libc.name, r.libc.min].filter(Boolean).join(' ')].filter((x): x is string => !!x),
+    ...(r.cpu_features ?? []),
+  ].join(', ');
+}
+
+/** What moving a scene to another instance would lose (`scene/mobility.rs`). */
+export interface SceneMobility {
+  /** lossless; drainable: delivered first by a drain-move; lossy: state in node folders. */
+  mobility: 'lossless' | 'drainable' | 'lossy';
+  /** Automatic rebalancing may move it (nothing lossy, or allowed). */
+  may_rebalance: boolean;
+  nodes?: { node_id: string; name?: string; mobility: 'drainable' | 'lossy'; reasons: string[]; allowed: boolean }[];
+}
+
+/** A scene's mobility as one line: what a move would lose, by node. */
+export function describeMobility(m: SceneMobility): string {
+  const nodes = (m.nodes ?? []).map((n) => `${n.name ?? n.node_id}: ${n.reasons.join('; ')}${n.mobility === 'lossy' ? (n.allowed ? ' (allowed)' : ' (not allowed)') : ''}`);
+  return nodes.length ? nodes.join('\n') : 'A move loses nothing.';
 }
 
 export interface LocationRow {
@@ -118,6 +197,30 @@ export interface Issues extends Paged {
   issues: Issue[];
 }
 
+/** One of an instance's scenes: its placement, and its state as the instance reports it. */
+export interface InstanceScene extends Placement {
+  state: 'RUNNING' | 'WAITING' | 'FAILED' | 'STOPPED' | null;
+  nodes: number;
+  running_nodes: number;
+}
+
+/** The `instance` event (`GET /api/cluster/instances/by-id/{id}/stream`). */
+export interface InstanceView {
+  /** When its figures were taken: its last report's time (Unix ms). */
+  time: number;
+  instance: Instance;
+  /** As it last reported itself (null: it hasn't). */
+  overview: InstanceOverview | null;
+  counts: { running: number; waiting: number; failed: number };
+  /** Between its last two reports. */
+  rates: Rates | null;
+  scenes: { rows: InstanceScene[] } & Paged;
+  planned: Move[];
+  /** Newest first. */
+  recent: Move[];
+  scene_names: Record<string, string>;
+}
+
 const drainPath = (id: string) => `/cluster/instances/by-id/${encodeURIComponent(id)}/drain`;
 
 export interface Drained {
@@ -137,3 +240,88 @@ export const closeIssue = (id: number) =>
 /** `GET /cluster/instances`. */
 /** A page of the instances (`offset`, `limit`, `q`, `alive`). */
 export const getInstances = (params = '') => api<Instances>(`/cluster/instances${params ? `?${params}` : ''}`);
+
+/** What an order to move a scene does (or would do: `dry_run`). */
+export interface Ordered {
+  scene_id: string;
+  from: string | null;
+  /** The same as `from`: it's there already. */
+  to: string;
+  pinned: boolean;
+  drains: boolean;
+  warnings: string[];
+  dry_run: boolean;
+}
+
+const scenePath = (id: string) => `/cluster/scenes/by-id/${encodeURIComponent(id)}`;
+
+/** Orders a scene moved (and kept there with `pin`); `dryRun`: only says what would happen. */
+export const moveScene = (id: string, target: Target, pin: boolean, dryRun = false) =>
+  api<Ordered>(`${scenePath(id)}/move`, { method: 'POST', json: { target, pin, dry_run: dryRun } });
+
+/** Drops a scene's pin; it stays where it runs. */
+export const unpinScene = (id: string) => api<{ was_pinned: boolean }>(`${scenePath(id)}/pin`, { method: 'DELETE' });
+
+/** What a rebalancing pass does (or would do: `dry_run`). */
+export interface RebalancePass {
+  moves: Move[];
+  imbalance: Imbalance | null;
+  threshold: number;
+  dry_run: boolean;
+  /** The moved scenes' names, by id. */
+  scene_names: Record<string, string>;
+}
+
+/** One rebalancing pass now, its waits lifted; `dryRun`: only works the moves out. */
+export const rebalanceNow = (dryRun: boolean) =>
+  api<RebalancePass>(`/cluster/rebalance${dryRun ? '?dry_run=true' : ''}`, { method: 'POST' });
+
+/** A move made or worked out: scenes and both instances' loads (largest shares) before and after. */
+export interface Move {
+  scenes: string[];
+  /** Why: to even the load out, an operator's order, or back to where it's pinned. */
+  cause: 'rebalance' | 'manual' | 'pin';
+  from: string;
+  to: string;
+  from_before: number;
+  from_after: number;
+  to_before: number;
+  to_after: number;
+  /** It drains first. */
+  drains: boolean;
+  /** Given up if its drain runs out of time. */
+  abandonable: boolean;
+  /** Unix ms, for moves made. */
+  time?: number;
+}
+
+export interface Imbalance {
+  highest: string;
+  highest_share: number;
+  lowest: string;
+  lowest_share: number;
+  spread: number;
+}
+
+export interface RebalanceState {
+  mode: 'auto' | 'suggest' | 'off';
+  threshold: number;
+  sustain_ms: number;
+  cooldown_ms: number;
+  max_moves: number;
+  imbalance: Imbalance | null;
+  over_since: number | null;
+  sustained: boolean;
+  planned: Move[];
+  recent: Move[];
+}
+
+/** The rebalancer as the assigner last wrote it (`state` null before that). */
+export interface RebalanceView {
+  state: RebalanceState | null;
+  age_ms: number | null;
+  /** The names of the scenes in its moves, by id. */
+  scene_names: Record<string, string>;
+}
+
+export const getRebalance = () => api<RebalanceView>('/cluster/rebalance');

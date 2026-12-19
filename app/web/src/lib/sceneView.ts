@@ -22,6 +22,12 @@ export interface SceneDefaults {
   queue_store?: string;
   remote_auth?: 'token' | 'mtls';
   require_tls?: boolean;
+  /** Cluster mode: automatic rebalancing may move the scene when a move loses what nodes keep in their folders. */
+  allow_lossy_moves?: boolean;
+  /** Cluster mode: how long a drain-move waits for the scene's queues to empty (`30s`, `5m`). */
+  drain_timeout?: string;
+  /** Kept as they are (not edited in the settings dialog). */
+  [other: string]: unknown;
 }
 
 export interface Scene {
@@ -53,6 +59,8 @@ export interface GraphNode {
   inner_layout?: Record<string, Record<string, Position>>;
   create_time: number;
   update_time: number;
+  /** On a save: what it has to say about the change (e.g. the node's state starting over elsewhere). */
+  warnings?: string[];
 }
 
 /** An edge mapping (`MappingSpec` on the server). */
@@ -266,7 +274,19 @@ export interface NodeReport {
   plugin_version: string;
   status: { state: NodeState; launches: number; failed_launches: number; pid: number | null; last_error: string | null };
   /** `injected`: events injected as the node's (left out by older servers). */
-  counters: { emitted: number; received: number; dropped: number; mapping_errors: number; restarts: number; injected?: number };
+  counters: {
+    emitted: number;
+    received: number;
+    dropped: number;
+    mapping_errors: number;
+    restarts: number;
+    injected?: number;
+    /** Bytes of the events produced / handed to the plugin (encoded event bodies). */
+    emitted_bytes?: number;
+    received_bytes?: number;
+  };
+  /** A local node's plugin process tree, as last sampled (cores' worth of CPU, resident memory). */
+  usage?: { cpu_cores: number; memory_bytes: number } | null;
   queue: QueueStats | null;
   dropped_hops: number;
   mapping_errors: number;
@@ -275,7 +295,7 @@ export interface NodeReport {
   /** The node's event log, while its plugin runs with one (a debug sink). */
   event_log?: { text_search: boolean } | null;
   /** A tunnel end's id and counters (a sink's: published, nobody listening, sources running). */
-  tunnel?: { broadcast_id: string; subscribers: number; published: number; unsubscribed: number } | null;
+  tunnel?: TunnelReport | null;
   link: {
     heartbeats: { last_rtt_ms: number | null; answered: number; missed: number; unexpected: number };
     connections: {
@@ -326,6 +346,8 @@ export interface SceneStatusEvent {
   preflight_retry: { attempt: number; max_attempts: number; next_attempt_time: number | null } | null;
   /** An update the running scene couldn't take: it keeps its previous graph. */
   failed_update: { errors: string[]; problems: PreflightIssue[]; fail_time: number } | null;
+  /** Cluster mode: leaving this instance by a drain-move (ingest stopped while its queues empty). */
+  drain?: { start_time: number; deadline_time: number; pending: number };
   /** Cluster mode: the instance running the scene, which answered. */
   answered_by?: string | null;
 }
@@ -611,4 +633,25 @@ export function describeRepeat(r: InjectRepeat): string {
     return `every ${every}`;
   }
   return `cron ${r.cron ?? '?'}${r.timezone ? ` (${r.timezone})` : ''}`;
+}
+
+/** A tunnel node's report (`NodeReport.tunnel`). */
+export interface TunnelReport {
+  broadcast_id: string;
+  /** `push` or `log`. */
+  transport: string;
+  /** A push sink's sources running here. */
+  subscribers: number;
+  /** A sink's: handed on, or appended to its log. */
+  published: number;
+  /** A push sink's: with nobody listening. */
+  unsubscribed: number;
+  /** A log's newest event (a sink's: appended; a source's: seen). */
+  last_seq?: number;
+  /** A log source's place: the last event it routed and confirmed. */
+  position?: number;
+  /** A log source's: events the log dropped (retention) before it read them. */
+  skipped: number;
+  /** A push sink in a cluster: subscribers not running here, with what waits for each. */
+  held?: { scene_id: string; node_id: string; instance_id?: string; queued: number; sent: number }[];
 }

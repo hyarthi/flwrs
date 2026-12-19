@@ -45,6 +45,7 @@
   import type { Scope } from '../../lib/lua/types';
   import { formatBytes, safeUploadName } from './uploads';
   import { getInfo } from '../../lib/server';
+  import { cluster } from '../../lib/cluster.svelte';
   import { familyLabel, isEditable, joinGroup, leaveGroup, policySummary, threadsText, withGroups, type NodeThreads, type SceneGroup } from '../../lib/groups';
 
   let {
@@ -349,12 +350,16 @@
   }
 
   let saving = $state(false);
+  /** What the last save had to say (e.g. the state starting over elsewhere). */
+  let saveWarnings = $state<string[]>([]);
   async function save(event: SubmitEvent) {
     event.preventDefault();
     saving = true;
     saveMessage = null;
+    saveWarnings = [];
     try {
       const saved = await updateDraftNode(sceneId, node.id, { name: name.trim() || null, plugin_id: node.plugin_id, config: buildConfig() });
+      saveWarnings = saved.warnings ?? [];
       saveErrors = null;
       secretEdits = {};
       groupEdits = null;
@@ -392,11 +397,12 @@
     { path: ['shutdown_grace_ms'], label: 'Shutdown grace (ms)', type: 'number', unit: 'ms' },
     { path: ['kill_grace_ms'], label: 'Kill grace (ms)', type: 'number', unit: 'ms' },
   ];
-  const runtimeFields = $derived(
-    plugin?.takes_threads && launch === 'local'
-      ? [{ path: ['threads'], label: 'Cores the plugin may use', type: 'number' as const }, ...RUNTIME]
-      : RUNTIME,
-  );
+  const LOSSY = { path: ['allow_lossy_moves'], label: 'Rebalancing may lose its local state', hint: 'cluster mode: automatic rebalancing may move the scene though a move loses what this node keeps in its folder (unset: the scene’s default); failover and drains move it regardless', type: 'tri' as const };
+  const runtimeFields = $derived([
+    ...(plugin?.takes_threads && launch === 'local' ? [{ path: ['threads'], label: 'Cores the plugin may use', type: 'number' as const }] : []),
+    ...RUNTIME,
+    ...(cluster.instanceId && launch === 'local' ? [LOSSY] : []),
+  ]);
 
   // ---- what an empty setting means: its actual default ----
 
@@ -785,6 +791,12 @@
       {#each errors.runtime as e, i (i)}<p class="error">{e}</p>{/each}
     </details>
   </div>
+
+  {#if saveWarnings.length}
+    <div class="notice warn" role="status">
+      {#each saveWarnings as w, i (i)}<p>{w}</p>{/each}
+    </div>
+  {/if}
 
   <div class="actions">
     {#if saveMessage}<span class="muted small">{saveMessage}</span>{/if}

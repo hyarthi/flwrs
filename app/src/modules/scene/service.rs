@@ -11,6 +11,8 @@ mod draft_tests;
 mod groups_tests;
 pub(crate) mod mapping_test;
 pub(crate) mod preflight;
+#[cfg(test)]
+mod state_tests;
 pub(crate) mod states;
 mod transfer;
 pub(crate) mod tunnels;
@@ -33,7 +35,7 @@ use crate::modules::plugin::service::{
 use crate::modules::reservations::{self, Declared, ResourceType, Scope};
 use crate::modules::scene::graph;
 use crate::modules::scene::groups::{self as scene_groups, Member, NodeDevice, NodeThreads, Split};
-use crate::modules::scene::placement::{self, Needs, Selector, nowhere};
+use crate::modules::scene::placement::{Needs, Selector, nowhere};
 pub(crate) use crate::storage::Store;
 use crate::storage::{EdgeValues, MainStore, NodeValues, Ops, StoreError, Topic};
 use chrono::Local;
@@ -268,6 +270,9 @@ pub(crate) struct Node {
     /// The files uploaded to the node. Filled for the director's snapshot
     /// and for `check`.
     pub uploads: Vec<NodeUpload>,
+    /// What a save has to say about the change it made (e.g. the node's
+    /// state starting over somewhere else). Empty but on saves.
+    pub warnings: Vec<String>,
 }
 
 impl TryFrom<NodeRow> for Node {
@@ -295,6 +300,7 @@ impl TryFrom<NodeRow> for Node {
             update_time: row.update_time,
             secrets: BTreeMap::new(),
             uploads: vec![],
+            warnings: vec![],
         })
     }
 }
@@ -639,7 +645,8 @@ impl Service {
         Ok(scene)
     }
 
-    /// The names of the scenes named, by id (the ones there are).
+    /// The scenes named, by id (the ones there are): their names, and what
+    /// their stored checks say a move would lose.
     #[cfg_attr(
         not(feature = "cluster"),
         allow(dead_code, reason = "the cluster page's placements")
@@ -647,12 +654,24 @@ impl Service {
     pub(crate) async fn scene_names(
         &self,
         ids: &[String],
-    ) -> Result<HashMap<String, String>, ServiceError> {
+    ) -> Result<HashMap<String, SceneLabel>, ServiceError> {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
         let mut conn = self.conn().await?;
-        Ok(conn.scene_names(ids).await?.into_iter().collect())
+        Ok(conn
+            .scene_names(ids)
+            .await?
+            .into_iter()
+            .map(|row| {
+                let label = SceneLabel {
+                    name: row.name,
+                    // One a newer build wrote that doesn't read: left out.
+                    mobility: row.mobility.and_then(|m| serde_json::from_str(&m).ok()),
+                };
+                (row.id, label)
+            })
+            .collect())
     }
 
     /// One page of the live list (`filters`: offset, limit, search), each
@@ -924,9 +943,9 @@ impl Service {
             }
         }
         // In a cluster, devices and local paths are each instance's: the
-        // assigner keeps scenes sharing one apart, unless tunnels join them.
+        // assigner keeps scenes sharing one apart (tunnel partners too:
+        // tunnels cross instances).
         let cluster = crate::modules::cluster::enabled();
-        let mut partners: Option<Vec<String>> = None;
         // Only the scenes holding something that may overlap (the index).
         let keys: Vec<String> = mine
             .iter()
@@ -950,24 +969,9 @@ impl Service {
                         ));
                         continue;
                     }
-                    if partners.is_none() {
-                        let needs = self.needs_in(conn, store, scene_id, groups).await?;
-                        let all = self.partner_needs(conn, others, &needs).await?;
-                        partners = Some(
-                            placement::together(&needs, &all)
-                                .map(|(_, ids)| ids)
-                                .unwrap_or_default(),
-                        );
-                    }
-                    if partners.as_ref().is_some_and(|p| p.contains(&other)) {
-                        check.problems.push(format!(
-                            "{a_label} reserves {what}, as does {b_label} of enabled scene {other}, which shares tunnels with it (so runs on the same instance): only one node may hold it"
-                        ));
-                    } else {
-                        check.warnings.push(format!(
-                            "{a_label} reserves {what}, as does {b_label} of enabled scene {other}: they run on different instances"
-                        ));
-                    }
+                    check.warnings.push(format!(
+                        "{a_label} reserves {what}, as does {b_label} of enabled scene {other}: they run on different instances"
+                    ));
                 }
             }
         }
@@ -991,22 +995,11 @@ impl Service {
         }
         let needs = self.needs_in(conn, store, scene_id, groups).await?;
         let placement = crate::modules::cluster::placement().filter(|p| !p.members.is_empty());
-        // In a cluster, the scenes it shares tunnels with run on its
-        // instance too: what they need all together must fit one.
-        let together = match &placement {
-            Some(placement) if !needs.tunnels.is_empty() => {
-                let all = self.partner_needs(conn, others, &needs).await?;
-                placement::nowhere_together(
-                    &needs,
-                    &all,
-                    &placement.members,
-                    Some(&placement.features),
-                )
-            }
-            _ => None,
-        };
-        let alone = placement_problem(&needs, &self.plugins.host_capabilities(), placement);
-        check.problems.extend(alone.or(together));
+        check.problems.extend(placement_problem(
+            &needs,
+            &self.plugins.host_capabilities(),
+            placement,
+        ));
         Ok(())
     }
 
@@ -1095,6 +1088,87 @@ impl Service {
         Ok(needs)
     }
 
+    /// What moving a scene to another instance would lose
+    /// ([`super::mobility`]): each node's queue kind and where it keeps its
+    /// state, with `allow_lossy_moves` resolved (node → scene → off).
+    pub(crate) async fn mobility_in(
+        &self,
+        conn: &mut (impl Ops + ?Sized),
+        store: Store,
+        scene_id: &str,
+        defaults: &SceneDefaults,
+    ) -> Result<super::mobility::SceneMobility, ServiceError> {
+        use super::mobility::{self, NodeParts, Queue, State};
+        use crate::modules::director::queue::QueueKind;
+        let spill_default = self.plugins.server_spill_default();
+        let mut nodes = vec![];
+        for row in conn.list_nodes(store, scene_id).await? {
+            let node = Node::try_from(row)?;
+            let Ok(plugin) = self.plugins.get(&node.plugin_id).await else {
+                continue; // the check lists it
+            };
+            let manifest = plugin.parsed_manifest();
+            // Sources have no queue, but for the built-in ones (tunnel
+            // sources and error catches: their subscription queues; a
+            // tunnel source reading a log has none: its place is kept in
+            // the log).
+            let queue = (node.node_type != "SOURCE"
+                || (crate::modules::builtin::is_builtin(&node.plugin_id)
+                    && !crate::modules::tunnel::reads_log(
+                        &node.plugin_id,
+                        &node.config.launch_args,
+                    )))
+            .then(|| {
+                let runtime_defaults = manifest
+                    .as_ref()
+                    .and_then(|m| crate::modules::supervisor::runtime_defaults(m).ok())
+                    .unwrap_or_default();
+                let spec = crate::modules::supervisor::QueueSpec::resolve(
+                    &node.config.runtime,
+                    &runtime_defaults,
+                );
+                match crate::modules::director::running::effective_queue(
+                    &spec,
+                    defaults.durable,
+                    spill_default,
+                    false,
+                )
+                .0
+                {
+                    QueueKind::Memory => Queue::Memory,
+                    QueueKind::Spill => Queue::Spill,
+                    QueueKind::Durable => Queue::Durable,
+                }
+            });
+            // A remote plugin keeps its state wherever it runs.
+            let state = match manifest.and_then(|m| m.state) {
+                Some(decl)
+                    if node.config.launch == crate::modules::node_config::LaunchMode::Local
+                        && decl.kind_for(&node.config.launch_args)
+                            == flwrs_plugin::package::StateKind::Local =>
+                {
+                    State::Local {
+                        lossless_drain: decl.lossless_drain,
+                    }
+                }
+                _ => State::Moves,
+            };
+            nodes.extend(mobility::node(&NodeParts {
+                node_id: &node.id,
+                name: node.name.as_deref(),
+                queue,
+                state,
+                allowed: node
+                    .config
+                    .runtime
+                    .allow_lossy_moves
+                    .or(defaults.allow_lossy_moves)
+                    .unwrap_or(false),
+            }));
+        }
+        Ok(mobility::scene(nodes))
+    }
+
     /// Every enabled scene's needs (the assigner's input).
     #[cfg_attr(
         not(feature = "cluster"),
@@ -1115,7 +1189,11 @@ impl Service {
             let Ok(scene) = conn.get_scene(&id).await else {
                 continue; // deleted meanwhile
             };
-            out.push(self.needs_in(conn, Store::Live, &id, &scene.groups).await?);
+            let mut needs = self.needs_in(conn, Store::Live, &id, &scene.groups).await?;
+            needs.mobility = self
+                .mobility_in(conn, Store::Live, &id, &scene.defaults)
+                .await?;
+            out.push(needs);
         }
         Ok(out)
     }
@@ -1146,46 +1224,6 @@ impl Service {
             others.declared.insert(scene_id.to_string(), found);
         }
         Ok(&others.declared[scene_id])
-    }
-
-    /// The needs of the enabled scenes joined to `needs`'s scene by tunnels,
-    /// directly or through others (found by their keys in the index), each
-    /// read once per [`Enabled`].
-    async fn partner_needs(
-        &self,
-        conn: &mut (impl Ops + ?Sized),
-        others: &mut Enabled,
-        needs: &Needs,
-    ) -> Result<Vec<Needs>, ServiceError> {
-        let mut seen = BTreeSet::from([needs.scene_id.clone()]);
-        let mut frontier: Vec<String> = needs
-            .tunnels
-            .iter()
-            .map(|t| checks::tunnel_key(t))
-            .collect();
-        let mut out = vec![];
-        while !frontier.is_empty() {
-            let found = conn
-                .scenes_with_keys(&needs.scene_id, &frontier, &[], true)
-                .await?;
-            frontier.clear();
-            for id in found {
-                if !seen.insert(id.clone()) {
-                    continue;
-                }
-                if !others.needs.contains_key(&id) {
-                    let Ok(scene) = conn.get_scene(&id).await else {
-                        continue; // deleted meanwhile
-                    };
-                    let found = self.needs_in(conn, Store::Live, &id, &scene.groups).await?;
-                    others.needs.insert(id.clone(), found);
-                }
-                let theirs = &others.needs[&id];
-                frontier.extend(theirs.tunnels.iter().map(|t| checks::tunnel_key(t)));
-                out.push(theirs.clone());
-            }
-        }
-        Ok(out)
     }
 
     /// The scene's check, on its live graph or its draft (with the draft's
@@ -1296,6 +1334,9 @@ impl Service {
             if let Some(problem) = self.queue_store_problem(&node, &plugin, defaults) {
                 check.problems.push(format!("{label}: {problem}"));
             }
+            if let Some(problem) = self.tunnel_log_problem(&node) {
+                check.problems.push(format!("{label}: {problem}"));
+            }
             let rules = NodeRules::of(&plugin).map_err(ServiceError::Unknown)?;
             let (problems, warnings) = inject_notes(&node.node_type, &node.config, &rules);
             check
@@ -1384,6 +1425,28 @@ impl Service {
                         plugin.id
                     ));
                 }
+            }
+            // State a move to another instance would lose.
+            if crate::modules::cluster::enabled()
+                && node.config.launch == crate::modules::node_config::LaunchMode::Local
+                && let Some(state) = plugin.parsed_manifest().and_then(|m| m.state.clone())
+                && state.kind_for(&node.config.launch_args)
+                    == flwrs_plugin::package::StateKind::Local
+            {
+                let choice = match &state.setting {
+                    Some(setting) => format!(
+                        "; to keep it, set {setting} to keep it on the server or in a database"
+                    ),
+                    None => String::new(),
+                };
+                check.warnings.push(format!(
+                    "{label}: keeps its state in its node folder: it starts over when the scene moves to another instance{}{choice}",
+                    if state.lossless_drain {
+                        " (unless the node was drained first)"
+                    } else {
+                        ""
+                    }
+                ));
             }
             if !rules.spec.code_fields().is_empty()
                 && rules.code_problems(&node.config.launch_args).is_none()
@@ -1510,6 +1573,13 @@ impl Service {
                 }));
             }
         }
+        // In a cluster: what moving the scene would lose, and whether
+        // rebalancing may.
+        if crate::modules::cluster::enabled() {
+            let mobility = self.mobility_in(conn, store, scene_id, defaults).await?;
+            check.warnings.extend(mobility.pinned_by());
+            check.mobility = Some(mobility);
+        }
         Ok(check)
     }
 
@@ -1583,6 +1653,7 @@ impl Service {
                 preflight: vec![],
                 preflight_retry: None,
                 failed_update: None,
+                drain: None,
             });
         Ok((scene, status))
     }
@@ -1829,6 +1900,33 @@ impl Service {
         let prepared = self
             .prepare_node(store, scene_id, &id, input, existing.as_ref(), &defaults)
             .await?;
+        // A change of where the node keeps its state: against what live has
+        // (a draft's change reaches it on submit).
+        let before = match store {
+            Store::Live => existing
+                .as_ref()
+                .map(|n| n.config.clone())
+                .zip(existing.as_ref().map(|n| n.plugin_id.clone())),
+            Store::Draft => match conn.get_node(Store::Live, scene_id, &id).await {
+                Ok(row) => {
+                    let live = Node::try_from(row)?;
+                    Some((live.config, live.plugin_id))
+                }
+                Err(StoreError::NotFound) => None,
+                Err(e) => return Err(e.into()),
+            },
+        };
+        let mut warnings = vec![];
+        if let Some((config, plugin_id)) = before
+            && plugin_id == prepared.plugin_id
+        {
+            let after: NodeConfig = serde_json::from_str(&prepared.config_json)
+                .map_err(|e| ServiceError::Unknown(format!("config: {e}")))?;
+            warnings.extend(
+                self.state_moves(&plugin_id, &config.launch_args, &after.launch_args)
+                    .await,
+            );
+        }
         let duplicates = match store {
             Store::Live => Some(tunnels::duplicate_ids(&mut *conn).await?),
             Store::Draft => None,
@@ -1879,7 +1977,25 @@ impl Service {
         if store == Store::Live {
             self.changed(&scene);
         }
-        self.with_secrets(row.try_into()?).await
+        let mut node = self.with_secrets(row.try_into()?).await?;
+        node.warnings = warnings;
+        Ok(node)
+    }
+
+    /// Whether a node of plugin `plugin_id` whose settings go from `before`
+    /// to `after` keeps its state somewhere else: a warning saying it starts
+    /// over there. Nothing for a plugin this server doesn't have.
+    pub(super) async fn state_moves(
+        &self,
+        plugin_id: &str,
+        before: &serde_json::Value,
+        after: &serde_json::Value,
+    ) -> Option<String> {
+        let plugin = self.plugins.get(plugin_id).await.ok()?;
+        let (old, new) = plugin.parsed_manifest()?.state?.moves(before, after)?;
+        Some(format!(
+            "its state moves from {old} to {new}: it starts over there (nothing is carried over, and what {old} kept stays there)"
+        ))
     }
 
     /// Places nodes on the canvas, live and in the draft (wherever each one
@@ -2074,6 +2190,22 @@ impl Service {
             .get(&store)
             .err()
             .map(|e| format!("queue store: {e}"))
+    }
+
+    /// A tunnel node whose transport is a log in a store the director
+    /// can't use for it (unknown here, or SQLite in cluster mode).
+    fn tunnel_log_problem(&self, node: &Node) -> Option<String> {
+        if !crate::modules::tunnel::is_tunnel(&node.plugin_id) {
+            return None;
+        }
+        let log = crate::modules::tunnel::Transport::of(&node.config.launch_args)
+            .and_then(|t| t.log())
+            .ok()??;
+        self.director_context()?
+            .tunnel_logs
+            .get(log.store.as_deref())
+            .err()
+            .map(|e| format!("tunnel log store: {e}"))
     }
 
     /// Which nodes use which plugins: live ones, and nodes only in a draft.
@@ -2931,7 +3063,6 @@ pub(super) fn graph_rule_errors(nodes: &[Node], pairs: &[(&str, &str)]) -> Vec<S
 pub(crate) struct Enabled {
     listeners: HashMap<String, Vec<(String, String, String)>>,
     declared: HashMap<String, Vec<(String, String, Declared)>>,
-    needs: HashMap<String, Needs>,
 }
 
 /// A scene as the live list shows it.
@@ -2942,6 +3073,17 @@ pub(crate) struct SceneRow {
     pub edges: usize,
     /// As last stored (`None`: not checked yet).
     pub check: Option<crate::storage::StoredCheck>,
+}
+
+/// A scene's name, and what its stored check says a move would lose.
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(
+    not(feature = "cluster"),
+    allow(dead_code, reason = "the cluster page's placements")
+)]
+pub(crate) struct SceneLabel {
+    pub name: String,
+    pub mobility: Option<super::mobility::SceneMobility>,
 }
 
 /// What [`Service::check`] found.
@@ -2958,6 +3100,8 @@ pub(crate) struct SceneCheck {
     pub devices: BTreeMap<String, Vec<NodeDevice>>,
     /// What each node's settings reserve (devices too), resolved.
     pub reservations: BTreeMap<String, Vec<Declared>>,
+    /// In cluster mode: what moving the scene would lose.
+    pub mobility: Option<super::mobility::SceneMobility>,
 }
 
 /// Upper bound for a scene's `max_hops` (the DB has the same CHECK). High

@@ -27,7 +27,7 @@ path = "src/bin/config.rs"
 
 [dependencies]
 flwrs-plugin = { workspace = true, features = ["cli", "tls"] } # TLS for remote use
-flwrs-plugin-kit = { workspace = true, features = ["storage", "storage-s3", "storage-gcs", "storage-azure", "schedule"] }
+flwrs-plugin-kit = { workspace = true, features = ["storage", "storage-s3", "storage-gcs", "storage-azure", "schedule", "node-state-postgres", "node-state-mysql"] } # node-state: the progress kept by the server or in a database
 flwrs-codec = { workspace = true, features = ["spreadsheet", "parquet", "avro", "protobuf"] } # record streaming (`stream`); no schema registry
 flwrs-types.workspace = true # values, dot paths, shaping
 tokio.workspace = true

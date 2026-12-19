@@ -1,0 +1,30 @@
+name = "state kept by the server, exactly once, across restarts"
+launch_args = "server.json"
+
+[[steps]]
+send = "payloads/a.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "n", eq = 1 }]
+
+[[steps]]
+send = "payloads/a.json"
+expect_outputs = [{ path = "n", eq = 2 }]
+
+# Step 2's event again: its stored outputs, the count unmoved.
+[[steps]]
+redeliver = 2
+expect_ack = "ack"
+expect_outputs = [{ path = "n", eq = 2 }]
+
+[[steps]]
+send = "payloads/bad.json"
+expect_ack = { nack = { retryable = false } }
+expect_outputs = [{ count = 0 }]
+
+# A new process (a move): the hub still has the state.
+[[steps]]
+restart = true
+
+[[steps]]
+send = "payloads/a.json"
+expect_outputs = [{ path = "n", eq = 3 }]

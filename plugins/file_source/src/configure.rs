@@ -92,6 +92,14 @@ pub fn record_fields(
 /// object store must answer a listing with the node's credentials
 /// (uploads in `config_dir`).
 pub fn preflight(launch_args: &Json, config_dir: &Path) -> (Vec<Problem>, Vec<String>) {
+    let (mut problems, warnings) = location_preflight(launch_args, config_dir);
+    // Where the progress is kept: a database answers, its schema is there
+    // or may be made.
+    problems.extend(flwrs_plugin_kit::state::node::preflight_args(launch_args));
+    (problems, warnings)
+}
+
+fn location_preflight(launch_args: &Json, config_dir: &Path) -> (Vec<Problem>, Vec<String>) {
     let form = match Form::parse(launch_args) {
         Ok(f) => f,
         Err(e) => return (e.into_iter().map(Problem::permanent).collect(), vec![]),

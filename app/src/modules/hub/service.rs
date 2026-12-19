@@ -38,7 +38,7 @@ use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -88,6 +88,9 @@ pub(crate) struct ExpectedNode {
     pub max_event_bytes: Option<usize>,
     /// Where the node runs, for the resources its plugin reserves.
     pub scope: Scope,
+    /// The node's state on the server, when its plugin keeps it there
+    /// (capability `STATE`).
+    pub state: Option<Arc<crate::modules::plugin_state::NodeState>>,
 }
 
 /// How a node's plugin authenticates.
@@ -858,6 +861,7 @@ fn negotiate(config: &HubConfig, plugin_type: PluginType, init: &InitInfo) -> Ne
         live_feed: init.capabilities.contains(&Capability::LiveFeed),
         event_log: init.capabilities.contains(&Capability::EventLog),
         reservations: init.capabilities.contains(&Capability::Reservations),
+        state: false,
     }
 }
 
@@ -937,7 +941,9 @@ fn authenticate(
         };
     }
     let plugin_type = entry.expected.plugin_type;
-    let negotiated = negotiate(&inner.config, plugin_type, init);
+    let mut negotiated = negotiate(&inner.config, plugin_type, init);
+    negotiated.state =
+        init.capabilities.contains(&Capability::State) && entry.expected.state.is_some();
     let credit = negotiated.credits.then(|| {
         let window = u64::from(inner.config.credit_window.max(1));
         Credits {
@@ -1288,6 +1294,11 @@ async fn serve_connection(
         capabilities: conn.negotiated.capabilities(),
         heartbeat_interval_ms: heartbeat_ms,
         max_unacked: conn.negotiated.max_unacked,
+        // Read now: a connection is accepted only while this instance holds
+        // the scene, and a takeover ends it.
+        fence: crate::modules::cluster::fence(&expected.scene_id)
+            .and_then(|e| u64::try_from(e).ok())
+            .unwrap_or(0),
     });
     if let Some(credit) = &conn.shared.credit {
         accept.extend(encode_message(&Credit {
@@ -1360,6 +1371,8 @@ async fn serve_connection(
         expected: expected.clone(),
         max_live_feed_bytes: inner.config.max_live_feed_bytes,
         live_drop_log: RateLimit::new(LIVE_DROP_LOG_INTERVAL),
+        state_options: init.state_options,
+        state_requests: Arc::new(AtomicUsize::new(0)),
     };
     let lost = loop {
         // Only time spent waiting to read counts as silence; time spent
@@ -1454,6 +1467,10 @@ struct Running {
     expected: Arc<ExpectedNode>,
     max_live_feed_bytes: usize,
     live_drop_log: RateLimit,
+    /// How the plugin asked its outbox to be kept (`STATE`).
+    state_options: flwrs_plugin::schema::protocol::StateOptions,
+    /// State requests being answered.
+    state_requests: Arc<AtomicUsize>,
 }
 
 impl Running {
@@ -1536,6 +1553,13 @@ impl Running {
             }
             MsgCode::LiveFeed => {
                 self.live_feed(&frame)?;
+                return Ok(true);
+            }
+            MsgCode::StateGet
+            | MsgCode::StateScan
+            | MsgCode::StateOutbox
+            | MsgCode::StateCommit => {
+                self.state_request(code, &frame)?;
                 return Ok(true);
             }
             MsgCode::Reserve => {
@@ -1681,6 +1705,72 @@ impl Running {
         } else {
             Err("EventLogResult without the EVENT_LOG capability".into())
         }
+    }
+
+    /// Answers a state request on a task of its own (they may overlap, up
+    /// to the protocol's limit); a `FENCED` answer is followed by `Shutdown`.
+    fn state_request(&self, code: MsgCode, frame: &Frame) -> Result<(), String> {
+        use flwrs_plugin::schema::protocol::state_status::Enum as Status;
+        let Some(state) = self
+            .expected
+            .state
+            .clone()
+            .filter(|_| self.conn.negotiated.state)
+        else {
+            return Err(format!("{code:?} without STATE"));
+        };
+        let max = flwrs_plugin::plugin::state::MAX_OUTSTANDING;
+        if self.state_requests.fetch_add(1, Ordering::SeqCst) >= max {
+            return Err(format!("more than {max} state requests outstanding"));
+        }
+        enum Request {
+            Get(flwrs_plugin::schema::protocol::StateGet),
+            Scan(flwrs_plugin::schema::protocol::StateScan),
+            Outbox(flwrs_plugin::schema::protocol::StateOutbox),
+            Commit(flwrs_plugin::schema::protocol::StateCommit),
+        }
+        let decoded = match code {
+            MsgCode::StateGet => decode(frame).map(Request::Get),
+            MsgCode::StateScan => decode(frame).map(Request::Scan),
+            MsgCode::StateOutbox => decode(frame).map(Request::Outbox),
+            _ => decode(frame).map(Request::Commit),
+        };
+        let request = match decoded {
+            Ok(request) => request,
+            Err(e) => {
+                self.state_requests.fetch_sub(1, Ordering::SeqCst);
+                return Err(e);
+            }
+        };
+        let (out, options, count, tag) = (
+            self.conn.out.clone(),
+            self.state_options,
+            self.state_requests.clone(),
+            self.tag.clone(),
+        );
+        tokio::spawn(async move {
+            let result = match request {
+                Request::Get(r) => state.get(r).await,
+                Request::Scan(r) => state.scan(r).await,
+                Request::Outbox(r) => state.outbox(r, &options).await,
+                Request::Commit(r) => state.commit(r, &options).await,
+            };
+            let fenced = result.status == Status::Fenced as i32;
+            if result.status == Status::Unavailable as i32 {
+                log::debug!("Hub: {tag} state store: {}", result.message);
+            }
+            let mut frames = encode_message(&result);
+            if fenced {
+                log::warn!("Hub: {tag} {}; stopping the plugin", result.message);
+                frames.extend(encode_message(&Shutdown {
+                    reason: result.message.clone(),
+                    redirect: None,
+                }));
+            }
+            let _ = out.send(frames).await;
+            count.fetch_sub(1, Ordering::SeqCst);
+        });
+        Ok(())
     }
 
     fn require_reservations(&self, what: &str) -> Result<(), String> {
@@ -2068,6 +2158,7 @@ mod unit_tests {
             capabilities: caps,
             max_unacked,
             event_log_text_search: false,
+            state_options: Default::default(),
         };
         let both = vec![Capability::Acks, Capability::Credits];
         let sink = negotiate(&config, PluginType::Sink, &init(both.clone(), 0));

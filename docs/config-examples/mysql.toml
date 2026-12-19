@@ -22,3 +22,4 @@ schema = "flwrs_main"        # the database holding the main tables
 [director]
 queue_store = "my"
 queue_schema = "flwrs_queues"
+# tunnel_schema = "flwrs_tunnels"   # tunnel logs (tunnel sinks with transport.type = "log")

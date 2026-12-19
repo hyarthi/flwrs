@@ -610,6 +610,34 @@ impl Service {
                 .into_iter()
                 .map(|c| format!("{c}: resolve it (POST …/draft/resolve)")),
         );
+        // Nodes that, once submitted, keep their state somewhere else.
+        let live: HashMap<String, Node> = conn
+            .list_nodes(Store::Live, scene_id)
+            .await?
+            .into_iter()
+            .map(Node::try_from)
+            .map(|n| n.map(|n| (n.id.clone(), n)))
+            .collect::<Result<_, _>>()?;
+        for row in conn.list_nodes(Store::Draft, scene_id).await? {
+            let node = Node::try_from(row)?;
+            let Some(before) = live.get(&node.id).filter(|l| l.plugin_id == node.plugin_id) else {
+                continue;
+            };
+            if let Some(warning) = self
+                .state_moves(
+                    &node.plugin_id,
+                    &before.config.launch_args,
+                    &node.config.launch_args,
+                )
+                .await
+            {
+                let label = match &node.name {
+                    Some(name) => format!("node {} ({name})", node.id),
+                    None => format!("node {}", node.id),
+                };
+                check.warnings.push(format!("{label}: {warning}"));
+            }
+        }
         if draft.behind() {
             check.warnings.push(format!(
                 "live has changed since the draft started (revision {} → {}): rebase the draft before submitting (POST …/draft/rebase)",

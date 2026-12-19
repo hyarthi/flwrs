@@ -43,6 +43,13 @@ pub(crate) struct DirectorConfig {
     /// queue's events in two shared tables, for a role without that right
     /// (the tables can be made beforehand by an administrator).
     pub queue_tables: QueueTables,
+    /// The store tunnel logs are kept in (tunnel sinks with
+    /// `transport.type = "log"` that don't name one); none: `queue_store`.
+    pub tunnel_store: Option<String>,
+    /// Postgres stores: the schema holding tunnel logs' tables; MySQL /
+    /// MariaDB stores: the database. File stores: a file per tunnel under
+    /// `<spool_dir>/tunnels/`.
+    pub tunnel_schema: String,
     /// Spill to disk for nodes that don't say (`runtime.queue.spill.enabled`).
     pub spill_default: bool,
     /// Memory soft limit across all spill-enabled queues: once reached, their
@@ -78,6 +85,8 @@ impl Default for DirectorConfig {
             spool_dir: PathBuf::from("./scenes"),
             queue_schema: "flwrs_queues".to_string(),
             queue_tables: QueueTables::default(),
+            tunnel_store: None,
+            tunnel_schema: "flwrs_tunnels".to_string(),
             spill_default: false,
             memory_soft_inflight_bytes: 128 * 1024 * 1024,
             spill_max_bytes: 10 * 1024 * 1024 * 1024,

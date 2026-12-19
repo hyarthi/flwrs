@@ -1,12 +1,14 @@
 <script lang="ts">
   // A tunnel node's settings: its broadcast id (typed, generated, or for a
-  // source picked from the sinks on the server), a sink's payload schema, and
-  // the other ends, as links.
+  // source picked from the sinks on the server), a sink's payload schema and
+  // transport (push, or a log: store, retention, size), a log source's
+  // start, and the other ends, as links.
   import Sparkles from '@lucide/svelte/icons/sparkles';
   import FieldRows from '../plugins/FieldRows.svelte';
   import { rowsToSchema, schemaToRows, type FieldRow } from '../../lib/remotePlugin';
   import { listTunnels, newBroadcastId, nodePath, endLabel, TUNNEL_SINK, type TunnelInfo } from '../../lib/tunnels';
   import { untrack } from 'svelte';
+  import { getInfo } from '../../lib/server';
 
   let {
     pluginId,
@@ -36,6 +38,23 @@
   const subscribers = $derived((tunnel?.sources ?? []).filter((s) => s.node_id !== nodeId));
   /** Ids with a sink, for a source's picker. */
   const sinkIds = $derived((tunnels ?? []).filter((t) => t.sinks.length > 0));
+
+  type Transport = { type?: string; store?: string; retention?: string; max_bytes?: number };
+  const transport = $derived<Transport>(
+    args.transport && typeof args.transport === 'object' ? (args.transport as Transport) : { type: 'push' },
+  );
+  const isLog = $derived(transport.type === 'log');
+  /** Sets one transport key (left out when empty, so its default applies). */
+  function setTransport(key: keyof Transport, value: unknown) {
+    const next: Record<string, unknown> = { ...transport, [key]: value };
+    if (value === '' || value === undefined || value === null) delete next[key];
+    if (next.type !== 'log') for (const k of ['store', 'retention', 'max_bytes']) delete next[k];
+    onchange('transport', next.type === 'push' && Object.keys(next).length === 1 ? undefined : next);
+  }
+  let stores = $state<{ name: string; backend: string }[]>([]);
+  getInfo()
+    .then((info) => (stores = info.stores))
+    .catch(() => {});
 
   let rows = $state<FieldRow[]>(untrack(() => schemaToRows(args.schema) ?? []));
   let lastSent = '';
@@ -117,13 +136,60 @@
 
   {#if sink}
     <div class="field">
+      <label for="tunnel-transport">Transport</label>
+      <select id="tunnel-transport" class="input" value={transport.type ?? 'push'} onchange={(e) => setTransport('type', e.currentTarget.value)}>
+        <option value="push">Push: handed to the sources as they come</option>
+        <option value="log">Log: kept in a store, read by each source at its own place</option>
+      </select>
+      <span class="hint">
+        {isLog
+          ? 'Events are kept for a while whether or not a source runs; a source reads on from where it stopped, on any instance.'
+          : 'Sources get what comes while they run (in a cluster, held for a source that moves, within its queue’s limits).'}
+      </span>
+      {#each errors('transport') as e, i (i)}<span class="error">{e}</span>{/each}
+    </div>
+    {#if isLog}
+      <div class="field">
+        <label for="tunnel-store">Store</label>
+        <select id="tunnel-store" class="input" value={transport.store ?? ''} onchange={(e) => setTransport('store', e.currentTarget.value)}>
+          <option value="">Default (the server's tunnel store)</option>
+          {#each stores as s (s.name)}
+            <option value={s.name}>{s.name} ({s.backend})</option>
+          {/each}
+        </select>
+      </div>
+      <div class="field">
+        <label for="tunnel-retention">Kept for</label>
+        <input id="tunnel-retention" class="input mono" value={transport.retention ?? ''} placeholder="Default (1d)" oninput={(e) => setTransport('retention', e.currentTarget.value)} />
+        <span class="hint">Like <code>30m</code>, <code>6h</code>, <code>7d</code>; at least a minute. Older events go, read or not.</span>
+      </div>
+      <div class="field">
+        <label for="tunnel-bytes">At most (bytes)</label>
+        <input id="tunnel-bytes" class="input mono" type="number" min="1048576" value={transport.max_bytes ?? ''} placeholder="Default (268435456: 256 MiB)" oninput={(e) => setTransport('max_bytes', e.currentTarget.value ? Number(e.currentTarget.value) : undefined)} />
+        <span class="hint">Beyond it, the oldest events go. At least 1 MiB.</span>
+      </div>
+    {/if}
+    <div class="field">
       <span>Payload schema *</span>
       <span class="hint">The events’ shape: edges into this sink map to it, and edges after its tunnel sources start from it.</span>
       <FieldRows bind:rows />
       {#each errors('schema') as e, i (i)}<span class="error">{e}</span>{/each}
     </div>
   {:else}
-    <p class="hint">Its events have its sink’s payload schema; the server keeps the copy up to date.</p>
+    <p class="hint">
+      Its events have its sink’s payload schema, and come by its sink’s transport ({isLog ? 'a log' : 'push'}); the server keeps the copy up to date.
+    </p>
+    {#if isLog}
+      <div class="field">
+        <label for="tunnel-start">Starts from</label>
+        <select id="tunnel-start" class="input" value={typeof args.start_from === 'string' ? args.start_from : 'latest'} onchange={(e) => onchange('start_from', e.currentTarget.value === 'latest' ? undefined : e.currentTarget.value)}>
+          <option value="latest">Now: what comes after it first runs</option>
+          <option value="earliest">The start of the log: everything it still keeps</option>
+        </select>
+        <span class="hint">Only for its first run: afterwards it reads on from its place.</span>
+        {#each errors('start_from') as e, i (i)}<span class="error">{e}</span>{/each}
+      </div>
+    {/if}
   {/if}
 </div>
 

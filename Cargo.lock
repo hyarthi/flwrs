@@ -2233,6 +2233,7 @@ version = "0.0.1"
 dependencies = [
  "clap",
  "flwrs-plugin",
+ "flwrs-plugin-kit",
  "flwrs-script-transform",
  "flwrs-trellis",
  "flwrs-types",
@@ -2289,6 +2290,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha256",
+ "sysinfo",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
@@ -2826,6 +2828,7 @@ version = "0.0.1"
 dependencies = [
  "clap",
  "flwrs-plugin",
+ "flwrs-plugin-kit",
  "flwrs-trellis",
  "flwrs-types",
  "jsonschema",

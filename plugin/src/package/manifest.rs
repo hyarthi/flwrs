@@ -180,6 +180,101 @@ impl Threads {
     }
 }
 
+/// Whether a plugin's nodes keep state, and where (manifest `state`). Absent:
+/// its nodes keep none worth moving.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StateDecl {
+    /// A JSON pointer into a node's launch args: the setting that says where
+    /// its state lives. Absent: always `default`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setting: Option<String>,
+    /// The setting's values (as text: strings as they are, booleans and
+    /// numbers written out) and where each keeps the state.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub values: BTreeMap<String, StateKind>,
+    /// The setting unset, or a value not listed.
+    #[serde(default)]
+    pub default: StateKind,
+    /// Once drained (its queue empty, nothing in flight), a node holds
+    /// nothing a move would lose, even with local state.
+    #[serde(default)]
+    pub lossless_drain: bool,
+}
+
+/// Where a node's state lives.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum StateKind {
+    /// Kept by the hub (capability `STATE`), in the server's state store.
+    Server,
+    /// In a durable store the plugin talks to itself (Redis, a database).
+    Durable,
+    /// On the machine the node runs on (its folder): lost when it moves.
+    #[default]
+    Local,
+}
+
+impl StateKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Server => "server",
+            Self::Durable => "durable",
+            Self::Local => "local",
+        }
+    }
+}
+
+impl StateDecl {
+    /// Where a node with these launch args keeps its state.
+    pub fn kind_for(&self, launch_args: &Value) -> StateKind {
+        self.listed_value(launch_args)
+            .map_or(self.default, |value| self.values[&value])
+    }
+
+    /// The setting's value (as text) when it's one of `values`.
+    fn listed_value(&self, launch_args: &Value) -> Option<String> {
+        let text = match launch_args.pointer(self.setting.as_deref()?)? {
+            Value::String(s) => s.clone(),
+            Value::Bool(b) => b.to_string(),
+            Value::Number(n) => n.to_string(),
+            _ => return None,
+        };
+        self.values.contains_key(&text).then_some(text)
+    }
+
+    /// Whether settings going from `before` to `after` move the node's
+    /// state somewhere else, so that it starts over (nothing is carried
+    /// over): where they keep it, by name (the setting's value, else the
+    /// kind), when they differ. Another kind is another place; so is
+    /// another durable store (e.g. Redis → a database).
+    pub fn moves(&self, before: &Value, after: &Value) -> Option<(String, String)> {
+        let (old_kind, new_kind) = (self.kind_for(before), self.kind_for(after));
+        let (old, new) = (self.listed_value(before), self.listed_value(after));
+        let moved = old_kind != new_kind || (new_kind == StateKind::Durable && old != new);
+        moved.then(|| {
+            (
+                old.unwrap_or_else(|| old_kind.as_str().into()),
+                new.unwrap_or_else(|| new_kind.as_str().into()),
+            )
+        })
+    }
+
+    fn validate(&self) -> Vec<String> {
+        let mut errors = vec![];
+        match &self.setting {
+            Some(p) if !p.starts_with('/') || p.len() < 2 => errors.push(format!(
+                "state.setting {p:?} must be a JSON pointer into the launch args (\"/name\")"
+            )),
+            None if !self.values.is_empty() => {
+                errors.push("state.values needs state.setting".into());
+            }
+            _ => {}
+        }
+        errors
+    }
+}
+
 /// Where a plugin's nodes run (manifest `launch`, version 2). Absent = the
 /// package has an executable, and its nodes may be local or remote.
 #[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,6 +386,9 @@ pub struct Manifest {
     /// How the plugin takes the number of cores to use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threads: Option<Threads>,
+    /// Whether its nodes keep state, and where (version 2 and up).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<StateDecl>,
     /// Every other field. Only `x-*` ones are allowed (a warning); the rest
     /// are errors in [`Manifest::validate`].
     #[serde(flatten)]
@@ -528,6 +626,12 @@ impl Manifest {
         }
         if let Some(threads) = &self.threads {
             errors.extend(threads.validate());
+        }
+        if let Some(state) = &self.state {
+            if self.manifest_version < 2 {
+                errors.push("state needs manifest_version 2 or later".into());
+            }
+            errors.extend(state.validate());
         }
         if let Some(defaults) = &self.runtime_defaults
             && !defaults.is_object()
@@ -955,6 +1059,36 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn state_moves_between_places() {
+        let decl: StateDecl = serde_json::from_value(json!({
+            "setting": "/backend/type",
+            "values": {"sqlite": "local", "redis": "durable", "database": "durable", "server": "server"},
+            "default": "local"
+        }))
+        .unwrap();
+        let on = |t: &str| json!({"backend": {"type": t}});
+        assert_eq!(decl.kind_for(&on("redis")), StateKind::Durable);
+        assert_eq!(decl.kind_for(&json!({})), StateKind::Local);
+        assert_eq!(decl.kind_for(&on("other")), StateKind::Local);
+        assert_eq!(
+            decl.moves(&on("sqlite"), &on("server")),
+            Some(("sqlite".into(), "server".into()))
+        );
+        // Another durable store is another place.
+        assert_eq!(
+            decl.moves(&on("redis"), &on("database")),
+            Some(("redis".into(), "database".into()))
+        );
+        assert_eq!(decl.moves(&on("database"), &on("database")), None);
+        // Unset is the default: the same place as the value that names it.
+        assert_eq!(decl.moves(&json!({}), &on("sqlite")), None);
+        assert_eq!(
+            decl.moves(&json!({}), &on("server")),
+            Some(("local".into(), "server".into()))
+        );
+    }
+
     fn manifest(plugin_type: PluginType) -> Manifest {
         Manifest {
             manifest_version: 1,
@@ -978,6 +1112,7 @@ mod tests {
             ui: None,
             configurator: None,
             threads: None,
+            state: None,
             extensions: Default::default(),
         }
     }

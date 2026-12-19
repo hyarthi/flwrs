@@ -69,6 +69,7 @@ pub(super) fn expected(node_id: &str, plugin_type: PluginType) -> ExpectedNode {
         scope: crate::modules::reservations::Scope::Local {
             node_dir: std::env::temp_dir().join("flwrs-hub-tests").join(node_id),
         },
+        state: None,
     }
 }
 
@@ -133,6 +134,7 @@ pub(super) fn init(plugin_type: PbPluginType, id: &str, token: &str) -> Initiali
         capabilities: vec![],
         max_unacked: 0,
         event_log: None,
+        state: None,
     }
 }
 
@@ -2032,5 +2034,138 @@ mod reservations {
         let mine = reservations.of("scene-1", "sink").requested;
         assert_eq!(mine.len(), 1);
         assert_eq!(mine[0].resource_type, ResourceType::Location);
+    }
+}
+
+mod state {
+    use super::*;
+    use crate::modules::plugin_state::{Limits, NodeKey, NodeState};
+    use flwrs_plugin::schema::protocol::{
+        StateChange, StateCommit, StateGet, StateResult, state_status::Enum as Status,
+    };
+    use std::sync::Arc;
+
+    fn stateful_sink(id: &str) -> Initialize {
+        with_caps(sink_init(id, TOKEN), &[Capability::State])
+    }
+
+    fn node_state(
+        store: Arc<dyn crate::modules::plugin_state::StateStore>,
+        fence: Option<i64>,
+    ) -> Arc<NodeState> {
+        Arc::new(NodeState::new(
+            store,
+            NodeKey {
+                plugin_id: "counter".into(),
+                scene_id: "scene".into(),
+                node_id: "sink".into(),
+            },
+            fence,
+            Limits {
+                max_keys: 100,
+                max_bytes: 10_000,
+            },
+        ))
+    }
+
+    fn commit(request_id: u64, key: &str, value: &str, outbox: &str) -> StateCommit {
+        StateCommit {
+            request_id,
+            changes: vec![StateChange {
+                key: key.into(),
+                value: value.as_bytes().to_vec(),
+                delete: false,
+                ttl_ms: 0,
+            }],
+            outbox_id: outbox.into(),
+            outbox_data: format!("out:{value}").into_bytes(),
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_are_answered_from_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::modules::plugin_state::sqlite_at(dir.path().to_path_buf());
+        let hub = start_hub(config()).await;
+        let mut link = hub.hub.expect(ExpectedNode {
+            state: Some(node_state(store, None)),
+            ..expected("sink", PluginType::Sink)
+        });
+        let (mut plugin, _, response) = connected(&hub.hub, &mut link, stateful_sink("sink")).await;
+        assert_eq!(response.capabilities, [Capability::State as i32]);
+
+        plugin.send(&commit(1, "count", "1", "event-1")).await;
+        let result: StateResult = plugin.recv_msg().await;
+        assert_eq!(result.request_id, 1);
+        assert_eq!(result.status, Status::Ok as i32, "{}", result.message);
+        assert_eq!((result.usage_keys, result.usage_bytes), (1, 6));
+
+        // A redelivery's commit isn't applied: the recorded outputs come back.
+        plugin.send(&commit(2, "count", "2", "event-1")).await;
+        let result: StateResult = plugin.recv_msg().await;
+        assert_eq!(result.status, Status::AlreadyApplied as i32);
+        assert_eq!(result.outbox_data, b"out:1");
+
+        plugin
+            .send(&StateGet {
+                request_id: 3,
+                keys: vec!["count".into(), "missing".into()],
+            })
+            .await;
+        let result: StateResult = plugin.recv_msg().await;
+        assert_eq!(result.entries.len(), 1);
+        assert_eq!(result.entries[0].value, b"1");
+
+        // A key that's too long is refused; the connection stays.
+        plugin.send(&commit(4, &"k".repeat(2000), "x", "")).await;
+        let result: StateResult = plugin.recv_msg().await;
+        assert_eq!(result.status, Status::Refused as i32);
+    }
+
+    #[tokio::test]
+    async fn state_is_off_for_a_node_that_keeps_none_on_the_server() {
+        let hub = start_hub(config()).await;
+        let mut link = hub.hub.expect(expected("sink", PluginType::Sink));
+        let (mut plugin, _, response) = connected(&hub.hub, &mut link, stateful_sink("sink")).await;
+        assert!(response.capabilities.is_empty());
+        // Asking anyway is a protocol violation: the connection closes.
+        plugin
+            .send(&StateGet {
+                request_id: 1,
+                keys: vec!["k".into()],
+            })
+            .await;
+        assert!(plugin.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_fenced_node_is_told_and_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::modules::plugin_state::sqlite_at(dir.path().to_path_buf());
+        // Another instance took the scene over at epoch 2.
+        store
+            .claim(
+                &NodeKey {
+                    plugin_id: "counter".into(),
+                    scene_id: "scene".into(),
+                    node_id: "sink".into(),
+                },
+                2,
+            )
+            .await
+            .unwrap();
+        let hub = start_hub(config()).await;
+        let mut link = hub.hub.expect(ExpectedNode {
+            state: Some(node_state(store, Some(1))),
+            ..expected("sink", PluginType::Sink)
+        });
+        let (mut plugin, _, _) = connected(&hub.hub, &mut link, stateful_sink("sink")).await;
+        plugin.send(&commit(1, "count", "1", "")).await;
+        let result: StateResult = plugin.recv_msg().await;
+        assert_eq!(result.status, Status::Fenced as i32);
+        // Counted for telemetry (process-wide: other tests may add to it).
+        assert!(crate::modules::cluster::fenced_state_commits() >= 1);
+        let shutdown: Shutdown = plugin.recv_msg().await;
+        assert!(shutdown.reason.contains("epoch 2"), "{}", shutdown.reason);
     }
 }

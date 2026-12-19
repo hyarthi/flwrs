@@ -32,6 +32,8 @@ pub(crate) struct InitInfo {
     pub max_unacked: u32,
     /// With EVENT_LOG: what the plugin's event log can do.
     pub event_log_text_search: bool,
+    /// With STATE: how the hub keeps the node's outbox.
+    pub state_options: flwrs_plugin::schema::protocol::StateOptions,
 }
 
 impl From<Initialize> for InitInfo {
@@ -59,6 +61,7 @@ impl From<Initialize> for InitInfo {
                 .collect(),
             max_unacked: i.max_unacked,
             event_log_text_search: i.event_log.is_some_and(|f| f.text_search),
+            state_options: i.state.unwrap_or_default(),
         }
     }
 }
@@ -125,6 +128,8 @@ pub(crate) struct Negotiated {
     pub event_log: bool,
     /// The plugin reserves resources while it runs.
     pub reservations: bool,
+    /// The node's state kept by the hub.
+    pub state: bool,
 }
 
 impl Negotiated {
@@ -145,6 +150,9 @@ impl Negotiated {
         if self.reservations {
             caps.push(Capability::Reservations as i32);
         }
+        if self.state {
+            caps.push(Capability::State as i32);
+        }
         caps
     }
 }
@@ -161,7 +169,11 @@ pub(crate) fn plugin_may_send(plugin_type: PluginType, code: MsgCode) -> bool {
         | MsgCode::LiveFeed
         | MsgCode::EventLogResult
         | MsgCode::Reserve
-        | MsgCode::Release => true,
+        | MsgCode::Release
+        | MsgCode::StateGet
+        | MsgCode::StateScan
+        | MsgCode::StateOutbox
+        | MsgCode::StateCommit => true,
         MsgCode::Event => plugin_type != PluginType::Sink,
         MsgCode::Ack | MsgCode::Nack => plugin_type != PluginType::Source,
         _ => false,

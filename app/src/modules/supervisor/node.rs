@@ -88,6 +88,9 @@ pub(crate) struct NodeHandle {
     status: watch::Receiver<NodeStatus>,
     sender: LinkSender,
     stop: CancellationToken,
+    /// The scene moves to another instance: a remote plugin isn't told to
+    /// stop, its connection only closes, so it reconnects and follows.
+    moving: Arc<std::sync::atomic::AtomicBool>,
     task: Option<JoinHandle<NodeStatus>>,
 }
 
@@ -104,6 +107,16 @@ impl NodeHandle {
     /// relaunches.
     pub(crate) fn sender(&self) -> LinkSender {
         self.sender.clone()
+    }
+
+    /// Stops the node because its scene moves to another instance (cluster
+    /// mode): as [`stop`](Self::stop), but a remote plugin gets no
+    /// `Shutdown` (it would exit); its connection closes and it reconnects,
+    /// to be sent where the scene runs next.
+    pub(crate) async fn stop_for_move(self) -> NodeStatus {
+        self.moving
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stop().await
     }
 
     /// Runs the shutdown sequence and waits for it. Returns the final status.
@@ -146,6 +159,7 @@ pub(crate) fn supervise(spec: NodeSpec, hub: &Hub, output: mpsc::Sender<NodeOutp
     };
     let (status_tx, status_rx) = watch::channel(initial);
     let stop = CancellationToken::new();
+    let moving = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let node_id: Arc<str> = spec.node_id.as_str().into();
     let supervisor = Supervisor {
         tag: spec.tag(),
@@ -156,11 +170,13 @@ pub(crate) fn supervise(spec: NodeSpec, hub: &Hub, output: mpsc::Sender<NodeOutp
         pending: None,
         status: status_tx,
         stop: stop.clone(),
+        moving: moving.clone(),
     };
     NodeHandle {
         status: status_rx,
         sender,
         stop,
+        moving,
         task: Some(tokio::spawn(supervisor.run())),
     }
 }
@@ -204,6 +220,7 @@ struct Supervisor {
     pending: Option<NodeOutput>,
     status: watch::Sender<NodeStatus>,
     stop: CancellationToken,
+    moving: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Supervisor {
@@ -623,7 +640,12 @@ impl Supervisor {
             }
         }
         self.set_state(NodeState::Stopping);
-        if self.link.is_connected() && self.link.shutdown("stopping").await.is_ok() {
+        let moving = self.moving.load(std::sync::atomic::Ordering::Relaxed);
+        if moving {
+            // Its connection closes with the link: it reconnects and is sent
+            // where the scene runs next.
+            log::info!("{} the scene moves: its connection closes", self.tag);
+        } else if self.link.is_connected() && self.link.shutdown("stopping").await.is_ok() {
             let grace = self.spec.timings.shutdown_grace;
             let _ = tokio::time::timeout(grace, async {
                 loop {

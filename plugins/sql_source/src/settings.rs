@@ -9,6 +9,7 @@ use flwrs_plugin::schema::rules;
 use flwrs_plugin_kit::schedule::{MIN_INTERVAL, Schedule, parse_cron, parse_duration};
 use flwrs_plugin_kit::sql::args::{ConnectionArgs, ConnectionForm};
 use flwrs_plugin_kit::sql::params;
+use flwrs_plugin_kit::state::node::{StateArgs, StateSettings};
 use serde::Deserialize;
 use serde_json::{Map, Value as Json, json};
 use std::path::PathBuf;
@@ -67,6 +68,12 @@ pub struct Args {
     /// JSON file: the events' payload schema (configured)
     #[arg(long)]
     pub out_schema: Option<PathBuf>,
+    /// JSON file: where the progress is kept ({"backend": "local" |
+    /// "server" | "database", "database": …})
+    #[arg(long)]
+    pub state: Option<PathBuf>,
+    #[command(flatten)]
+    pub state_db: StateArgs,
 }
 
 impl Args {
@@ -102,6 +109,7 @@ impl Args {
             ("key", &self.key),
             ("row_schema", &self.row_schema),
             ("out_schema", &self.out_schema),
+            ("state", &self.state),
         ] {
             if let Some(path) = path {
                 match flwrs_plugin::cli::read_json(path) {
@@ -167,6 +175,7 @@ pub struct Settings {
     pub row_schema: Option<SchemaDefinition>,
     /// The configured payload schema, if set.
     pub out_schema: Option<SchemaDefinition>,
+    pub state: StateSettings,
 }
 
 #[derive(Deserialize, Debug)]
@@ -185,6 +194,18 @@ struct Own {
     max_in_flight: Option<usize>,
     row_schema: Option<Json>,
     out_schema: Option<Json>,
+    #[serde(default)]
+    state: StateSettings,
+    /// The state database's password and TLS files: the plugin's (secret,
+    /// uploads), not the form's.
+    #[allow(dead_code)]
+    state_password: Option<String>,
+    #[allow(dead_code)]
+    state_tls_ca: Option<String>,
+    #[allow(dead_code)]
+    state_tls_cert: Option<String>,
+    #[allow(dead_code)]
+    state_tls_key: Option<String>,
 }
 
 /// The parsed launch args.
@@ -387,6 +408,7 @@ impl Form {
             .out_schema
             .as_ref()
             .and_then(|j| schema("out_schema", j));
+        problems.extend(own.state.check());
         if !problems.is_empty() {
             return Err(problems);
         }
@@ -398,6 +420,7 @@ impl Form {
             max_in_flight,
             row_schema,
             out_schema,
+            state: own.state,
         })
     }
 }

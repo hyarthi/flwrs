@@ -1,25 +1,31 @@
 <script lang="ts">
   // The cluster (cluster mode only), a tab per list: the instances with their
   // state, labels, heartbeat and scenes, drain / take back; where each
-  // enabled scene is placed (or why it can't run) and runs; open issues,
-  // each closed by hand once dealt with.
+  // enabled scene is placed (or why it can't run) and runs, moved, pinned and
+  // unpinned by hand; open issues, each closed by hand once dealt with;
+  // rebalancing (the imbalance, moves planned and made, a pass made now),
+  // read every few seconds.
   // Live from `/cluster/stream`, each list a page at a time from the server,
   // as many rows as fit on screen (another page, size or search reopens the
   // stream); the tabs show each list's count.
-  import Check from '@lucide/svelte/icons/check';
   import Crown from '@lucide/svelte/icons/crown';
   import Network from '@lucide/svelte/icons/network';
   import Page from '../components/Page.svelte';
-  import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import ListSearch from '../components/ListSearch.svelte';
   import Pager from '../components/Pager.svelte';
   import Tabs from '../components/Tabs.svelte';
+  import DrainDialog from '../components/cluster/DrainDialog.svelte';
+  import IssuesTable from '../components/cluster/IssuesTable.svelte';
+  import LoadCell from '../components/cluster/LoadCell.svelte';
+  import MovesTable from '../components/cluster/MovesTable.svelte';
+  import PlacementsTable from '../components/cluster/PlacementsTable.svelte';
+  import RebalanceDialog from '../components/cluster/RebalanceDialog.svelte';
   import { fitRows } from '../lib/fitRows';
   import { RemotePaging } from '../lib/paging.svelte';
   import { openStream } from '../lib/stream.svelte';
-  import { closeIssue, cluster, loadCluster, setDraining, type Instance, type Instances, type Issue, type Issues, type Placements } from '../lib/cluster.svelte';
+  import { age, capacityOf, cluster, getRebalance, instancePath, loadCluster, stateOf, type Instance, type Instances, type Issues, type Placements, type RebalanceView } from '../lib/cluster.svelte';
 
-  let { tab }: { tab: 'instances' | 'scenes' | 'issues' } = $props();
+  let { tab }: { tab: 'instances' | 'scenes' | 'issues' | 'rebalance' } = $props();
 
   let data = $state<Instances | null>(null);
   let placements = $state<Placements | null>(null);
@@ -62,58 +68,48 @@
     return () => stream.close();
   });
 
+  // Rebalancing, while its tab shows: read every 5 s.
+  let rebalance = $state<RebalanceView | null>(null);
+  let rebalanceError = $state<string | null>(null);
+  $effect(() => {
+    if (tab !== 'rebalance') return;
+    let stopped = false;
+    const read = async () => {
+      try {
+        rebalance = await getRebalance();
+        rebalanceError = null;
+      } catch (e) {
+        rebalanceError = e instanceof Error ? e.message : String(e);
+      }
+    };
+    read();
+    const timer = setInterval(() => !stopped && read(), 5000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  });
+
+  const pct = (share: number) => `${Math.round(share * 100)} %`;
+  function duration(ms: number): string {
+    const s = Math.round(ms / 1000);
+    if (s < 120) return `${s} s`;
+    const m = Math.round(s / 60);
+    return m < 120 ? `${m} min` : `${Math.round(m / 60)} h`;
+  }
+
   // A stream the server refuses (409: cluster mode is off) says so on its own page.
   $effect(() => {
     if (cluster.known && !cluster.instanceId) refused = 'This server isn’t a cluster instance ([cluster] enabled is off).';
   });
 
-  function stateOf(i: Instance): { label: string; tone: string } {
-    if (i.state === 'left') return { label: 'left', tone: '' };
-    if (!i.alive) return { label: 'not responding', tone: 'danger' };
-    if (i.state === 'draining') return { label: 'draining', tone: 'warn' };
-    if (i.state === 'active') return { label: 'active', tone: 'ok' };
-    return { label: i.state, tone: '' };
-  }
-
-  function age(ms: number): string {
-    if (ms < 1000) return 'just now';
-    const s = Math.round(ms / 1000);
-    if (s < 120) return `${s} s ago`;
-    const m = Math.round(s / 60);
-    return m < 120 ? `${m} min ago` : `${Math.round(m / 60)} h ago`;
-  }
-
   const instancePage = $derived(instancePaging.info(data?.instances.length ?? 0));
   const scenePage = $derived(scenePaging.info(placements?.placements.length ?? 0));
   const issuePage = $derived(issuePaging.info(issues?.issues.length ?? 0));
 
+  let rebalancing = $state(false);
+
   let draining = $state<{ instance: Instance; drain: boolean } | null>(null);
-
-  // Issues being closed, hidden until the stream's next page leaves them
-  // out; a failed close shows them again with the reason.
-  let closing = $state<Set<number>>(new Set());
-  let closeError = $state<string | null>(null);
-  const shownIssues = $derived((issues?.issues ?? []).filter((x) => !closing.has(x.id)));
-
-  async function close(x: Issue) {
-    closeError = null;
-    closing = new Set(closing).add(x.id);
-    try {
-      await closeIssue(x.id);
-    } catch (e) {
-      const rest = new Set(closing);
-      rest.delete(x.id);
-      closing = rest;
-      closeError = `Couldn’t close the ${x.kind} issue of ${x.instance_id}: ${e instanceof Error ? e.message : e}`;
-    }
-  }
-
-  // The stream's new page no longer has the closed ones: forget them.
-  $effect(() => {
-    const ids = new Set((issues?.issues ?? []).map((x) => x.id));
-    const kept = [...closing].filter((id) => ids.has(id));
-    if (kept.length !== closing.size) closing = new Set(kept);
-  });
 </script>
 
 <Page>
@@ -136,6 +132,7 @@
         { id: 'instances', label: 'Instances', href: '/cluster', count: data.total },
         { id: 'scenes', label: 'Scenes', href: '/cluster/scenes', count: placements?.total },
         { id: 'issues', label: 'Issues', href: '/cluster/issues', count: issues?.total, alert: true },
+        { id: 'rebalance', label: 'Rebalancing', href: '/cluster/rebalance', count: rebalance?.state?.planned.length || undefined },
       ]}
       active={tab}
     />
@@ -148,14 +145,14 @@
         </div>
         <table class="table">
           <thead>
-            <tr><th>Instance</th><th>State</th><th>Labels</th><th>Heartbeat</th><th>Scenes</th><th><span class="sr-only">Actions</span></th></tr>
+            <tr><th>Instance</th><th>State</th><th>Labels</th><th>Heartbeat</th><th>Scenes</th><th>Load</th><th><span class="sr-only">Actions</span></th></tr>
           </thead>
           <tbody>
             {#each data.instances as i (i.id)}
               {@const st = stateOf(i)}
               <tr class:gone={!i.alive}>
                 <td>
-                  <span class="mono">{i.id}</span>
+                  <a class="mono" href={instancePath(i.id)}>{i.id}</a>
                   {#if i.assigner}<span class="badge" title="Holds the assigner lease: it places the scenes"><Crown size={12} strokeWidth={2} />assigner</span>{/if}
                   {#if i.addresses.api}<span class="mono muted block small">{i.addresses.api}</span>{/if}
                 </td>
@@ -175,6 +172,7 @@
                   {i.scenes_running} running
                   {#if i.scenes_assigned !== i.scenes_running}<span class="muted">· {i.scenes_assigned} assigned</span>{/if}
                 </td>
+                <td>{#if i.load}<LoadCell load={i.load} capacity={capacityOf(i)} />{:else}<span class="muted">—</span>{/if}</td>
                 <td class="actions">
                   {#if i.alive && i.state === 'active'}
                     <button class="btn" type="button" onclick={() => (draining = { instance: i, drain: true })}>Drain</button>
@@ -184,18 +182,62 @@
                 </td>
               </tr>
             {:else}
-              <tr><td colspan="6" class="muted">No instance matches.</td></tr>
+              <tr><td colspan="7" class="muted">No instance matches.</td></tr>
             {/each}
           </tbody>
         </table>
         <Pager page={instancePage} onpage={(n) => (instancePaging.page = n)} label="instances" />
+      </section>
+    {:else if tab === 'rebalance'}
+      <section class="card rebalance">
+        <h2 class="sr-only">Rebalancing</h2>
+        {#if rebalanceError}<div class="notice danger" role="alert">{rebalanceError}</div>{/if}
+        {#if !rebalance}
+          <p class="muted">Loading…</p>
+        {:else if !rebalance.state}
+          <p class="muted">The assigner hasn’t reported on rebalancing yet.</p>
+        {:else}
+          {@const r = rebalance.state}
+          <div class="now">
+            <button class="btn" type="button" onclick={() => (rebalancing = true)}>Rebalance now…</button>
+          </div>
+          <p>
+            Mode <span class="badge">{r.mode}</span>:
+            {#if r.mode === 'auto'}moves are made once the loads stay more than {pct(r.threshold)} apart for {duration(r.sustain_ms)}, at most {r.max_moves} a round.
+            {:else if r.mode === 'suggest'}moves are only listed; Rebalance now makes them.
+            {:else}nothing is worked out.{/if}
+            Scenes moved or placed in the last {duration(r.cooldown_ms)} stay put.
+            {#if rebalance.age_ms != null}<span class="muted small">(as of {age(rebalance.age_ms)})</span>{/if}
+          </p>
+          {#if r.imbalance}
+            <p>
+              Most loaded: <a class="mono" href={instancePath(r.imbalance.highest)}>{r.imbalance.highest}</a> at {pct(r.imbalance.highest_share)};
+              least: <a class="mono" href={instancePath(r.imbalance.lowest)}>{r.imbalance.lowest}</a> at {pct(r.imbalance.lowest_share)}
+              {#if r.imbalance.spread > r.threshold}
+                <span class="badge warn" title={r.over_since ? `Since ${new Date(r.over_since).toLocaleString()}` : ''}>
+                  {pct(r.imbalance.spread)} apart{r.sustained ? ', for long enough' : ''}
+                </span>
+              {:else}
+                <span class="badge ok">within {pct(r.threshold)}</span>
+              {/if}
+            </p>
+          {/if}
+          {#each [{ title: 'Planned', moves: r.planned, empty: 'Nothing to move.' }, { title: 'Recent moves', moves: [...r.recent].reverse(), empty: 'No moves yet.' }] as list (list.title)}
+            <h3>{list.title}</h3>
+            {#if list.moves.length === 0}
+              <p class="muted">{list.empty}</p>
+            {:else}
+              <MovesTable moves={list.moves} names={rebalance.scene_names} planned={list.title === 'Planned'} />
+            {/if}
+          {/each}
+        {/if}
       </section>
     {:else if tab === 'scenes'}
       <section class="card table-card" use:fitRows={{ paging: scenePaging, row: 44 }}>
         <h2 class="sr-only">Scenes</h2>
         {#if scenePaging.total || scenePaging.query}
           <div class="section-head">
-            <ListSearch paging={scenePaging} label="Search the scenes" placeholder="Scene, instance, nowhere, moving, stopping" />
+            <ListSearch paging={scenePaging} label="Search the scenes" placeholder="Scene, instance, nowhere, moving, stopping, pinned, lossy" />
           </div>
         {/if}
         {#if !placements}
@@ -203,31 +245,7 @@
         {:else if scenePaging.total === 0 && !scenePaging.query}
           <p class="muted pad">No enabled scenes.</p>
         {:else}
-          <table class="table">
-            <thead><tr><th>Scene</th><th>Placed on</th><th>Running on</th></tr></thead>
-            <tbody>
-              {#each placements.placements as a (a.scene_id)}
-                <tr>
-                  <td><a href={`/scenes/by-id/${encodeURIComponent(a.scene_id)}`}>{a.scene_name ?? a.scene_id}</a></td>
-                  <td>
-                    {#if !a.assigned}<span class="badge warn" title="Disabled or deleted: its instance is stopping it">stopping</span>
-                    {:else if a.instance_id}<span class="mono">{a.instance_id}</span>
-                    {:else}<span class="badge danger">nowhere</span><span class="block small muted">{a.problem ?? 'no instance can run it'}</span>{/if}
-                  </td>
-                  <td>
-                    {#if a.running_on}
-                      <span class="mono">{a.running_on}</span>
-                      {#if a.instance_id && a.running_on !== a.instance_id}<span class="badge warn">moving</span>{/if}
-                    {:else}
-                      <span class="muted">—</span>
-                    {/if}
-                  </td>
-                </tr>
-              {:else}
-                <tr><td colspan="3" class="muted">No scene matches.</td></tr>
-              {/each}
-            </tbody>
-          </table>
+          <PlacementsTable rows={placements.placements} />
           <Pager page={scenePage} onpage={(n) => (scenePaging.page = n)} label="scenes" />
         {/if}
       </section>
@@ -239,33 +257,12 @@
             <ListSearch paging={issuePaging} label="Search the issues" placeholder="Instance, kind, message" />
           </div>
         {/if}
-        {#if closeError}<div class="notice danger pad-notice" role="alert">{closeError}</div>{/if}
         {#if !issues}
           <p class="muted pad">Loading…</p>
         {:else if issuePaging.total === 0 && !issuePaging.query}
           <p class="muted pad">No open issues.</p>
         {:else}
-          <table class="table">
-            <thead><tr><th>Instance</th><th>Kind</th><th>Message</th><th>Count</th><th>Last</th><th><span class="sr-only">Actions</span></th></tr></thead>
-            <tbody>
-              {#each shownIssues as x (x.id)}
-                <tr>
-                  <td class="mono">{x.instance_id}</td>
-                  <td><span class="badge">{x.kind}</span></td>
-                  <td class="small">{x.message}</td>
-                  <td>{x.count}</td>
-                  <td class="small muted">{x.last_time}</td>
-                  <td class="actions">
-                    <button class="btn ghost icon" type="button" title="Close" aria-label={`Close the ${x.kind} issue of ${x.instance_id}`} onclick={() => close(x)}>
-                      <Check size={16} aria-hidden="true" />
-                    </button>
-                  </td>
-                </tr>
-              {:else}
-                <tr><td colspan="6" class="muted">{issues.issues.length ? 'Closing…' : 'No issue matches.'}</td></tr>
-              {/each}
-            </tbody>
-          </table>
+          <IssuesTable issues={issues.issues} />
           <Pager page={issuePage} onpage={(n) => (issuePaging.page = n)} label="issues" />
         {/if}
       </section>
@@ -273,25 +270,24 @@
   {/if}
 </Page>
 
+{#if rebalancing}
+  <RebalanceDialog onclose={() => (rebalancing = false)} />
+{/if}
+
 {#if draining}
-  <ConfirmDialog
-    title={draining.drain ? `Drain ${draining.instance.id}?` : `Take ${draining.instance.id} back?`}
-    confirm={draining.drain ? 'Drain' : 'Take back'}
-    danger={draining.drain}
-    onconfirm={async () => {
-      await setDraining(draining!.instance.id, draining!.drain);
-    }}
-    onclose={() => (draining = null)}
-  >
-    {#if draining.drain}
-      <p>Its scenes move to other instances (each stops there first), and it takes no new ones until taken back. It stays up and ready.</p>
-    {:else}
-      <p>It may run scenes again. Scenes don’t move back on their own: new placements and moves can use it.</p>
-    {/if}
-  </ConfirmDialog>
+  <DrainDialog id={draining.instance.id} drain={draining.drain} onclose={() => (draining = null)} />
 {/if}
 
 <style>
+  .rebalance {
+    padding: var(--space-4);
+  }
+  .now {
+    float: right;
+  }
+  .rebalance h3 {
+    margin-top: var(--space-4);
+  }
   .section-head {
     display: flex;
     flex-wrap: wrap;
@@ -303,10 +299,6 @@
 
   .pad {
     padding: var(--space-3) var(--space-4);
-  }
-
-  .pad-notice {
-    margin: var(--space-3) var(--space-4) 0;
   }
 
   .block {

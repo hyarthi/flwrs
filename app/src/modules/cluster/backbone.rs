@@ -99,17 +99,67 @@ pub(crate) struct StatusReport {
     pub report: serde_json::Value,
     /// Milliseconds since it was written, on the database's clock.
     pub age_ms: i64,
+    /// When it was written (Unix ms, the database's clock): the same each
+    /// time the same report is read, so rates go by it.
+    pub time_ms: i64,
+}
+
+/// A scene's last known load, as the assigner keeps it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SceneLoadRow {
+    pub scene_id: String,
+    /// A JSON object (`balance::Load`).
+    pub figures: serde_json::Value,
+    /// Milliseconds since it was written, on the database's clock.
+    pub age_ms: i64,
 }
 
 /// Where a scene runs, as the assigner decided: `instance_id`, or nowhere
 /// (`problem` says why).
-#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, utoipa::ToSchema)]
 pub(crate) struct Assignment {
     pub scene_id: String,
     pub instance_id: Option<String>,
     pub problem: Option<String>,
     /// When it got this instance (RFC 3339, UTC); `None` in what's written.
     pub assign_time: Option<String>,
+    /// Why it was moved there, when not to place it: `rebalance`,
+    /// `manual` (an operator's order) or `pin` (back to where it's pinned).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    /// Its owner may give the move up (a rebalance whose drain runs out
+    /// of time, losing events not allowed).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub abandonable: bool,
+    /// How long ago it got this instance, on the database's clock (read
+    /// only).
+    #[serde(skip)]
+    pub age_ms: Option<i64>,
+}
+
+/// A move its owner gave up: it keeps running the scene at `epoch`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AbandonRow {
+    pub scene_id: String,
+    pub instance_id: String,
+    pub epoch: i64,
+    pub age_ms: i64,
+}
+
+/// An operator's order to move a scene (`orders::Target` as JSON).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MoveOrder {
+    /// Tells it from a later one for the same scene.
+    pub order_id: String,
+    pub scene_id: String,
+    pub target: serde_json::Value,
+}
+
+/// Where a scene is to be kept (`orders::Target` as JSON).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PinRow {
+    pub scene_id: String,
+    pub target: serde_json::Value,
 }
 
 /// A location held cluster-wide by a node.
@@ -334,6 +384,74 @@ pub(crate) trait Backbone: Send + Sync {
 
     /// Every instance's last status report, by id, with its age.
     async fn status_reports(&self) -> Result<Vec<StatusReport>, StoreError>;
+
+    /// Records that `id` gave up a move of `scene_id` and keeps running it
+    /// (it must hold the scene's lease at `epoch`: `false` otherwise); a
+    /// change, so the assigner hears of it.
+    async fn abandon_move(
+        &self,
+        scene_id: &str,
+        id: &str,
+        incarnation: &str,
+        epoch: i64,
+    ) -> Result<bool, StoreError>;
+
+    /// The moves given up and not handled yet.
+    async fn move_abandons(&self) -> Result<Vec<AbandonRow>, StoreError>;
+
+    /// Forgets handled ones.
+    async fn clear_abandons(&self, scene_ids: &[String]) -> Result<(), StoreError>;
+
+    /// Writes the rebalancer's state (a JSON object). Not a change.
+    async fn put_rebalance(&self, state: &serde_json::Value) -> Result<(), StoreError>;
+
+    /// The rebalancer's state as last written, with its age.
+    async fn rebalance_state(&self) -> Result<Option<(serde_json::Value, i64)>, StoreError>;
+
+    /// Records an operator's move, replacing the scene's earlier order, and
+    /// with it the scene's pin: the order's target, or none. A change (its
+    /// counter's new value), so the assigner hears of it.
+    async fn order_move(&self, order: &MoveOrder, pin: bool) -> Result<i64, StoreError>;
+
+    /// The orders not carried out yet, by scene.
+    async fn move_orders(&self) -> Result<Vec<MoveOrder>, StoreError>;
+
+    /// Forgets handled orders, by order id (a newer one for the scene stays).
+    async fn clear_orders(&self, order_ids: &[String]) -> Result<(), StoreError>;
+
+    /// The scenes' pins, by scene.
+    async fn pins(&self) -> Result<Vec<PinRow>, StoreError>;
+
+    /// Drops a scene's pin (a change): `None` when it had none.
+    async fn unpin(&self, scene_id: &str) -> Result<Option<i64>, StoreError>;
+
+    /// Deletes pins older than `age` of scenes not in `keep` (gone); how
+    /// many.
+    async fn prune_pins(
+        &self,
+        keep: &std::collections::HashSet<String>,
+        age: Duration,
+    ) -> Result<u64, StoreError>;
+
+    /// Asks for a rebalancing pass (a change); a pending one is replaced.
+    async fn order_rebalance(&self, order_id: &str) -> Result<i64, StoreError>;
+
+    /// The rebalancing pass asked for, if any (its order id).
+    async fn rebalance_order(&self) -> Result<Option<String>, StoreError>;
+
+    /// Forgets it, unless another was asked for since.
+    async fn clear_rebalance_order(&self, order_id: &str) -> Result<(), StoreError>;
+
+    /// Writes scenes' loads (scene id, a JSON object), replacing what each
+    /// had. Not a change: the counter doesn't move.
+    async fn put_loads(&self, loads: &[(String, serde_json::Value)]) -> Result<(), StoreError>;
+
+    /// Every scene's last known load, with its age.
+    async fn scene_loads(&self) -> Result<Vec<SceneLoadRow>, StoreError>;
+
+    /// Deletes the loads not written for `age` (scenes gone, or long
+    /// stopped); how many.
+    async fn prune_loads(&self, age: Duration) -> Result<u64, StoreError>;
 
     /// Records an issue: the instance's open one of `kind` counted again
     /// (with this message), else a new one.
@@ -693,6 +811,7 @@ pub(crate) mod tests {
                 instance_id: to.map(str::to_string),
                 problem: problem.map(str::to_string),
                 assign_time: None,
+                ..Default::default()
             };
             let set = [row("s1", Some("a"), None), row("s2", None, Some("nowhere"))];
             // Without the lease: refused.
@@ -768,7 +887,11 @@ pub(crate) mod tests {
                 "a",
                 "a1",
                 g.epoch,
-                &[row("s1", Some("b"), None)],
+                &[Assignment {
+                    cause: Some("rebalance".into()),
+                    abandonable: true,
+                    ..row("s1", Some("b"), None)
+                }],
                 &["s2".into()],
             )
             .await
@@ -777,6 +900,15 @@ pub(crate) mod tests {
             assert_eq!(rows.len(), 1, "{label}: s2 removed");
             assert_eq!(rows[0].instance_id.as_deref(), Some("b"), "{label}");
             assert_ne!(rows[0].assign_time, time, "{label}: moved");
+            assert_eq!(
+                (rows[0].cause.as_deref(), rows[0].abandonable),
+                (Some("rebalance"), true),
+                "{label}"
+            );
+            assert!(
+                rows[0].age_ms.is_some_and(|a| (0..60_000).contains(&a)),
+                "{label}: {rows:?}"
+            );
             // Holders by prefix.
             b.acquire("scene/s1", "b", "b1", long)
                 .await
@@ -793,6 +925,161 @@ pub(crate) mod tests {
                 ("scene/s1", "b"),
                 "{label}"
             );
+        }
+    }
+
+    /// A move given up: only by the scene lease's holder at its epoch,
+    /// counted as a change, listed, cleared. The rebalancer's state: one
+    /// row, replaced, no change.
+    #[tokio::test]
+    async fn abandons_and_the_rebalance_state() {
+        for (label, b) in backbones().await {
+            let long = TTL * 20;
+            b.join(&member("a", "a1"), long).await.unwrap();
+            let g = b
+                .acquire("scene/s1", "a", "a1", long)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                !b.abandon_move("s1", "a", "a1", g.epoch + 1).await.unwrap(),
+                "{label}: another epoch"
+            );
+            assert!(
+                !b.abandon_move("s2", "a", "a1", g.epoch).await.unwrap(),
+                "{label}: no lease"
+            );
+            assert!(b.move_abandons().await.unwrap().is_empty(), "{label}");
+            let before = b.version().await.unwrap();
+            assert!(
+                b.abandon_move("s1", "a", "a1", g.epoch).await.unwrap(),
+                "{label}"
+            );
+            assert!(b.version().await.unwrap() > before, "{label}: a change");
+            let rows = b.move_abandons().await.unwrap();
+            assert_eq!(rows.len(), 1, "{label}");
+            assert_eq!(
+                (
+                    rows[0].scene_id.as_str(),
+                    rows[0].instance_id.as_str(),
+                    rows[0].epoch
+                ),
+                ("s1", "a", g.epoch),
+                "{label}"
+            );
+            assert!((0..60_000).contains(&rows[0].age_ms), "{label}");
+            b.clear_abandons(&["s1".into()]).await.unwrap();
+            b.clear_abandons(&[]).await.unwrap();
+            assert!(b.move_abandons().await.unwrap().is_empty(), "{label}");
+
+            assert_eq!(b.rebalance_state().await.unwrap(), None, "{label}");
+            let version = b.version().await.unwrap();
+            b.put_rebalance(&serde_json::json!({"n": 1})).await.unwrap();
+            b.put_rebalance(&serde_json::json!({"n": 2})).await.unwrap();
+            let (state, age) = b.rebalance_state().await.unwrap().unwrap();
+            assert_eq!(state["n"], 2, "{label}");
+            assert!((0..60_000).contains(&age), "{label}");
+            assert_eq!(b.version().await.unwrap(), version, "{label}: no change");
+        }
+    }
+
+    /// Operators' orders: one per scene, the latest, cleared by order id
+    /// (a newer one stays); the pin goes with the order. Rebalancing
+    /// passes likewise.
+    #[tokio::test]
+    async fn orders_and_pins() {
+        for (label, b) in backbones().await {
+            let order = |id: &str, scene: &str, to: &str| MoveOrder {
+                order_id: id.into(),
+                scene_id: scene.into(),
+                target: json!({"instance": to}),
+            };
+            let before = b.version().await.unwrap();
+            let v = b.order_move(&order("o1", "s1", "a"), true).await.unwrap();
+            assert!(v > before, "{label}: a change");
+            b.order_move(&order("o2", "s2", "a"), false).await.unwrap();
+            let pin = |scene: &str, to: &str| PinRow {
+                scene_id: scene.into(),
+                target: json!({"instance": to}),
+            };
+            assert_eq!(b.pins().await.unwrap(), [pin("s1", "a")], "{label}");
+            // Replaced, pin too; clearing the old order leaves the new one.
+            b.order_move(&order("o3", "s1", "b"), true).await.unwrap();
+            b.clear_orders(&["o1".into(), "o2".into()]).await.unwrap();
+            b.clear_orders(&[]).await.unwrap();
+            assert_eq!(
+                b.move_orders().await.unwrap(),
+                [order("o3", "s1", "b")],
+                "{label}"
+            );
+            assert_eq!(b.pins().await.unwrap(), [pin("s1", "b")], "{label}");
+            // A move without a pin drops the pin.
+            b.order_move(&order("o4", "s1", "a"), false).await.unwrap();
+            assert!(b.pins().await.unwrap().is_empty(), "{label}");
+            assert_eq!(b.unpin("s1").await.unwrap(), None, "{label}");
+            b.order_move(&order("o5", "s1", "a"), true).await.unwrap();
+            b.order_move(&order("o6", "s2", "a"), true).await.unwrap();
+            assert!(b.unpin("s1").await.unwrap().is_some(), "{label}");
+            // Gone scenes' pins go, once old enough.
+            let none = std::collections::HashSet::new();
+            let kept = ["s2".to_string()].into();
+            assert_eq!(b.prune_pins(&none, TTL * 100).await.unwrap(), 0, "{label}");
+            assert_eq!(b.prune_pins(&kept, Duration::ZERO).await.unwrap(), 0);
+            assert_eq!(b.prune_pins(&none, Duration::ZERO).await.unwrap(), 1);
+            assert!(b.pins().await.unwrap().is_empty(), "{label}");
+
+            assert_eq!(b.rebalance_order().await.unwrap(), None, "{label}");
+            let before = b.version().await.unwrap();
+            assert!(b.order_rebalance("r1").await.unwrap() > before, "{label}");
+            b.order_rebalance("r2").await.unwrap();
+            b.clear_rebalance_order("r1").await.unwrap();
+            assert_eq!(
+                b.rebalance_order().await.unwrap().as_deref(),
+                Some("r2"),
+                "{label}"
+            );
+            b.clear_rebalance_order("r2").await.unwrap();
+            assert_eq!(b.rebalance_order().await.unwrap(), None, "{label}");
+        }
+    }
+
+    /// Scenes' loads: one row each, replaced by the next write, no change
+    /// counted; pruned by age.
+    #[tokio::test]
+    async fn scene_loads_are_kept_and_pruned() {
+        for (label, b) in backbones().await {
+            let version = b.version().await.unwrap();
+            let load = |n: i64| serde_json::json!({"nodes": n, "events_per_second": 1.5});
+            b.put_loads(&[]).await.unwrap();
+            b.put_loads(&[("s1".into(), load(1)), ("s2".into(), load(2))])
+                .await
+                .unwrap();
+            b.put_loads(&[("s1".into(), load(3))]).await.unwrap();
+            assert_eq!(b.version().await.unwrap(), version, "{label}: no change");
+            let rows = b.scene_loads().await.unwrap();
+            let got: Vec<(&str, i64)> = rows
+                .iter()
+                .map(|r| (r.scene_id.as_str(), r.figures["nodes"].as_i64().unwrap()))
+                .collect();
+            assert_eq!(got, [("s1", 3), ("s2", 2)], "{label}");
+            assert_eq!(rows[0].figures["events_per_second"], 1.5, "{label}");
+            assert!(
+                rows.iter().all(|r| (0..60_000).contains(&r.age_ms)),
+                "{label}: {rows:?}"
+            );
+            // A thousand at once (MySQL's statements are cut in parts).
+            let many: Vec<(String, serde_json::Value)> =
+                (0..1_000).map(|i| (format!("m{i:04}"), load(i))).collect();
+            b.put_loads(&many).await.unwrap();
+            assert_eq!(b.scene_loads().await.unwrap().len(), 1_002, "{label}");
+            assert_eq!(b.prune_loads(TTL * 100).await.unwrap(), 0, "{label}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(
+                b.prune_loads(Duration::from_millis(1)).await.unwrap(),
+                1_002,
+                "{label}"
+            );
+            assert!(b.scene_loads().await.unwrap().is_empty(), "{label}");
         }
     }
 
@@ -828,6 +1115,12 @@ pub(crate) mod tests {
                 })
                 .collect();
             assert_eq!(got, [("a", "a1", 3), ("b", "b1", 2)], "{label}");
+            // The same report has the same time however late it's read.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let again = b.status_reports().await.unwrap();
+            assert_eq!(again[0].time_ms, reports[0].time_ms, "{label}");
+            let off = chrono::Utc::now().timestamp_millis() - again[0].time_ms;
+            assert!(off.abs() < 600_000, "{label}: Unix ms ({off} ms off)");
             assert!(
                 reports.iter().all(|r| (0..60_000).contains(&r.age_ms)),
                 "{label}: {reports:?}"

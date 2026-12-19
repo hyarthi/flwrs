@@ -39,6 +39,21 @@ pub(crate) struct PluginsConfig {
     /// the server with its plugins. Unset (the default): none.
     #[schema(value_type = Option<String>)]
     pub install_dir: Option<PathBuf>,
+    /// The store keeping nodes' state for plugins that keep it on the server
+    /// (manifest `state`, capability `STATE`). Unset: `[director]
+    /// queue_store`'s.
+    pub state_store: Option<String>,
+    /// SQLite stores: the folder of the state files, one per plugin
+    /// (`<state_dir>/<plugin id>.db`; relative to the store's `dir`).
+    #[schema(value_type = String)]
+    pub state_dir: PathBuf,
+    /// Postgres and MySQL / MariaDB stores: the state of plugin `<id>` is in
+    /// the schema (database) `<state_schema_prefix>_<id>`.
+    pub state_schema_prefix: String,
+    /// The most keys one node may keep on the server.
+    pub state_max_keys: u64,
+    /// The most bytes (keys and values) one node may keep on the server.
+    pub state_max_bytes: u64,
 }
 
 impl Default for PluginsConfig {
@@ -55,6 +70,11 @@ impl Default for PluginsConfig {
             configure_max_response_bytes: 1024 * 1024,
             remote_configurator_urls: vec![],
             install_dir: None,
+            state_store: None,
+            state_dir: PathBuf::from("./state"),
+            state_schema_prefix: "flwrs_state".into(),
+            state_max_keys: 1_000_000,
+            state_max_bytes: 1024 * 1024 * 1024,
         }
     }
 }

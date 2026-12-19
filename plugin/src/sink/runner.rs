@@ -100,6 +100,12 @@ impl<T: Sink> SinkRunner<T> {
         if let Some(reservations) = request.reservations() {
             self.client.attach_reservations(reservations);
         }
+        if let Some(state) = request.state() {
+            self.client.attach_state(state);
+        }
+        if let Some(fence) = request.fence() {
+            self.client.attach_fence(fence);
+        }
         let mut init = request.into_initialize(PluginType::Sink);
         init.token = self.connection.resolved_token();
         init.max_unacked = self.max_unacked;

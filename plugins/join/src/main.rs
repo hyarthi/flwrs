@@ -22,6 +22,18 @@ mod package_tests {
     }
 
     #[test]
+    fn state_parts_match_the_script_transforms() {
+        flwrs_script_transform::store::check_schema_file(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/schema/launch_args.json"
+        )));
+        assert_eq!(
+            json("manifest.json")["state"],
+            flwrs_script_transform::store::manifest_state(false)
+        );
+    }
+
+    #[test]
     fn manifest_matches_the_crate() {
         let manifest = json("manifest.json");
         assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
@@ -54,8 +66,16 @@ mod package_tests {
             .filter(|f| f.via != Via::None)
             .map(|f| f.name.clone())
             .collect();
+        // The generated fields, and the state setting passed through.
         let generated: BTreeSet<String> = flwrs_accumulator::preset::FIELDS
             .iter()
+            .chain(&[
+                "state",
+                "state_password",
+                "state_tls_ca",
+                "state_tls_cert",
+                "state_tls_key",
+            ])
             .map(|f| f.to_string())
             .collect();
         assert_eq!(delivered, generated);
@@ -64,7 +84,10 @@ mod package_tests {
             .filter_map(|a| a.get_long().map(str::to_string))
             .filter(|l| !Bootstrap::NAMES.contains(&l.as_str()))
             .collect();
-        for f in spec.fields().filter(|f| f.via != Via::None) {
+        for f in spec
+            .fields()
+            .filter(|f| f.via != Via::None && f.via != Via::Env)
+        {
             assert!(
                 flags.contains(&f.target),
                 "{} isn't an accumulator flag",

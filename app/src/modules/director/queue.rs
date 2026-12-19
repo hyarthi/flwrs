@@ -13,7 +13,7 @@
 //! task does all disk I/O (writes and refills), so they can't race. See
 //! [`spill`].
 
-mod codec;
+pub(crate) mod codec;
 mod durable;
 mod index;
 mod spill;
@@ -289,6 +289,8 @@ pub(crate) struct QueueStats {
     pub bytes: usize,
     pub queued: u64,
     pub delivered: u64,
+    /// Bytes of the delivered events (encoded `Event` bodies).
+    pub delivered_bytes: u64,
     pub dropped_oversized: u64,
     pub dropped_full: u64,
     pub dropped_timeout: u64,
@@ -332,6 +334,7 @@ pub(super) struct Counters {
     pub(super) queued: AtomicU64,
     /// Handed to the plugin and finished with (all kinds).
     pub(super) delivered: AtomicU64,
+    pub(super) delivered_bytes: AtomicU64,
     /// Over the hub-wide hard limit (all kinds).
     pub(super) dropped_oversized: AtomicU64,
     /// The new event refused because the queue is full (all kinds): any
@@ -1040,10 +1043,14 @@ impl NodeQueue {
     /// The plugin has the event (acked it, or it was sent to a plugin
     /// without ACKS). Dropping `item` releases what it holds.
     pub(crate) fn delivered(&self, item: Queued) {
+        let item_size = item.size;
         if let Some(core) = &self.durable {
             core.remove(item);
         }
         self.counters.delivered.fetch_add(1, Ordering::Relaxed);
+        self.counters
+            .delivered_bytes
+            .fetch_add(item_size as u64, Ordering::Relaxed);
     }
 
     /// Delivery bookkeeping, kept by the queue's deliverer.
@@ -1147,6 +1154,7 @@ impl NodeQueue {
             bytes: state.bytes,
             queued: c.queued.load(Ordering::Relaxed),
             delivered: c.delivered.load(Ordering::Relaxed),
+            delivered_bytes: c.delivered_bytes.load(Ordering::Relaxed),
             dropped_oversized: c.dropped_oversized.load(Ordering::Relaxed),
             dropped_full: c.dropped_full.load(Ordering::Relaxed),
             dropped_timeout: c.dropped_timeout.load(Ordering::Relaxed),

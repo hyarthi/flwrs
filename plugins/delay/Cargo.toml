@@ -27,13 +27,13 @@ path = "src/bin/config.rs"
 [dependencies]
 flwrs-accumulator.workspace = true
 flwrs-plugin = { workspace = true, features = ["cli", "tls"] }
-flwrs-plugin-kit.workspace = true # the configurator's main
+flwrs-plugin-kit = { workspace = true, features = ["node-state-postgres", "node-state-mysql"] } # the configurator's main; its pre-flight check of the state database
 serde_json.workspace = true
 flwrs-types.workspace = true # dot paths
 
 [dev-dependencies]
 flwrs-plugin = { workspace = true, features = ["package"] }
-flwrs-script-transform.workspace = true # the clock, in tests
+flwrs-script-transform.workspace = true # the clock and the state setting, in tests
 flwrs-trellis.workspace = true # tests/trellis.rs: audit and behaviour tests
 jsonschema.workspace = true # the settings schema against the forms
 clap.workspace = true # the accumulator's flags

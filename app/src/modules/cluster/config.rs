@@ -78,6 +78,191 @@ pub(crate) struct ClusterConfig {
     /// `[cluster.remote_plugins]`: whether remote plugins may be sent to
     /// this instance directly.
     pub remote_plugins: RemotePluginsConfig,
+    /// `[cluster.capacity]`: what this instance may use, for placing scenes
+    /// by load. Unset values are detected.
+    pub capacity: CapacityConfig,
+    /// `[cluster.rebalance]`: moving running scenes to even the load out.
+    /// Read by the assigner (set it alike on every instance).
+    pub rebalance: RebalanceConfig,
+}
+
+/// `[cluster.rebalance] mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RebalanceMode {
+    /// Moves are made.
+    #[default]
+    Auto,
+    /// Moves are only listed, for an operator.
+    Suggest,
+    /// Nothing moves to even the load out.
+    Off,
+}
+
+/// `[cluster.rebalance]`: when running scenes move to even the load out.
+/// A scene moves only when that loses nothing (or what it would lose can
+/// be drained first, or its nodes allow lossy moves).
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, utoipa::ToSchema)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct RebalanceConfig {
+    /// `auto` (moves are made), `suggest` (listed for an operator) or `off`.
+    pub mode: RebalanceMode,
+    /// The spread of the instances' loads (the most loaded one's share of
+    /// its capacity minus the least loaded one's) above which scenes move:
+    /// 0.2 = 20 percentage points.
+    pub threshold: f64,
+    /// How long the spread must stay above the threshold before a scene
+    /// moves (a burst moves nothing). At least `1s`.
+    pub sustain: String,
+    /// A scene that got its instance more recently than this stays put.
+    pub cooldown: String,
+    /// Scenes moved per round (every `check_every`), 1–100.
+    pub max_moves: u32,
+}
+
+impl Default for RebalanceConfig {
+    fn default() -> Self {
+        Self {
+            mode: RebalanceMode::Auto,
+            threshold: 0.2,
+            sustain: "2m".into(),
+            cooldown: "30m".into(),
+            max_moves: 1,
+        }
+    }
+}
+
+/// `[cluster.rebalance]`, checked.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RebalanceSettings {
+    pub mode: RebalanceMode,
+    pub threshold: f64,
+    pub sustain: Duration,
+    pub cooldown: Duration,
+    pub max_moves: u32,
+}
+
+impl RebalanceConfig {
+    /// Checked, every problem reported.
+    pub(crate) fn resolve(&self, problems: &mut Vec<String>) -> Option<RebalanceSettings> {
+        let before = problems.len();
+        if !(self.threshold.is_finite() && self.threshold > 0.0 && self.threshold <= 10.0) {
+            problems
+                .push("[cluster.rebalance] threshold: a number above 0 (and at most 10)".into());
+        }
+        if !(1..=100).contains(&self.max_moves) {
+            problems.push("[cluster.rebalance] max_moves: 1–100".into());
+        }
+        let mut duration = |key: &str, text: &str| match parse_duration(text) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                problems.push(format!("[cluster.rebalance] {key}: {e}"));
+                None
+            }
+        };
+        let sustain = duration("sustain", &self.sustain);
+        let cooldown = duration("cooldown", &self.cooldown);
+        if problems.len() > before {
+            return None;
+        }
+        Some(RebalanceSettings {
+            mode: self.mode,
+            threshold: self.threshold,
+            sustain: sustain?,
+            cooldown: cooldown?,
+            max_moves: self.max_moves,
+        })
+    }
+}
+
+/// `[cluster.capacity]`. What isn't set is detected: the orchestrator's
+/// requests and limits (`FLWRS_CPU_REQUEST_MILLICORES`,
+/// `FLWRS_CPU_LIMIT_MILLICORES`, `FLWRS_MEMORY_REQUEST_BYTES`,
+/// `FLWRS_MEMORY_LIMIT_BYTES`, e.g. from Kubernetes' downward API), then
+/// cgroup quotas, then the machine.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, utoipa::ToSchema)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct CapacityConfig {
+    /// Which figure counts where both are known: `request` (what's
+    /// guaranteed) or `limit` (what it may burst to). Memory is never taken
+    /// above the limit.
+    pub basis: CapacityBasis,
+    /// Cores this instance may use (fractions allowed).
+    pub cores: Option<f64>,
+    /// Memory this instance may use, in bytes.
+    pub memory_bytes: Option<u64>,
+    /// Events per second it can route, per core (when `events_per_second`
+    /// isn't set).
+    pub events_per_core: f64,
+    /// Event bytes per second it can route, per core (when
+    /// `bytes_per_second` isn't set).
+    pub bytes_per_core: u64,
+    /// Events per second it can route (instead of `events_per_core` × cores).
+    pub events_per_second: Option<f64>,
+    /// Event bytes per second it can route.
+    pub bytes_per_second: Option<u64>,
+    /// How many scenes count as full (unset: not counted). A measure, not a
+    /// hard limit.
+    pub max_scenes: Option<u64>,
+    /// The same for its scenes' nodes, added up.
+    pub max_nodes: Option<u64>,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, Default, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CapacityBasis {
+    #[default]
+    Request,
+    Limit,
+}
+
+impl Default for CapacityConfig {
+    fn default() -> Self {
+        Self {
+            basis: CapacityBasis::Request,
+            cores: None,
+            memory_bytes: None,
+            events_per_core: 20_000.0,
+            bytes_per_core: 50 * 1024 * 1024,
+            events_per_second: None,
+            bytes_per_second: None,
+            max_scenes: None,
+            max_nodes: None,
+        }
+    }
+}
+
+impl CapacityConfig {
+    /// Every value that can't be a capacity.
+    pub(crate) fn problems(&self) -> Vec<String> {
+        let mut problems = vec![];
+        let positive = |v: f64| v.is_finite() && v > 0.0;
+        if let Some(c) = self.cores
+            && !positive(c)
+        {
+            problems.push("[cluster.capacity] cores: a number above 0".into());
+        }
+        if !positive(self.events_per_core) {
+            problems.push("[cluster.capacity] events_per_core: a number above 0".into());
+        }
+        if let Some(e) = self.events_per_second
+            && !positive(e)
+        {
+            problems.push("[cluster.capacity] events_per_second: a number above 0".into());
+        }
+        for (name, v) in [
+            ("memory_bytes", self.memory_bytes),
+            ("bytes_per_core", Some(self.bytes_per_core)),
+            ("bytes_per_second", self.bytes_per_second),
+            ("max_scenes", self.max_scenes),
+            ("max_nodes", self.max_nodes),
+        ] {
+            if v == Some(0) {
+                problems.push(format!("[cluster.capacity] {name}: above 0"));
+            }
+        }
+        problems
+    }
 }
 
 impl Default for ClusterConfig {
@@ -95,6 +280,8 @@ impl Default for ClusterConfig {
             internal: InternalConfig::default(),
             files: None,
             remote_plugins: RemotePluginsConfig::default(),
+            capacity: CapacityConfig::default(),
+            rebalance: RebalanceConfig::default(),
         }
     }
 }
@@ -166,7 +353,8 @@ pub(crate) struct ClusterSettings {
     pub lease_ttl: Duration,
     pub renew_every: Duration,
     pub check_every: Duration,
-    /// How long a shutdown waits for its scenes to stop.
+    /// How long a shutdown waits for its scenes to stop, and a drain-move
+    /// for a scene's queues to empty (unless the scene sets its own).
     pub drain_timeout: Duration,
     /// Where the internal channel listens.
     pub internal: SocketAddr,
@@ -176,6 +364,10 @@ pub(crate) struct ClusterSettings {
     pub files: FilesSettings,
     /// `[cluster.remote_plugins]` (its host checked not to be blank).
     pub remote_plugins: RemotePluginsConfig,
+    /// `[cluster.capacity]`, checked.
+    pub capacity: CapacityConfig,
+    /// `[cluster.rebalance]`, checked.
+    pub rebalance: RebalanceSettings,
 }
 
 /// `[cluster.files]`, checked: the location's own settings (checked, read
@@ -385,6 +577,8 @@ impl ClusterConfig {
                     .to_string(),
             );
         }
+        problems.extend(self.capacity.problems());
+        let rebalance = self.rebalance.resolve(&mut problems);
         let id = env.instance_id.map(|v| (INSTANCE_ID_ENV, v)).or_else(|| {
             self.instance_id
                 .clone()
@@ -515,6 +709,7 @@ impl ClusterConfig {
             Some(internal),
             Some(advertise),
             Some(files),
+            Some(rebalance),
         ) = (
             instance_id,
             secret,
@@ -525,6 +720,7 @@ impl ClusterConfig {
             internal,
             advertise,
             files,
+            rebalance,
         )
         else {
             unreachable!("a part that didn't resolve reported a problem");
@@ -541,6 +737,8 @@ impl ClusterConfig {
             advertise,
             files,
             remote_plugins,
+            capacity: self.capacity,
+            rebalance,
         }))
     }
 
@@ -800,6 +998,55 @@ mod tests {
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(problems[0].contains("16 bytes"), "{problems:?}");
         assert!(problems[1].contains("at most a third"), "{problems:?}");
+    }
+
+    #[test]
+    fn capacity_values_are_checked() {
+        let mut config = on(Some("a"));
+        config.capacity.cores = Some(0.0);
+        config.capacity.events_per_core = f64::NAN;
+        config.capacity.max_nodes = Some(0);
+        let problems = config.resolve(Env::default(), &shared(), true).unwrap_err();
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert!(problems.iter().all(|p| p.starts_with("[cluster.capacity]")));
+        let config: ClusterConfig =
+            toml::from_str("[capacity]\nbasis = \"limit\"\ncores = 1.5\n").unwrap();
+        assert_eq!(config.capacity.basis, CapacityBasis::Limit);
+        assert_eq!(config.capacity.cores, Some(1.5));
+    }
+
+    #[test]
+    fn rebalance_values_are_checked() {
+        let settings = on(Some("a"))
+            .resolve(Env::default(), &shared(), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            settings.rebalance,
+            RebalanceSettings {
+                mode: RebalanceMode::Auto,
+                threshold: 0.2,
+                sustain: Duration::from_secs(120),
+                cooldown: Duration::from_secs(1800),
+                max_moves: 1,
+            }
+        );
+        let mut config = on(Some("a"));
+        config.rebalance.threshold = 0.0;
+        config.rebalance.max_moves = 0;
+        config.rebalance.sustain = "soon".into();
+        config.rebalance.cooldown = "1x".into();
+        let problems = config.resolve(Env::default(), &shared(), true).unwrap_err();
+        assert_eq!(problems.len(), 4, "{problems:?}");
+        assert!(
+            problems
+                .iter()
+                .all(|p| p.starts_with("[cluster.rebalance]"))
+        );
+        let config: ClusterConfig =
+            toml::from_str("[rebalance]\nmode = \"suggest\"\nmax_moves = 3\n").unwrap();
+        assert_eq!(config.rebalance.mode, RebalanceMode::Suggest);
+        assert_eq!(config.rebalance.max_moves, 3);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::modules::node_config::SceneDefaults;
 use crate::modules::scene::service::{EdgeRow, ListFilters, NodeRow, NodeUpload, PluginUse, Scene};
-use crate::storage::{EdgeValues, NodeValues, ScenePageRow, Store, TunnelNodeRow};
+use crate::storage::{EdgeValues, NodeValues, SceneNameRow, ScenePageRow, Store, TunnelNodeRow};
 
 use super::rows;
 use super::{Client, Result, TableNames, all, exec, json_text, one, opt};
@@ -255,13 +255,20 @@ pub(super) async fn scene_page(
     .await
 }
 
-pub(super) async fn scene_names(c: &impl Client, ids: &[String]) -> Result<Vec<(String, String)>> {
+pub(super) async fn scene_names(c: &impl Client, ids: &[String]) -> Result<Vec<SceneNameRow>> {
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     all(
         c,
-        "SELECT id, \"name\" FROM scenes WHERE id = ANY($1)",
+        "SELECT s.id, s.\"name\", k.mobility FROM scenes s \
+         LEFT JOIN scene_checks k ON k.scene_id = s.id WHERE s.id = ANY($1)",
         &[&ids],
-        |r| Ok((r.try_get(0)?, r.try_get(1)?)),
+        |r| {
+            Ok(SceneNameRow {
+                id: r.try_get(0)?,
+                name: r.try_get(1)?,
+                mobility: r.try_get(2)?,
+            })
+        },
     )
     .await
 }

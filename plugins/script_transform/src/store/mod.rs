@@ -11,10 +11,25 @@
 //!
 //! [`Store`] is backend-neutral: it keeps the input's changes ([`Writes`]),
 //! checks keys and values, encodes them, and turns TTLs into expiry times.
-//! Where the state lives is a [`StateBackend`]'s (`state.backend`): SQLite,
-//! a file in the node's folder (`sqlite`), is the only one so far.
+//! Where the state lives is a [`StateBackend`]'s (`state.backend`): `local`,
+//! a SQLite file in the node's folder (a move to another instance starts it
+//! over); `server`, kept by the hub; `database`, the node's own tables in
+//! a PostgreSQL or MySQL / MariaDB database (`state.database`), fenced by
+//! the node's ownership epoch. The last two go through the kit's
+//! [`NodeStore`] (`node.rs`).
 
+mod node;
 mod sqlite;
+
+pub use flwrs_plugin_kit::state::node::{
+    Backend, DatabaseConfig, NodeStore, StateArgs, manifest_state,
+};
+use std::sync::Arc;
+
+/// Marks a failure of the state store itself (it didn't answer, or the
+/// node's ownership moved on): such an event is rejected for redelivery,
+/// whatever `on_error` says.
+pub const UNAVAILABLE: &str = "state store unavailable";
 
 use flwrs_plugin::schema::payload::{FieldValue, PluginPayload};
 use flwrs_types::value::{self, Value};
@@ -32,6 +47,8 @@ pub const MAX_KEY_BYTES: usize = 256;
 pub struct StateSettings {
     /// Where the state lives.
     pub backend: Backend,
+    /// `database`: the database, its schema and the tables' name.
+    pub database: Option<DatabaseConfig>,
     /// Most keys at once; a `store` past it fails the event.
     pub max_keys: u64,
     /// Largest stored value (encoded).
@@ -53,7 +70,8 @@ pub struct StateSettings {
 impl Default for StateSettings {
     fn default() -> Self {
         Self {
-            backend: Backend::Sqlite,
+            backend: Backend::Local,
+            database: None,
             max_keys: 100_000,
             max_value_bytes: 64 * 1024,
             max_bytes: 256 * 1024 * 1024,
@@ -69,25 +87,26 @@ impl StateSettings {
     pub fn problems(&self) -> Vec<String> {
         let defaults = Self::default();
         let mut problems = vec![];
-        if self.backend != Backend::Sqlite {
+        if self.backend != Backend::Local {
             if self.sync != defaults.sync {
-                problems.push("state.sync is a SQLite setting".into());
+                problems.push("state.sync is a setting of the local backend".into());
             }
             if self.max_file_bytes != defaults.max_file_bytes {
-                problems.push("state.max_file_bytes is a SQLite setting".into());
+                problems.push("state.max_file_bytes is a setting of the local backend".into());
             }
+        }
+        match (&self.backend, &self.database) {
+            (Backend::Database, None) => {
+                problems.push("state.database: the database (backend database)".into());
+            }
+            (Backend::Database, Some(db)) => problems.extend(db.check()),
+            (_, Some(_)) => {
+                problems.push("state.database is a setting of the database backend".into());
+            }
+            _ => {}
         }
         problems
     }
-}
-
-/// Where a node's state lives.
-#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum Backend {
-    /// A SQLite file in the node's folder.
-    #[default]
-    Sqlite,
 }
 
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -208,11 +227,22 @@ pub struct Store {
 }
 
 impl Store {
-    /// Opens (or creates) the store `settings.backend` names; `path` is
-    /// where a file backend keeps it.
+    /// Opens (or creates) the local store; `path` is its file.
     pub fn open(path: &Path, settings: StateSettings) -> Result<Self, String> {
-        let backend: Box<dyn StateBackend> = match settings.backend {
-            Backend::Sqlite => Box::new(sqlite::SqliteState::open(path, &settings)?),
+        Self::open_for(path, settings, None)
+    }
+
+    /// Opens the store `settings.backend` names: the local file at `path`,
+    /// or `node` (the `server` and `database` backends: [`open_node`]).
+    pub fn open_for(
+        path: &Path,
+        settings: StateSettings,
+        node: Option<Arc<NodeStore>>,
+    ) -> Result<Self, String> {
+        let backend: Box<dyn StateBackend> = match (settings.backend, node) {
+            (Backend::Local, _) => Box::new(sqlite::SqliteState::open(path, &settings)?),
+            (_, Some(node)) => Box::new(node::NodeBackend::new(node, &settings)),
+            (backend, None) => return Err(format!("state backend {backend:?}: no store given")),
         };
         Self::with_backend(backend, settings)
     }
@@ -245,7 +275,8 @@ impl Store {
     }
 
     /// Committed keys in `[from, to)` (not expired), in key order, at most
-    /// `limit`: e.g. timers indexed by a zero-padded time.
+    /// `limit` (at most 10 000 for the `server` and `database` backends):
+    /// e.g. timers indexed by a zero-padded time.
     pub fn scan(&self, from: &str, to: &str, limit: usize) -> Result<Vec<(String, Value)>, String> {
         self.backend
             .scan(from, to, limit, now_ms())?
@@ -397,6 +428,87 @@ pub fn parse_duration_ms(text: &str) -> Result<i64, String> {
             .ok_or_else(invalid)?;
     }
     Ok(total)
+}
+
+/// The kit's handle for a node whose state isn't local (`None` for a local
+/// one): `node_id` is the plugin's `--id`, `args` the database's TLS files.
+pub fn open_node(
+    settings: &StateSettings,
+    node_id: &str,
+    args: &StateArgs,
+) -> Result<Option<Arc<NodeStore>>, String> {
+    match settings.backend {
+        Backend::Local => Ok(None),
+        Backend::Server => Ok(Some(Arc::new(NodeStore::server(
+            settings.applied_window,
+            0,
+        )))),
+        Backend::Database => {
+            let db = settings
+                .database
+                .as_ref()
+                .ok_or("state.database: the database (backend database)")?;
+            let credentials = args.credentials().map_err(|ps| ps.join("; "))?;
+            NodeStore::database(db, &credentials, node_id).map(|s| Some(Arc::new(s)))
+        }
+    }
+}
+
+/// At start, for a node keeping its state in a database: a problem that
+/// won't go away (a schema that's missing and may not be made, settings the
+/// server refuses) stops the plugin; one that may (the server is down) is
+/// only logged, and events wait for it.
+pub async fn check_database(settings: &StateSettings, args: &StateArgs) -> Result<(), String> {
+    let (Backend::Database, Some(db)) = (settings.backend, &settings.database) else {
+        return Ok(());
+    };
+    let credentials = args.credentials().map_err(|ps| ps.join("; "))?;
+    let check = flwrs_plugin_kit::state::node::preflight(db, &credentials);
+    let problems = match tokio::time::timeout(std::time::Duration::from_secs(15), check).await {
+        Ok(problems) => problems,
+        Err(_) => {
+            log::warn!("the state database didn't answer within 15 s; events wait for it");
+            return Ok(());
+        }
+    };
+    let mut fatal = vec![];
+    for p in problems {
+        if p.retryable {
+            log::warn!("{}; events wait for it", p.message);
+        } else {
+            fatal.push(p.message);
+        }
+    }
+    if fatal.is_empty() {
+        Ok(())
+    } else {
+        Err(fatal.join("; "))
+    }
+}
+
+/// The package tests' check, for every plugin on this store (the
+/// accumulator, the presets): the launch-args schema at `path` has the
+/// script transform's `state` setting and the kit's parts for it;
+/// `FLWRS_UPDATE=1` writes them in.
+pub fn check_schema_file(path: &Path) {
+    let ours: serde_json::Value =
+        serde_json::from_str(include_str!("../../schema/launch_args.json")).expect("JSON");
+    let text = std::fs::read_to_string(path).expect("the schema");
+    let schema: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    let mut expected = schema.clone();
+    expected["properties"]["state"] = ours["properties"]["state"].clone();
+    let expected = flwrs_plugin_kit::state::node::with_state_parts(&expected);
+    if expected != schema {
+        if std::env::var_os("FLWRS_UPDATE").is_some() {
+            let text = serde_json::to_string_pretty(&expected).expect("JSON") + "\n";
+            std::fs::write(path, text).expect("written");
+        } else {
+            panic!(
+                "{}: the state setting differs from the script transform's (FLWRS_UPDATE=1 rewrites)",
+                path.display()
+            );
+        }
+    }
 }
 
 #[cfg(test)]

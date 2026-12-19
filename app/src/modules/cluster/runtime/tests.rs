@@ -259,6 +259,65 @@ impl Backbone for Fake {
     ) -> Result<Vec<super::super::backbone::StatusReport>, StoreError> {
         Ok(vec![])
     }
+    async fn abandon_move(&self, _: &str, _: &str, _: &str, _: i64) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+    async fn move_abandons(&self) -> Result<Vec<super::super::backbone::AbandonRow>, StoreError> {
+        Ok(vec![])
+    }
+    async fn clear_abandons(&self, _: &[String]) -> Result<(), StoreError> {
+        Ok(())
+    }
+    async fn order_move(
+        &self,
+        _: &super::super::backbone::MoveOrder,
+        _: bool,
+    ) -> Result<i64, StoreError> {
+        Ok(0)
+    }
+    async fn move_orders(&self) -> Result<Vec<super::super::backbone::MoveOrder>, StoreError> {
+        Ok(vec![])
+    }
+    async fn clear_orders(&self, _: &[String]) -> Result<(), StoreError> {
+        Ok(())
+    }
+    async fn pins(&self) -> Result<Vec<super::super::backbone::PinRow>, StoreError> {
+        Ok(vec![])
+    }
+    async fn unpin(&self, _: &str) -> Result<Option<i64>, StoreError> {
+        Ok(None)
+    }
+    async fn prune_pins(
+        &self,
+        _: &std::collections::HashSet<String>,
+        _: Duration,
+    ) -> Result<u64, StoreError> {
+        Ok(0)
+    }
+    async fn order_rebalance(&self, _: &str) -> Result<i64, StoreError> {
+        Ok(0)
+    }
+    async fn rebalance_order(&self) -> Result<Option<String>, StoreError> {
+        Ok(None)
+    }
+    async fn clear_rebalance_order(&self, _: &str) -> Result<(), StoreError> {
+        Ok(())
+    }
+    async fn put_rebalance(&self, _: &serde_json::Value) -> Result<(), StoreError> {
+        Ok(())
+    }
+    async fn rebalance_state(&self) -> Result<Option<(serde_json::Value, i64)>, StoreError> {
+        Ok(None)
+    }
+    async fn put_loads(&self, _: &[(String, serde_json::Value)]) -> Result<(), StoreError> {
+        Ok(())
+    }
+    async fn scene_loads(&self) -> Result<Vec<super::super::backbone::SceneLoadRow>, StoreError> {
+        Ok(vec![])
+    }
+    async fn prune_loads(&self, _: Duration) -> Result<u64, StoreError> {
+        Ok(0)
+    }
 }
 
 const TTL: Duration = Duration::from_secs(15);
@@ -285,6 +344,10 @@ async fn start(fake: Arc<Fake>) -> (Arc<Runtime>, CancellationToken, tokio::task
             max_upload_cache_bytes: None,
         },
         remote_plugins: Default::default(),
+        capacity: Default::default(),
+        rebalance: super::super::config::RebalanceConfig::default()
+            .resolve(&mut vec![])
+            .unwrap(),
     };
     let gossip = Gossip::bind(settings.internal, &settings.secret, "me")
         .await
@@ -566,6 +629,7 @@ fn assign_to(fake: &Fake, scenes: &[(&str, &str)]) {
             instance_id: Some(to.to_string()),
             problem: None,
             assign_time: None,
+            ..Default::default()
         })
         .collect();
 }

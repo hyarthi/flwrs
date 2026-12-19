@@ -1,6 +1,7 @@
 <script lang="ts">
   // A scene: its header (name, state, enable switch) and the Layout / Stats
   // tabs, fed by the scene's stream (`…/by-id/{id}/stream`).
+  import { instancePath } from '../lib/cluster.svelte';
   import { SvelteFlowProvider } from '@xyflow/svelte';
   import ArrowLeft from '@lucide/svelte/icons/arrow-left';
   import Server from '@lucide/svelte/icons/server';
@@ -115,7 +116,7 @@
           <span class="badge {shownState.tone}" title={shownState.detail}>{shownState.label}</span>
         {/if}
         {#if status?.answered_by}
-          <a class="badge owner" href="/cluster" title="The cluster instance running this scene">
+          <a class="badge owner" href={instancePath(status.answered_by)} title="The cluster instance running this scene">
             <Server size={12} strokeWidth={2} />{status.answered_by}
           </a>
         {/if}

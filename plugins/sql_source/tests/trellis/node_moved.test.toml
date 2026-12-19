@@ -1,0 +1,9 @@
+name = "a node started elsewhere (a fresh folder) goes on from its database's cursor"
+# The launch args are the test's: sqlite_new.json with `state` set.
+
+[[steps]]
+fence = 6
+
+[[steps]]
+wait_ms = 600
+expect_outputs = [{ count = 0 }]

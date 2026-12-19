@@ -3,7 +3,7 @@
 //! batch one `BEGIN IMMEDIATE` transaction. Expired rows are swept now and
 //! then.
 
-use super::{KvBackend, KvError, Number, Op, Step, StepResult, Sync, When};
+use super::{KvBackend, KvError, Number, Op, Step, StepResult, Sync, When, stored};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -257,50 +257,6 @@ impl KvBackend for SqliteKv {
         self.conn
             .query_row("SELECT 1", [], |_| Ok(()))
             .map_err(|e| error(&path, e))
-    }
-}
-
-/// Results as stored for an idempotency key (SQLite), and read back.
-mod stored {
-    use super::super::{Number, StepResult};
-    use serde_json::{Value as Json, json};
-
-    pub fn encode(results: &[StepResult]) -> String {
-        use base64::Engine as _;
-        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
-        let items: Vec<Json> = results
-            .iter()
-            .map(|r| match r {
-                StepResult::Value(Some(v)) => json!(["v", b64(v)]),
-                StepResult::Value(None) => json!(["n"]),
-                StepResult::Done(b) => json!(["b", b]),
-                StepResult::Number(Number::Int(n)) => json!(["i", n]),
-                StepResult::Number(Number::Float(f)) => json!(["f", f]),
-                StepResult::Stopped(why) => json!(["s", why]),
-            })
-            .collect();
-        Json::Array(items).to_string()
-    }
-
-    pub fn decode(text: &str) -> Option<Vec<StepResult>> {
-        use base64::Engine as _;
-        let items: Vec<Vec<Json>> = serde_json::from_str(text).ok()?;
-        items
-            .into_iter()
-            .map(|item| {
-                Some(match (item.first()?.as_str()?, item.get(1)) {
-                    ("v", Some(Json::String(s))) => StepResult::Value(Some(
-                        base64::engine::general_purpose::STANDARD.decode(s).ok()?,
-                    )),
-                    ("n", _) => StepResult::Value(None),
-                    ("b", Some(b)) => StepResult::Done(b.as_bool()?),
-                    ("i", Some(n)) => StepResult::Number(Number::Int(n.as_i64()?)),
-                    ("f", Some(n)) => StepResult::Number(Number::Float(n.as_f64()?)),
-                    ("s", Some(Json::String(s))) => StepResult::Stopped(s.clone()),
-                    _ => return None,
-                })
-            })
-            .collect()
     }
 }
 

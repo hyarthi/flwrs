@@ -12,15 +12,20 @@ applied **atomically and exactly once**.
 |---|---|
 | `{"type": "sqlite"}` | A SQLite file on this machine: `path` (default `kv.db`; relative: in the node's folder), `sync` (`normal`, or `full`: every event's changes on disk before it's acknowledged). The node **reserves the file**: no other node may use it while it runs. |
 | `{"type": "redis", "urls": ["redis://host:6379/0"]}` | A Redis server, or Valkey, KeyDB and other compatible servers. `mode`: `standalone` (one URL), `cluster` (seed nodes) or `sentinel` (the sentinels, with `master`). `username` for an ACL user; `timeout_ms` (5000) for connecting, reading and writing. `rediss://` for TLS. Not reserved: a server is meant to be shared. |
+| `{"type": "server"}` | Kept by the server, in its state store: nothing to set up, and the keys move with the scene to another server of a cluster. Each event is a round trip through the hub. |
+| `{"type": "database", "connection": {…}, "schema": "kv"}` | Tables of the node's own in a PostgreSQL or MySQL / MariaDB database (`connection` as the SQL plugins', `schema`, `create_schema`, `name`): the keys move with the scene, as long as every server reaches the database. |
 
-Redis credentials and TLS: `redis_password` (a secret, given to the plugin
-in its environment), `tls_ca` (an uploaded PEM file; default: the system's
-roots), `tls_cert` + `tls_key` for mTLS.
+Redis and database credentials and TLS: `redis_password` / `database_password`
+(secrets, given to the plugin in its environment), `tls_ca` (an uploaded PEM
+file; default: the system's roots), `tls_cert` + `tls_key` for mTLS.
 
-`namespace` (default `kv`) prefixes the keys: nodes with the same store and
-namespace share their keys (one counts, another reads the count). In Redis a
-key is `{namespace}:key`, a plain string value other clients can read: the
-namespace is a hash tag, so all of a node's keys live on one cluster slot.
+`namespace` (default `kv`) prefixes the keys. Only in Redis do nodes **share
+keys**: nodes with the same server and namespace see each other's (one
+counts, another reads the count). A key is `{namespace}:key` there, a plain
+string value other clients can read: the namespace is a hash tag, so all of
+a node's keys live on one cluster slot. A SQLite file is reserved by its
+node, and the `server` and `database` stores keep each node's keys apart
+(see [where a node keeps its state](../../docs/plugins.md#where-a-node-keeps-its-state)).
 
 ## Steps
 

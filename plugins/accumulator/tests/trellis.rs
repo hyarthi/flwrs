@@ -39,3 +39,51 @@ async fn closes_windows_on_time() {
         flwrs_trellis::testing::report(std::slice::from_ref(&result))
     );
 }
+
+async fn run_kept(state: serde_json::Value, vars: &[(&str, String)]) {
+    let mut args = launch_args();
+    args["state"] = state;
+    let mut tester = Tester::new(target().with_launch_args(args).unwrap());
+    for (k, v) in vars {
+        tester = tester.var(*k, v.clone());
+    }
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/trellis/session_kept.test.toml");
+    let result = tester.run_file(&path).await;
+    assert_eq!(
+        result.outcome,
+        Outcome::Pass,
+        "{}",
+        flwrs_trellis::testing::report(std::slice::from_ref(&result))
+    );
+}
+
+#[tokio::test]
+async fn closes_windows_with_the_state_on_the_server() {
+    run_kept(serde_json::json!({"backend": "server"}), &[]).await;
+}
+
+/// Windows closed by the timer task commit through the database too.
+#[tokio::test]
+async fn closes_windows_with_the_state_in_a_database() {
+    use flwrs_plugin_kit::sql::{mysql, postgres, testing::test_name};
+    let mut servers = vec![];
+    if let Some(pg) = postgres::test_config() {
+        let schema = test_name();
+        let cleanup = postgres::drop_later(&pg, &schema);
+        servers.push(("postgres", pg.url.clone(), schema, cleanup));
+    }
+    for var in ["FLWRS_TEST_MYSQL", "FLWRS_TEST_MARIADB"] {
+        let Ok(url) = std::env::var(var) else {
+            continue;
+        };
+        let schema = test_name();
+        let cleanup = mysql::drop_later(&url, &schema);
+        servers.push(("mysql", url, schema, cleanup));
+    }
+    for (kind, url, schema, _cleanup) in servers {
+        let state = serde_json::json!({"backend": "database", "database": {
+            "connection": {"type": kind, "url": url, "tls": "disable"},
+            "schema": schema}});
+        run_kept(state, &[]).await;
+    }
+}

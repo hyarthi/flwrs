@@ -179,6 +179,7 @@ mod tests {
             preflight: vec![],
             preflight_retry: None,
             failed_update: None,
+            drain: None,
         };
         let ((code, body), ()) = tokio::join!(get(f.service, &uri), answer(Some(failed)));
         assert_eq!(code, StatusCode::OK);

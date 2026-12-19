@@ -22,7 +22,7 @@
 //! ```
 //!
 //! Each step does one thing (`send`, `redeliver`, `stimulus`, `wait_ms`,
-//! `grant`, `disconnect`, `restart`) and may check the answer (`expect_ack`)
+//! `grant`, `disconnect`, `restart`, `fence`) and may check the answer (`expect_ack`)
 //! and the outputs (`expect_outputs`). Outputs are always checked against the
 //! out schema. Paths are relative to the test file; `${port}` in launch args,
 //! args and commands is the run's free port (also `TRELLIS_PORT`).
@@ -114,6 +114,10 @@ pub struct Step {
     /// Kill the plugin and start it again.
     #[serde(default)]
     pub restart: bool,
+    /// As after a takeover: from now on the hub accepts connections with this
+    /// ownership epoch (`InitializeResponse.fence`), and drops the current
+    /// one, so the plugin reconnects with it.
+    pub fence: Option<u64>,
     pub expect_ack: Option<ExpectAck>,
     pub expect_outputs: Option<Vec<OutputExpectation>>,
     /// Overrides the file's `within_ms` for this step.
@@ -557,6 +561,9 @@ impl Tester {
             s.reconnect(false).await.map_err(|e| fail(&action, e))?;
         } else if step.restart {
             s.reconnect(true).await.map_err(|e| fail(&action, e))?;
+        } else if let Some(epoch) = step.fence {
+            s.fixture.fence = epoch;
+            s.reconnect(false).await.map_err(|e| fail(&action, e))?;
         } else {
             return Err(fail(&action, "the step does nothing".into()));
         }
@@ -713,6 +720,8 @@ fn describe(step: &Step) -> String {
         "disconnect".into()
     } else if step.restart {
         "restart".into()
+    } else if let Some(epoch) = step.fence {
+        format!("fence {epoch}")
     } else {
         "nothing".into()
     }

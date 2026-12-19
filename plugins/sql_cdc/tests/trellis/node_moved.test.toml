@@ -1,0 +1,10 @@
+name = "MySQL / MariaDB: a node started elsewhere (a fresh folder) goes on from its database's position"
+# The launch args are the test's. Row 4 was written while no node ran: a
+# node starting at the log's end wouldn't send it.
+
+[[steps]]
+fence = 6
+
+[[steps]]
+wait_ms = 5000
+expect_outputs = [{ path = "new.trellis_cdc_node.t.id", eq = 4 }]

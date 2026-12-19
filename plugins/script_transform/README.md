@@ -10,7 +10,7 @@ A transform that runs a Lua script on each event. The script can keep state per 
 | `script` | (required) | The Lua code: the body of `function(payload, meta)`. |
 | `on_error` | `"nack"` | When the script fails (an error, a limit, an output that doesn't fit `out`): `nack` (the event is rejected and dead-lettered), `nack_retry` (rejected; the hub delivers it again later), `drop` (acknowledged with no outputs). The state is left as it was either way. |
 | `limits` | | Per event: `max_instructions` (1 000 000), `timeout_ms` (100), `max_memory_bytes` (16 MiB). |
-| `state` | | `backend` (`sqlite`: a file in the node's folder, the only one so far), `max_keys` (100 000), `max_value_bytes` (64 KiB), `max_bytes` (256 MiB), `applied_window` (10 000: how many recent events' outputs are kept to answer a redelivery); SQLite only: `sync` (`normal`, or `full`: every commit on disk before the event is acknowledged), `max_file_bytes` (1 GiB: the state file's size on disk; see *Space*). |
+| `state` | | `backend`: `local` (default: a SQLite file in the node's folder), `server` (kept by the server) or `database` (tables of the node's own in PostgreSQL or MySQL / MariaDB: `database`; see [where a node keeps its state](../../docs/plugins.md#where-a-node-keeps-its-state)); `max_keys` (100 000), `max_value_bytes` (64 KiB), `max_bytes` (256 MiB), `applied_window` (10 000: how many recent events' outputs are kept to answer a redelivery); `local` only: `sync` (`normal`, or `full`: every commit on disk before the event is acknowledged), `max_file_bytes` (1 GiB: the state file's size on disk; see *Space*). With `server`, the server's limits (`[plugins] state_max_keys`, `state_max_bytes`) apply too. |
 
 **Templates:** in the web UI, a new node starts with a `schemas` and a `script` that fit each other ([`templates/`](templates): a temperature reading in; °F, an alert flag and a per-device count out, kept in the node's state). They work as they are; edit them into your own.
 
@@ -40,14 +40,14 @@ end
 The hub delivers an event again if it wasn't acknowledged (a crash, a lost connection), with the same `event_id`. Running the script again would apply its `store`s twice. So for each event:
 
 1. the script runs; its `store`s and `delete`s are collected (its own `load`s see them);
-2. those changes, the outputs and the event id are committed to `state.db` in **one transaction**;
+2. those changes, the outputs and the event id are committed to the state in **one transaction** (`state.db`, the server's store or the node's tables);
 3. the outputs are sent and the event is acknowledged.
 
 A redelivered event whose id is in the last `applied_window` commits gets the stored outputs again, without running the script. So state changes happen exactly once, and outputs at least once (a consumer may see the same outputs twice). A script that fails changes nothing.
 
 **Space.** `state.max_file_bytes` caps the state file on disk (with its write-ahead log). The redelivery records are kept in partitions (tables of the same file, so a commit stays atomic): a partition is retired whole once it's outside `applied_window`, and the oldest ones also go when the file reaches 90 % of the limit (the window in which a redelivery is recognized gets shorter). The file gives the freed space back to the OS. The node's own keys are never dropped: when they alone fill the file, events that would add data fail (`on_error` decides what happens to them) until the script deletes keys; `max_keys` and `max_bytes` limit them too.
 
-The state file is in the node's folder, so it's kept across restarts, reloads and upgrades, and deleted with the node (or emptied with `DELETE …/nodes/by-id/{id}/workdir` while the scene is disabled). Events are processed one at a time, in order.
+With `local`, the state file is in the node's folder, so it's kept across restarts, reloads and upgrades, and deleted with the node (or emptied with `DELETE …/nodes/by-id/{id}/workdir` while the scene is disabled); `server` and `database` keep it wherever the node runs. A node that moved away can't commit over its successor's state (with `database`, each commit checks the node's ownership epoch; such an event is rejected for redelivery). Events are processed one at a time, in order.
 
 ## Footprint
 

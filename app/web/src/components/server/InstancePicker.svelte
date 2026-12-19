@@ -15,9 +15,12 @@
   let {
     selected,
     onselect,
+    inline = false,
   }: {
     selected: string | null;
     onselect: (id: string) => void;
+    /** The list opens in the flow, below the button, not over the page (in a dialog, which would cut it off). */
+    inline?: boolean;
   } = $props();
 
   let open = $state(false);
@@ -133,17 +136,17 @@
 
 <svelte:window onclick={outside} />
 
-<div class="picker" bind:this={root}>
+<div class="picker" class:inline bind:this={root}>
   <span class="muted small">Instance</span>
   <button class="btn" type="button" aria-haspopup="listbox" aria-expanded={open} onclick={toggle}>
-    <span class="mono">{selected ?? '…'}</span>
+    <span class="mono">{selected ?? 'Choose…'}</span>
     {#if current}
       {#each Object.entries(current.labels).slice(0, 2) as [k, v] (k)}<span class="badge mono">{k}={v}</span>{/each}
     {/if}
     <ChevronDown size={14} strokeWidth={1.75} />
   </button>
   {#if open}
-    <div class="card menu">
+    <div class="card menu" class:inline>
       <label class="search">
         <Search size={14} strokeWidth={1.75} />
         <input
@@ -191,6 +194,11 @@
     gap: var(--space-2);
   }
 
+  .picker.inline {
+    display: flex;
+    flex-wrap: wrap;
+  }
+
   .small {
     font-size: var(--text-sm);
   }
@@ -210,6 +218,13 @@
     max-width: 520px;
     padding: var(--space-2);
     box-shadow: var(--shadow);
+  }
+
+  .menu.inline {
+    position: static;
+    flex: 1 0 100%;
+    max-width: none;
+    box-shadow: none;
   }
 
   .search {

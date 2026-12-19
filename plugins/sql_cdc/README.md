@@ -62,10 +62,13 @@ certificate settings.
 | `server_id` | The replica id the node reads the binary log as (default: a number from the node's id). It must differ from the server's own and from every other replica's: a second reader with the same id makes the server drop the first. |
 | `position` | How the node finds its place again: `auto` (default: by GTID where the server has them, else by file and offset), `file`, or `gtid` (refused where the server has none). |
 
-The node keeps its place in the binary log in its folder
-(`.flwrs-sql-cdc.json`: the file and offset after the last transaction it
-handed on, and the transactions handed on as GTIDs where the server has
-them). A new node starts at the log's end, so changes from then on stream.
+The node keeps its place in the binary log (the file and offset after the
+last transaction it handed on, and the transactions handed on as GTIDs
+where the server has them) where `state.backend` says: `local` (the
+default: `.flwrs-sql-cdc.json` in its folder), `server` (by the server) or
+`database` (tables of the node's own, with `state.database`); the last two
+move with the scene to another server of a cluster (see [where a node keeps
+its state](../../docs/plugins.md#where-a-node-keeps-its-state)). A new node starts at the log's end, so changes from then on stream.
 The server doesn't keep the log for the node: it purges old files on its
 own schedule (`binlog_expire_logs_seconds`, `expire_logs_days`), and a node
 stopped longer than that can't go on (the server says it can't find the
@@ -123,11 +126,11 @@ its own (no long transaction, no locks). So a change made while the rows
 are read comes again afterwards, from the stream, in order: a consumer that
 upserts by key ends with the tables' state, as with any redelivery.
 
-Progress is kept in the node's folder (`.flwrs-sql-cdc.json`, PostgreSQL
-too): which tables were read, and the key of the last row the hub confirmed
+Progress is kept with the binlog position (as `state.backend` says,
+PostgreSQL too): which tables were read, and the key of the last row the hub confirmed
 in the one being read, so a restart goes on from there. Each table is read
-once; one added to the node later is read when it first streams; emptying
-the node's folder reads them all again. A table without a primary key is
+once; one added to the node later is read when it first streams; starting
+the node's state over (emptying its folder, for `local`) reads them all again. A table without a primary key is
 read in one statement, and again from its start after a restart.
 
 ## The events

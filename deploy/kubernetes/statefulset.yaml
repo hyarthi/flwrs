@@ -41,6 +41,31 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+            # What this instance may use, for placing scenes by load
+            # ([cluster.capacity]): CPU in millicores, memory in bytes. A
+            # limit that isn't set reads as the node's allocatable amount.
+            - name: FLWRS_CPU_REQUEST_MILLICORES
+              valueFrom:
+                resourceFieldRef:
+                  containerName: flwrs
+                  resource: requests.cpu
+                  divisor: 1m
+            - name: FLWRS_CPU_LIMIT_MILLICORES
+              valueFrom:
+                resourceFieldRef:
+                  containerName: flwrs
+                  resource: limits.cpu
+                  divisor: 1m
+            - name: FLWRS_MEMORY_REQUEST_BYTES
+              valueFrom:
+                resourceFieldRef:
+                  containerName: flwrs
+                  resource: requests.memory
+            - name: FLWRS_MEMORY_LIMIT_BYTES
+              valueFrom:
+                resourceFieldRef:
+                  containerName: flwrs
+                  resource: limits.memory
           ports:
             - name: http
               containerPort: 8080

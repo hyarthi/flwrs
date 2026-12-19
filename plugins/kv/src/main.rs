@@ -1,13 +1,32 @@
 use clap::Parser;
 use flwrs_kv::engine::Engine;
 use flwrs_kv::plugin::Kv;
-use flwrs_kv::settings::{Args, Form, PASSWORD_ENV};
+use flwrs_kv::settings::{Args, DATABASE_PASSWORD_ENV, Form, PASSWORD_ENV};
 use flwrs_plugin::transform::runner::{TransformRunner, TransformRunnerConfig};
+use flwrs_plugin_kit::kv::BackendConfig;
+use flwrs_plugin_kit::kv::node::{NodeKv, OUTBOX_WINDOW};
+use flwrs_plugin_kit::state::node::NodeStore;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    match flwrs_plugin::rt::runtime(args.bootstrap.threads) {
+    // The server and database backends wait on the runtime (block_in_place):
+    // it needs a second thread.
+    let node_state = args
+        .form()
+        .and_then(|form| Form::parse(&form))
+        .is_ok_and(|f| {
+            matches!(
+                f.backend,
+                BackendConfig::Server {} | BackendConfig::Database(_)
+            )
+        });
+    let threads = match node_state {
+        true => args.bootstrap.threads.map(|n| n.max(2)),
+        false => args.bootstrap.threads,
+    };
+    match flwrs_plugin::rt::runtime(threads) {
         Ok(runtime) => runtime.block_on(run(args)),
         Err(e) => {
             eprintln!("Failed to start the runtime: {e}");
@@ -37,15 +56,35 @@ async fn run(args: Args) -> ExitCode {
                     diff.join("; ")
                 )]);
             }
-            let auth = s.redis_auth(std::env::var(PASSWORD_ENV).ok())?;
-            // The node's folder is the working directory.
-            let kv = s
-                .backend
-                .open(std::path::Path::new("."), auth)
-                .map_err(|e| vec![e.message])?;
-            Ok((Engine::new(kv, s, output.clone()), input, output))
+            let node = match &s.backend {
+                BackendConfig::Server {} => Some(NodeStore::server(
+                    OUTBOX_WINDOW,
+                    u64::try_from(s.applied_window.as_millis()).unwrap_or(u64::MAX),
+                )),
+                BackendConfig::Database(db) => {
+                    let credentials =
+                        s.database_credentials(std::env::var(DATABASE_PASSWORD_ENV).ok())?;
+                    Some(
+                        NodeStore::database(db, &credentials, &args.bootstrap.id)
+                            .map_err(|e| vec![e])?,
+                    )
+                }
+                _ => None,
+            }
+            .map(Arc::new);
+            let kv: Box<dyn flwrs_plugin_kit::kv::KvBackend> = match &node {
+                Some(node) => Box::new(NodeKv::new(node.clone())),
+                None => {
+                    let auth = s.redis_auth(std::env::var(PASSWORD_ENV).ok())?;
+                    // The node's folder is the working directory.
+                    s.backend
+                        .open(std::path::Path::new("."), auth)
+                        .map_err(|e| vec![e.message])?
+                }
+            };
+            Ok((Engine::new(kv, s, output.clone()), input, output, node))
         });
-    let (engine, input, output) = match ready {
+    let (engine, input, output, node) = match ready {
         Ok(r) => r,
         Err(problems) => {
             for problem in problems {
@@ -64,6 +103,7 @@ async fn run(args: Args) -> ExitCode {
         engine,
         input,
         output,
+        node,
     };
     let mut runner = match TransformRunner::initialize(plugin, config).await {
         Ok(runner) => runner,
@@ -100,6 +140,33 @@ mod package_tests {
         serde_json::from_str(&text(path)).unwrap()
     }
 
+    /// The server and database backends are the kit's; the manifest says
+    /// where each backend keeps the node's keys.
+    #[test]
+    fn node_state_backends_match_the_kit() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/schema/launch_args.json");
+        let schema = json("schema/launch_args.json");
+        let mut expected = schema.clone();
+        let variants = expected["properties"]["backend"]["oneOf"]
+            .as_array_mut()
+            .unwrap();
+        variants.truncate(2);
+        variants.extend(flwrs_plugin_kit::kv::node::schema_variants());
+        if expected != schema {
+            if std::env::var_os("FLWRS_UPDATE").is_some() {
+                let text = serde_json::to_string_pretty(&expected).unwrap() + "\n";
+                std::fs::write(path, text).unwrap();
+            } else {
+                panic!("{path}: the node state backends differ from the kit's (FLWRS_UPDATE=1)");
+            }
+        }
+        assert_eq!(
+            json("manifest.json")["state"],
+            json!({"setting": "/backend/type", "default": "local", "values": {
+                "sqlite": "local", "redis": "durable", "server": "server", "database": "durable"}})
+        );
+    }
+
     #[test]
     fn manifest_matches_the_crate() {
         let manifest = json("manifest.json");
@@ -133,7 +200,13 @@ mod package_tests {
             .filter(|f| f.via == Via::Env)
             .map(|f| (f.target.as_str(), f.secret))
             .collect();
-        assert_eq!(env, [(flwrs_kv::settings::PASSWORD_ENV, true)]);
+        assert_eq!(
+            env,
+            [
+                (flwrs_kv::settings::DATABASE_PASSWORD_ENV, true),
+                (flwrs_kv::settings::PASSWORD_ENV, true)
+            ]
+        );
         // A SQLite file is reserved (the default one too); a Redis server isn't.
         let claims = |backend: serde_json::Value| -> Vec<String> {
             spec.resource_claims(&serde_json::json!({ "backend": backend }))

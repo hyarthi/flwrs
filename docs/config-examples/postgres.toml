@@ -23,4 +23,5 @@ schema = "flwrs_main"
 [director]
 queue_store = "pg"           # spill and durable queues
 queue_schema = "flwrs_queues"
+# tunnel_schema = "flwrs_tunnels"   # tunnel logs (tunnel sinks with transport.type = "log")
 queue_tables = "per_queue"   # "shared" for a role without CREATE (see the README)

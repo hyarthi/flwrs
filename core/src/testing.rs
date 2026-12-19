@@ -20,6 +20,8 @@ pub fn stale(name: &str) -> bool {
     let Some(id) = name.strip_prefix("test_") else {
         return false;
     };
+    // `test_<ulid>`, or a name made from one (`test_<ulid>_<plugin>`).
+    let id = id.get(..26).unwrap_or(id);
     let Ok(id) = ulid::Ulid::from_string(&id.to_uppercase()) else {
         return false;
     };

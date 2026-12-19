@@ -616,7 +616,7 @@ pub fn drop_later(url: &str, name: &str) -> super::testing::Cleanup {
             names.extend(found.into_iter().filter(|n| super::testing::stale(n)));
         }
         for name in names {
-            if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            if name.starts_with("test_") && !name.contains(['`', '\0']) {
                 let _ = conn
                     .query_drop(format!("DROP DATABASE IF EXISTS `{name}`"))
                     .await;

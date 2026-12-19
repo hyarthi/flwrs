@@ -10,7 +10,7 @@ use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
 use flwrs_plugin::transform::local_sink::LocalSink;
 use flwrs_plugin::transform::plugin::Transform;
 use flwrs_script_transform::config::OnError;
-use flwrs_script_transform::store::now_ms;
+use flwrs_script_transform::store::{NodeStore, now_ms};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +29,8 @@ pub struct AccumulatorTransform {
     pub output: SchemaDefinition,
     pub on_error: OnError,
     timers: bool,
+    /// The `server` or `database` state backend's handle.
+    node: Option<Arc<NodeStore>>,
 }
 
 impl AccumulatorTransform {
@@ -37,6 +39,7 @@ impl AccumulatorTransform {
         input: SchemaDefinition,
         output: SchemaDefinition,
         on_error: OnError,
+        node: Option<Arc<NodeStore>>,
     ) -> Self {
         Self {
             engine: Arc::new(Mutex::new(engine)),
@@ -44,6 +47,7 @@ impl AccumulatorTransform {
             output,
             on_error,
             timers: false,
+            node,
         }
     }
 }
@@ -59,11 +63,15 @@ impl Transform for AccumulatorTransform {
             self.timers = true;
             tokio::spawn(run_timers(self.engine.clone(), sink));
         }
-        Ok(InitializeRequest::new()
+        let request = InitializeRequest::new()
             .with_id(plugin_id)
             .with_version(VERSION.to_string())
             .with_in_schema(self.input.clone().into())
-            .with_out_schema(self.output.clone().into()))
+            .with_out_schema(self.output.clone().into());
+        Ok(match &self.node {
+            Some(node) => node.attach(request),
+            None => request,
+        })
     }
 
     fn shutdown(&mut self) -> Result<(), ShutdownError> {
@@ -81,14 +89,7 @@ impl Transform for AccumulatorTransform {
                 .process_at(&event.payload, event.metadata.as_ref(), now_ms());
         match result {
             Ok(outputs) => Ok(outputs),
-            Err(e) => match self.on_error {
-                OnError::Nack => Err(TransformError::new(e)),
-                OnError::NackRetry => Err(TransformError::retryable(e)),
-                OnError::Drop => {
-                    log::warn!("dropped an event the step failed on: {e}");
-                    Ok(vec![])
-                }
-            },
+            Err(e) => flwrs_script_transform::plugin::rejected(e, self.on_error),
         }
     }
 }

@@ -1763,6 +1763,7 @@ mod tests {
             ui: None,
             configurator: None,
             threads: None,
+            state: None,
             extensions: Default::default(),
         }
     }

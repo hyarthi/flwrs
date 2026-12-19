@@ -154,7 +154,7 @@ Cluster mode: several servers sharing a Postgres or MySQL / MariaDB server (the 
 | `lease_ttl` | `"15s"` | How long a lease lasts without a renewal, on the database's clock (at least `3s`): roughly how long a dead instance's work waits to be taken over. Each instance takes its leases as gone a little earlier (a fifth of this, at most 2 s), so it stops before another can start. |
 | `lease_renew_every` | `"5s"` | How often leases are renewed and the heartbeat written; at most a third of `lease_ttl`. |
 | `check_every` | `"5s"` | How often the cluster's change counter is read, as a backup for change notices that got lost. |
-| `drain_timeout` | `"60s"` | At a graceful stop, how long the instance waits for its scenes to stop (each handed to its next instance as it stops) before it leaves anyway, which frees the rest (at least `1s`). |
+| `drain_timeout` | `"60s"` | At a graceful stop, how long the instance waits for its scenes to stop (each handed to its next instance as it stops) before it leaves anyway, which frees the rest (at least `1s`). Also how long a drain-move waits for a leaving scene's memory and spill queues to empty, unless the scene sets its own `defaults.drain_timeout` ([cluster docs](cluster.md)). |
 
 ### `[cluster.internal]`
 
@@ -176,6 +176,40 @@ Remote plugins may connect to any instance. One whose node runs on another insta
 | `host` | the advertised host (`[cluster.internal] advertise`) | The host plugins reach this instance's hub at, when it isn't the one the other instances use (a public name, an address outside a NAT). |
 | `port` | `[hub] port` | The port plugins reach the hub's plain listener at, when it isn't the hub's own (a NAT, a node port). |
 | `tls_port` | `[hub.tls] port` | The same for the TLS listener. |
+
+### `[cluster.capacity]`
+
+What this instance may use: the scale its load is measured against when scenes are placed ([load and capacity](cluster.md#load-and-capacity)). Every key is optional; what isn't set is found out, from the first source that knows it:
+
+1. the orchestrator's requests and limits, passed as env variables: `FLWRS_CPU_REQUEST_MILLICORES`, `FLWRS_CPU_LIMIT_MILLICORES`, `FLWRS_MEMORY_REQUEST_BYTES`, `FLWRS_MEMORY_LIMIT_BYTES` (the Kubernetes example fills them from the downward API);
+2. cgroup quotas on Linux (v2 `cpu.max` / `memory.max`, v1 `cpu.cfs_quota_us` / `memory.limit_in_bytes`; the tightest of the process' cgroup and its parents): limits, as Docker, Podman, systemd's `CPUQuota` / `MemoryMax` and Kubernetes set them;
+3. the machine: the CPUs this process may run on, and its memory.
+
+The instance logs what it found, and where each figure came from, at start-up.
+
+| Key | Default | What it does |
+|---|---|---|
+| `basis` | `"request"` | Which figure counts where both a request and a limit are known: `request` (what the instance is guaranteed) or `limit` (what it may burst to). Where only one is known, that one. Memory is never taken above a known limit. |
+| `cores` | found out | Cores this instance may use (fractions allowed). |
+| `memory_bytes` | found out | Memory this instance may use, in bytes. |
+| `events_per_core` | `20000` | Events per second the instance can route, per core. |
+| `bytes_per_core` | `52428800` (50 MiB) | Event bytes per second the instance can route, per core. |
+| `events_per_second` | `events_per_core` × cores | The events per second it can route, set outright. |
+| `bytes_per_second` | `bytes_per_core` × cores | The event bytes per second it can route, set outright. |
+| `max_scenes` | none | How many scenes count as a full instance. A measure for placing and rebalancing, as the figures above: an instance goes past it when no other that fits has room. |
+| `max_nodes` | none | The same for the nodes of its scenes, added up. |
+
+### `[cluster.rebalance]`
+
+Moving scenes between instances as their loads drift apart ([rebalancing](cluster.md#rebalancing)). The assigner reads it from its own config, so set it the same on every instance. Every key is optional.
+
+| Key | Default | What it does |
+|---|---|---|
+| `mode` | `"auto"` | `auto`: moves are made; `suggest`: they're only listed (`GET /api/cluster/rebalance`); `off`: nothing is worked out. An operator's "rebalance now" (`POST /api/cluster/rebalance`) works in all three. |
+| `threshold` | `0.2` | How far apart (their largest shares of their capacity, 0.2 = 20 points) the most and least loaded live instances may be before a move is worked out; above 0, at most 10. |
+| `sustain` | `"2m"` | How long the gap must last before a move is made. |
+| `cooldown` | `"30m"` | A scene placed, moved or put back this recently isn't moved. |
+| `max_moves` | `1` | Moves at most per round (1–100). |
 
 ### `[cluster.files]`
 
@@ -253,6 +287,8 @@ Runs the enabled scenes: their nodes, queues and routing.
 | `spool_dir` | `"./scenes"` | File stores: where queue files go, `<spool_dir>/<scene-id>/<node-id>.<ulid>.db` (relative to the store's `dir`). Orphans (of deleted scenes and nodes) are removed when the director starts; durable queues' files stay until their node replays them. |
 | `queue_schema` | `"flwrs_queues"` | Postgres stores: the schema holding the queues' tables; MySQL / MariaDB stores: the database (created if missing; lowercase letters, digits and `_`). |
 | `queue_tables` | `"per_queue"` | Postgres and MySQL / MariaDB stores: `per_queue` gives each queue a table of its own, created and dropped with it (needs the right to create tables); `shared` keeps every queue's events in two shared tables, `durable_events` and `spill_events`, for a role without that right (an administrator can make them beforehand). |
+| `tunnel_store` | `[director] queue_store`'s | The store tunnel logs go in (tunnel sinks with `transport.type = "log"`) unless the sink names one (`transport.store`). In cluster mode, not a SQLite store. |
+| `tunnel_schema` | `"flwrs_tunnels"` | Postgres stores: the schema holding tunnel logs (a registry `tunnels`, and two tables per tunnel: its events and its readers' places); MySQL / MariaDB stores: the database. SQLite stores keep a file per tunnel under `<spool_dir>/tunnels/`. |
 | `spill_default` | `false` | Spill to disk for nodes that don't say (`runtime.queue.spill.enabled`): a queue past its memory share goes on in its store instead of blocking or dropping. |
 | `memory_soft_inflight_bytes` | `134217728` (128 MiB) | The memory soft limit across all spilling queues: past it, their new events go to their stores. |
 | `spill_max_bytes` | `10737418240` (10 GiB) | The most all spill and durable queues keep in their stores together. |
@@ -290,6 +326,11 @@ The plugin registry. Installing a plugin installs code this server runs, so chan
 | `configure_max_response_bytes` | `1048576` (1 MiB) | The most a configurator's answer may hold. |
 | `remote_configurator_urls` | `[]` | URL prefixes that remote nodes' configurator endpoints, and the files they return, may be at. A prefix matches itself and what follows it after a `/` or `?`. Empty: remote configurators are off. |
 | `install_dir` | none | A folder of packages (ZIPs) installed at start-up: a plugin not installed yet is installed, one installed in an older version is upgraded, the rest are left alone. For bundles that ship the server with its plugins. |
+| `state_store` | `[director] queue_store`'s | The store that keeps the state of nodes set to keep it on the server ([plugin specification](plugin-spec.md#23-state)). In cluster mode, a Postgres or MySQL / MariaDB store (every instance shares it). |
+| `state_dir` | `"./state"` | SQLite stores: the folder for the state files, one per node (`<state_dir>/<plugin id>/<node>.db`; relative to the store's `dir`). |
+| `state_schema_prefix` | `"flwrs_state"` | Postgres and MySQL / MariaDB stores: each plugin type's nodes are in a schema (database) `<prefix>_<plugin id>` (names over 63 bytes shortened with a hash), each node in tables of its own (`n_<hash>_state`, `_outbox`, `_meta`, listed in its `nodes` table), so one node's load doesn't slow another's. |
+| `state_max_keys` | `1000000` | The most keys a node may keep there. A commit that would go past it is refused; one that removes keys always goes through. |
+| `state_max_bytes` | `1073741824` (1 GiB) | The most a node's keys and values may take there, likewise. |
 
 ## `[capabilities]`
 

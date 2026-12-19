@@ -179,9 +179,7 @@ mod tests {
             emitted: 0,
             received: 0,
             dropped: 0,
-            instance_id: None,
-            sample_time: None,
-            stale: false,
+            ..Default::default()
         }
     }
 

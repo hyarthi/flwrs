@@ -26,6 +26,13 @@ pub(crate) fn check_runtime_defaults(manifest: &Manifest) -> Vec<String> {
                         .into(),
                 );
             }
+            if runtime.allow_lossy_moves.is_some() {
+                problems.push(
+                    "runtime_defaults.allow_lossy_moves: whether a move may lose a node's \
+                     state is the scene's choice, not a plugin's"
+                        .into(),
+                );
+            }
             problems
         }
         Err(e) => vec![format!("runtime_defaults: {e}")],
@@ -62,6 +69,7 @@ mod tests {
             ui: None,
             configurator: None,
             threads: None,
+            state: None,
             extensions: Default::default(),
         };
         assert!(check_runtime_defaults(&m).is_empty());

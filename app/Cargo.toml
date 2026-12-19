@@ -13,7 +13,7 @@ workspace = true
 [dependencies]
 flwrs-core.workspace = true
 flwrs-types.workspace = true # value tree, dot paths, Lua sandbox (feature lua via mapping-lua)
-flwrs-plugin-kit = { workspace = true, optional = true } # cluster: shared files on its storage locations
+flwrs-plugin-kit = { workspace = true, features = ["state-sqlite"] } # plugins' state on the server (its tables per node); cluster: shared files on its storage locations
 hyper = { workspace = true, optional = true, features = ["client"] } # cluster: API requests forwarded between instances (HTTP/1.1 over the internal channel)
 hyper-util = { workspace = true, optional = true } # cluster: the same (tokio I/O adapters)
 tower = { workspace = true, optional = true } # cluster: forwarded requests served by the API routes
@@ -26,6 +26,7 @@ log.workspace = true
 parking_lot.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+sysinfo.workspace = true
 rust-embed.workspace = true
 axum.workspace = true
 utoipa.workspace = true
@@ -81,17 +82,17 @@ full = ["cluster"]
 # code is compiled only here. Shared files (`[cluster.files]`) on the
 # plugin kit's locations: a mounted folder, S3, GCS, Azure.
 cluster = [
-    "single", "dep:flwrs-plugin-kit", "flwrs-plugin-kit/storage-s3", "flwrs-plugin-kit/storage-gcs",
+    "single", "flwrs-plugin-kit/storage-s3", "flwrs-plugin-kit/storage-gcs",
     "flwrs-plugin-kit/storage-azure", "dep:hyper", "dep:hyper-util", "dep:tower",
 ]
 single = ["edge", "swagger-ui", "postgres", "mysql"]
 edge = ["mapping-lua", "mapping-template", "mapping-formats", "otel", "telemetry-file", "remote", "web-ui"]
 # Postgres stores (`[stores.<name>] backend = "postgres"`) for the main
 # database and node queues: in `single` and up.
-postgres = ["flwrs-core/postgres"]
+postgres = ["flwrs-core/postgres", "flwrs-plugin-kit/state-postgres"]
 # MySQL / MariaDB stores (`[stores.<name>] backend = "mysql"`) for the main
 # DB and node queues.
-mysql = ["flwrs-core/mysql"]
+mysql = ["flwrs-core/mysql", "flwrs-plugin-kit/state-mysql"]
 # Swagger UI for the management API (its assets are embedded). The OpenAPI
 # document is served either way; the UI is opt-in at run time too
 # (`[http] swagger_ui = true`).

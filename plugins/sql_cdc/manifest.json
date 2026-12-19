@@ -24,6 +24,15 @@
     ],
     "preflight": true
   },
+  "state": {
+    "setting": "/state/backend",
+    "values": {
+      "database": "durable",
+      "local": "local",
+      "server": "server"
+    },
+    "default": "local"
+  },
   "runtime_defaults": {
     "is_critical_path": false
   },

@@ -18,6 +18,8 @@ use std::time::Duration;
 /// The Redis password's environment variable (a secret: never on the
 /// command line).
 pub const PASSWORD_ENV: &str = "KV_REDIS_PASSWORD";
+/// The database password's (backend database).
+pub const DATABASE_PASSWORD_ENV: &str = "KV_DATABASE_PASSWORD";
 /// Steps per event, at most.
 pub const MAX_STEPS: usize = 32;
 
@@ -28,7 +30,8 @@ pub struct Args {
     #[command(flatten)]
     pub bootstrap: Bootstrap,
 
-    /// JSON file: the store ({"type": "sqlite", …} or {"type": "redis", …})
+    /// JSON file: the store ({"type": "sqlite", …}, {"type": "redis", …},
+    /// {"type": "server"} or {"type": "database", …})
     #[arg(long)]
     pub backend: PathBuf,
     /// The keys' namespace (default kv)
@@ -235,6 +238,29 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// The database's password and TLS files (read here; backend database).
+    pub fn database_credentials(
+        &self,
+        password: Option<String>,
+    ) -> Result<flwrs_plugin_kit::sql::Credentials, Vec<String>> {
+        let auth = self.redis_auth(password)?;
+        Ok(flwrs_plugin_kit::sql::Credentials {
+            password: auth.password,
+            ca: auth.ca,
+            cert: auth.cert,
+            key: auth.key,
+        })
+    }
+
+    /// Whether the keys are the node's own state (kept by the hub, or in
+    /// its own tables).
+    pub fn node_state(&self) -> bool {
+        matches!(
+            self.backend,
+            BackendConfig::Server {} | BackendConfig::Database(_)
+        )
+    }
+
     /// The Redis password and TLS files (read here).
     pub fn redis_auth(&self, password: Option<String>) -> Result<RedisAuth, Vec<String>> {
         let mut problems = vec![];
@@ -279,6 +305,9 @@ pub struct Form {
     /// is never given it.
     #[serde(default)]
     pub redis_password: Option<String>,
+    /// The same, for a database backend.
+    #[serde(default)]
+    pub database_password: Option<String>,
     schemas: Option<Json>,
 }
 
@@ -538,14 +567,17 @@ impl Form {
             );
             input.zip(output)
         });
-        let redis = matches!(self.backend, BackendConfig::Redis(_));
+        let server = matches!(
+            self.backend,
+            BackendConfig::Redis(_) | BackendConfig::Database(_)
+        );
         for (name, set) in [
             ("tls_ca", self.tls_ca.is_some()),
             ("tls_cert", self.tls_cert.is_some()),
             ("tls_key", self.tls_key.is_some()),
         ] {
-            if set && !redis {
-                problems.push(format!("{name}: for a redis backend"));
+            if set && !server {
+                problems.push(format!("{name}: for a redis or database backend"));
             }
         }
         if self.tls_cert.is_some() != self.tls_key.is_some() {

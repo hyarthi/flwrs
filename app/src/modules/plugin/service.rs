@@ -237,6 +237,11 @@ impl Service {
             .set((spill_default, plugin_threads, queue_store));
     }
 
+    /// `[director] spill_default` (false until set at start-up).
+    pub(crate) fn server_spill_default(&self) -> bool {
+        self.node_server_defaults.get().is_some_and(|d| d.0)
+    }
+
     /// `[director] plugin_threads`.
     pub(crate) fn server_plugin_threads(&self) -> Option<u32> {
         self.node_server_defaults.get().and_then(|d| d.1)

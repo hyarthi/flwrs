@@ -1,0 +1,39 @@
+name = "MySQL / MariaDB: changes once each, the position the node's own (server or database)"
+# The launch args are the test's: mysql_changes.json on trellis_cdc_node,
+# with `state` set.
+
+[[steps]]
+stimulus = true
+within_ms = 10000
+expect_outputs = [{ path = "new.trellis_cdc_node.t.id", eq = 1 }]
+
+# The position handed on is saved within a second.
+[[steps]]
+wait_ms = 2500
+
+[[steps]]
+restart = true
+
+[[steps]]
+stimulus = true
+within_ms = 10000
+expect_outputs = [{ path = "new.trellis_cdc_node.t.id", eq = 2 }]
+
+# The hub hands the node over at epoch 5 (a database backend raises its
+# fence): the stream goes on from the saved position.
+[[steps]]
+wait_ms = 2500
+
+[[steps]]
+fence = 5
+
+[[steps]]
+restart = true
+
+[[steps]]
+stimulus = true
+within_ms = 10000
+expect_outputs = [{ path = "new.trellis_cdc_node.t.id", eq = 3 }]
+
+[[steps]]
+wait_ms = 2500

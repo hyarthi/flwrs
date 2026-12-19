@@ -108,7 +108,7 @@ impl Db {
             pg: Postgres::new(config, &Credentials::default()).unwrap(),
             replication: Replication::new(config, &Credentials::default()).unwrap(),
             slot: self.schema.clone(),
-            state: self.dir.path().join(STATE_FILE),
+            state: self.dir.path().join(STATE_FILE).into(),
         };
         Arc::new(Engine::new(source, settings, out))
     }
@@ -260,7 +260,7 @@ async fn mysql_engine_on(
     let source = Source::Mysql {
         my: Mysql::new(config, &Credentials::default()).unwrap(),
         server_id: 200_000 + (std::process::id() % 100_000),
-        state: dir.join(STATE_FILE),
+        state: dir.join(STATE_FILE).into(),
     };
     (Arc::new(Engine::new(source, settings, out)), my)
 }

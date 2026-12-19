@@ -30,6 +30,7 @@ schema = "flwrs_cluster"
 [director]
 queue_store = "pg"
 queue_schema = "flwrs_queues"
+# tunnel_schema = "flwrs_tunnels"   # tunnel logs (tunnel sinks with transport.type = "log")
 
 [cluster]
 enabled = true

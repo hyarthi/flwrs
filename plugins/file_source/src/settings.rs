@@ -8,6 +8,7 @@ use flwrs_plugin::cli::Bootstrap;
 use flwrs_plugin::schema::payload::SchemaDefinition;
 use flwrs_plugin::schema::rules;
 use flwrs_plugin_kit::schedule::{Schedule, parse_cron, parse_duration};
+use flwrs_plugin_kit::state::node::{StateArgs, StateSettings};
 use flwrs_plugin_kit::storage::args::LocationArgs;
 use flwrs_plugin_kit::storage::{Filter, LocationConfig, check_key};
 use flwrs_types::path::Path as DotPath;
@@ -123,6 +124,12 @@ pub struct Args {
     /// JSON file: the node's out schema (configured)
     #[arg(long)]
     pub out_schema: Option<PathBuf>,
+    /// JSON file: where the progress is kept ({"backend": "local" |
+    /// "server" | "database", "database": …})
+    #[arg(long)]
+    pub state: Option<PathBuf>,
+    #[command(flatten)]
+    pub state_db: StateArgs,
 }
 
 impl Args {
@@ -179,6 +186,7 @@ impl Args {
             ("protobuf", self.protobuf.as_ref()),
             ("record_schema", self.record_schema.as_ref()),
             ("out_schema", self.out_schema.as_ref()),
+            ("state", self.state.as_ref()),
         ] {
             let Some(path) = path else { continue };
             match std::fs::read_to_string(path)
@@ -337,6 +345,14 @@ pub struct Form {
     pub on_error: OnError,
     pub max_in_flight: Option<u64>,
     pub out_schema: Option<Json>,
+    #[serde(default)]
+    pub state: StateSettings,
+    /// The state database's password and TLS files: the plugin's (secret,
+    /// uploads), not the form's.
+    pub state_password: Option<String>,
+    pub state_tls_ca: Option<String>,
+    pub state_tls_cert: Option<String>,
+    pub state_tls_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -397,6 +413,7 @@ pub struct Settings {
     pub record_schema: Option<SchemaDefinition>,
     pub sample: Option<String>,
     pub out_schema: Option<SchemaDefinition>,
+    pub state: StateSettings,
 }
 
 impl Form {
@@ -634,6 +651,7 @@ impl Form {
         };
         let record_schema = schema("record_schema", &self.record_schema, &mut problems);
         let out_schema = schema("out_schema", &self.out_schema, &mut problems);
+        problems.extend(self.state.check());
         match (read, filter, problems.is_empty()) {
             (Some(read), Some(filter), true) => Ok(Settings {
                 location: self.location,
@@ -653,6 +671,7 @@ impl Form {
                 record_schema,
                 sample: self.sample,
                 out_schema,
+                state: self.state,
             }),
             _ => Err(problems),
         }

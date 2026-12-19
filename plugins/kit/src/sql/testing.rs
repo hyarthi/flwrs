@@ -20,6 +20,8 @@ pub fn stale(name: &str) -> bool {
     let Some(id) = name.strip_prefix("test_") else {
         return false;
     };
+    // `test_<ulid>`, or a name made from one (`test_<ulid>_<plugin>`).
+    let id = id.get(..26).unwrap_or(id);
     let Ok(id) = ulid::Ulid::from_string(&id.to_uppercase()) else {
         return false;
     };
@@ -51,7 +53,6 @@ impl Cleanup {
             jobs: vec![Box::new(move || Box::pin(job()))],
         }
     }
-
 }
 
 impl std::fmt::Debug for Cleanup {
@@ -90,9 +91,8 @@ mod tests {
     #[test]
     fn names_go_stale_with_age() {
         assert!(!stale(&test_name()));
-        let old = ulid::Ulid::from_datetime(
-            std::time::SystemTime::now() - Duration::from_secs(3600),
-        );
+        let old =
+            ulid::Ulid::from_datetime(std::time::SystemTime::now() - Duration::from_secs(3600));
         assert!(stale(&format!("test_{}", old.to_string().to_lowercase())));
         assert!(!stale("cdc_1"));
     }

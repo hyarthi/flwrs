@@ -97,3 +97,45 @@ async fn builtins_cant_be_deleted_from_the_registry() {
         Err(crate::modules::plugin::service::ServiceError::BuiltIn(_))
     ));
 }
+
+#[tokio::test]
+async fn sources_copy_their_sinks_transport() {
+    let f = fixture().await;
+    let a = f.scene().await;
+    let b = f.scene().await;
+    let mut args = temps(json!([]));
+    args["launch_args"]["transport"] = json!({"type": "log", "retention": "2h"});
+    let sink = f.node(&a.id, SINK, args.clone()).await;
+    // Whatever the source was sent, it gets the sink's.
+    let source = f
+        .node(
+            &b.id,
+            SOURCE,
+            json!({"launch_args": {"broadcast_id": "temps", "transport": {"type": "push"}, "start_from": "earliest"}}),
+        )
+        .await;
+    assert_eq!(
+        source.config.launch_args["transport"],
+        json!({"type": "log", "retention": "2h"})
+    );
+    assert_eq!(source.config.launch_args["start_from"], "earliest");
+    // Back to push (unset): the copy goes.
+    f.service
+        .update_node(&a.id, &sink.id, node_input(SINK, temps(json!([]))))
+        .await
+        .unwrap();
+    assert_eq!(f.service.sync_tunnels().await.unwrap(), 1);
+    let source = f.service.get_node(&b.id, &source.id).await.unwrap();
+    assert!(source.config.launch_args.get("transport").is_none());
+    // A transport that doesn't hold: the sink's scene check says so.
+    args["launch_args"]["transport"] = json!({"type": "log", "retention": "5s"});
+    f.service
+        .update_node(&a.id, &sink.id, node_input(SINK, args))
+        .await
+        .unwrap();
+    let check = f.service.check(&a.id).await.unwrap();
+    assert!(
+        check.problems.iter().any(|p| p.contains("retention")),
+        "{check:?}"
+    );
+}

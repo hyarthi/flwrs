@@ -72,6 +72,12 @@
   </div>
 
   {#if purged}<div class="notice ok" role="status">{purged}</div>{/if}
+  {#if status?.drain}
+    <div class="notice warn" role="status">
+      Moving to another instance: new events wait while what's queued is delivered
+      ({status.drain.pending} left; it moves on anyway at {new Date(status.drain.deadline_time).toLocaleTimeString()}).
+    </div>
+  {/if}
   {#if status?.errors.length}
     <div class="notice {status.state === 'WAITING' ? 'warn' : 'danger'}"><ul>{#each status.errors as e, i (i)}<li>{e}</li>{/each}</ul></div>
   {/if}

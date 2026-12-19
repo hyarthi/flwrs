@@ -11,6 +11,9 @@ pub(crate) mod queue;
 pub(crate) mod running;
 mod service;
 pub(crate) mod tunnel;
+pub(crate) mod tunnel_log;
+#[cfg(feature = "cluster")]
+pub(crate) mod tunnel_remote;
 // The tests run real plugin processes through shell scripts.
 #[cfg(all(test, unix))]
 mod tests;
@@ -42,9 +45,30 @@ pub(crate) fn init() -> Result<&'static DirectorHandle, String> {
             postgres_tables: config.queue_tables,
         },
     )?;
+    // Tunnel logs: `[director] tunnel_store`, else the queues' store.
+    let tunnel_logs = tunnel_log::TunnelLogs::new(
+        flwrs_core::store::stores(),
+        &tunnel_log::TunnelLogSettings {
+            default_store: config
+                .tunnel_store
+                .clone()
+                .unwrap_or_else(|| config.queue_store.clone()),
+            spool_dir: config.spool_dir.clone(),
+            schema: config.tunnel_schema.clone(),
+        },
+        crate::modules::cluster::enabled(),
+    )?;
+    // Plugins' state kept on the server: in `[plugins] state_store`, else
+    // the queues' store.
+    crate::modules::plugin_state::init(
+        flwrs_core::store::stores(),
+        &crate::modules::plugin::config::PluginsConfig::read(),
+        &config.queue_store,
+        crate::modules::cluster::enabled(),
+    )?;
     let (handle, _) = DIRECTOR.get_or_init(|| {
         let (handle, commands) = DirectorHandle::channel();
-        (handle, service::Service::new(commands, stores))
+        (handle, service::Service::new(commands, stores, tunnel_logs))
     });
     Ok(handle)
 }

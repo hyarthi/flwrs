@@ -249,7 +249,10 @@ impl Service {
                 }
             };
             let SceneCheck {
-                problems, warnings, ..
+                problems,
+                warnings,
+                mobility,
+                ..
             } = check;
             batch.push(CheckRow {
                 scene_id: id,
@@ -258,6 +261,7 @@ impl Service {
                 summary: summary(&problems),
                 problems,
                 warnings,
+                mobility: mobility.and_then(|m| serde_json::to_string(&m).ok()),
             });
             if batch.len() >= BATCH {
                 written += write(&mut *conn, &mut batch).await?;

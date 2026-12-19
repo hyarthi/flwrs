@@ -1,0 +1,50 @@
+name = "state in a database, exactly once, across restarts, fenced"
+launch_args = "database.json"
+
+[[steps]]
+# The first event also makes the node's tables: slow on a busy database.
+within_ms = 15000
+send = "payloads/a.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "n", eq = 1 }]
+
+[[steps]]
+send = "payloads/a.json"
+expect_outputs = [{ path = "n", eq = 2 }]
+
+[[steps]]
+redeliver = 2
+expect_ack = "ack"
+expect_outputs = [{ path = "n", eq = 2 }]
+
+[[steps]]
+restart = true
+
+[[steps]]
+send = "payloads/a.json"
+expect_outputs = [{ path = "n", eq = 3 }]
+
+# The hub hands the node over at epoch 5: the fence goes up.
+[[steps]]
+fence = 5
+
+[[steps]]
+send = "payloads/a.json"
+expect_outputs = [{ path = "n", eq = 4 }]
+
+# A connection at an older epoch (a previous owner): refused, for
+# redelivery, and nothing applied.
+[[steps]]
+fence = 3
+
+[[steps]]
+send = "payloads/a.json"
+expect_ack = { nack = { retryable = true } }
+expect_outputs = [{ count = 0 }]
+
+[[steps]]
+fence = 6
+
+[[steps]]
+send = "payloads/a.json"
+expect_outputs = [{ path = "n", eq = 5 }]

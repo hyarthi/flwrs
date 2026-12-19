@@ -11,6 +11,7 @@ use flwrs_plugin_kit::sql::cdc::Op;
 use flwrs_plugin_kit::sql::dialect::{Dialect, Mysql, Postgres};
 use flwrs_plugin_kit::sql::postgres::cdc::check_name;
 use flwrs_plugin_kit::sql::{ConnectionConfig, MysqlConfig, PostgresConfig};
+use flwrs_plugin_kit::state::node::{StateArgs, StateSettings};
 use serde::Deserialize;
 use serde_json::{Map, Value as Json, json};
 use std::path::PathBuf;
@@ -59,6 +60,12 @@ pub struct Args {
     /// JSON file: the events' payload schema (configured)
     #[arg(long)]
     pub out_schema: Option<PathBuf>,
+    /// JSON file: where the checkpoint is kept ({"backend": "local" |
+    /// "server" | "database", "database": …})
+    #[arg(long)]
+    pub state: Option<PathBuf>,
+    #[command(flatten)]
+    pub state_db: StateArgs,
 }
 
 impl Args {
@@ -92,6 +99,7 @@ impl Args {
             ("tables", &self.tables),
             ("operations", &self.operations),
             ("out_schema", &self.out_schema),
+            ("state", &self.state),
         ] {
             if let Some(path) = path {
                 match flwrs_plugin::cli::read_json(path) {
@@ -181,6 +189,8 @@ pub struct Settings {
     pub snapshot_chunk: usize,
     /// The configured payload schema, if set.
     pub out_schema: Option<SchemaDefinition>,
+    /// Where the checkpoint is kept.
+    pub state: StateSettings,
 }
 
 #[derive(Deserialize, Debug)]
@@ -196,6 +206,18 @@ struct Own {
     snapshot: Option<bool>,
     snapshot_chunk: Option<usize>,
     out_schema: Option<Json>,
+    #[serde(default)]
+    state: StateSettings,
+    /// The state database's password and TLS files: the plugin's (secret,
+    /// uploads), not the form's.
+    #[allow(dead_code)]
+    state_password: Option<String>,
+    #[allow(dead_code)]
+    state_tls_ca: Option<String>,
+    #[allow(dead_code)]
+    state_tls_cert: Option<String>,
+    #[allow(dead_code)]
+    state_tls_key: Option<String>,
 }
 
 /// The parsed launch args.
@@ -329,6 +351,7 @@ impl Form {
                         None
                     }
                 });
+        problems.extend(own.state.check());
         if !problems.is_empty() {
             return Err(problems);
         }
@@ -345,6 +368,7 @@ impl Form {
             snapshot: own.snapshot.unwrap_or(false),
             snapshot_chunk,
             out_schema,
+            state: own.state,
         })
     }
 }

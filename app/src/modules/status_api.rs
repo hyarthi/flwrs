@@ -73,6 +73,7 @@ mod tests {
             match rx.recv().await {
                 Some(DirectorCommand::Overview { reply }) => {
                     let _ = reply.send(Overview {
+                        process: None,
                         hub_address: "127.0.0.1:7400".into(),
                         hub_connections: Default::default(),
                         queued_memory: Usage {
@@ -96,9 +97,7 @@ mod tests {
                             emitted: 7,
                             received: 5,
                             dropped: 1,
-                            instance_id: None,
-                            sample_time: None,
-                            stale: false,
+                            ..Default::default()
                         }],
                         instances: None,
                     });

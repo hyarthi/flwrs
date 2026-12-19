@@ -2,11 +2,13 @@ pub mod core;
 pub(crate) mod credits;
 pub mod error;
 pub mod event_log;
+pub mod fence;
 pub mod frame;
 pub mod live;
 pub(crate) mod logger;
 pub(crate) mod msg_client;
 pub mod reservations;
 pub(crate) mod runtime;
+pub mod state;
 #[cfg(feature = "tls")]
 pub mod tls;

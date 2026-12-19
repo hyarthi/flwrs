@@ -67,9 +67,14 @@ pub struct Args {
     #[arg(long)]
     pub limits: Option<PathBuf>,
 
-    /// JSON file: state limits and durability
+    /// JSON file: where the state lives and its limits (backend local / server
+    /// / database; as the script transform's)
     #[arg(long)]
     pub state: Option<PathBuf>,
+
+    /// The state database's TLS files (backend database)
+    #[command(flatten)]
+    pub state_db: flwrs_script_transform::store::StateArgs,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]

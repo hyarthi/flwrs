@@ -15,6 +15,7 @@ use flwrs_plugin::package::{CONFIG_DIR, ConfigContent};
 use flwrs_plugin::schema::payload::SchemaDefinition;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Built-in defaults. Precedence: the node's
@@ -49,6 +50,9 @@ pub(crate) struct NodeSpec {
     pub queue: QueueSpec,
     pub delivery: DeliverySpec,
     pub max_event_bytes: Option<usize>,
+    /// Where the node keeps its state (manifest `state` and its setting);
+    /// `None`: the plugin keeps none worth moving.
+    pub state: Option<flwrs_plugin::package::StateKind>,
 }
 
 #[derive(Debug, Clone)]
@@ -639,6 +643,10 @@ impl NodeSpec {
             delivery: DeliverySpec::resolve(&config.runtime, &defaults),
             launch,
             max_event_bytes,
+            state: manifest
+                .state
+                .as_ref()
+                .map(|s| s.kind_for(&config.launch_args)),
         })
     }
 
@@ -656,6 +664,16 @@ impl NodeSpec {
             auth,
             max_event_bytes: self.max_event_bytes,
             scope: self.scope(),
+            state: (self.state == Some(flwrs_plugin::package::StateKind::Server))
+                .then(|| {
+                    crate::modules::plugin_state::NodeState::of(
+                        &self.plugin_id,
+                        &self.scene_id,
+                        &self.node_id,
+                    )
+                })
+                .flatten()
+                .map(Arc::new),
         }
     }
 

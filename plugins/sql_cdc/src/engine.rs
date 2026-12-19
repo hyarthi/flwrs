@@ -9,7 +9,9 @@
 //!   is kept in the node's folder: the slot is the checkpoint.
 //! - MySQL / MariaDB: the binary log is read as a replica (`server_id`)
 //!   from the last position handed on, kept in the node's folder
-//!   ([`STATE_FILE`]; written at most once a second, and when a run ends).
+//!   ([`STATE_FILE`]; written at most once a second, and when a run ends),
+//!   or by the server or in the node's own tables in a database
+//!   ([`CheckpointStore::Node`], the kit's node state: key `checkpoint`).
 //!   A node without one starts at the binlog's end, saved at once.
 //!
 //! With `snapshot`, each table's rows are sent first (op `snapshot`), read
@@ -32,6 +34,7 @@ use flwrs_plugin_kit::sql::postgres::Postgres;
 use flwrs_plugin_kit::sql::postgres::cdc::{
     self, Change, Decoder, Frame, Item, Replication, Stream, lsn_text,
 };
+use flwrs_plugin_kit::state::node::NodeStore;
 use flwrs_types::value::{Value, coerce_payload};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
@@ -48,6 +51,28 @@ pub const STATE_FILE: &str = ".flwrs-sql-cdc.json";
 const HEARTBEAT: Duration = Duration::from_secs(5);
 /// How often a moved MySQL / MariaDB checkpoint is written, at most.
 const SAVE_EVERY: Duration = Duration::from_secs(1);
+
+/// Where the checkpoint is kept.
+#[derive(Clone)]
+pub enum CheckpointStore {
+    /// A file in the node's folder ([`STATE_FILE`]).
+    File(PathBuf),
+    /// The node's store (`server`, `database`).
+    Node(std::sync::Arc<NodeStore>),
+}
+
+impl From<PathBuf> for CheckpointStore {
+    fn from(path: PathBuf) -> Self {
+        CheckpointStore::File(path)
+    }
+}
+
+/// The node store's key of the checkpoint.
+const CHECKPOINT_KEY: &str = "checkpoint";
+
+fn store_error(e: flwrs_plugin_kit::state::node::NodeError) -> SourceError {
+    SourceError::new(format!("the checkpoint's store: {}", e.message))
+}
 
 /// The hub's answer to an event.
 pub type Ticket = Pin<Box<dyn Future<Output = Result<(), Unconfirmed>> + Send>>;
@@ -76,14 +101,14 @@ pub enum Source {
         pg: Postgres,
         replication: Replication,
         slot: String,
-        /// The snapshot's progress ([`STATE_FILE`] in the node's folder).
-        state: PathBuf,
+        /// The snapshot's progress.
+        state: CheckpointStore,
     },
     Mysql {
         my: Mysql,
         server_id: u32,
-        /// The checkpoint ([`STATE_FILE`] in the node's folder).
-        state: PathBuf,
+        /// The checkpoint.
+        state: CheckpointStore,
     },
 }
 
@@ -184,7 +209,7 @@ struct Progress {
 
 /// What was handed on, and what was last written.
 struct Checkpoint {
-    path: PathBuf,
+    store: CheckpointStore,
     state: Saved,
     written: Saved,
     at: Instant,
@@ -194,10 +219,14 @@ struct Checkpoint {
 }
 
 impl Checkpoint {
-    fn load(path: PathBuf, server: &str) -> Checkpoint {
-        let saved = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Saved>(&b).ok());
+    fn load(store: &CheckpointStore, server: &str) -> Result<Checkpoint, SourceError> {
+        let bytes = match store {
+            CheckpointStore::File(path) => std::fs::read(path).ok(),
+            // Not read is no checkpoint here: a run fails rather than start
+            // over.
+            CheckpointStore::Node(node) => node.load(CHECKPOINT_KEY).map_err(store_error)?,
+        };
+        let saved = bytes.and_then(|b| serde_json::from_slice::<Saved>(&b).ok());
         let other = saved
             .as_ref()
             .filter(|s| s.server != server)
@@ -207,14 +236,14 @@ impl Checkpoint {
             ..Saved::default()
         });
         let mut checkpoint = Checkpoint {
-            path,
+            store: store.clone(),
             written: state.clone(),
             state,
             at: Instant::now(),
             other,
         };
         checkpoint.moved(server, false);
-        checkpoint
+        Ok(checkpoint)
     }
 
     /// When the checkpoint is another server's: carried over to `server`
@@ -285,20 +314,27 @@ impl Checkpoint {
             return Ok(());
         }
         let text = serde_json::to_vec(&self.state).expect("plain data");
-        let tmp = self.path.with_extension("json.tmp");
-        let write = || -> std::io::Result<()> {
-            use std::io::Write;
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&text)?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, &self.path)
-        };
-        write().map_err(|e| {
-            SourceError::new(format!(
-                "the checkpoint couldn't be saved ({}): {e}",
-                self.path.display()
-            ))
-        })?;
+        match &self.store {
+            CheckpointStore::File(path) => {
+                let tmp = path.with_extension("json.tmp");
+                let write = || -> std::io::Result<()> {
+                    use std::io::Write;
+                    let mut f = std::fs::File::create(&tmp)?;
+                    f.write_all(&text)?;
+                    f.sync_all()?;
+                    std::fs::rename(&tmp, path)
+                };
+                write().map_err(|e| {
+                    SourceError::new(format!(
+                        "the checkpoint couldn't be saved ({}): {e}",
+                        path.display()
+                    ))
+                })?;
+            }
+            CheckpointStore::Node(node) => node
+                .save(vec![(CHECKPOINT_KEY.into(), Some(text))])
+                .map_err(store_error)?,
+        }
         self.written = self.state.clone();
         self.at = Instant::now();
         Ok(())
@@ -403,7 +439,7 @@ impl Engine {
         pg: &Postgres,
         replication: &Replication,
         slot: &str,
-        state: &std::path::Path,
+        state: &CheckpointStore,
         out: &impl Output,
     ) -> Result<(), SourceError> {
         let notes = cdc::prepare(pg, slot, &self.settings.publication, &self.settings.tables)
@@ -419,7 +455,7 @@ impl Engine {
             // The slot is made: what changes while the rows are read is
             // kept for the stream.
             let server = format!("{} slot {slot}", pg.describe());
-            let mut checkpoint = Checkpoint::load(state.to_path_buf(), &server);
+            let mut checkpoint = Checkpoint::load(state, &server)?;
             checkpoint.forget_other(&server);
             let tables = cdc::tables(pg, &self.settings.publication, &self.settings.tables)
                 .await
@@ -443,11 +479,11 @@ impl Engine {
         &self,
         my: &Mysql,
         server_id: u32,
-        state: &std::path::Path,
+        state: &CheckpointStore,
         out: &impl Output,
     ) -> Result<(), SourceError> {
         let server = my.describe();
-        let mut checkpoint = Checkpoint::load(state.to_path_buf(), server);
+        let mut checkpoint = Checkpoint::load(state, server)?;
         let mode = self.settings.position;
         checkpoint.moved(server, mode != PositionMode::File);
         checkpoint.forget_other(server);

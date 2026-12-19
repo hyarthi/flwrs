@@ -163,9 +163,10 @@ pub fn schemas(settings: &Settings) -> Result<(SchemaDefinition, SchemaDefinitio
 /// environment when the server gives it; a client key never), so a refusal
 /// of the credentials is a warning.
 pub fn preflight(launch_args: &Json) -> (Vec<Problem>, Vec<String>) {
-    let (settings, password) = match Form::parse(launch_args).and_then(|f| {
+    let (settings, password, db_password) = match Form::parse(launch_args).and_then(|f| {
         let password = f.redis_password.clone();
-        f.check().map(|s| (s, password))
+        let db_password = f.database_password.clone();
+        f.check().map(|s| (s, password, db_password))
     }) {
         Ok(s) => s,
         Err(e) => return (e.into_iter().map(Problem::permanent).collect(), vec![]),
@@ -192,6 +193,17 @@ pub fn preflight(launch_args: &Json) -> (Vec<Problem>, Vec<String>) {
                     )),
                     Ok(_) => {}
                 }
+            }
+        }
+        BackendConfig::Server {} => {}
+        BackendConfig::Database(db) => {
+            match settings.database_credentials(
+                db_password.or_else(|| std::env::var(crate::settings::DATABASE_PASSWORD_ENV).ok()),
+            ) {
+                Ok(credentials) => problems.extend(flwrs_plugin_kit::sql::args::block_on(
+                    flwrs_plugin_kit::state::node::preflight(db, &credentials),
+                )),
+                Err(e) => problems.extend(e.into_iter().map(Problem::permanent)),
             }
         }
         BackendConfig::Redis(_) if settings.tls_cert.is_some() => warnings.push(

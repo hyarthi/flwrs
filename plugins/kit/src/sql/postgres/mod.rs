@@ -469,7 +469,7 @@ pub fn drop_later(config: &PostgresConfig, name: &str) -> super::testing::Cleanu
             }
         }
         for name in names {
-            if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            if !name.starts_with("test_") || name.contains(['"', '\0']) {
                 continue;
             }
             // A slot a session still holds is let go of for a while.
@@ -500,7 +500,7 @@ pub fn drop_later(config: &PostgresConfig, name: &str) -> super::testing::Cleanu
             }
             let _ = client
                 .batch_execute(&format!(
-                    "DROP PUBLICATION IF EXISTS {name}; DROP SCHEMA IF EXISTS {name} CASCADE"
+                    "DROP PUBLICATION IF EXISTS \"{name}\"; DROP SCHEMA IF EXISTS \"{name}\" CASCADE"
                 ))
                 .await;
         }

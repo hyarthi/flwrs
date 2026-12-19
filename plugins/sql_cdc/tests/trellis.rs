@@ -285,3 +285,133 @@ async fn behaves_with_mysql() {
         }
     }
 }
+
+/// mysql_changes.json on `url` (a replica id of its own: two replicas
+/// with one id would knock each other off), its position kept by `state`.
+fn mysql_with_state(url: &str, state: serde_json::Value) -> Target {
+    let text = std::fs::read_to_string(dir().join("mysql_changes.json"))
+        .unwrap()
+        .replace("${mysql}", url);
+    let mut args: serde_json::Value = serde_json::from_str(&text).unwrap();
+    args["server_id"] = serde_json::json!(4012);
+    args["state"] = state;
+    target().with_launch_args(args).unwrap()
+}
+
+/// Inserts rows 1, 2, … one per call into `t`, once a replica connection
+/// newer than the one the previous call saw reads the binary log (each
+/// call here follows a restart; a killed plugin's connection may linger on
+/// the server, and a stimulus going by it would insert before the new one
+/// streams). It waits in the background: the fake hub answers the plugin's
+/// state requests only while the test reads its connection, and the
+/// plugin streams only once it has its position.
+fn fresh_dump_inserter(url: &str, newest_before: u64) -> impl Stimulus + 'static {
+    use flwrs_plugin_kit::sql::mysql::mysql_async::prelude::Queryable;
+    use flwrs_plugin_kit::sql::mysql::mysql_async::{Conn, Opts};
+    let n = Arc::new(AtomicU32::new(0));
+    let seen = Arc::new(std::sync::atomic::AtomicU64::new(newest_before));
+    let opts = Opts::from_url(url).unwrap();
+    move |_: StimulusCtx| {
+        let n = n.fetch_add(1, Ordering::SeqCst) + 1;
+        let seen = seen.clone();
+        let opts = opts.clone();
+        tokio::spawn(async move {
+            let db = opts.db_name().unwrap().to_string();
+            let mut conn = Conn::new(opts).await.unwrap();
+            for _ in 0..1000 {
+                let id: Option<Option<u64>> = conn
+                    .exec_first(
+                        "SELECT MAX(ID) FROM information_schema.PROCESSLIST WHERE COMMAND LIKE 'Binlog Dump%' AND DB = ?",
+                        (&db,),
+                    )
+                    .await
+                    .unwrap();
+                let newest = id.flatten().unwrap_or(0);
+                if newest > seen.load(Ordering::SeqCst) {
+                    seen.store(newest, Ordering::SeqCst);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            conn.query_drop(format!("INSERT INTO t VALUES ({n}, 'v{n}')"))
+                .await
+                .unwrap();
+            let _ = conn.disconnect().await;
+        });
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// The newest replica connection reading the binary log for `url`'s
+/// database (0: none).
+async fn newest_dump(url: &str) -> u64 {
+    use flwrs_plugin_kit::sql::mysql::mysql_async::prelude::Queryable;
+    use flwrs_plugin_kit::sql::mysql::mysql_async::{Conn, Opts};
+    let opts = Opts::from_url(url).unwrap();
+    let db = opts.db_name().unwrap().to_string();
+    let mut conn = Conn::new(opts).await.unwrap();
+    let id: Option<Option<u64>> = conn
+        .exec_first(
+            "SELECT MAX(ID) FROM information_schema.PROCESSLIST WHERE COMMAND LIKE 'Binlog Dump%' AND DB = ?",
+            (&db,),
+        )
+        .await
+        .unwrap();
+    let _ = conn.disconnect().await;
+    id.flatten().unwrap_or(0)
+}
+
+async fn run_node(target: Target, url: &str, file: &str, server: &str) {
+    let before = newest_dump(url).await;
+    let mut tester = Tester::new(target).stimulus(fresh_dump_inserter(url, before));
+    let result = tester.run_file(&dir().join(file)).await;
+    assert_eq!(
+        result.outcome,
+        Outcome::Pass,
+        "{server}: {}",
+        flwrs_trellis::testing::report(std::slice::from_ref(&result))
+    );
+}
+
+/// The position kept by the server, then in the node's own tables (a
+/// database on the same server), from which a node started in a fresh
+/// folder goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn keeps_its_position_on_the_server_or_in_a_database() {
+    use flwrs_plugin_kit::sql::mysql::mysql_async::prelude::Queryable;
+    use flwrs_plugin_kit::sql::mysql::mysql_async::{Conn, Opts};
+    use flwrs_plugin_kit::sql::testing::test_name;
+    for (server, url, _drop) in mysql("trellis_cdc_node").await {
+        let target = mysql_with_state(&url, serde_json::json!({"backend": "server"}));
+        run_node(target, &url, "node_changes.test.toml", &server).await;
+        drop_mysql(&url).await;
+    }
+    for (server, url, _drop) in mysql("trellis_cdc_node").await {
+        let base = std::env::var(&server).unwrap();
+        let schema = test_name();
+        let _cleanup = flwrs_plugin_kit::sql::mysql::drop_later(&base, &schema);
+        let state = serde_json::json!({"backend": "database", "database": {
+            "connection": {"type": "mysql", "url": base, "tls": "disable"},
+            "schema": schema, "name": "cdc"}});
+        run_node(
+            mysql_with_state(&url, state.clone()),
+            &url,
+            "node_changes.test.toml",
+            &server,
+        )
+        .await;
+        let mut conn = Conn::new(Opts::from_url(&url).unwrap()).await.unwrap();
+        conn.query_drop("INSERT INTO t VALUES (4, 'v4')")
+            .await
+            .unwrap();
+        let _ = conn.disconnect().await;
+        run_node(
+            mysql_with_state(&url, state),
+            &url,
+            "node_moved.test.toml",
+            &server,
+        )
+        .await;
+        drop_mysql(&url).await;
+    }
+}

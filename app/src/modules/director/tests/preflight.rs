@@ -504,9 +504,14 @@ async fn wait_draft(s: &Setup, scene: &str, test: impl Fn(&DraftSubmit) -> bool)
     }
 }
 
+/// Until the draft is gone (committed). Only its absence counts: another
+/// error (a busy database) is waited out.
 async fn wait_committed(s: &Setup, scene: &str) {
     let deadline = tokio::time::Instant::now() + WAIT;
-    while s.f.service.get_draft(scene).await.is_ok() {
+    while !matches!(
+        s.f.service.get_draft(scene).await,
+        Err(ServiceError::NotFound(_))
+    ) {
         assert!(tokio::time::Instant::now() < deadline, "not committed");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

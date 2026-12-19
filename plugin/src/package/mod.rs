@@ -26,9 +26,9 @@ pub use launch::{
 };
 pub use manifest::{
     Configurator, Fit, FromLaunchArgs, LaunchArgsStyle, MANIFEST_FILE, MANIFEST_VERSION, Manifest,
-    NoFit, PayloadSchemas, PluginType, RESERVED_ARGS, RESERVED_ENTRY, SchemaSource, Threads,
-    ThreadsVia, Ui, check_relative_path, current_platform, is_semver, is_valid_id,
-    launch_args_to_argv, parse_pointer,
+    NoFit, PayloadSchemas, PluginType, RESERVED_ARGS, RESERVED_ENTRY, SchemaSource, StateDecl,
+    StateKind, Threads, ThreadsVia, Ui, check_relative_path, current_platform, is_semver,
+    is_valid_id, launch_args_to_argv, parse_pointer,
 };
 pub use requires::{Fallback, Needed, RequiresHint, needed, unmet_any};
 pub use targets::{Capabilities, Device, Libc, ProbeDecl, Requires, Target};

@@ -12,7 +12,7 @@ Each entry keeps the event's metadata (event id, trace id, origin node, hops, cr
 
 With **text search** on (the default), payloads are indexed as JSON text, so the events can be searched for any part of their contents (three characters or more use the index; shorter text is scanned).
 
-Entries are numbered in the order they arrived; the numbers go on across restarts. When every file is gone (removed by hand), the log starts over under a new log id.
+Entries are numbered in the order they arrived; the numbers go on across restarts. When every file is gone (removed by hand), the log starts over under a new log id. The log is diagnostics, kept in the node's folder on purpose: when its scene moves to another server of a cluster, the log there starts over (a new log id) and the old one stays behind.
 
 **Log each event** also writes a line per event to the node's log.
 

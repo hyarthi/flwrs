@@ -32,6 +32,12 @@ pub(crate) struct Fixture {
     pub token: String,
     /// When the current process was started.
     pub spawned: Instant,
+    /// The node's state, when it keeps it on the server (`STATE`): kept
+    /// across the plugin's restarts.
+    pub state: Arc<parking_lot::Mutex<crate::state::MemState>>,
+    /// The ownership epoch accepted connections get (`InitializeResponse.fence`;
+    /// 0 = no fencing, as on a single server).
+    pub fence: u64,
 }
 
 impl Fixture {
@@ -55,6 +61,8 @@ impl Fixture {
             child: Some(child),
             token,
             spawned: Instant::now(),
+            state: Default::default(),
+            fence: 0,
         })
     }
 
@@ -69,6 +77,8 @@ impl Fixture {
             child: None,
             token: String::new(),
             spawned: Instant::now(),
+            state: Default::default(),
+            fence: 0,
         })
     }
 
@@ -137,9 +147,10 @@ impl Fixture {
         self.accepted_as(extra, true).await
     }
 
-    /// [`Fixture::accepted_with`]; `reservations`: whether `RESERVATIONS` is
-    /// enabled when offered (then every request is granted, see
-    /// [`ConnReader`]).
+    /// [`Fixture::accepted_with`]; `reservations`: whether the hub's own
+    /// services are enabled when offered: `RESERVATIONS` (every request
+    /// granted) and, for a node keeping its state on the server, `STATE`
+    /// (answered from [`Fixture::state`]); see [`ConnReader`].
     pub async fn accepted_as(
         &self,
         extra: &[Capability],
@@ -168,6 +179,10 @@ impl Fixture {
             caps.push(Capability::Reservations as i32);
             conn.reader.grants = true;
         }
+        if reservations && has(Capability::State) && self.target.keeps_state_on_server() {
+            caps.push(Capability::State as i32);
+            conn.reader.state = Some((self.state.clone(), init.state.unwrap_or_default()));
+        }
         conn.writer
             .send(&InitializeResponse {
                 protocol_version: PROTOCOL_VERSION,
@@ -178,6 +193,7 @@ impl Fixture {
                 } else {
                     0
                 },
+                fence: self.fence,
             })
             .await?;
         Ok((conn, init, negotiated))
@@ -308,6 +324,7 @@ impl Conn {
                 writer: writer.clone(),
                 grants: false,
                 reserved: vec![],
+                state: None,
             },
             writer: ConnWriter {
                 stream: writer,
@@ -327,6 +344,12 @@ pub(crate) struct ConnReader {
     grants: bool,
     /// What the plugin holds (requested, not released).
     pub reserved: Vec<Resource>,
+    /// With `STATE` enabled: the store that answers its requests, and how
+    /// the plugin asked its outbox to be kept.
+    state: Option<(
+        Arc<parking_lot::Mutex<crate::state::MemState>>,
+        flwrs_plugin::schema::protocol::StateOptions,
+    )>,
 }
 
 pub(crate) struct ConnWriter {
@@ -410,6 +433,16 @@ impl ConnReader {
                 .await
                 .map_err(|e| format!("invalid frame from the plugin: {e}"))?;
             match frame {
+                Some(frame) if self.state.is_some() && crate::state::is_request(frame.code()) => {
+                    let (store, options) = self.state.as_ref().expect("checked");
+                    let answer = store.lock().answer(&frame, options)?;
+                    self.writer
+                        .lock()
+                        .await
+                        .write_all(&encode_message(&answer))
+                        .await
+                        .map_err(|e| format!("writing to the plugin: {e}"))?;
+                }
                 Some(frame) if self.grants && frame.code() == MsgCode::Reserve => {
                     self.grant(decode::<Reserve>(&frame)?).await?;
                 }

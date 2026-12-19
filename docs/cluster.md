@@ -90,7 +90,8 @@ away.
        └──────┬──────┘                       └──────┬──────┘                └──────┬──────┘
               │ SQL                                 │                              │
               ├───────────────────────▶  database server (Postgres / MySQL / MariaDB):
-              │                          main DB, cluster DB, node queues
+              │                          main DB, cluster DB, node queues,
+              │                          plugin state, tunnel logs
               └───────────────────────▶  shared store ([cluster.files]: S3 / GCS / Azure / a mount):
                                          uploads/, packages/
 ```
@@ -100,8 +101,10 @@ away.
 | Where | What |
 |---|---|
 | Main database (`[db.main]`) | Scenes, their graphs and drafts, the plugin registry, which files are uploaded to which node, uploaded probes. |
-| Cluster database (`[db.cluster]`, same store) | Instances, leases, the change counters, issues. Rebuilt by the instances; nothing to restore. |
+| Cluster database (`[db.cluster]`, same store) | Instances, leases, assignments, the scenes' last loads, issues: rebuilt by the instances. And the pins operators set, which aren't. |
 | Queue store (`[director] queue_store`) | Spill and durable node queues. |
+| State store (`[plugins] state_store`, the queue store's unless set) | The state of plugin nodes set to keep it on the server (`state.backend` `server`). |
+| Tunnel store (`[director] tunnel_store`, the queue store unless set) | The logs of tunnels with the `log` transport, and how far each source has read. |
 | Shared store (`[cluster.files]`) | `uploads/`: files uploaded to nodes, by content hash. `packages/`: plugin packages, each file once by hash (`packages/blobs/`) and a list of files per package version (`packages/index/`). |
 
 **What each instance keeps on its own disk** (none of it needs a backup: it's
@@ -191,8 +194,8 @@ among themselves.
 - **Draining.** `POST /api/cluster/instances/by-id/{id}/drain`, on any
   instance, marks one `draining`: it stays in the cluster and serves the
   API, but the assigner places no scenes on it, so those it runs move to
-  the others, each stopped there first (its queues finished, its plugins
-  shut down as at a stop) and then started by its next instance. Use it
+  the others, each by a drain-move (below) and then started by its next
+  instance. Use it
   before maintenance. `DELETE …/drain` makes it `active` again; scenes that
   moved stay where they went (placement is sticky), new and moving ones
   may come back. A restart makes it active too.
@@ -318,7 +321,7 @@ Every other instance leaves the scene alone: its status there is
   device or a path is each machine's own, so the assigner doesn't put a
   scene where a scene it placed already holds an overlapping one. The
   scene check only warns about such a pair (on a single server it's a
-  problem), unless tunnels join them; a scene with no instance left that
+  problem), tunnel partners included; a scene with no instance left that
   doesn't hold one says so in its status' `placement`.
 - **Remote locations** (`x-flwrs-resource` of type location: a bucket
   prefix, an SFTP folder) are reserved across the cluster: an instance
@@ -332,17 +335,28 @@ Every other instance leaves the scene alone: its status there is
   frees itself when the lease runs out; while the cluster database doesn't
   answer, a scene with locations can't start.
 - **Scenes joined by tunnels** (a tunnel sink and its sources share a
-  broadcast id) run on one instance, so they're placed together, needing
-  what all of them need. A scene's check lists it as a problem when it
-  could run somewhere alone but no live instance can run it together
-  with the enabled scenes it shares tunnels with (naming them), so it
-  can't be enabled until that changes.
+  broadcast id) may run on different instances: tunnels cross them (see
+  [Tunnels across instances](#tunnels-across-instances)). A scene to place
+  prefers an instance already running its partners, after its preferred
+  labels and settings' needs and before load, so partners stay together
+  when nothing says otherwise.
 - **Staying put.** A scene stays where it runs while that instance is live
-  and still has what the scene needs; nothing is moved to balance load. A
-  new instance gets newly enabled scenes and those that must move.
-- **Spreading.** A scene to place goes to the fitting instance that has
-  the most of its preferred labels and settings' needs, then runs the fewest scenes, then the
-  fewest nodes (larger scenes are placed first).
+  and still has what the scene needs; only [rebalancing](#rebalancing)
+  moves it for load, one scene at a time and only while the imbalance
+  lasts, or an operator [moves it](#moving-a-scene-by-hand). A new instance
+  gets newly enabled scenes, those that must move, and what rebalancing
+  hands it.
+- **By load.** A scene to place goes to the fitting instance that has
+  the most of its preferred labels and settings' needs, then whose load
+  (its largest share of its capacity, see [Load and
+  capacity](#load-and-capacity)) is lowest once the scene is added: the
+  scene's last measured load, or for a scene never measured, its nodes
+  times what the measured scenes cost per node. So a bigger instance takes
+  more, and an instance busy in one respect (CPU, memory, events, bytes,
+  or its `max_scenes` / `max_nodes`) is passed over even when it runs few
+  scenes. Larger scenes are placed first; where loads don't tell instances
+  apart (nothing measured yet), the one running the fewest scenes, then the
+  fewest nodes.
 - **Nowhere to run.** A scene no live instance can run is assigned nowhere:
   its `placement` says why (what each instance lacks), its check lists it
   as a problem (so it can't be enabled while that holds), and it starts as
@@ -371,8 +385,8 @@ Every other instance leaves the scene alone: its status there is
   gone. (On MySQL / MariaDB a fenced queue's emptied table isn't truncated,
   since a truncate commits on its own.)
 - **Purging a scene's queues** (`DELETE /api/scenes/by-id/{id}/spool`, or
-  a node's) goes to the instance that runs the scene; another instance
-  answers 409 and names it. While no instance runs it (disabled, or
+  a node's) is passed on to the instance that runs the scene, whichever
+  one is asked. While no instance runs it (disabled, or
   nowhere to run), any instance may purge it, under the same fence: an
   instance taking the scene over meanwhile keeps what it adopted.
 - **Clean-up.** Queues are kept in shared stores, so a lost instance leaves
@@ -396,6 +410,181 @@ Every other instance leaves the scene alone: its status there is
 - **On a single server** a scene's `placement` group checks this server's
   labels: a required label it hasn't is a problem of the scene's check.
 
+### Load and capacity
+
+Each instance measures what its scenes cost, so placing them can go by
+load: per node the events and event bytes it produced and was handed, and
+for local nodes the CPU and memory of the plugin's processes (the plugin
+and what it started; sampled every 2 s). These are in each scene's status
+and Stats tab, in the merged overview, and in the telemetry metrics
+(`flwrs.node.bytes.*`, `flwrs.node.process.*`, `flwrs.server.process.*`).
+
+An instance's **capacity** is what it may use, not the machine's figures:
+in Kubernetes, a container or a systemd slice the host's cores and memory
+aren't the instance's. It's taken from `[cluster.capacity]`, else the
+orchestrator's requests and limits (env variables; the Kubernetes example
+passes the pod's from the downward API), else cgroup quotas, else the
+machine; by default a request counts where one is known (what's
+guaranteed), and per instance `basis = "limit"` takes the limit instead
+([the keys](configuration.md#clustercapacity)). The rates an instance can
+route are derived from its cores unless set. Each instance advertises its
+capacity, with where each figure came from, and logs it at start-up.
+
+A scene's **load** is what it costs, as a few figures: its nodes, the
+events and event bytes its nodes emit per second, and the CPU cores and
+memory its local plugins use. The assigner works them out from the
+instances' status reports every 10 s, smoothed over about a minute (a
+burst doesn't count as a new level; a node restarting or the scene moving
+starts its rates over), and keeps each scene's last figures in the
+cluster database, so they outlive moves, restarts and a new assigner
+(figures not updated for a week, of a scene gone or long stopped, are
+dropped). An instance's **share** of each resource is the sum of its
+scenes' loads over its capacity (scenes and nodes only against a
+`max_scenes` / `max_nodes` it sets), and its load is the largest share:
+an instance full in any one respect counts as full, whatever the others
+say. The Cluster API lists each live instance's shares, its largest and
+the figures behind them (`load` in `GET /api/cluster/instances`; a scene
+not measured yet counts as one scene with no other cost).
+
+### Tunnels across instances
+
+A tunnel's sink and its sources may run on different instances. How
+events cross is the sink's **transport** (`transport` in its settings):
+
+- **Push** (the default): the sink's instance hands each event to every
+  source. A source running on the same instance gets it in its
+  subscription queue, as on a single server. For each other source of an
+  enabled scene that's placed somewhere, the sink's instance keeps a
+  queue configured like the sink's own (memory, spill or durable, the
+  same limits and store) and sends its events to the instance running the
+  source, over the internal channel; that instance stores them in the
+  source's subscription queue before it answers (at least once). While a
+  source runs nowhere (its scene moving, or restarting), its events wait
+  in that queue, within its limits; a source whose scene is disabled, or
+  placed nowhere, gets nothing (its queue goes). A durable sink's held
+  events survive its own move; a memory one's go with it, as any memory
+  queue's do (a drain-move waits for them).
+- **Log**: the sink appends its events to the tunnel's log in a store
+  (`transport.store`, else `[director] tunnel_store`, else
+  `[director] queue_store`; in cluster mode a Postgres or MySQL / MariaDB
+  store), a table of its own per tunnel, kept for `retention` (`1d`) and
+  up to `max_bytes` (256 MiB), whatever has been read. Each source reads
+  it from its own place, kept in the store, wherever it runs: it reads on
+  after a move, a restart or a stop, and starts at `start_from`
+  (`latest`, by default, or `earliest`: everything the log still keeps)
+  only the first time. An event the log dropped before a source read it is
+  counted as missed (`skipped`). A source confirms its place after its
+  events are routed: after a crash, what it routed since its last
+  confirmation comes again (at least once). The sink's instance trims the
+  log; logs no sink names, and places of sources that are gone, are
+  dropped by the assigner.
+
+Writes to a log and to a source's place are fenced by the writing scene's
+lease, as queues are: an instance that lost a scene can't append or move
+a place any more.
+
+### Rebalancing
+
+Placing scenes by load keeps new placements even, but loads change and
+instances come and go. So the assigner also compares the instances' loads
+each round: when the most and least loaded live instances are further
+apart than `threshold` (their largest shares, `0.2` by default: 20 points),
+it works out the move that brings them closest (a scene from the most
+loaded instance to another that fits it at least as well, labels and
+settings' needs included; among moves that gain about as much, the one
+parting fewer tunnel partners), and makes it once
+the gap has lasted `sustain` (`2m`). One move a round by default
+(`max_moves`); the next is worked out with that move's load counted, so
+moves stop as soon as the spread is within the threshold, and they never
+swing back and forth: a move is made only when it lowers the larger of
+the two loads.
+
+What rebalancing leaves alone:
+
+- a scene moved, placed or put back within `cooldown` (`30m`);
+- a scene a move would lose something of (see
+  [What a move loses](#failover-and-what-a-move-loses)) unless all of its lossy nodes
+  allow it (`runtime.allow_lossy_moves`, or the scene's
+  `defaults.allow_lossy_moves`); a scene whose only losses are memory and
+  spill queues, or plugin state that drains, counts as movable, as a
+  drain-move empties them first;
+- everything, with `mode = "off"`; with `mode = "suggest"` moves are only
+  listed, for an operator to make (by a pass, below);
+- a pinned scene, beyond its pin (below).
+
+A rebalancing move is an ordinary move: the scene drains on its instance
+and starts on the next. If its queues don't empty within its drain
+timeout and losing events isn't allowed (some node holds a queue or
+drainable state, and doesn't allow lossy moves), the move is **given up**
+instead: its instance starts its sources again and keeps it, records
+that in the cluster database, and the assigner puts the scene back there,
+counted as a fresh placement, so its cooldown starts over. Moves for any
+other reason (an instance drained, stopping, gone, or no longer fitting
+the scene) are never given up.
+
+`GET /api/cluster/rebalance` shows the rebalancer as the assigner last
+saw it: the mode and settings, the imbalance (the most and least loaded
+instance and their shares), since when it's over the threshold and
+whether that lasted, the moves worked out but not made (`planned`: in
+`suggest` mode, or while waiting for `sustain`) and the latest made
+(`recent`, ordered ones and returns to a pin included, each with its
+`cause`, the instances' loads before and after, whether it
+drains and whether it may be given up). The web UI's Cluster page shows
+the same on its Rebalancing tab. The assigner logs each move it makes at
+INFO. Settings: [`[cluster.rebalance]`](configuration.md#clusterrebalance).
+
+**Rebalance now.** `POST /api/cluster/rebalance` (the Rebalancing tab's
+button) has the assigner make one pass out of turn, whatever the `mode`.
+Only the waits are lifted: it doesn't wait for `sustain`, it moves
+recently placed scenes too, and it makes as many moves as it takes to
+bring the loads within `threshold`. The rest holds as ever: scenes a move
+would lose something of stay, pins are kept, and a move that doesn't
+drain in time is given up. `?dry_run=true` answers the moves without
+making them; the assigner works the pass out again when it makes it.
+
+### Moving a scene by hand
+
+`POST /api/cluster/scenes/by-id/{id}/move`, on any instance (*Move…* on
+the Cluster page's Scenes tab), orders an enabled scene moved. It isn't
+rebalancing: the operator decides, and the load has no say in it. The
+`target` is
+
+- an instance: `{"target": {"instance": "flwrs-2"}}`, or
+- a group, any instance that has what's asked for, given as a plugin
+  target's `requires` (`labels`, `accelerators`, `libraries`, `os`,
+  `arch`, `libc`, `cpu_features`):
+  `{"target": {"requires": {"labels": {"zone": "a"}, "accelerators": {"cuda": "*"}}}}`.
+  The one that suits the scene best takes it (its preferred labels, its
+  tunnel partners, then the load); a scene on one of them already stays.
+
+The order is refused (409, with why) when no live, active instance is the
+target or none of them can run the scene. Otherwise the assigner carries
+it out within moments, and the move **goes on whatever it loses**: the
+scene's queues are drained first, but what's left when its drain timeout
+is up is lost, and so is plugin state in node folders. The answer's
+`warnings` say what that may be; `"dry_run": true` only answers where it
+would go and what it would lose. Afterwards it's a scene like any other:
+it stays, and rebalancing may move it once its cooldown is over.
+
+With `"pin": true` it's **pinned**, kept on the target:
+
+- It's placed there whenever an instance of the target can run it.
+- When none can (the instance is gone, draining, or no longer fits), it
+  fails over like any scene. Once one can again, it goes back, though not
+  before it has been where it is for `[cluster.rebalance] sustain`, so an
+  instance that comes and goes doesn't pull it along. That move too goes
+  on whatever it loses.
+- Rebalancing never takes it off the target; within a group it may still
+  move it.
+- Draining and shutting down an instance move its pinned scenes as well.
+
+Moving it again without a pin drops the pin, and so does
+`DELETE /api/cluster/scenes/by-id/{id}/pin`, which leaves the scene where
+it runs. A pin outlives disabling the scene, and goes with the scene when
+it's deleted; it belongs to the cluster, so exports don't carry it. To
+place a scene by what it needs rather than by an operator's choice, use
+a `placement` group in the scene itself.
+
 ## Seeing the cluster
 
 Every list below comes a page at a time (`offset`, `limit` up to 200,
@@ -410,11 +599,24 @@ Every list below comes a page at a time (`offset`, `limit` up to 200,
   open issues and how many scenes each is assigned and runs; who holds the
   assigner lease; the instance's view of itself (`self`: `starting`,
   `waiting`, `active`, `draining`, …, and how many scenes it runs).
-  `alive=true` lists the live ones only.
+  `alive=true` lists the live ones only. The Cluster page shows each one's
+  load as shares of its capacity, the largest marked; hover it for the
+  figures, the limits and where each limit comes from.
+- `GET /api/cluster/instances/by-id/{id}`, and `…/stream` (`instance` events
+  every `[scenes] stream_interval_ms`): one instance, the web UI's instance
+  page (click its id): its load against its capacity, its last status report
+  (hub connections, queue budget, spill memory, spool disk, its scenes by
+  state), a page of its scenes with their state and load, the moves to and
+  from it, its open issues, and in the stream its event and byte rates. It's
+  read from the cluster database, so an instance that's stuck or down is
+  shown as it last reported (`overview.stale`).
 - `GET /api/cluster/placements`: where each enabled scene is placed
   (`instance_id`, or none and the `problem`) and which instance runs it now
   (`running_on`: its lease's holder); a scene no longer placed whose old
-  owner still stops it is listed with `assigned: false`.
+  owner still stops it is listed with `assigned: false`, and `pin` is where
+  an operator pinned it (search `pinned`). `load` is what it costs, also as
+  shares of the capacity of the instance running it, and `mobility` what a
+  move would lose.
 - `GET /api/cluster/locations`: the remote locations nodes hold (scene,
   node, location, whether the running plugin asked for it, the instance).
 - `POST` / `DELETE /api/cluster/instances/by-id/{id}/drain`: drain an
@@ -424,8 +626,9 @@ Every list below comes a page at a time (`offset`, `limit` up to 200,
   issues as Server-Sent Events (`instances`, `placements`, `issues`, every
   `[scenes] stream_interval_ms`; `instances_offset`, `placements_q`, … pick
   the pages), for the web UI's Cluster page
-  (instances, labels, heartbeats, scenes per instance, drain and take back,
-  where each scene is placed, open issues and closing them).
+  (instances, labels, heartbeats, scenes and load per instance, drain and
+  take back, where each scene is placed, its load, open issues and closing
+  them).
 - `GET /api/scenes/by-id/{id}/status` on any instance: the scene as the
   instance running it reports it ([below](#any-instance-answers)), with
   `answered_by` (that instance) and `placement` (the instance it's placed
@@ -456,8 +659,29 @@ Every list below comes a page at a time (`offset`, `limit` up to 200,
   scenes taken and released (`flwrs.cluster.scenes.taken` /
   `.released`) and the time their handovers took
   (`flwrs.cluster.scenes.handover`, ms summed: divided by `taken`, the
-  average), and on the assigner `flwrs.cluster.scenes.unplaced` (enabled
-  scenes no instance can run). Each instance exports with its instance id
+  average), drain-moves (`.drain_moves`, `.drain_timeouts`, `.drain_gap`),
+  and on the assigner `flwrs.cluster.scenes.unplaced` (enabled
+  scenes no instance can run). And:
+  - Moves between instances, in scenes, by why:
+    `flwrs.cluster.moves.failover` (the instance died), `.drain` (drained or
+    stopped), `.rebalance`, `.manual` (ordered), `.pin` (back to its pin),
+    `.unfit` (the instance no longer met the scene's needs), and
+    `.given_up` (rebalancing moves taken back). The assigner counts them, and
+    the role moves: add them up over the instances.
+  - `flwrs.cluster.imbalance`, on the assigner: the load of the most loaded
+    instance less that of the least loaded, what `[cluster.rebalance]
+    threshold` is compared with.
+  - `flwrs.cluster.load`: the instance's own load (its largest share of
+    capacity, 1 = full), and each share: `.cpu`, `.memory`, `.events`,
+    `.bytes`, and `.scenes` / `.nodes` where a maximum is set; measured
+    every 10 s, left out while the cluster database doesn't answer.
+  - `flwrs.cluster.state.fenced_commits`: commits to nodes' state on the
+    server refused because another instance had taken the scene over. A few
+    after a failover are the fence at work; a steady rise means an instance
+    keeps losing its leases. (Plugins keeping their state in a database of
+    their own fence it themselves, and aren't counted.)
+
+  Each instance exports with its instance id
   as `service.instance.id` (unless `[telemetry.otlp]` sets one) and
   `flwrs.cluster.instance.id`, and its labels as `flwrs.label.<key>`
   resource attributes.
@@ -606,23 +830,87 @@ by default. A shorter `lease_ttl` (3 s at least) narrows the window, at the
 price of more database writes and an instance more easily taken for dead
 when the database is slow.
 
+**What a move would lose, scene by scene.** Each scene's check (in
+cluster mode) says what moving it would lose, and the Cluster page shows it
+beside each placement (searchable: `lossless`, `drainable`, `lossy`,
+`pinned`):
+
+- **lossless:** nothing (durable queues, state kept on the server or in a
+  database, remote nodes);
+- **drainable:** the events in memory or spill queues, and state a plugin
+  declares gone once drained (`lossless_drain`): a drain-move delivers
+  them before the scene moves;
+- **lossy:** state nodes keep in their folders (`state.backend` `local`).
+
+Automatic rebalancing will move a scene only when it loses nothing a drain
+can't save, or when every node that would lose its state allows it:
+`allow_lossy_moves` in the node's `runtime`, else the scene's `defaults`,
+else no. A scene that isn't allowed is **pinned**: its check says which
+nodes pin it. Failover (an instance gone) and drains move every scene
+regardless.
+
+**Drain-moves.** When a scene leaves an instance that's still alive (the
+instance is drained or stopped gracefully, or the scene no longer fits
+there), it isn't simply stopped. Its ingest stops first: its sources stop
+(remote ones reconnect and follow the scene), tunnel sources stop taking
+what their sinks publish, repeating inject presets stop, and injects are
+refused (409). Its transforms and sinks run on until its memory and spill
+queues are empty. Then it stops, and its next instance starts it. A plugin
+that declares `lossless_drain` empties what it holds as it stops. So a
+drain-move loses only what local plugin state holds. While it waits, the
+scene's status carries `drain` (when ingest stopped, when the move goes
+on regardless, the events left), and the scene's Stats tab says so. A
+scene with only durable queues (or none) doesn't wait.
+
+The wait is bounded: by the scene's `defaults.drain_timeout` (`30s`, `5m`;
+1 s to 1 day), else `[cluster] drain_timeout`. At a graceful stop, it also
+ends a little before that stop gives up on its scenes. Past it, the move
+goes on and what's left in those queues is lost (a WARN says how much).
+A move made by [rebalancing](#rebalancing) that may not lose events is
+given up there instead: the scene keeps running where it was. It also
+ends at once if the instance loses the scene's lease (another
+instance may run it by then), or if the scene is disabled or deleted. The
+gap while ingest is stopped is the price: telemetry counts drain-moves
+(`flwrs.cluster.scenes.drain_moves`), those that ran out of time
+(`.drain_timeouts`) and the time ingest was stopped (`.drain_gap`, ms
+summed). Failover after an instance died can't drain: what its memory and
+spill queues held is lost.
+
+Remote plugins follow a moving scene: the instance it leaves closes
+their connections without telling them to stop, and they reconnect, to
+be redirected or passed through to its next instance.
+
 **What a move keeps and loses.** The new instance starts the scene as a
 restart would:
 
 - **Durable queues** are kept: the new instance takes them over from the
   shared queue store, and what wasn't acked is delivered again (at least
   once).
-- **Memory and spill queues** start empty: the events they held are lost.
-  Use durable queues where an event must not be.
-- **Node folders** are each instance's own: what a plugin keeps there
-  stays behind. That includes the file source's progress, the SQL source's
-  cursor, the script transform's and accumulator's state, a kv store or a
-  debug sink on SQLite, a MySQL change stream's position. On the new
-  instance they start over (a source may send again what it had sent, or,
-  started from "now", skip what happened in between). Keep state that must
-  move with the scene outside the node folder: kv on Redis, a database the
-  SQL plugins write to, PostgreSQL's change stream (its replication slot is
-  its checkpoint).
+- **Memory and spill queues** start empty: a drain-move delivers their
+  events first (within its time limit); after a failover what they held is
+  lost. Use durable queues where an event must not be.
+- **Plugin state** moves with the node when the node keeps it on the
+  server or in a database: the stateful plugins (the script transform, the
+  accumulator and its presets, kv, the file source, the SQL source, the
+  MySQL change stream's position) take `state.backend` `server` or
+  `database` for that (kv: its `backend`, Redis too), and each commit is
+  fenced by the scene's lease, so an instance that lost the scene can't
+  write over its successor's state ([where a node keeps its
+  state](plugins.md#where-a-node-keeps-its-state)). With `local` (the
+  default) it's in the node folder and stays behind: on the new instance
+  the node starts over (a source may send again what it had sent, or,
+  started from "now", skip what happened in between); the scene check
+  warns about such nodes in cluster mode. PostgreSQL's change stream needs
+  nothing: its replication slot is its checkpoint.
+- **Node folders** are each instance's own, and some plugins keep things
+  there (or in memory) on purpose, as diagnostics or buffers rather than
+  state, so they don't move: the debug sink's event log (the new instance
+  starts a new log), the push sinks' replay rings (subscribers resuming
+  after a move get a gap marker), the vision source's tracks (objects are
+  tracked again from the first frame), the file sink's batch spool (flushed
+  when the node stops gracefully, as a drain or a planned move does; only
+  a crash leaves an unflushed batch behind, sent once that instance runs
+  the node again).
 - **Plugins** start fresh: events inside a plugin that weren't acked are
   redelivered from durable queues; counters and live feeds start over.
 - **Devices and local paths** are a machine's own: a scene that needs one
@@ -760,8 +1048,16 @@ MariaDB 11.4).
   can be down for maintenance and another can still fail.
 - **Room for one missing:** size each instance so the others can run its
   scenes: with N instances, plan each for about (N−1)/N of its capacity.
-  The assigner places by what scenes need, not by load, and doesn't move
-  running scenes to balance it.
+  Placement and [rebalancing](#rebalancing) go by load, but nothing keeps
+  an instance from being given more than its capacity when all are full,
+  and scenes pinned by their local state don't move to even things out.
+- **Give each instance its real capacity.** In a container, check the
+  figures it logs at start-up ([load and capacity](#load-and-capacity)):
+  with neither a request nor a limit known, it takes the whole machine's,
+  and instances sharing a machine each count all of it.
+- **Keep state where it can move** (`state.backend` `server` or
+  `database`) for scenes that should fail over or be rebalanced without
+  starting over.
 - Scenes pinned to one machine (a device, a required label only one
   instance has) don't fail over; give them a second machine with the same
   device or label where that matters.
@@ -771,5 +1067,5 @@ MariaDB 11.4).
 
 ## Not yet
 
-- **Balancing:** scenes stay where they are; a new instance only gets new
-  and moved scenes.
+- **Spreading one scene:** a scene runs whole on one instance, however
+  busy it is.

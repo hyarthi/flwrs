@@ -83,14 +83,14 @@ pub(super) fn mark_checks_stale(c: &Connection, scene_ids: &[String]) -> Result<
 pub(super) fn put_check(c: &Connection, row: &CheckRow) -> Result<()> {
     c.prepare_cached(
         "INSERT INTO scene_checks (scene_id, revision, enabled, problem_count, warning_count, \
-             problems, warnings, summary, check_time) \
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CURRENT_TIMESTAMP \
+             problems, warnings, summary, mobility, check_time) \
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, CURRENT_TIMESTAMP \
          WHERE EXISTS (SELECT 1 FROM scenes WHERE id = ?1) \
          ON CONFLICT (scene_id) DO UPDATE SET revision = excluded.revision, \
              enabled = excluded.enabled, problem_count = excluded.problem_count, \
              warning_count = excluded.warning_count, problems = excluded.problems, \
              warnings = excluded.warnings, summary = excluded.summary, \
-             check_time = excluded.check_time",
+             mobility = excluded.mobility, check_time = excluded.check_time",
     )?
     .execute(params![
         row.scene_id,
@@ -101,6 +101,7 @@ pub(super) fn put_check(c: &Connection, row: &CheckRow) -> Result<()> {
         Json(&row.problems),
         Json(&row.warnings),
         row.summary,
+        row.mobility,
     ])?;
     Ok(())
 }

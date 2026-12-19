@@ -91,6 +91,18 @@ mod package_tests {
     }
 
     #[test]
+    fn state_parts_match_the_script_transforms() {
+        flwrs_script_transform::store::check_schema_file(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/schema/launch_args.json"
+        )));
+        assert_eq!(
+            json("manifest.json")["state"],
+            flwrs_script_transform::store::manifest_state(false)
+        );
+    }
+
+    #[test]
     fn manifest_matches_the_crate() {
         let manifest = json("manifest.json");
         assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
@@ -103,13 +115,17 @@ mod package_tests {
 
     #[test]
     fn launch_args_schema_matches_the_cli() {
-        use flwrs_plugin::package::{LaunchSpec, Manifest};
+        use flwrs_plugin::package::{LaunchSpec, Manifest, Via};
         let manifest: Manifest = serde_json::from_value(json("manifest.json")).unwrap();
         let schema = json("schema/launch_args.json");
         let (spec, report) = LaunchSpec::new(&manifest, Some(&schema));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
-        let from_schema: BTreeSet<String> = spec.fields().map(|f| f.target.clone()).collect();
+        let from_schema: BTreeSet<String> = spec
+            .fields()
+            .filter(|f| f.via != Via::Env)
+            .map(|f| f.target.clone())
+            .collect();
         let from_cli: BTreeSet<String> = Args::command()
             .get_arguments()
             .filter_map(|a| a.get_long().map(str::to_string))
@@ -135,7 +151,7 @@ mod package_tests {
             "finish": "return { n = state }",
             "window": {"type": "hopping", "size": "1m", "hop": "10s"},
             "late_close": "drop",
-            "state": {"backend": "sqlite", "max_keys": 10}
+            "state": {"backend": "server", "max_keys": 10}
         });
         assert!(validator.is_valid(&args));
         let (spec, _) = LaunchSpec::new(&manifest, Some(&schema));

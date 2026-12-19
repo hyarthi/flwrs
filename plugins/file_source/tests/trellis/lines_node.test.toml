@@ -1,0 +1,43 @@
+# Each stimulus appends one line, line <n>, to app.log in `${dir}`; looked at
+# every 200 ms, the file is followed as it grows.
+name = "a log file followed as it grows, its progress the node's own (server or database)"
+# The launch args are the test's: lines.json with `state` set.
+
+[[steps]]
+stimulus = true
+within_ms = 5000
+expect_outputs = [{ path = "line", eq = "line 1" }]
+
+[[steps]]
+stimulus = true
+within_ms = 5000
+expect_outputs = [{ path = "line_number", eq = 2 }]
+
+# The plugin notes how far it read once the hub confirmed the line: a
+# restart (a kill) before that would read line 2 again (at least once).
+[[steps]]
+wait_ms = 500
+
+[[steps]]
+restart = true
+
+[[steps]]
+stimulus = true
+within_ms = 5000
+expect_outputs = [{ path = "line", eq = "line 3" }]
+
+# Once line 3's progress is noted, the hub hands the node over at epoch 5
+# (a database backend raises its fence): the progress goes on.
+[[steps]]
+wait_ms = 1000
+
+[[steps]]
+fence = 5
+
+[[steps]]
+restart = true
+
+[[steps]]
+stimulus = true
+within_ms = 5000
+expect_outputs = [{ path = "line", eq = "line 4" }]

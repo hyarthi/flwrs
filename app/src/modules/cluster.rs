@@ -14,9 +14,15 @@
 #[cfg(feature = "cluster")]
 pub(crate) mod api;
 #[cfg(feature = "cluster")]
+mod api_instance;
+#[cfg(feature = "cluster")]
 pub(crate) mod assign;
 #[cfg(feature = "cluster")]
 pub(crate) mod backbone;
+#[cfg(feature = "cluster")]
+pub(crate) mod balance;
+#[cfg(feature = "cluster")]
+pub(crate) mod capacity;
 pub(crate) mod config;
 #[cfg(feature = "cluster")]
 pub(crate) mod files;
@@ -26,6 +32,8 @@ pub(crate) mod forward;
 pub(crate) mod gossip;
 #[cfg(feature = "cluster")]
 pub(crate) mod locations;
+#[cfg(feature = "cluster")]
+pub(crate) mod orders;
 #[cfg(feature = "cluster")]
 pub(crate) mod packages;
 #[cfg(feature = "cluster")]
@@ -60,6 +68,33 @@ static FILES: OnceLock<files::SharedFiles> = OnceLock::new();
 #[cfg(feature = "cluster")]
 static PROXY_LISTENER: parking_lot::Mutex<Option<tokio::net::TcpListener>> =
     parking_lot::Mutex::new(None);
+
+/// What this instance may use (`capacity.rs`), found once in cluster mode.
+#[cfg(feature = "cluster")]
+pub(crate) fn capacity() -> Option<&'static capacity::Capacity> {
+    static CAPACITY: OnceLock<Option<capacity::Capacity>> = OnceLock::new();
+    CAPACITY
+        .get_or_init(|| {
+            let settings = SETTINGS.get()?.as_ref()?;
+            let env = |name: &str| std::env::var(name).ok();
+            let found = capacity::detect(&env, std::path::Path::new("/"));
+            let c = capacity::choose(&settings.capacity, &found);
+            log::info!(
+                "Cluster mode: capacity {:.2} cores, {} MiB memory, {:.0} events/s, {:.0} MiB/s ({})",
+                c.cores,
+                c.memory_bytes >> 20,
+                c.events_per_second,
+                c.bytes_per_second / (1024.0 * 1024.0),
+                c.sources
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            Some(c)
+        })
+        .as_ref()
+}
 
 /// The shared files, in cluster mode.
 #[cfg(feature = "cluster")]
@@ -149,6 +184,46 @@ pub(crate) fn enabled() -> bool {
     matches!(SETTINGS.get(), Some(Some(_)))
 }
 
+/// Cluster mode: how long a drain-move waits for a scene's queues to empty
+/// (`[cluster] drain_timeout`); `None` with cluster mode off.
+pub(crate) fn drain_timeout() -> Option<std::time::Duration> {
+    SETTINGS
+        .get()
+        .and_then(Option::as_ref)
+        .map(|s| s.drain_timeout)
+}
+
+/// What the director's drain-moves did (counted here for telemetry).
+static DRAIN_MOVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DRAIN_TIMEOUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DRAIN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A drain-move ended: it took `gap` with ingest stopped, and `timed_out`
+/// when it moved on with events left.
+pub(crate) fn drain_moved(gap: std::time::Duration, timed_out: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    DRAIN_MOVES.fetch_add(1, Relaxed);
+    DRAIN_MS.fetch_add(gap.as_millis() as u64, Relaxed);
+    if timed_out {
+        DRAIN_TIMEOUTS.fetch_add(1, Relaxed);
+    }
+}
+
+/// Commits to a node's state refused because another owner took its scene
+/// over (counted here for telemetry).
+static FENCED_STATE_COMMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A commit to a node's state on the server was refused by its fence.
+pub(crate) fn state_commit_fenced() {
+    FENCED_STATE_COMMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many [`state_commit_fenced`] counted.
+#[cfg(any(test, feature = "cluster"))]
+pub(crate) fn fenced_state_commits() -> u64 {
+    FENCED_STATE_COMMITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// This instance's id in cluster mode.
 pub(crate) fn instance_id() -> Option<&'static str> {
     SETTINGS
@@ -213,6 +288,83 @@ pub(crate) fn fence(scene_id: &str) -> Option<i64> {
     None
 }
 
+/// Cluster mode: the move of `scene_id` away from this instance, if it
+/// may give it up (a rebalance whose drain ran out of time, losing events
+/// not allowed): the assignment's identity (its instance and time), to
+/// tell it from a later one.
+pub(crate) fn optional_move(scene_id: &str) -> Option<String> {
+    #[cfg(feature = "cluster")]
+    if let Some(rt) = RUNTIME.get() {
+        let me = rt.settings().instance_id.as_str();
+        return rt
+            .assignments()
+            .into_iter()
+            .find(|a| a.scene_id == scene_id)
+            .filter(|a| {
+                a.cause.as_deref() == Some(assign::REBALANCE)
+                    && a.abandonable
+                    && a.instance_id.as_deref().is_some_and(|i| i != me)
+            })
+            .map(|a| {
+                format!(
+                    "{}@{}",
+                    a.instance_id.unwrap_or_default(),
+                    a.assign_time.unwrap_or_default()
+                )
+            });
+    }
+    let _ = scene_id;
+    None
+}
+
+/// Cluster mode: gives up the move of `scene_id` (this instance keeps
+/// running it): recorded for the assigner, which puts the assignment back.
+/// `false` when it can't be (the lease is gone, the database didn't
+/// answer): the move goes on.
+pub(crate) async fn abandon_move(scene_id: &str) -> bool {
+    #[cfg(feature = "cluster")]
+    if let Some(rt) = RUNTIME.get() {
+        let Some(epoch) = rt.held_epoch(scene_id) else {
+            return false;
+        };
+        let (id, incarnation) = (rt.settings().instance_id.clone(), rt.status().incarnation);
+        let call = rt
+            .backbone()
+            .abandon_move(scene_id, &id, &incarnation, epoch);
+        return match tokio::time::timeout(std::time::Duration::from_secs(5), call).await {
+            Ok(Ok(true)) => {
+                rt.committed();
+                true
+            }
+            Ok(Ok(false)) => false,
+            Ok(Err(e)) => {
+                log::warn!("Cluster: couldn't give up the move of scene [{scene_id}]: {e}");
+                false
+            }
+            Err(_) => {
+                log::warn!(
+                    "Cluster: couldn't give up the move of scene [{scene_id}]: the database didn't answer"
+                );
+                false
+            }
+        };
+    }
+    let _ = scene_id;
+    false
+}
+
+/// Cluster mode: whether this instance holds `scene_id`'s lease now (it
+/// runs the scene or is stopping it, and nobody else can have taken it
+/// over). False with cluster mode off.
+pub(crate) fn holds_lease(scene_id: &str) -> bool {
+    #[cfg(feature = "cluster")]
+    if let Some(rt) = RUNTIME.get() {
+        return rt.holds(scene_id);
+    }
+    let _ = scene_id;
+    false
+}
+
 /// The director stopped `scene_id` here (cluster mode: its lease may go).
 pub(crate) fn scene_stopped(scene_id: &str) {
     #[cfg(feature = "cluster")]
@@ -245,6 +397,13 @@ pub(crate) fn assignment(scene_id: &str) -> Option<(Option<String>, Option<Strin
     }
     let _ = scene_id;
     None
+}
+
+/// The assignments as they're read (`None` with cluster mode off).
+#[cfg(feature = "cluster")]
+pub(crate) fn assignments_changed()
+-> Option<tokio::sync::watch::Receiver<Vec<backbone::Assignment>>> {
+    RUNTIME.get().map(|rt| rt.assignments_watch())
 }
 
 /// How long finding a scene's instance may take before the request is
@@ -421,7 +580,8 @@ pub(crate) async fn held_scenes() -> Result<std::collections::HashSet<String>, S
 const LEASE_KEEP: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
 /// Deletes the lease rows of scenes that are gone (not in `scenes`) and
-/// expired a day ago (cluster mode); how many went.
+/// expired a day ago, and gone scenes' pins (cluster mode); how many leases
+/// went.
 pub(crate) async fn prune_scene_leases(
     scenes: &std::collections::HashSet<String>,
 ) -> Result<u64, String> {
@@ -431,6 +591,11 @@ pub(crate) async fn prune_scene_leases(
             .iter()
             .map(|id| format!("{}{id}", runtime::SCENE_PREFIX))
             .collect();
+        // Their pins too (an hour old: a scene just made may not be listed).
+        rt.backbone()
+            .prune_pins(scenes, std::time::Duration::from_secs(3600))
+            .await
+            .map_err(|e| e.to_string())?;
         return rt
             .backbone()
             .prune_leases(runtime::SCENE_PREFIX, &keep, LEASE_KEEP)
@@ -479,6 +644,7 @@ fn assign_scenes(rt: &'static runtime::Runtime, shutdown: tokio_util::sync::Canc
         let mut every = tokio::time::interval(rt.settings().check_every);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let warn = crate::modules::rate_limit::RateLimit::new(std::time::Duration::from_secs(60));
+        let mut rounds = Rounds::default();
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => return,
@@ -490,9 +656,12 @@ fn assign_scenes(rt: &'static runtime::Runtime, shutdown: tokio_util::sync::Canc
             }
             let me = rt.status();
             let Some(epoch) = me.assigner_epoch else {
+                // Another assigner's; started over if this one takes it.
+                rounds = Rounds::default();
+                FIGURES.lock().imbalance = None;
                 continue;
             };
-            if let Err(e) = assign_once(rt, &me.incarnation, epoch).await
+            if let Err(e) = assign_once(rt, &me.incarnation, epoch, &mut rounds).await
                 && warn.allow()
             {
                 log::warn!("Cluster: couldn't assign scenes: {e}");
@@ -501,11 +670,54 @@ fn assign_scenes(rt: &'static runtime::Runtime, shutdown: tokio_util::sync::Canc
     });
 }
 
+/// What the assigner remembers between rounds, for rebalancing.
+#[cfg(feature = "cluster")]
+#[derive(Default)]
+struct Rounds {
+    /// Since when the spread has been over the threshold (and in Unix ms).
+    over_since: Option<(std::time::Instant, i64)>,
+    /// The latest moves made.
+    recent: Vec<assign::Move>,
+    /// `recent` read from the database (a new assigner carries them on).
+    seeded: bool,
+    /// The state last written, and when.
+    written: Option<(assign::RebalanceState, std::time::Instant)>,
+}
+
+#[cfg(feature = "cluster")]
+impl Rounds {
+    /// Whether the spread has been over the threshold for `sustain`.
+    fn sustained(&self, now: std::time::Instant, sustain: std::time::Duration) -> bool {
+        self.over_since
+            .is_some_and(|(at, _)| now.duration_since(at) >= sustain)
+    }
+
+    /// Notes a round's spread: one within the threshold starts the wait
+    /// over.
+    fn saw(&mut self, over: bool, now: std::time::Instant, now_ms: i64) {
+        if over {
+            self.over_since.get_or_insert((now, now_ms));
+        } else {
+            self.over_since = None;
+        }
+    }
+}
+
+/// How many recent moves are kept.
+#[cfg(feature = "cluster")]
+const RECENT_MOVES: usize = 20;
+
+/// The rebalancer's state is written when it changes, and at least this
+/// often.
+#[cfg(feature = "cluster")]
+const STATE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[cfg(feature = "cluster")]
 async fn assign_once(
     rt: &'static runtime::Runtime,
     incarnation: &str,
     epoch: i64,
+    rounds: &mut Rounds,
 ) -> Result<(), String> {
     let needs = crate::modules::scene::service()
         .placement_needs()
@@ -516,52 +728,265 @@ async fn assign_once(
         .members
         .iter()
         .filter(|(id, _)| view.active.contains(id))
-        .filter_map(|(id, caps)| {
-            Some(assign::Candidate {
-                id: id.clone(),
-                caps: read_caps(caps)?,
-                features: read_features(caps),
-            })
-        })
+        .filter_map(|(id, caps)| candidate(id, caps))
         .collect();
     let current = rt
         .backbone()
         .assignments()
         .await
         .map_err(|e| e.to_string())?;
-    let decision = assign::plan(&current, &members, &needs);
-    if decision.is_empty() {
-        return Ok(());
-    }
-    let id = rt.settings().instance_id.clone();
-    match rt
-        .backbone()
-        .assign(
-            runtime::ASSIGNER,
-            &id,
-            incarnation,
-            epoch,
-            &decision.set,
-            &decision.remove,
-        )
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        Some(_) => {
-            for a in &decision.set {
-                match (&a.instance_id, &a.problem) {
-                    (Some(to), _) => log::info!("Cluster: scene [{}] → {to}", a.scene_id),
-                    (None, Some(why)) => {
-                        log::warn!("Cluster: scene [{}] can't run: {why}", a.scene_id)
-                    }
-                    (None, None) => {}
-                }
+    // The scenes' loads as last measured; without them, placement goes by
+    // estimates (each scene's nodes).
+    let known: std::collections::BTreeMap<String, balance::Load> =
+        match rt.backbone().scene_loads().await {
+            Ok(rows) => rows
+                .into_iter()
+                .filter_map(|row| {
+                    let load: balance::Load = serde_json::from_value(row.figures).ok()?;
+                    load.sane().then_some((row.scene_id, load))
+                })
+                .collect(),
+            Err(e) => {
+                log::debug!("Cluster: the scenes' loads didn't read: {e}");
+                Default::default()
             }
-            rt.committed();
+        };
+    let b = rt.backbone();
+    let settings = &rt.settings().rebalance;
+    if !rounds.seeded {
+        if let Ok(Some((state, _))) = b.rebalance_state().await
+            && let Ok(state) = serde_json::from_value::<assign::RebalanceState>(state)
+        {
+            rounds.recent = state.recent;
         }
-        None => log::info!("Cluster: no longer the assigner; assignments not written"),
+        rounds.seeded = true;
+    }
+    // Moves their owners gave up go back to them.
+    let abandons = b.move_abandons().await.map_err(|e| e.to_string())?;
+    let (planned, handled) = if abandons.is_empty() {
+        (current.clone(), vec![])
+    } else {
+        let holders: std::collections::BTreeMap<String, (String, i64)> = b
+            .holders(runtime::SCENE_PREFIX)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter_map(|(r, h)| {
+                Some((
+                    r.strip_prefix(runtime::SCENE_PREFIX)?.to_string(),
+                    (h.owner, h.epoch),
+                ))
+            })
+            .collect();
+        assign::take_abandons(&current, &abandons, &holders)
+    };
+    let sustained = rounds.sustained(std::time::Instant::now(), settings.sustain);
+    // A pass an operator asked for is made now, its waits lifted.
+    let run = b.rebalance_order().await.map_err(|e| e.to_string())?;
+    let rebalance = match &run {
+        Some(_) => assign::Rebalance::out_of_band(settings.threshold),
+        None => assign::Rebalance {
+            mode: settings.mode,
+            threshold: settings.threshold,
+            max_moves: settings.max_moves as usize,
+            sustained,
+            cooldown_ms: settings.cooldown.as_millis() as i64,
+        },
+    };
+    // Orders before pins: an order read without its pin yet is carried out
+    // all the same.
+    let ordered = b.move_orders().await.map_err(|e| e.to_string())?;
+    let pins = b.pins().await.map_err(|e| e.to_string())?;
+    let orders = orders::Orders::read(&ordered, &pins, settings.sustain);
+    let mut decision = assign::plan(&planned, &members, &needs, &known, &rebalance, &orders);
+    assign::include_changes(&mut decision, &planned, &current);
+    FIGURES.lock().imbalance = decision.imbalance.as_ref().map(|i| i.spread);
+    let over = decision
+        .imbalance
+        .as_ref()
+        .is_some_and(|i| i.spread > settings.threshold);
+    rounds.saw(over, std::time::Instant::now(), now_ms());
+    let applied = rebalance.mode == assign::RebalanceMode::Auto
+        && rebalance.sustained
+        && !decision.moves.is_empty();
+    let mut written = decision.is_empty();
+    if !decision.is_empty() {
+        let id = rt.settings().instance_id.clone();
+        // Read before the write; only a move off an instance needs it.
+        let leaving = leaving(rt, &current, &decision).await;
+        match b
+            .assign(
+                runtime::ASSIGNER,
+                &id,
+                incarnation,
+                epoch,
+                &decision.set,
+                &decision.remove,
+            )
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            Some(_) => {
+                written = true;
+                let (moves, given_up) =
+                    assign::moves_by_cause(&decision, applied, &current, &planned, &leaving);
+                {
+                    let mut figures = FIGURES.lock();
+                    figures.moves.add(&moves);
+                    figures.given_up += given_up;
+                }
+                let made: Vec<&assign::Move> = decision
+                    .ordered
+                    .iter()
+                    .chain(decision.moves.iter().filter(|_| applied))
+                    .collect();
+                let moved: std::collections::HashSet<&str> = made
+                    .iter()
+                    .flat_map(|m| m.scenes.iter().map(String::as_str))
+                    .collect();
+                for a in &decision.set {
+                    match (&a.instance_id, &a.problem) {
+                        (Some(_), _) if moved.contains(a.scene_id.as_str()) => {}
+                        (Some(to), _) => log::info!("Cluster: scene [{}] → {to}", a.scene_id),
+                        (None, Some(why)) => {
+                            log::warn!("Cluster: scene [{}] can't run: {why}", a.scene_id)
+                        }
+                        (None, None) => {}
+                    }
+                }
+                for m in made {
+                    log::info!(
+                        "Cluster: moving scene(s) [{}] from {} ({:.0} %) to {} ({:.0} %) {}{}",
+                        m.scenes.join(", "),
+                        m.from,
+                        m.from_before * 100.0,
+                        m.to,
+                        m.to_before * 100.0,
+                        match m.cause.as_str() {
+                            assign::MANUAL => "as ordered",
+                            assign::PIN => "where it's pinned",
+                            _ => "to even the load out",
+                        },
+                        if m.drains { "; it drains first" } else { "" }
+                    );
+                    rounds.recent.push(assign::Move {
+                        time: Some(now_ms()),
+                        ..m.clone()
+                    });
+                }
+                let extra = rounds.recent.len().saturating_sub(RECENT_MOVES);
+                rounds.recent.drain(..extra);
+                rt.committed();
+            }
+            None => log::info!("Cluster: no longer the assigner; assignments not written"),
+        }
+    }
+    if written {
+        for (scene, why) in &decision.refused {
+            log::warn!("Cluster: scene [{scene}] wasn't moved as ordered: {why}");
+        }
+        let done: Vec<String> = ordered.into_iter().map(|o| o.order_id).collect();
+        b.clear_orders(&done).await.map_err(|e| e.to_string())?;
+        if let Some(run) = &run {
+            log::info!(
+                "Cluster: rebalanced as ordered: {} move(s)",
+                decision.moves.len()
+            );
+            b.clear_rebalance_order(run)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    if written && !handled.is_empty() {
+        b.clear_abandons(&handled)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let state = assign::RebalanceState {
+        mode: settings.mode,
+        threshold: settings.threshold,
+        sustain_ms: settings.sustain.as_millis() as u64,
+        cooldown_ms: settings.cooldown.as_millis() as u64,
+        max_moves: settings.max_moves,
+        imbalance: decision.imbalance.clone(),
+        over_since: rounds.over_since.map(|(_, t)| t),
+        sustained,
+        planned: if applied { vec![] } else { decision.moves },
+        recent: rounds.recent.clone(),
+    };
+    let due = rounds
+        .written
+        .as_ref()
+        .is_none_or(|(had, at)| *had != state || at.elapsed() >= STATE_EVERY);
+    if due {
+        let json = serde_json::to_value(&state).map_err(|e| e.to_string())?;
+        b.put_rebalance(&json).await.map_err(|e| e.to_string())?;
+        rounds.written = Some((state, std::time::Instant::now()));
     }
     Ok(())
+}
+
+/// What became of the instances scenes move off in `decision` that take
+/// none any more (for counting moves by cause): those draining or stopped
+/// are [`assign::Leaving::Drained`]; the others died.
+#[cfg(feature = "cluster")]
+async fn leaving(
+    rt: &runtime::Runtime,
+    current: &[backbone::Assignment],
+    decision: &assign::Decision,
+) -> std::collections::BTreeMap<String, assign::Leaving> {
+    let active = &rt.view().active;
+    let gone: std::collections::BTreeSet<&String> = decision
+        .set
+        .iter()
+        .filter_map(|a| current.iter().find(|c| c.scene_id == a.scene_id))
+        .filter_map(|a| a.instance_id.as_ref())
+        .filter(|id| !active.contains(*id))
+        .collect();
+    if gone.is_empty() {
+        return Default::default();
+    }
+    let members = rt
+        .backbone()
+        .members(rt.settings().lease_ttl)
+        .await
+        .unwrap_or_else(|e| {
+            log::debug!("Cluster: the members didn't read: {e}");
+            vec![]
+        });
+    gone.into_iter()
+        .map(|id| {
+            let drained = members
+                .iter()
+                .any(|m| m.id == *id && (m.state == "left" || (m.alive && m.state == "draining")));
+            let how = if drained {
+                assign::Leaving::Drained
+            } else {
+                assign::Leaving::Died
+            };
+            (id.clone(), how)
+        })
+        .collect()
+}
+
+/// An instance as the assigner sees it, from its row's capabilities.
+#[cfg(feature = "cluster")]
+fn candidate(id: &str, caps: &serde_json::Value) -> Option<assign::Candidate> {
+    Some(assign::Candidate {
+        id: id.to_string(),
+        caps: read_caps(caps)?,
+        features: read_features(caps),
+        capacity: caps
+            .get("capacity")
+            .and_then(|c| serde_json::from_value(c.clone()).ok())
+            .unwrap_or_default(),
+    })
+}
+
+/// Now, in Unix ms.
+#[cfg(feature = "cluster")]
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
 }
 
 /// A member's capabilities as its row holds them, read leniently: instances
@@ -683,9 +1108,83 @@ pub(crate) struct ClusterStats {
     pub scenes_taken: u64,
     pub scenes_released: u64,
     pub handover_ms: u64,
+    /// Drain-moves: scenes whose ingest stopped while their queues emptied
+    /// before they left this instance, those that ran out of time, and the
+    /// time ingest was stopped, summed.
+    pub drain_moves: u64,
+    pub drain_timeouts: u64,
+    pub drain_ms: u64,
     /// On the assigner: enabled scenes no live instance can run.
     pub scenes_unplaced: Option<u64>,
+    /// Scenes this instance, as the assigner, moved between instances.
+    pub moves: Moves,
+    /// Rebalancing moves it took back: the owner kept the scene, whose
+    /// queues didn't empty in time.
+    pub moves_given_up: u64,
+    /// On the assigner: how far apart the most and the least loaded
+    /// instances are (none with fewer than two).
+    pub imbalance: Option<f64>,
+    /// What this instance runs against its capacity, as last measured
+    /// (none while unknown).
+    pub load: Option<LoadShares>,
+    /// Commits to nodes' state refused: another owner had taken over.
+    pub fenced_state_commits: u64,
 }
+
+/// Scenes moved from one instance to another, by why.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Moves {
+    /// Their instance died.
+    pub failover: u64,
+    /// It's draining, or was stopped.
+    pub drain: u64,
+    pub rebalance: u64,
+    /// An operator's order.
+    pub manual: u64,
+    /// Back to where they're pinned.
+    pub pin: u64,
+    /// Their instance no longer met their needs.
+    pub unfit: u64,
+}
+
+impl Moves {
+    #[cfg(feature = "cluster")]
+    fn add(&mut self, other: &Moves) {
+        self.failover += other.failover;
+        self.drain += other.drain;
+        self.rebalance += other.rebalance;
+        self.manual += other.manual;
+        self.pin += other.pin;
+        self.unfit += other.unfit;
+    }
+}
+
+/// An instance's load as shares of its capacity (1 = full): the largest,
+/// and each dimension that has a capacity.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct LoadShares {
+    pub dominant: f64,
+    pub cpu: Option<f64>,
+    pub memory: Option<f64>,
+    pub events: Option<f64>,
+    pub bytes: Option<f64>,
+    pub scenes: Option<f64>,
+    pub nodes: Option<f64>,
+}
+
+/// What the assigner's rounds and [`measure_load`] leave for [`stats`].
+#[cfg(feature = "cluster")]
+#[derive(Default)]
+struct Figures {
+    moves: Moves,
+    given_up: u64,
+    imbalance: Option<f64>,
+    load: Option<LoadShares>,
+}
+
+#[cfg(feature = "cluster")]
+static FIGURES: std::sync::LazyLock<parking_lot::Mutex<Figures>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// The counters and state for telemetry: `None` with cluster mode off.
 pub(crate) fn stats() -> Option<ClusterStats> {
@@ -694,6 +1193,7 @@ pub(crate) fn stats() -> Option<ClusterStats> {
         use std::sync::atomic::Ordering::Relaxed;
         let status = rt.status();
         let c = &rt.counters;
+        let figures = FIGURES.lock();
         return Some(ClusterStats {
             ready: rt.ready(),
             assigner: status.assigner,
@@ -708,12 +1208,20 @@ pub(crate) fn stats() -> Option<ClusterStats> {
             scenes_taken: c.scenes_taken.load(Relaxed),
             scenes_released: c.scenes_released.load(Relaxed),
             handover_ms: c.handover_ms.load(Relaxed),
+            drain_moves: DRAIN_MOVES.load(Relaxed),
+            drain_timeouts: DRAIN_TIMEOUTS.load(Relaxed),
+            drain_ms: DRAIN_MS.load(Relaxed),
             scenes_unplaced: status.assigner.then(|| {
                 rt.assignments()
                     .iter()
                     .filter(|a| a.instance_id.is_none())
                     .count() as u64
             }),
+            moves: figures.moves,
+            moves_given_up: figures.given_up,
+            imbalance: figures.imbalance.filter(|_| status.assigner),
+            load: figures.load,
+            fenced_state_commits: fenced_state_commits(),
         });
     }
     None
@@ -1074,10 +1582,163 @@ impl flwrs_core::registry::Service for Member {
             collect_files(rt, shutdown.clone());
             sweep_caches(shutdown.clone());
             assign_scenes(rt, shutdown.clone());
+            track_loads(rt, shutdown.clone());
+            if crate::modules::telemetry::configured() {
+                measure_load(rt, shutdown.clone());
+            }
             rt.run(addresses(rt), capabilities(), conditions(rt), shutdown)
                 .await;
         }
         Ok(())
+    }
+}
+
+/// How often the assigner takes the status reports in for the scenes' loads.
+#[cfg(feature = "cluster")]
+const LOADS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A scene's load not written for this long goes (gone, or long stopped).
+#[cfg(feature = "cluster")]
+const LOADS_KEPT: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+
+/// The scenes' loads (`balance.rs`), on the assigner: every
+/// `LOADS_EVERY` the instances' status reports (fresh ones, each scene from
+/// the instance it's assigned to) go into a [`balance::Tracker`], and the
+/// loads of the scenes measured go to the cluster database, so they
+/// outlive moves, restarts and a new assigner (which starts from them).
+/// Rows not written for `LOADS_KEPT` are pruned now and then.
+#[cfg(feature = "cluster")]
+fn track_loads(rt: &'static runtime::Runtime, shutdown: tokio_util::sync::CancellationToken) {
+    use std::time::Duration;
+    const CALL: Duration = Duration::from_secs(5);
+    const PRUNE_EVERY: Duration = Duration::from_secs(3600);
+    tokio::spawn(async move {
+        let mut tracker = balance::Tracker::default();
+        let mut seeded = false;
+        let start = tokio::time::Instant::now();
+        let mut pruned: Option<tokio::time::Instant> = None;
+        let mut every = tokio::time::interval(LOADS_EVERY);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = every.tick() => {}
+            }
+            if !rt.status().assigner {
+                // Another assigner keeps them meanwhile; this one starts
+                // from the database again if it takes the role back.
+                tracker = balance::Tracker::default();
+                seeded = false;
+                continue;
+            }
+            let b = rt.backbone().clone();
+            if !seeded {
+                match tokio::time::timeout(CALL, b.scene_loads()).await {
+                    Ok(Ok(rows)) => {
+                        for row in rows {
+                            if let Ok(load) = serde_json::from_value(row.figures) {
+                                tracker.seed(&row.scene_id, load);
+                            }
+                        }
+                        seeded = true;
+                    }
+                    _ => continue,
+                }
+            }
+            let Ok(Ok(reports)) = tokio::time::timeout(CALL, b.status_reports()).await else {
+                continue;
+            };
+            let fresh = 3 * status::REPORT_EVERY.as_millis() as i64;
+            let reports: Vec<(String, i64, serde_json::Value)> = reports
+                .into_iter()
+                .filter(|r| r.age_ms < fresh)
+                .map(|r| (r.instance_id, r.age_ms, r.report))
+                .collect();
+            let assignments = rt.assignments();
+            let assigned: std::collections::BTreeMap<String, String> = assignments
+                .iter()
+                .filter_map(|a| Some((a.scene_id.clone(), a.instance_id.clone()?)))
+                .collect();
+            let now_ms = start.elapsed().as_millis() as i64;
+            let samples = balance::samples(&reports, &assigned, now_ms);
+            for sample in &samples {
+                tracker.observe(sample);
+            }
+            if !assignments.is_empty() {
+                let enabled: std::collections::HashSet<&str> =
+                    assignments.iter().map(|a| a.scene_id.as_str()).collect();
+                tracker.retain(|id| enabled.contains(id));
+            }
+            let loads = tracker.loads();
+            let measured: Vec<(String, serde_json::Value)> = samples
+                .iter()
+                .filter_map(|s| {
+                    let load = loads.get(&s.scene_id)?;
+                    Some((s.scene_id.clone(), serde_json::to_value(load).ok()?))
+                })
+                .collect();
+            if let Ok(Err(e)) = tokio::time::timeout(CALL, b.put_loads(&measured)).await {
+                log::debug!("Cluster: couldn't keep the scenes' loads: {e}");
+            }
+            if pruned.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
+                pruned = Some(tokio::time::Instant::now());
+                if let Ok(Ok(n)) = tokio::time::timeout(CALL, b.prune_loads(LOADS_KEPT)).await
+                    && n > 0
+                {
+                    log::info!("Cluster: dropped the loads of {n} scene(s) not run for a week");
+                }
+            }
+        }
+    });
+}
+
+/// This instance's own load for telemetry, every `LOADS_EVERY`: the loads of
+/// the scenes whose lease it holds, as the assigner keeps them, against its
+/// capacity (what the Cluster page and the rebalancer go by).
+#[cfg(feature = "cluster")]
+fn measure_load(rt: &'static runtime::Runtime, shutdown: tokio_util::sync::CancellationToken) {
+    const CALL: std::time::Duration = std::time::Duration::from_secs(5);
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(LOADS_EVERY);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = every.tick() => {}
+            }
+            let rows = tokio::time::timeout(CALL, rt.backbone().scene_loads()).await;
+            // Unknown rather than old while the database doesn't answer.
+            let load = rows.ok().and_then(Result::ok).and_then(|rows| {
+                let held: Vec<Option<balance::Load>> = {
+                    let loads: std::collections::HashMap<String, balance::Load> = rows
+                        .into_iter()
+                        .filter_map(|r| Some((r.scene_id, serde_json::from_value(r.figures).ok()?)))
+                        .collect();
+                    rt.held_scenes()
+                        .iter()
+                        .map(|s| loads.get(s).copied())
+                        .collect()
+                };
+                let load = balance::instance_load(held.iter().map(Option::as_ref), capacity()?);
+                Some(load_shares(&load))
+            });
+            FIGURES.lock().load = load;
+        }
+    });
+}
+
+#[cfg(feature = "cluster")]
+fn load_shares(load: &balance::InstanceLoad) -> LoadShares {
+    use balance::Dimension;
+    let of = |d: Dimension| load.shares.get(&d).copied();
+    LoadShares {
+        dominant: load.dominant,
+        cpu: of(Dimension::Cpu),
+        memory: of(Dimension::Memory),
+        events: of(Dimension::Events),
+        bytes: of(Dimension::Bytes),
+        scenes: of(Dimension::Scenes),
+        nodes: of(Dimension::Nodes),
     }
 }
 
@@ -1142,6 +1803,12 @@ fn capabilities() -> tokio::sync::watch::Receiver<serde_json::Value> {
         let mut caps = serde_json::to_value(&report.capabilities).unwrap_or_default();
         if let Some(map) = caps.as_object_mut() {
             map.insert("version".into(), env!("CARGO_PKG_VERSION").into());
+            if let Some(c) = capacity() {
+                map.insert(
+                    "capacity".into(),
+                    serde_json::to_value(c).unwrap_or_default(),
+                );
+            }
             map.insert(
                 "features".into(),
                 serde_json::to_value(crate::modules::server_config::api::features())
@@ -1308,6 +1975,29 @@ fn store_uses() -> Vec<StoreUse> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The gap has to last: a round within the threshold starts the wait
+    /// over.
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn the_spread_must_last_before_moves_are_made() {
+        use std::time::{Duration, Instant};
+        let sustain = Duration::from_secs(120);
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut rounds = Rounds::default();
+        assert!(!rounds.sustained(at(0), sustain));
+        rounds.saw(true, at(0), 1_000);
+        rounds.saw(true, at(60), 61_000);
+        assert_eq!(rounds.over_since, Some((at(0), 1_000)), "the first one's");
+        assert!(!rounds.sustained(at(119), sustain));
+        assert!(rounds.sustained(at(120), sustain));
+        rounds.saw(false, at(120), 121_000);
+        assert!(!rounds.sustained(at(300), sustain), "started over");
+        rounds.saw(true, at(130), 131_000);
+        assert!(!rounds.sustained(at(249), sustain));
+        assert!(rounds.sustained(at(250), sustain));
+    }
 
     /// A newer instance's row: new keys, a device with a new field, a libc
     /// this build reads differently. Still a member to place on.

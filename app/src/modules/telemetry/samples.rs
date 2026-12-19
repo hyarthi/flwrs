@@ -28,15 +28,19 @@ pub(crate) struct Metric {
     /// UCUM-style unit: `{event}`, `By`, `ms`, `1`.
     pub unit: &'static str,
     pub description: &'static str,
+    /// Its values have fractions: sinks with typed numbers write them all as
+    /// floats (a series must keep one type), the others' as integers.
+    pub float: bool,
 }
 
 macro_rules! metrics {
-    ($($id:ident = $name:literal, $kind:ident, $unit:literal, $desc:literal;)*) => {
+    ($($id:ident = $name:literal, $kind:ident $($float:ident)?, $unit:literal, $desc:literal;)*) => {
         $(pub(crate) const $id: Metric = Metric {
             name: $name,
             kind: Kind::$kind,
             unit: $unit,
             description: $desc,
+            float: false $(|| matches!(stringify!($float).as_bytes(), b"float"))?,
         };)*
         /// Every metric, for sinks that declare them up front (and tests).
         #[cfg_attr(not(test), allow(dead_code))]
@@ -47,16 +51,22 @@ macro_rules! metrics {
 metrics! {
     NODE_EMITTED = "flwrs.node.events.emitted", Counter, "{event}", "Events the node's plugin produced";
     NODE_RECEIVED = "flwrs.node.events.received", Counter, "{event}", "Events delivered to the node's plugin";
+    NODE_EMITTED_BYTES = "flwrs.node.bytes.emitted", Counter, "By", "Bytes of the events the node's plugin produced (encoded event bodies)";
+    NODE_RECEIVED_BYTES = "flwrs.node.bytes.received", Counter, "By", "Bytes of the events delivered to the node's plugin";
     NODE_DROPPED = "flwrs.node.events.dropped", Counter, "{event}", "Events for the node that were dropped (all reasons)";
     NODE_MAPPING_ERRORS = "flwrs.node.mapping.errors", Counter, "{event}", "The node's events that an out-edge's mapping couldn't map";
     NODE_RESTARTS = "flwrs.node.restarts", Counter, "{restart}", "Relaunches of the node's plugin";
     NODE_INJECTED = "flwrs.node.events.injected", Counter, "{event}", "Events injected as the node's (from the API or its repeating presets)";
+    NODE_CPU = "flwrs.node.process.cpu", Gauge float, "1", "CPU of the node's plugin process tree, in cores' worth (local nodes)";
+    NODE_MEMORY = "flwrs.node.process.memory", Gauge, "By", "Resident memory of the node's plugin process tree (local nodes)";
+    SERVER_CPU = "flwrs.server.process.cpu", Gauge float, "1", "CPU of the server process itself, in cores' worth";
+    SERVER_MEMORY = "flwrs.server.process.memory", Gauge, "By", "Resident memory of the server process itself";
     NODE_UP = "flwrs.node.up", Gauge, "1", "1 if the node's plugin is connected and accepted, else 0";
     QUEUE_DEPTH = "flwrs.node.queue.depth", Gauge, "{event}", "Events in the node's inbound queue (memory and disk)";
     QUEUE_BYTES = "flwrs.node.queue.size", Gauge, "By", "Bytes in the node's inbound queue (memory and disk)";
     QUEUE_BLOCKED = "flwrs.node.queue.blocked_time", Counter, "ms", "Time producers waited for room in the node's queue";
     QUEUE_SPILLED = "flwrs.node.queue.spilled", Counter, "{event}", "Events the node's queue wrote to disk";
-    HEARTBEAT_RTT = "flwrs.node.heartbeat.rtt", Gauge, "ms", "The latest round trip of the hub's PING to the node's plugin";
+    HEARTBEAT_RTT = "flwrs.node.heartbeat.rtt", Gauge float, "ms", "The latest round trip of the hub's PING to the node's plugin";
     HEARTBEAT_ANSWERED = "flwrs.node.heartbeat.answered", Counter, "{ping}", "The hub's pings the plugin answered with their nonce";
     HEARTBEAT_MISSED = "flwrs.node.heartbeat.missed", Counter, "{ping}", "The hub's pings not answered within three heartbeat intervals";
     HEARTBEAT_UNEXPECTED = "flwrs.node.heartbeat.unexpected", Counter, "{pong}", "PONGs with a nonce the hub wasn't waiting for";
@@ -89,7 +99,26 @@ metrics! {
     CLUSTER_SCENES_TAKEN = "flwrs.cluster.scenes.taken", Counter, "{scene}", "Scenes that came to run on this instance (their lease taken)";
     CLUSTER_SCENES_RELEASED = "flwrs.cluster.scenes.released", Counter, "{scene}", "Scenes this instance let go of after stopping them";
     CLUSTER_HANDOVER = "flwrs.cluster.scenes.handover", Counter, "ms", "Time from a scene's assignment here to its lease taken (the previous owner stopping it), summed; divided by flwrs.cluster.scenes.taken, the average handover";
+    CLUSTER_DRAIN_MOVES = "flwrs.cluster.scenes.drain_moves", Counter, "{scene}", "Scenes that left this instance by a drain-move (ingest stopped, queues emptied first)";
+    CLUSTER_DRAIN_TIMEOUTS = "flwrs.cluster.scenes.drain_timeouts", Counter, "{scene}", "Drain-moves that ran out of time and moved on, losing the events still queued";
+    CLUSTER_DRAIN_GAP = "flwrs.cluster.scenes.drain_gap", Counter, "ms", "Time drain-moves kept a scene's ingest stopped, summed; divided by flwrs.cluster.scenes.drain_moves, the average gap";
     CLUSTER_SCENES_UNPLACED = "flwrs.cluster.scenes.unplaced", Gauge, "{scene}", "Enabled scenes no live instance can run (reported by the assigner only)";
+    CLUSTER_MOVES_FAILOVER = "flwrs.cluster.moves.failover", Counter, "{scene}", "Scenes this instance, as the assigner, moved because their instance died";
+    CLUSTER_MOVES_DRAIN = "flwrs.cluster.moves.drain", Counter, "{scene}", "Scenes it moved because their instance was drained or stopped";
+    CLUSTER_MOVES_REBALANCE = "flwrs.cluster.moves.rebalance", Counter, "{scene}", "Scenes it moved to even the load out (given-up moves included)";
+    CLUSTER_MOVES_MANUAL = "flwrs.cluster.moves.manual", Counter, "{scene}", "Scenes it moved as an operator ordered";
+    CLUSTER_MOVES_PIN = "flwrs.cluster.moves.pin", Counter, "{scene}", "Scenes it moved back to where they're pinned";
+    CLUSTER_MOVES_UNFIT = "flwrs.cluster.moves.unfit", Counter, "{scene}", "Scenes it moved because their instance no longer met their needs";
+    CLUSTER_MOVES_GIVEN_UP = "flwrs.cluster.moves.given_up", Counter, "{scene}", "Rebalancing moves it took back: the scene stayed where it was, its queues not emptied in time";
+    CLUSTER_IMBALANCE = "flwrs.cluster.imbalance", Gauge float, "1", "The load of the most loaded instance less that of the least loaded (reported by the assigner only)";
+    CLUSTER_LOAD = "flwrs.cluster.load", Gauge float, "1", "This instance's load: the largest of its shares of capacity (1 = full)";
+    CLUSTER_LOAD_CPU = "flwrs.cluster.load.cpu", Gauge float, "1", "CPU its scenes use, as a share of its capacity";
+    CLUSTER_LOAD_MEMORY = "flwrs.cluster.load.memory", Gauge float, "1", "Memory its scenes use, as a share of its capacity";
+    CLUSTER_LOAD_EVENTS = "flwrs.cluster.load.events", Gauge float, "1", "Events per second of its scenes, as a share of its capacity";
+    CLUSTER_LOAD_BYTES = "flwrs.cluster.load.bytes", Gauge float, "1", "Event bytes per second of its scenes, as a share of its capacity";
+    CLUSTER_LOAD_SCENES = "flwrs.cluster.load.scenes", Gauge float, "1", "Its scenes, as a share of max_scenes (when set)";
+    CLUSTER_LOAD_NODES = "flwrs.cluster.load.nodes", Gauge float, "1", "Its scenes' nodes, as a share of max_nodes (when set)";
+    CLUSTER_FENCED_STATE_COMMITS = "flwrs.cluster.state.fenced_commits", Counter, "{commit}", "Commits to nodes' state on the server refused here because another instance had taken the scene over";
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -117,6 +146,8 @@ pub(crate) fn from_snapshot(snapshot: &StatsSnapshot, time: SystemTime) -> Sampl
         });
     };
     let mut rtts = vec![];
+    let mut cpus = vec![];
+    let mut shares = vec![];
     let mut push = |metric: Metric, labels: Vec<(&'static str, String)>, value: u64| {
         push_f64(metric, labels, value as f64);
     };
@@ -130,6 +161,10 @@ pub(crate) fn from_snapshot(snapshot: &StatsSnapshot, time: SystemTime) -> Sampl
     push(HUB_CONNECTIONS_PENDING, vec![], hc.pending);
     push(HUB_CONNECTIONS_REFUSED_BUSY, vec![], hc.refused_busy);
     push(HUB_HANDSHAKES_FAILED, vec![], hc.failed_handshakes);
+    if let Some(u) = o.process {
+        cpus.push((SERVER_CPU, vec![], u.cpu_cores));
+        push(SERVER_MEMORY, vec![], u.memory_bytes);
+    }
     for (scene_id, status) in &snapshot.scenes {
         let scene = vec![("scene.id", scene_id.clone())];
         push(
@@ -151,6 +186,8 @@ pub(crate) fn from_snapshot(snapshot: &StatsSnapshot, time: SystemTime) -> Sampl
             let c = &node.counters;
             push(NODE_EMITTED, labels.clone(), c.emitted);
             push(NODE_RECEIVED, labels.clone(), c.received);
+            push(NODE_EMITTED_BYTES, labels.clone(), c.emitted_bytes);
+            push(NODE_RECEIVED_BYTES, labels.clone(), c.received_bytes);
             push(NODE_DROPPED, labels.clone(), c.dropped);
             push(NODE_MAPPING_ERRORS, labels.clone(), c.mapping_errors);
             push(NODE_RESTARTS, labels.clone(), c.restarts);
@@ -163,6 +200,10 @@ pub(crate) fn from_snapshot(snapshot: &StatsSnapshot, time: SystemTime) -> Sampl
             let h = &node.link.heartbeats;
             if let Some(rtt) = h.last_rtt_ms {
                 rtts.push((labels.clone(), rtt));
+            }
+            if let Some(u) = node.usage {
+                cpus.push((NODE_CPU, labels.clone(), u.cpu_cores));
+                push(NODE_MEMORY, labels.clone(), u.memory_bytes);
             }
             push(HEARTBEAT_ANSWERED, labels.clone(), h.answered);
             push(HEARTBEAT_MISSED, labels.clone(), h.missed);
@@ -207,13 +248,44 @@ pub(crate) fn from_snapshot(snapshot: &StatsSnapshot, time: SystemTime) -> Sampl
         push(CLUSTER_SCENES_TAKEN, vec![], c.scenes_taken);
         push(CLUSTER_SCENES_RELEASED, vec![], c.scenes_released);
         push(CLUSTER_HANDOVER, vec![], c.handover_ms);
+        push(CLUSTER_DRAIN_MOVES, vec![], c.drain_moves);
+        push(CLUSTER_DRAIN_TIMEOUTS, vec![], c.drain_timeouts);
+        push(CLUSTER_DRAIN_GAP, vec![], c.drain_ms);
         if let Some(unplaced) = c.scenes_unplaced {
             push(CLUSTER_SCENES_UNPLACED, vec![], unplaced);
         }
+        push(CLUSTER_MOVES_FAILOVER, vec![], c.moves.failover);
+        push(CLUSTER_MOVES_DRAIN, vec![], c.moves.drain);
+        push(CLUSTER_MOVES_REBALANCE, vec![], c.moves.rebalance);
+        push(CLUSTER_MOVES_MANUAL, vec![], c.moves.manual);
+        push(CLUSTER_MOVES_PIN, vec![], c.moves.pin);
+        push(CLUSTER_MOVES_UNFIT, vec![], c.moves.unfit);
+        push(CLUSTER_MOVES_GIVEN_UP, vec![], c.moves_given_up);
+        push(CLUSTER_FENCED_STATE_COMMITS, vec![], c.fenced_state_commits);
+        let load = c.load.unwrap_or_default();
+        shares.extend([
+            (CLUSTER_IMBALANCE, c.imbalance),
+            (CLUSTER_LOAD, c.load.map(|l| l.dominant)),
+            (CLUSTER_LOAD_CPU, load.cpu),
+            (CLUSTER_LOAD_MEMORY, load.memory),
+            (CLUSTER_LOAD_EVENTS, load.events),
+            (CLUSTER_LOAD_BYTES, load.bytes),
+            (CLUSTER_LOAD_SCENES, load.scenes),
+            (CLUSTER_LOAD_NODES, load.nodes),
+        ]);
     }
     // Only nodes whose plugin answered a ping have a round trip.
     for (labels, rtt) in rtts {
         push_f64(HEARTBEAT_RTT, labels, rtt);
+    }
+    for (metric, labels, cores) in cpus {
+        push_f64(metric, labels, cores);
+    }
+    // Only what's known.
+    for (metric, share) in shares {
+        if let Some(share) = share {
+            push_f64(metric, vec![], share);
+        }
     }
     Samples { time, samples }
 }
@@ -262,6 +334,8 @@ mod tests {
                 mapping_errors: 0,
                 restarts: 2,
                 injected: 0,
+                emitted_bytes: 0,
+                received_bytes: 70,
             },
             queue: Some(QueueStats {
                 len: 2,
@@ -289,9 +363,14 @@ mod tests {
             event_log: None,
             reservations: Default::default(),
             tunnel: None,
+            usage: Some(crate::modules::process_usage::ProcessUsage {
+                cpu_cores: 0.5,
+                memory_bytes: 1024,
+            }),
         };
         let snapshot = StatsSnapshot {
             overview: Overview {
+                process: None,
                 hub_address: "127.0.0.1:7400".into(),
                 hub_connections: HubConnections {
                     connected: 1,
@@ -315,11 +394,18 @@ mod tests {
                     preflight: vec![],
                     preflight_retry: None,
                     failed_update: None,
+                    drain: None,
                 },
             )],
             cluster: None,
         };
         let samples = from_snapshot(&snapshot, SystemTime::UNIX_EPOCH).samples;
+        assert!(
+            samples
+                .iter()
+                .all(|s| s.metric.float || s.value.fract() == 0.0),
+            "a fraction in a metric written as an integer"
+        );
         let value = |name: &str| {
             samples
                 .iter()
@@ -370,9 +456,25 @@ mod tests {
             scenes_taken: 2,
             handover_ms: 900,
             scenes_unplaced: Some(1),
+            moves: crate::modules::cluster::Moves {
+                failover: 4,
+                ..Default::default()
+            },
+            imbalance: Some(0.25),
+            load: Some(crate::modules::cluster::LoadShares {
+                dominant: 0.5,
+                cpu: Some(0.5),
+                ..Default::default()
+            }),
             ..Default::default()
         });
         let samples = from_snapshot(&snapshot, SystemTime::UNIX_EPOCH).samples;
+        assert!(
+            samples
+                .iter()
+                .all(|s| s.metric.float || s.value.fract() == 0.0),
+            "a fraction in a metric written as an integer"
+        );
         let value = |name: &str| {
             samples
                 .iter()
@@ -387,6 +489,12 @@ mod tests {
         assert_eq!(value("flwrs.cluster.scenes.taken").unwrap().1, 2.0);
         assert_eq!(value("flwrs.cluster.scenes.handover").unwrap().1, 900.0);
         assert_eq!(value("flwrs.cluster.scenes.unplaced").unwrap().1, 1.0);
+        assert_eq!(value("flwrs.cluster.moves.failover").unwrap().1, 4.0);
+        assert_eq!(value("flwrs.cluster.moves.manual").unwrap().1, 0.0);
+        assert_eq!(value("flwrs.cluster.imbalance").unwrap().1, 0.25);
+        assert_eq!(value("flwrs.cluster.load").unwrap().1, 0.5);
+        assert_eq!(value("flwrs.cluster.load.cpu").unwrap().1, 0.5);
+        assert!(value("flwrs.cluster.load.scenes").is_none(), "no limit");
         snapshot.cluster.as_mut().unwrap().scenes_unplaced = None;
         let samples = from_snapshot(&snapshot, SystemTime::UNIX_EPOCH).samples;
         assert!(

@@ -47,7 +47,7 @@ Binary data is base64 with `"encoding": "base64"`. Poll again with `next_cursor`
 
 ## Delivery
 
-`delivered` is at least once to *some* subscriber: the first one that takes an event acks it, so with several subscribers on a channel the others get it too only if they're connected (or resume within the ring). Restarts lose the ring (memory only) but not unacked events: the hub delivers them again. When the node stops, waiting events are refused at once (the SDK's shutdown hint), so a stop isn't held up.
+`delivered` is at least once to *some* subscriber: the first one that takes an event acks it, so with several subscribers on a channel the others get it too only if they're connected (or resume within the ring). Restarts lose the ring (memory only) but not unacked events: the hub delivers them again. So does a move to another server of a cluster: subscribers resuming there with an earlier id get a gap. When the node stops, waiting events are refused at once (the SDK's shutdown hint), so a stop isn't held up.
 
 ## Footprint
 

@@ -1,6 +1,6 @@
 use crate::modules::node_config::SceneDefaults;
 use crate::modules::scene::service::{EdgeRow, ListFilters, NodeRow, NodeUpload, PluginUse, Scene};
-use crate::storage::{EdgeValues, NodeValues, ScenePageRow, Store, TunnelNodeRow};
+use crate::storage::{EdgeValues, NodeValues, SceneNameRow, ScenePageRow, Store, TunnelNodeRow};
 
 use super::rows::{self, at, col};
 use super::{Result, TableNames, all, exec, json_text, now, one, opt, v};
@@ -263,15 +263,25 @@ pub(super) async fn scene_page(c: &mut Conn, filters: &ListFilters) -> Result<Ve
     .await
 }
 
-pub(super) async fn scene_names(c: &mut Conn, ids: &[String]) -> Result<Vec<(String, String)>> {
+pub(super) async fn scene_names(c: &mut Conn, ids: &[String]) -> Result<Vec<SceneNameRow>> {
     let mut out = vec![];
     for chunk in ids.chunks(500) {
         let sql = format!(
-            "SELECT id, \"name\" FROM scenes WHERE id IN ({})",
+            "SELECT s.id, s.\"name\", k.mobility FROM scenes s \
+             LEFT JOIN scene_checks k ON k.scene_id = s.id WHERE s.id IN ({})",
             vec!["?"; chunk.len()].join(", ")
         );
         let values = chunk.iter().map(|id| v(id.clone())).collect();
-        out.extend(all(c, &sql, values, |r| Ok((at(r, 0)?, at(r, 1)?))).await?);
+        out.extend(
+            all(c, &sql, values, |r| {
+                Ok(SceneNameRow {
+                    id: at(r, 0)?,
+                    name: at(r, 1)?,
+                    mobility: at(r, 2)?,
+                })
+            })
+            .await?,
+        );
     }
     Ok(out)
 }

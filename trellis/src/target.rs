@@ -71,6 +71,14 @@ pub struct Target {
 }
 
 impl Target {
+    /// Whether the node keeps its state on the server (manifest `state` and
+    /// its setting): then the fake hub enables `STATE`.
+    pub fn keeps_state_on_server(&self) -> bool {
+        self.manifest.state.as_ref().is_some_and(|s| {
+            s.kind_for(&self.launch_args) == flwrs_plugin::package::StateKind::Server
+        })
+    }
+
     /// A plugin package folder (unpacked, with `manifest.json` at its root),
     /// or a package ZIP (unpacked into a temporary folder after the server's
     /// upload checks).

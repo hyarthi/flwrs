@@ -82,3 +82,59 @@ async fn configures() {
         );
     }
 }
+
+/// counter.json with `backend` instead of its SQLite file.
+fn with_backend(backend: serde_json::Value) -> Target {
+    let mut args: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir().join("counter.json")).unwrap())
+            .unwrap();
+    args["backend"] = backend;
+    target().with_launch_args(args).unwrap()
+}
+
+async fn run(target: Target, file: &str) {
+    let mut tester = Tester::new(target);
+    let result = tester.run_file(&dir().join(file)).await;
+    assert_eq!(
+        result.outcome,
+        Outcome::Pass,
+        "{}",
+        flwrs_trellis::testing::report(std::slice::from_ref(&result))
+    );
+}
+
+#[tokio::test]
+async fn behaves_on_the_server() {
+    run(
+        with_backend(serde_json::json!({"type": "server"})),
+        "node.test.toml",
+    )
+    .await;
+}
+
+/// The node's own tables on every database the test variables name.
+#[tokio::test]
+async fn behaves_on_databases() {
+    use flwrs_plugin_kit::sql::{mysql, postgres, testing::test_name};
+    let mut servers = vec![];
+    if let Some(pg) = postgres::test_config() {
+        let schema = test_name();
+        let cleanup = postgres::drop_later(&pg, &schema);
+        servers.push(("postgres", pg.url.clone(), schema, cleanup));
+    }
+    for var in ["FLWRS_TEST_MYSQL", "FLWRS_TEST_MARIADB"] {
+        let Ok(url) = std::env::var(var) else {
+            continue;
+        };
+        let schema = test_name();
+        let cleanup = mysql::drop_later(&url, &schema);
+        servers.push(("mysql", url, schema, cleanup));
+    }
+    for (kind, url, schema, _cleanup) in servers {
+        for (file, name) in [("node.test.toml", "kv"), ("fenced.test.toml", "kv_fenced")] {
+            let backend = serde_json::json!({"type": "database", "connection":
+                {"type": kind, "url": url, "tls": "disable"}, "schema": schema, "name": name});
+            run(with_backend(backend), file).await;
+        }
+    }
+}

@@ -42,6 +42,12 @@ pub(crate) struct SceneCheckResponse {
     #[serde(default)]
     pub reservations:
         std::collections::BTreeMap<String, Vec<crate::modules::reservations::Declared>>,
+    /// In cluster mode: what moving the scene to another instance would
+    /// lose (`lossless`, `drainable`: delivered first by a drain-move,
+    /// `lossy`: state in node folders), by node, and whether automatic
+    /// rebalancing may move it (`allow_lossy_moves`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mobility: Option<crate::modules::scene::mobility::SceneMobility>,
 }
 
 impl From<SceneCheck> for SceneCheckResponse {
@@ -53,6 +59,7 @@ impl From<SceneCheck> for SceneCheckResponse {
             threads: check.threads,
             devices: check.devices,
             reservations: check.reservations,
+            mobility: check.mobility,
         }
     }
 }

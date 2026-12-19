@@ -62,6 +62,9 @@ impl QueueBackend for SqliteQueues {
                 continue;
             }
             let scene = entry.file_name().to_string_lossy().into_owned();
+            if scene == crate::modules::director::tunnel_log::TUNNELS_DIR {
+                continue; // tunnel logs: not node queues
+            }
             let Some(nodes) = live.get(&scene) else {
                 match tokio::fs::remove_dir_all(&path).await {
                     Ok(()) => removed += 1,

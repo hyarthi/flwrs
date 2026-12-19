@@ -335,6 +335,7 @@ mod tests {
             instance_id: owner.map(Into::into),
             problem: None,
             assign_time: None,
+            ..Default::default()
         }
     }
 

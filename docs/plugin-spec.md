@@ -86,9 +86,10 @@ script-transform-0.1.0-multi.zip
 | `launch_args_schema` | no | A JSON Schema (draft 2020-12) of a node's settings. External `$ref`s aren't resolved. |
 | `launch_args_style` | no | `flags` (default; a node's settings are a JSON object) or `positional` (a list of strings, passed as they are; no annotations). |
 | `payload_schemas` | by type | `in` for a SINK, `out` for a SOURCE, both for a TRANSFORM. Each is either a path to a `SchemaDefinition` in proto3 JSON (`{"fields": [{"key": "url", "type": "STRING"}]}`), or `{"from_launch_args": "<JSON pointer>", "default": "<path>"?}`: the node's own schema, from its settings ([section 3.5](#35-per-node-payload-schemas)). The plugin MUST declare exactly the schemas in effect in `Initialize`. |
-| `runtime_defaults` | no | Defaults for the node's runtime settings (timeouts, restarts, queue, delivery, `is_critical_path`); same keys as a node's `config.runtime`. `is_critical_path` says whether a node of this plugin is critical unless the user changes it (default `false`). When a critical node fails for good, the scene goes to `FAILED`. Any other failed node is marked `FAILED` and taken offline: producers stop routing to it, what's queued for it is kept, the scene runs on, and the next reload relaunches it. |
-| `threads` | no | How the plugin takes a **core count**: `{"via": "arg" \| "env", "name", "value"?}`, e.g. `{"via": "arg", "name": "threads"}` (the Rust SDK's `--threads`), `{"via": "env", "name": "GOMAXPROCS"}`, or `{"via": "env", "name": "JAVA_TOOL_OPTIONS", "value": "-XX:ActiveProcessorCount={n}"}` (`value` is a template, default `{n}`). See [section 5.5](#55-the-core-count). A name a launch arg also uses, a bootstrap argument, or an `FLWRS_*` variable is refused. |
+| `runtime_defaults` | no | Defaults for the node's runtime settings (timeouts, restarts, queue, delivery, `is_critical_path`); same keys as a node's `config.runtime`, but for `queue.store` and `allow_lossy_moves` (the server's and the scene's choices). `is_critical_path` says whether a node of this plugin is critical unless the user changes it (default `false`). When a critical node fails for good, the scene goes to `FAILED`. Any other failed node is marked `FAILED` and taken offline: producers stop routing to it, what's queued for it is kept, the scene runs on, and the next reload relaunches it. |
+| `threads` | no | How the plugin takes a **core count**: `{"via": "arg" \| "env", "name", "value"?}`, e.g. `{"via": "arg", "name": "threads"}` (the Rust SDK's `--threads`), `{"via": "env", "name": "GOMAXPROCS"}`, or `{"via": "env", "name": "JAVA_TOOL_OPTIONS", "value": "-XX:ActiveProcessorCount={n}"}` (`value` is a template, default `{n}`). See [section 5.5](#55-the-thread-count). A name a launch arg also uses, a bootstrap argument, or an `FLWRS_*` variable is refused. |
 | `configurator` | no | `{"executable", "fields"}`: a program in the package that sets some of a node's settings from its others, e.g. an out schema derived from an OpenAPI document ([section 3.6](#36-configured-settings-the-configurator)). A remote plugin definition gives only `fields` (its nodes' endpoints run it, [section 4.1](#41-configuring-a-remote-node)). Version 2 and later. |
+| `state` | no | Whether its nodes keep state, and where: on the server, in a store of the plugin's own, or in the node's folder ([section 2.3](#23-state)). Version 2 and later. |
 | `ui` | no | How a UI presents the plugin: `icon` (an `.svg` or `.png` in the package), `categories` (free tags, 1 to 64 characters, no duplicates), `color` (`#RRGGBB`), `docs` (a Markdown file in the package). |
 | `x-…` | no | Top-level fields starting with `x-` are ignored, with a warning at upload. Any other unknown field is an error. |
 
@@ -160,6 +161,34 @@ A plugin that needs something the server doesn't detect itself (a library, a dri
 | `interval_s` | no | Run it again this often (≥ 1 s), e.g. for devices that come and go. Else at install and whenever the server's probes run. |
 
 A package's probes run when it's uploaded, before its target is chosen, and then with the server's own probes for as long as the plugin is installed. What they report counts for every plugin, so a probe should report facts about the machine, not decisions about its own plugin. A probe that fails adds nothing (its error is shown with the capabilities); it doesn't stop the install, unless no target fits without it.
+
+### 2.3 State
+
+A plugin whose nodes keep state (counters, windows, read positions, which records were seen) says so, and says where a node keeps it, so the server knows what moving the node to another server of a cluster ([cluster.md](cluster.md)) would lose:
+
+```json
+"state": {
+  "setting": "/state/backend",
+  "values": { "server": "server", "postgres": "durable", "mysql": "durable", "sqlite": "local" },
+  "default": "server",
+  "lossless_drain": false
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `setting` | A JSON pointer into a node's settings: the setting that chooses where its state lives. Absent: every node keeps it as `default` says. Must start with `/`. |
+| `values` | The setting's values (strings as they are, booleans and numbers written out: `"true"`, `"3"`) and where each keeps the state. Needs `setting`. |
+| `default` | For a node whose setting is unset or has a value not listed: `server`, `durable` or `local` (the default). |
+| `lossless_drain` | Whether a node, once drained (nothing queued for it, nothing in flight), holds nothing a move would lose, even with `local` state (e.g. state that only lasts while events pass through). Default `false`. |
+
+Where the state lives:
+
+- `server`: the hub keeps it, in the server's state store ([protocol, section 22](protocol.md#22-state-capability-state)). The plugin offers `STATE`, and the hub enables it for this node. It follows the node anywhere in a cluster. Each read and commit is a round trip through the hub, so it costs more under load than a store of the plugin's own.
+- `durable`: a store the plugin talks to itself, outside the node's machine (a database, Redis). It follows the node, provided every server can reach the store. The plugin must refuse writes of an earlier owner of the node there, by the ownership epoch it gets with each connection (`InitializeResponse.fence`, [protocol, section 23](protocol.md#23-fencing-a-plugins-own-store)).
+- `local`: the node's folder ([section 5.3](#53-the-node-folder)). Kept across restarts, but lost when the node moves to another server.
+
+Changing where a node keeps its state starts it over: the state isn't carried from one place to the other. The server warns about it: a node save that changes it (to another kind, or to another value of `setting` with `durable` state, e.g. Redis → a database) answers with a warning (`warnings` in the node), and a draft's check lists each node whose state the draft would move.
 
 ## 3. Node settings: the launch-args schema
 

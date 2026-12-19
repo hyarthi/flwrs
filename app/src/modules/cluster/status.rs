@@ -72,6 +72,26 @@ pub(crate) async fn merged(rt: &Runtime, local: Overview) -> Overview {
     merge(&rt.settings().instance_id, local, reports, &live, now)
 }
 
+/// `id`'s part of a cluster's overview, from what it reported `age_ms` ago.
+pub(crate) fn instance_overview(id: &str, age_ms: i64, overview: &Overview) -> InstanceOverview {
+    InstanceOverview {
+        instance_id: id.to_string(),
+        age_ms,
+        stale: age_ms > STALE_AFTER.as_millis() as i64,
+        hub_address: overview.hub_address.clone(),
+        hub_connections: overview.hub_connections.clone(),
+        queued_memory: overview.queued_memory.clone(),
+        spill_memory: overview.spill_memory.clone(),
+        spill_disk: overview.spill_disk.clone(),
+        process: overview.process,
+        scenes: overview
+            .scenes
+            .iter()
+            .filter(|s| s.state != SceneState::Stopped)
+            .count(),
+    }
+}
+
 /// [`merged`]'s rule, pure: `me`'s `local` overview (fresh) and the
 /// reports of the other `live` instances. A scene several instances
 /// report (while it moves) is shown once: the one running it, else the
@@ -83,13 +103,19 @@ pub(crate) fn merge(
     live: &BTreeSet<String>,
     now: i64,
 ) -> Overview {
-    let mut parts: Vec<(String, i64, Overview)> = vec![(me.to_string(), 0, local)];
+    // Id, age, when it was taken, the overview.
+    let mut parts: Vec<(String, i64, i64, Overview)> = vec![(me.to_string(), 0, now, local)];
     for report in reports {
         if report.instance_id == me || !live.contains(&report.instance_id) {
             continue;
         }
         match serde_json::from_value::<Overview>(report.report) {
-            Ok(overview) => parts.push((report.instance_id, report.age_ms.max(0), overview)),
+            Ok(overview) => parts.push((
+                report.instance_id,
+                report.age_ms.max(0),
+                report.time_ms,
+                overview,
+            )),
             Err(err) => log::debug!(
                 "Cluster mode: instance {}'s status report doesn't read: {err}",
                 report.instance_id
@@ -99,9 +125,9 @@ pub(crate) fn merge(
     let stale_after = STALE_AFTER.as_millis() as i64;
     let mut scenes: BTreeMap<String, SceneSummary> = BTreeMap::new();
     let mut instances = vec![];
-    let mut total = parts[0].2.clone();
+    let mut total = parts[0].3.clone();
     total.scenes.clear();
-    for (i, (id, age_ms, overview)) in parts.into_iter().enumerate() {
+    for (i, (id, age_ms, time_ms, overview)) in parts.into_iter().enumerate() {
         let stale = age_ms > stale_after;
         if i > 0 {
             for (sum, add) in [
@@ -117,25 +143,15 @@ pub(crate) fn merge(
             sum.pending += add.pending;
             sum.refused_busy += add.refused_busy;
             sum.failed_handshakes += add.failed_handshakes;
+            // The instances' server processes, added up.
+            if let Some(add) = overview.process {
+                total.process.get_or_insert_with(Default::default).add(add);
+            }
         }
-        instances.push(InstanceOverview {
-            instance_id: id.clone(),
-            age_ms,
-            stale,
-            hub_address: overview.hub_address,
-            hub_connections: overview.hub_connections,
-            queued_memory: overview.queued_memory,
-            spill_memory: overview.spill_memory,
-            spill_disk: overview.spill_disk,
-            scenes: overview
-                .scenes
-                .iter()
-                .filter(|s| s.state != SceneState::Stopped)
-                .count(),
-        });
+        instances.push(instance_overview(&id, age_ms, &overview));
         for mut scene in overview.scenes {
             scene.instance_id = Some(id.clone());
-            scene.sample_time = Some(now - age_ms);
+            scene.sample_time = Some(time_ms);
             scene.stale = stale;
             let keep = match scenes.get(&scene.scene_id) {
                 None => true,
@@ -170,9 +186,7 @@ mod tests {
             emitted,
             received: 0,
             dropped: 0,
-            instance_id: None,
-            sample_time: None,
-            stale: false,
+            ..Default::default()
         }
     }
 
@@ -182,6 +196,7 @@ mod tests {
             limit_bytes: 100,
         };
         Overview {
+            process: None,
             hub_address: hub.into(),
             hub_connections: Default::default(),
             queued_memory: usage.clone(),
@@ -198,6 +213,7 @@ mod tests {
             incarnation: format!("{id}1"),
             report: serde_json::to_value(overview).unwrap(),
             age_ms,
+            time_ms: 100_000 - age_ms,
         }
     }
 
@@ -278,6 +294,7 @@ mod tests {
             incarnation: "b1".into(),
             report: json!({"scenes": "no"}),
             age_ms: 0,
+            time_ms: 0,
         };
         let merged = merge("a", local, vec![bad], &live, 0);
         assert_eq!(merged.instances.unwrap().len(), 1);
@@ -304,6 +321,7 @@ mod tests {
                 ],
             }),
             age_ms: 0,
+            time_ms: 0,
         };
         let merged = merge("a", local, vec![other], &live, 0);
         let ids: Vec<&str> = merged.scenes.iter().map(|s| s.scene_id.as_str()).collect();

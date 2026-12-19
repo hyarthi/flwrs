@@ -41,6 +41,11 @@ message MsgCode {
     RESERVE = 18;             // Reserve               plugin -> hub (capability RESERVATIONS)
     RESERVE_RESULT = 19;      // ReserveResult         hub -> plugin (capability RESERVATIONS)
     RELEASE = 20;             // Release               plugin -> hub (capability RESERVATIONS)
+    STATE_GET = 21;           // StateGet              plugin -> hub (capability STATE)
+    STATE_SCAN = 22;          // StateScan             plugin -> hub (capability STATE)
+    STATE_OUTBOX = 23;        // StateOutbox           plugin -> hub (capability STATE)
+    STATE_COMMIT = 24;        // StateCommit           plugin -> hub (capability STATE)
+    STATE_RESULT = 25;        // StateResult           hub -> plugin (capability STATE)
   }
 }
 
@@ -117,6 +122,10 @@ message Capability {
     // The plugin follows a redirect: a hub may answer its Initialize with
     // Shutdown naming another hub to connect to (Shutdown.redirect).
     REDIRECT = 6;
+    // The node's state kept by the hub (a store the server provides):
+    // STATE_GET, STATE_SCAN, STATE_OUTBOX, STATE_COMMIT and STATE_RESULT.
+    // The hub enables it only for nodes set to keep their state there.
+    STATE = 7;
   }
 }
 
@@ -149,6 +158,17 @@ message Initialize {
   uint32 max_unacked = 10;
   // With EVENT_LOG: what the plugin's event log can do.
   EventLogFeatures event_log = 11;
+  // With STATE: how the hub keeps the node's outbox.
+  StateOptions state = 12;
+}
+
+// How the hub keeps a node's outbox records (STATE).
+message StateOptions {
+  // The most recent outbox records kept for redeliveries; older ones go.
+  // 0 = the hub's default (10 000); at most 1 000 000.
+  uint64 outbox_window = 1;
+  // Records older than this go too. 0 = no age limit.
+  uint64 outbox_ttl_ms = 2;
 }
 
 // What a plugin's event log can do beyond the required queries.
@@ -169,6 +189,11 @@ message InitializeResponse {
   // With ACKS, for a consumer: the window the hub will use (at most the
   // plugin's max_unacked).
   uint32 max_unacked = 4;
+  // The node's ownership epoch, fixed for this connection: a plugin keeping
+  // state in a durable store of its own fences its writes with it, so a
+  // previous owner (in a cluster, after the node's scene moved) can't write
+  // over the new owner's. 0 = no fencing (a single server).
+  uint64 fence = 5;
 }
 
 // ---------------------------------------------------------------------------
@@ -467,4 +492,99 @@ message ReserveResult {
 // those its settings declare). Empty = every one. Not answered.
 message Release {
   repeated Resource resources = 1;
+}
+
+// ---------------------------------------------------------------------------
+// State (capability STATE)
+// ---------------------------------------------------------------------------
+//
+// A keyed store per node, kept by the hub. Each request carries a
+// request_id the plugin chooses; the hub answers each with one StateResult
+// carrying the same id, in any order. At most 16 requests may be
+// outstanding. Reads see committed state only.
+
+// Plugin -> hub: the committed, unexpired values of these keys (absent keys
+// are left out of the result).
+message StateGet {
+  uint64 request_id = 1;
+  repeated string keys = 2;
+}
+
+// Plugin -> hub: the committed, unexpired entries with from <= key < to (by
+// the keys' UTF-8 bytes), in key order, at most `limit` (1..10 000).
+// An empty `to` = no upper bound.
+message StateScan {
+  uint64 request_id = 1;
+  string from = 2;
+  string to = 3;
+  uint32 limit = 4;
+}
+
+// Plugin -> hub: the data recorded with an outbox id (a redelivered event's
+// stored outputs), if it's still kept.
+message StateOutbox {
+  uint64 request_id = 1;
+  string id = 2;
+}
+
+// One key's change in a commit.
+message StateChange {
+  string key = 1;
+  // The new value (ignored when `delete`).
+  bytes value = 2;
+  // Remove the key.
+  bool delete = 3;
+  // The value expires this long after the commit (the hub's clock).
+  // 0 = kept until changed or deleted.
+  uint64 ttl_ms = 4;
+}
+
+// Plugin -> hub: apply every change and record the outbox entry at once, or
+// nothing. Refused (ALREADY_APPLIED, with the recorded data) when the outbox
+// id is already recorded.
+message StateCommit {
+  uint64 request_id = 1;
+  repeated StateChange changes = 2;
+  // Empty = no outbox record.
+  string outbox_id = 3;
+  bytes outbox_data = 4;
+}
+
+message StateStatus {
+  enum Enum {
+    UNDEFINED = 0;
+    OK = 1;
+    // StateCommit: the outbox id was recorded before; nothing was applied.
+    ALREADY_APPLIED = 2;
+    // The request is wrong, or a limit refused it; `message` says which.
+    REFUSED = 3;
+    // The node's scene is owned elsewhere now: the plugin must stop (the hub
+    // shuts it down).
+    FENCED = 4;
+    // The store didn't answer; try again later.
+    UNAVAILABLE = 5;
+  }
+}
+
+message StateEntry {
+  string key = 1;
+  bytes value = 2;
+}
+
+// Hub -> plugin: the answer to one state request.
+message StateResult {
+  uint64 request_id = 1;
+  StateStatus.Enum status = 2;
+  string message = 3;
+  // StateGet, StateScan: the entries found.
+  repeated StateEntry entries = 4;
+  // StateScan: more entries in the range past the last one.
+  bool more = 5;
+  // StateOutbox: the id was found; ALREADY_APPLIED: always.
+  bool found = 6;
+  bytes outbox_data = 7;
+  // StateCommit (OK): the node's totals afterwards: its keys, and the bytes
+  // of its keys and values.
+  uint64 usage_keys = 8;
+  uint64 usage_bytes = 9;
 }

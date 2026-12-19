@@ -70,6 +70,9 @@ written in time; open batches are written when the node stops. A batch that
 can't be written for now (a full disk) is tried again every 5 s, new records
 joining it; one that never can be (`if_exists: fail` with the file there, a
 record the format can't hold) is kept in `.flwrs-file-sink/failed/` and logged.
+In a cluster the spool stays with the server: a scene moved elsewhere stops
+the node gracefully first, so its batches are written; only after a crash
+does a batch wait there until the node runs on that server again.
 
 On an object store, a batch's file of 16 MiB or more is uploaded in parts,
 and what's uploaded is noted beside its spool file: an upload cut off (the

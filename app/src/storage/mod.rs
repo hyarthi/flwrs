@@ -496,12 +496,13 @@ pub(crate) trait SceneOps: Send {
     /// counts and its stored check.
     async fn scene_page(&mut self, filters: &ListFilters) -> Result<Vec<ScenePageRow>, StoreError>;
 
-    /// `(id, name)` of the scenes named (the ones there are).
+    /// The scenes named (the ones there are): name, and what their stored
+    /// check says a move would lose.
     #[cfg_attr(
         not(feature = "cluster"),
         allow(dead_code, reason = "the cluster page's placements")
     )]
-    async fn scene_names(&mut self, ids: &[String]) -> Result<Vec<(String, String)>, StoreError>;
+    async fn scene_names(&mut self, ids: &[String]) -> Result<Vec<SceneNameRow>, StoreError>;
 
     /// How many scenes match `filters.search` (its offset and limit aside).
     async fn count_scenes(&mut self, filters: &ListFilters) -> Result<i64, StoreError>;
@@ -918,6 +919,19 @@ pub(crate) struct StoredCheck {
     pub warnings: Vec<String>,
 }
 
+/// A scene's name, and its stored check's mobility.
+#[derive(Debug, Clone)]
+#[cfg_attr(
+    not(feature = "cluster"),
+    allow(dead_code, reason = "the cluster page's placements")
+)]
+pub(crate) struct SceneNameRow {
+    pub id: String,
+    pub name: String,
+    /// JSON (`scene::mobility::SceneMobility`); none outside cluster mode.
+    pub mobility: Option<String>,
+}
+
 /// A scene's check to store.
 #[derive(Debug, Clone)]
 pub(crate) struct CheckRow {
@@ -929,6 +943,9 @@ pub(crate) struct CheckRow {
     pub warnings: Vec<String>,
     /// `2 problems: <the first>`; none without problems.
     pub summary: Option<String>,
+    /// What a move would lose, as JSON (`scene::mobility::SceneMobility`);
+    /// none outside cluster mode.
+    pub mobility: Option<String>,
 }
 
 /// What the director reports of a scene it runs.

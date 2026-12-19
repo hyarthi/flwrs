@@ -33,6 +33,9 @@ serde.workspace = true
 serde_json.workspace = true
 prost.workspace = true # stored values and outputs (protobuf)
 rusqlite.workspace = true
+# The server and database state backends (the kit's node state, its
+# per-node tables on PostgreSQL / MySQL, fenced).
+flwrs-plugin-kit = { workspace = true, features = ["node-state-postgres", "node-state-mysql"] }
 
 [dev-dependencies]
 jsonschema.workspace = true # the launch-args schema against the CLI

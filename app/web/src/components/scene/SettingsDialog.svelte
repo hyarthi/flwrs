@@ -8,6 +8,7 @@
   import { groupEdit, groupsOf, isEditable, membersByGroup, movedMembership, rowProblems, toRows, withGroups } from '../../lib/groups';
   import GroupEditor from './GroupEditor.svelte';
   import { getInfo, type ServerInfo } from '../../lib/server';
+  import { cluster } from '../../lib/cluster.svelte';
 
   let { view, onclose }: { view: SceneView; onclose: () => void } = $props();
 
@@ -20,6 +21,8 @@
   let remoteAuth = $state<'' | 'token' | 'mtls'>(current.defaults.remote_auth ?? '');
   /** '' = the server's default (TLS required when the hub has a TLS listener). */
   let requireTls = $state<'' | 'true' | 'false'>(current.defaults.require_tls === undefined ? '' : String(current.defaults.require_tls) as 'true' | 'false');
+  let allowLossy = $state(current.defaults.allow_lossy_moves ?? false);
+  let drainTimeout = $state(current.defaults.drain_timeout ?? '');
 
   // Groups: edited as rows; members follow a rename or a delete on save.
   const graph = untrack(() => view.draft?.nodes ?? view.nodes);
@@ -51,6 +54,14 @@
         name: name.trim(),
         max_hops: typeof maxHops === 'number' ? maxHops : null,
         defaults: {
+          // What the form doesn't edit is kept as it is.
+          ...Object.fromEntries(
+            Object.entries(current.defaults).filter(
+              ([k]) => !['durable', 'queue_store', 'remote_auth', 'require_tls', 'allow_lossy_moves', 'drain_timeout'].includes(k),
+            ),
+          ),
+          ...(allowLossy ? { allow_lossy_moves: true } : {}),
+          ...(drainTimeout.trim() ? { drain_timeout: drainTimeout.trim() } : {}),
           ...(durable ? { durable } : {}),
           ...(queueStore ? { queue_store: queueStore } : {}),
           ...(remoteAuth ? { remote_auth: remoteAuth } : {}),
@@ -87,6 +98,15 @@
     <fieldset>
       <legend>Defaults for the scene’s nodes</legend>
       <label class="check"><input type="checkbox" bind:checked={durable} />Durable queues (events survive a restart) <span class="muted">(default: off)</span></label>
+      {#if cluster.instanceId}
+        <label class="check" title="A move to another instance would lose what nodes keep in their folders (their state set to local). Failover and drains move the scene whatever this says.">
+          <input type="checkbox" bind:checked={allowLossy} />Rebalancing may move the scene even when nodes would lose their local state <span class="muted">(default: off)</span>
+        </label>
+        <label class="field" title="When the scene moves to another instance, its sources stop and what's in its memory and spill queues is delivered first, for at most this long; then it moves on and what's left is lost.">
+          Longest wait for its queues to empty before a move
+          <input class="input" bind:value={drainTimeout} placeholder="The cluster's drain_timeout (e.g. 30s, 5m)" />
+        </label>
+      {/if}
       <label class="field">
         Spill and durable queues keep their events in
         <select class="input" bind:value={queueStore}>

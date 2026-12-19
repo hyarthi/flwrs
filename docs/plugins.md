@@ -58,14 +58,26 @@ Ready-made nodes with plain settings, no code: each runs the accumulator, and it
 | [SQL writer](../plugins/sql_sink) | `sql-sink` | Writes events to a SQL database (PostgreSQL, MySQL, MariaDB or a SQLite file): rows of a table inserted, upserted or deleted, or a statement per event, in batches of one transaction (a refused event fails alone). |
 | [Serial sink](../plugins/serial_sink) | `serial-sink` | Writes events to a device as commands, encoded by the packet schema or Lua, acknowledged by the device's reply. Local and remote (`serial-sink-remote`) flavours. |
 
+## Where a node keeps its state
+
+The plugins that remember something per node (the script transform, the accumulator and its presets, the kv transform, the file source, the SQL source and the change stream's MySQL / MariaDB position) let each node choose where with its `state.backend` setting (the kv transform: its `backend`):
+
+| Backend | Where | When the scene moves to another server of a cluster |
+|---|---|---|
+| `local` (the default) | A file in the node's folder. The fastest. | The node starts over (its state stays behind). |
+| `server` | The server's state store (`[plugins] state_store`, [configuration](configuration.md)). Nothing to set up. | It goes with the node. Each read and write is a round trip through the hub, so it costs more under load than the other two. |
+| `database` | Tables of the node's own (a set per node, so nodes don't slow each other down) in a PostgreSQL or MySQL / MariaDB database: `state.database` names the connection (as the SQL plugins' `connection`), the `schema` (the database, for MySQL) and whether it may be made (`create_schema`, default true; else a missing one is a pre-flight problem). Its password is the `state_password` secret, its TLS files the `state_tls_ca` / `state_tls_cert` / `state_tls_key` uploads. | It goes with the node, as long as every server reaches the database. A node that has moved can't write over its successor's state (each commit checks the node's ownership epoch). |
+
+A node's tables are named after its id (`state.database.name` overrides that, e.g. for remote nodes sharing a remote id). Removing a node doesn't drop them: that's the database's administrator's job. Changing a node's backend starts its state over: nothing is copied from one place to the other (the save that changes it says so, and so does the draft's check). The kv transform's keys follow the same rules, so they're the node's alone; nodes that share keys use Redis.
+
 ## Built into the server
 
 These run inside the server: nothing to install, and they can't be upgraded or deleted. They're listed with the plugins (in the palette's *Flow* category).
 
 | Node type | Id | What it does |
 |---|---|---|
-| Tunnel sink | `flwrs.tunnel-sink` | Publishes the events it receives under a broadcast id (unique on the server), to every tunnel source with that id, in this scene or others. Declares the events' payload schema. |
-| Tunnel source | `flwrs.tunnel-source` | Emits the events of the tunnel sink with its broadcast id, through its own edges: a scene's events can feed other scenes, or another part of the same one. |
+| Tunnel sink | `flwrs.tunnel-sink` | Publishes the events it receives under a broadcast id (unique on the server), to every tunnel source with that id, in this scene or others, on this instance or others in a cluster. Declares the events' payload schema and the transport: push (to the sources running) or a log in a store (each source reads it from its own place). |
+| Tunnel source | `flwrs.tunnel-source` | Emits the events of the tunnel sink with its broadcast id, through its own edges: a scene's events can feed other scenes, or another part of the same one. From a log, it starts from now or the log's start (`start_from`), then reads on from its place. |
 | Error catch | `flwrs.error-catch` | Turns failures in its scene into events: dead letters, mapping errors and plugin errors (and, when asked, dropped events and node failures), from every node or chosen nodes and groups. A failed event's trace goes on, and its payload comes along as JSON. |
 
 Any node with an output can also be sent test events (**inject**), once or on a repeat, from its node window or the API; that's a server feature, not a node type.

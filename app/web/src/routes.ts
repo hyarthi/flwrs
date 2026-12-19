@@ -8,6 +8,7 @@ import PluginPage from './pages/PluginPage.svelte';
 import RemotePluginWizardPage from './pages/RemotePluginWizardPage.svelte';
 import ServerPage from './pages/ServerPage.svelte';
 import ClusterPage from './pages/ClusterPage.svelte';
+import InstancePage from './pages/InstancePage.svelte';
 import LoginPage from './pages/LoginPage.svelte';
 
 export interface RouteDef {
@@ -44,6 +45,8 @@ export const routes: RouteDef[] = [
   { pattern: '/cluster', component: ClusterPage, title: 'Cluster', section: 'cluster', props: { tab: 'instances' }, group: 'cluster' },
   { pattern: '/cluster/scenes', component: ClusterPage, title: 'Cluster', section: 'cluster', props: { tab: 'scenes' }, group: 'cluster' },
   { pattern: '/cluster/issues', component: ClusterPage, title: 'Cluster', section: 'cluster', props: { tab: 'issues' }, group: 'cluster' },
+  { pattern: '/cluster/rebalance', component: ClusterPage, title: 'Cluster', section: 'cluster', props: { tab: 'rebalance' }, group: 'cluster' },
+  { pattern: '/cluster/instances/by-id/:id', component: InstancePage, title: 'Instance', section: 'cluster' },
   { pattern: '/server', component: ServerPage, title: 'Server', section: 'server' },
   { pattern: '/login', component: LoginPage, title: 'Log in', bare: true },
 ];

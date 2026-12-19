@@ -66,7 +66,7 @@ pub(in crate::modules::scene::service) struct SubmitWait {
 
 /// How the first check of a submit came out.
 enum First {
-    Committed(Scene),
+    Committed(Box<Scene>),
     Waiting,
     Refused(ServiceError),
 }
@@ -244,7 +244,7 @@ impl Service {
             first_tx,
         ));
         match first.await {
-            Ok(First::Committed(scene)) => Ok(Submitted::Committed(scene)),
+            Ok(First::Committed(scene)) => Ok(Submitted::Committed(*scene)),
             Ok(First::Waiting) => Ok(Submitted::Waiting(self.get_scene(scene_id).await?)),
             Ok(First::Refused(e)) => Err(e),
             Err(_) => Err(ServiceError::Unknown("the pre-flight task ended".into())),
@@ -365,7 +365,7 @@ impl Service {
                     Err(e) => Err(e),
                 };
                 match committed {
-                    Ok(scene) => First::Committed(scene),
+                    Ok(scene) => First::Committed(Box::new(scene)),
                     Err(e) => {
                         let message = match &e {
                             ServiceError::Conflict(m, details) if !details.is_empty() => {

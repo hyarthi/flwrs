@@ -3,7 +3,7 @@ use flwrs_plugin::source::runner::{SourceRunner, SourceRunnerConfig};
 use flwrs_plugin_kit::sql::mysql::Mysql;
 use flwrs_plugin_kit::sql::postgres::Postgres;
 use flwrs_plugin_kit::sql::postgres::cdc::Replication;
-use flwrs_sql_cdc::engine::{Engine, STATE_FILE, Source};
+use flwrs_sql_cdc::engine::{CheckpointStore, Engine, STATE_FILE, Source};
 use flwrs_sql_cdc::plugin::SqlCdc;
 use flwrs_sql_cdc::settings::{Args, Form, Server, default_server_id, default_slot};
 use std::process::ExitCode;
@@ -11,7 +11,18 @@ use std::sync::OnceLock;
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    match flwrs_plugin::rt::runtime(args.bootstrap.threads) {
+    // A checkpoint kept by the server or a database is waited for on the
+    // runtime (block_in_place): it needs a second thread.
+    let blocks = args
+        .form()
+        .and_then(|f| Form::parse(&f))
+        .and_then(Form::check)
+        .is_ok_and(|s| s.state.blocks());
+    let threads = match blocks {
+        true => Some(args.bootstrap.threads.unwrap_or(0).max(2)),
+        false => args.bootstrap.threads,
+    };
+    match flwrs_plugin::rt::runtime(threads) {
         Ok(runtime) => runtime.block_on(run(args)),
         Err(e) => {
             eprintln!("Failed to start the runtime: {e}");
@@ -33,6 +44,14 @@ async fn run(args: Args) -> ExitCode {
                 ]);
             };
             let credentials = s.connection.credentials()?;
+            let node = s
+                .state
+                .open(&args.bootstrap.id, &args.state_db.credentials()?)
+                .map_err(|e| vec![e])?;
+            let store = match &node {
+                Some(node) => CheckpointStore::Node(node.clone()),
+                None => CheckpointStore::File(STATE_FILE.into()),
+            };
             // Connected when a run needs it: the plugin starts while the
             // database is down, and its runs are retried meanwhile.
             let source = match &s.server {
@@ -44,19 +63,19 @@ async fn run(args: Args) -> ExitCode {
                         .slot
                         .clone()
                         .unwrap_or_else(|| default_slot(&args.bootstrap.id)),
-                    state: STATE_FILE.into(),
+                    state: store,
                 },
                 Server::Mysql(config) => Source::Mysql {
                     my: Mysql::new(config, &credentials).map_err(|e| vec![e.message])?,
                     server_id: s
                         .server_id
                         .unwrap_or_else(|| default_server_id(&args.bootstrap.id)),
-                    state: STATE_FILE.into(),
+                    state: store,
                 },
             };
-            Ok(Engine::new(source, s, out))
+            Ok((Engine::new(source, s, out), node))
         });
-    let engine = match ready {
+    let (engine, node) = match ready {
         Ok(r) => r,
         Err(problems) => {
             for problem in problems {
@@ -74,6 +93,7 @@ async fn run(args: Args) -> ExitCode {
     let plugin = SqlCdc {
         engine,
         sink: OnceLock::new(),
+        node,
     };
     let mut runner = match SourceRunner::initialize(plugin, config).await {
         Ok(runner) => runner,
@@ -126,6 +146,17 @@ mod package_tests {
         assert_eq!(manifest["configurator"]["fields"], json!(["out_schema"]));
     }
 
+    /// The state's parts are the kit's (`FLWRS_UPDATE=1` rewrites them), and
+    /// the manifest says where each backend keeps the node's checkpoint.
+    #[test]
+    fn state_parts_are_the_kits() {
+        flwrs_plugin_kit::state::node::check_schema_file(&path("schema/launch_args.json"));
+        assert_eq!(
+            json("manifest.json")["state"],
+            flwrs_plugin_kit::state::node::manifest_state(false)
+        );
+    }
+
     #[test]
     fn launch_args_schema_has_the_kits_parts() {
         flwrs_plugin_kit::sql::args::check_schema_file_for(
@@ -151,7 +182,13 @@ mod package_tests {
             .filter(|f| f.via == Via::Env)
             .map(|f| (f.target.as_str(), f.secret))
             .collect();
-        assert_eq!(env, [(flwrs_plugin_kit::sql::PASSWORD_ENV, true)]);
+        assert_eq!(
+            env,
+            [
+                (flwrs_plugin_kit::sql::PASSWORD_ENV, true),
+                (flwrs_plugin_kit::state::node::PASSWORD_ENV, true)
+            ]
+        );
         let from_cli: BTreeSet<String> = Args::command()
             .get_arguments()
             .filter_map(|a| a.get_long().map(str::to_string))

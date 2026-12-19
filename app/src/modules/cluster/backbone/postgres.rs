@@ -1,8 +1,9 @@
 //! The backbone on Postgres (`[db.cluster]` in a Postgres store).
 
 use super::{
-    Assignment, Backbone, Grant, Holder, IssueRow, Joined, LocationClash, LocationHolder,
-    LocationRow, Member, MemberRow, StatusReport, clashes, json, ms, not_holder,
+    AbandonRow, Assignment, Backbone, Grant, Holder, IssueRow, Joined, LocationClash,
+    LocationHolder, LocationRow, Member, MemberRow, MoveOrder, PinRow, SceneLoadRow, StatusReport,
+    clashes, json, ms, not_holder,
 };
 use async_trait::async_trait;
 use flwrs_core::postgres::deadpool_postgres::GenericClient;
@@ -444,6 +445,8 @@ impl Backbone for PostgresBackbone {
                 concat!(
                     "SELECT scene_id, instance_id, problem, ",
                     t!("assign_time"),
+                    ", cause, abandonable, ",
+                    age!("assign_time"),
                     " FROM assignments ORDER BY scene_id"
                 ),
                 &[],
@@ -456,6 +459,9 @@ impl Backbone for PostgresBackbone {
                 instance_id: r.get(1),
                 problem: r.get(2),
                 assign_time: Some(r.get(3)),
+                cause: r.get(4),
+                abandonable: r.get(5),
+                age_ms: Some(r.get(6)),
             })
             .collect())
     }
@@ -486,14 +492,23 @@ impl Backbone for PostgresBackbone {
         }
         for a in set {
             tx.execute(
-                "INSERT INTO assignments (scene_id, instance_id, problem) VALUES ($1, $2, $3)
+                "INSERT INTO assignments (scene_id, instance_id, problem, cause, abandonable)
+                 VALUES ($1, $2, $3, $4, $5)
                  ON CONFLICT (scene_id) DO UPDATE SET
                      instance_id = EXCLUDED.instance_id,
                      problem = EXCLUDED.problem,
+                     cause = EXCLUDED.cause,
+                     abandonable = EXCLUDED.abandonable,
                      assign_time = CASE
                          WHEN assignments.instance_id IS NOT DISTINCT FROM EXCLUDED.instance_id
                          THEN assignments.assign_time ELSE now() END",
-                &[&a.scene_id, &a.instance_id, &a.problem],
+                &[
+                    &a.scene_id,
+                    &a.instance_id,
+                    &a.problem,
+                    &a.cause,
+                    &a.abandonable,
+                ],
             )
             .await?;
         }
@@ -751,6 +766,11 @@ impl Backbone for PostgresBackbone {
             &[&keep],
         )
         .await?;
+        c.execute(
+            "DELETE FROM move_abandons WHERE abandon_time < now() - $1::float8 * interval '1 millisecond'",
+            &[&keep],
+        )
+        .await?;
         Ok(())
     }
 
@@ -773,6 +793,287 @@ impl Backbone for PostgresBackbone {
         Ok(())
     }
 
+    async fn put_loads(&self, loads: &[(String, serde_json::Value)]) -> Result<(), StoreError> {
+        self.put_loads_impl(loads).await
+    }
+
+    async fn abandon_move(
+        &self,
+        scene_id: &str,
+        id: &str,
+        incarnation: &str,
+        epoch: i64,
+    ) -> Result<bool, StoreError> {
+        let mut c = self.pool.get().await?;
+        let tx = c.transaction().await?;
+        let lease = format!("scene/{scene_id}");
+        let held = tx
+            .query_opt(
+                "SELECT 1 FROM leases
+                 WHERE resource = $1 AND owner = $2 AND owner_incarnation = $3 AND epoch = $4
+                   AND expire_time > now()
+                 FOR SHARE",
+                &[&lease, &id, &incarnation, &epoch],
+            )
+            .await?;
+        if held.is_none() {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO move_abandons (scene_id, instance_id, epoch, abandon_time)
+             VALUES ($1, $2, $3, now())
+             ON CONFLICT (scene_id) DO UPDATE SET instance_id = EXCLUDED.instance_id,
+                 epoch = EXCLUDED.epoch, abandon_time = EXCLUDED.abandon_time",
+            &[&scene_id, &id, &epoch],
+        )
+        .await?;
+        bump(&tx).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn move_abandons(&self) -> Result<Vec<AbandonRow>, StoreError> {
+        let c = self.pool.get().await?;
+        let rows = c
+            .query(
+                concat!(
+                    "SELECT scene_id, instance_id, epoch, ",
+                    age!("abandon_time"),
+                    " FROM move_abandons ORDER BY scene_id"
+                ),
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| AbandonRow {
+                scene_id: r.get(0),
+                instance_id: r.get(1),
+                epoch: r.get(2),
+                age_ms: r.get(3),
+            })
+            .collect())
+    }
+
+    async fn clear_abandons(&self, scene_ids: &[String]) -> Result<(), StoreError> {
+        if scene_ids.is_empty() {
+            return Ok(());
+        }
+        let c = self.pool.get().await?;
+        c.execute(
+            "DELETE FROM move_abandons WHERE scene_id = ANY($1)",
+            &[&scene_ids],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn put_rebalance(&self, state: &serde_json::Value) -> Result<(), StoreError> {
+        let c = self.pool.get().await?;
+        c.execute(
+            "INSERT INTO rebalance_state (id, state, update_time) VALUES (1, $1, now())
+             ON CONFLICT (id) DO UPDATE SET state = EXCLUDED.state,
+                 update_time = EXCLUDED.update_time",
+            &[&state.to_string()],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn rebalance_state(&self) -> Result<Option<(serde_json::Value, i64)>, StoreError> {
+        let c = self.pool.get().await?;
+        let row = c
+            .query_opt(
+                concat!(
+                    "SELECT state, ",
+                    age!("update_time"),
+                    " FROM rebalance_state WHERE id = 1"
+                ),
+                &[],
+            )
+            .await?;
+        Ok(row.map(|r| {
+            (
+                serde_json::from_str(r.get::<_, &str>(0)).unwrap_or_default(),
+                r.get(1),
+            )
+        }))
+    }
+
+    async fn order_move(&self, order: &MoveOrder, pin: bool) -> Result<i64, StoreError> {
+        let mut c = self.pool.get().await?;
+        let tx = c.transaction().await?;
+        let target = order.target.to_string();
+        tx.execute(
+            "INSERT INTO move_orders (scene_id, order_id, target, order_time)
+             VALUES ($1, $2, $3, now())
+             ON CONFLICT (scene_id) DO UPDATE SET order_id = EXCLUDED.order_id,
+                 target = EXCLUDED.target, order_time = EXCLUDED.order_time",
+            &[&order.scene_id, &order.order_id, &target],
+        )
+        .await?;
+        if pin {
+            tx.execute(
+                "INSERT INTO scene_pins (scene_id, target, pin_time) VALUES ($1, $2, now())
+                 ON CONFLICT (scene_id) DO UPDATE SET target = EXCLUDED.target,
+                     pin_time = EXCLUDED.pin_time",
+                &[&order.scene_id, &target],
+            )
+            .await?;
+        } else {
+            tx.execute(
+                "DELETE FROM scene_pins WHERE scene_id = $1",
+                &[&order.scene_id],
+            )
+            .await?;
+        }
+        let version = bump(&tx).await?;
+        tx.commit().await?;
+        Ok(version)
+    }
+
+    async fn move_orders(&self) -> Result<Vec<MoveOrder>, StoreError> {
+        let c = self.pool.get().await?;
+        let rows = c
+            .query(
+                "SELECT order_id, scene_id, target FROM move_orders ORDER BY scene_id",
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| MoveOrder {
+                order_id: r.get(0),
+                scene_id: r.get(1),
+                target: json(r.get(2)),
+            })
+            .collect())
+    }
+
+    async fn clear_orders(&self, order_ids: &[String]) -> Result<(), StoreError> {
+        if order_ids.is_empty() {
+            return Ok(());
+        }
+        let c = self.pool.get().await?;
+        c.execute(
+            "DELETE FROM move_orders WHERE order_id = ANY($1)",
+            &[&order_ids],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn pins(&self) -> Result<Vec<PinRow>, StoreError> {
+        let c = self.pool.get().await?;
+        let rows = c
+            .query(
+                "SELECT scene_id, target FROM scene_pins ORDER BY scene_id",
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| PinRow {
+                scene_id: r.get(0),
+                target: json(r.get(1)),
+            })
+            .collect())
+    }
+
+    async fn unpin(&self, scene_id: &str) -> Result<Option<i64>, StoreError> {
+        let mut c = self.pool.get().await?;
+        let tx = c.transaction().await?;
+        let gone = tx
+            .execute("DELETE FROM scene_pins WHERE scene_id = $1", &[&scene_id])
+            .await?;
+        if gone == 0 {
+            return Ok(None);
+        }
+        let version = bump(&tx).await?;
+        tx.commit().await?;
+        Ok(Some(version))
+    }
+
+    async fn prune_pins(
+        &self,
+        keep: &std::collections::HashSet<String>,
+        age: Duration,
+    ) -> Result<u64, StoreError> {
+        let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
+        let c = self.pool.get().await?;
+        Ok(c.execute(
+            "DELETE FROM scene_pins
+             WHERE NOT (scene_id = ANY($1))
+               AND pin_time <= now() - $2::float8 * interval '1 millisecond'",
+            &[&keep, &ms(age)],
+        )
+        .await?)
+    }
+
+    async fn order_rebalance(&self, order_id: &str) -> Result<i64, StoreError> {
+        let mut c = self.pool.get().await?;
+        let tx = c.transaction().await?;
+        tx.execute(
+            "INSERT INTO rebalance_orders (id, order_id, order_time) VALUES (1, $1, now())
+             ON CONFLICT (id) DO UPDATE SET order_id = EXCLUDED.order_id,
+                 order_time = EXCLUDED.order_time",
+            &[&order_id],
+        )
+        .await?;
+        let version = bump(&tx).await?;
+        tx.commit().await?;
+        Ok(version)
+    }
+
+    async fn rebalance_order(&self) -> Result<Option<String>, StoreError> {
+        let c = self.pool.get().await?;
+        let row = c
+            .query_opt("SELECT order_id FROM rebalance_orders WHERE id = 1", &[])
+            .await?;
+        Ok(row.map(|r| r.get(0)))
+    }
+
+    async fn clear_rebalance_order(&self, order_id: &str) -> Result<(), StoreError> {
+        let c = self.pool.get().await?;
+        c.execute(
+            "DELETE FROM rebalance_orders WHERE order_id = $1",
+            &[&order_id],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn scene_loads(&self) -> Result<Vec<SceneLoadRow>, StoreError> {
+        let c = self.pool.get().await?;
+        let rows = c
+            .query(
+                concat!(
+                    "SELECT scene_id, figures, ",
+                    age!("update_time"),
+                    " FROM scene_loads ORDER BY scene_id"
+                ),
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| SceneLoadRow {
+                scene_id: r.get(0),
+                figures: serde_json::from_str(r.get::<_, &str>(1)).unwrap_or_default(),
+                age_ms: r.get(2),
+            })
+            .collect())
+    }
+
+    async fn prune_loads(&self, age: Duration) -> Result<u64, StoreError> {
+        let c = self.pool.get().await?;
+        Ok(c.execute(
+            "DELETE FROM scene_loads WHERE update_time < now() - $1::float8 * interval '1 millisecond'",
+            &[&ms(age)],
+        )
+        .await?)
+    }
+
     async fn status_reports(&self) -> Result<Vec<StatusReport>, StoreError> {
         let c = self.pool.get().await?;
         let rows = c
@@ -780,6 +1081,7 @@ impl Backbone for PostgresBackbone {
                 concat!(
                     "SELECT instance_id, incarnation, report, ",
                     age!("report_time"),
+                    ", (extract(epoch from report_time) * 1000)::bigint",
                     " FROM status_reports ORDER BY instance_id"
                 ),
                 &[],
@@ -792,8 +1094,32 @@ impl Backbone for PostgresBackbone {
                 incarnation: r.get(1),
                 report: serde_json::from_str(r.get::<_, &str>(2)).unwrap_or_default(),
                 age_ms: r.get(3),
+                time_ms: r.get(4),
             })
             .collect())
+    }
+}
+
+impl PostgresBackbone {
+    async fn put_loads_impl(
+        &self,
+        loads: &[(String, serde_json::Value)],
+    ) -> Result<(), StoreError> {
+        if loads.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<&str> = loads.iter().map(|(id, _)| id.as_str()).collect();
+        let figures: Vec<String> = loads.iter().map(|(_, f)| f.to_string()).collect();
+        let c = self.pool.get().await?;
+        c.execute(
+            "INSERT INTO scene_loads (scene_id, figures, update_time)
+             SELECT id, f, now() FROM unnest($1::text[], $2::text[]) AS t(id, f)
+             ON CONFLICT (scene_id) DO UPDATE
+             SET figures = EXCLUDED.figures, update_time = EXCLUDED.update_time",
+            &[&ids, &figures],
+        )
+        .await?;
+        Ok(())
     }
 }
 
