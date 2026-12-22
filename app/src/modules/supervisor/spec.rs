@@ -50,6 +50,8 @@ pub(crate) struct NodeSpec {
     pub queue: QueueSpec,
     pub delivery: DeliverySpec,
     pub max_event_bytes: Option<usize>,
+    /// The node's flow limits: node `runtime` → manifest `runtime_defaults`.
+    pub flow: crate::modules::hub::Flow,
     /// Where the node keeps its state (manifest `state` and its setting);
     /// `None`: the plugin keeps none worth moving.
     pub state: Option<flwrs_plugin::package::StateKind>,
@@ -292,6 +294,7 @@ pub(crate) fn node_defaults(
     spill_default: bool,
     plugin_threads: Option<u32>,
     queue_store: &str,
+    (credit_window, credit_bytes): (u32, u64),
 ) -> serde_json::Value {
     let none = RuntimeConfig::default();
     let queue = QueueSpec::resolve(&none, manifest_defaults);
@@ -325,6 +328,14 @@ pub(crate) fn node_defaults(
     });
     if let Some(max) = timings.max_restarts {
         out["max_restarts"] = serde_json::json!(max);
+    }
+    // Producers' credit windows (the hub's unless the plugin says); a
+    // consumer's byte window is the plugin's own unless it has a default.
+    out["credit_window"] =
+        serde_json::json!(manifest_defaults.credit_window.unwrap_or(credit_window));
+    out["credit_bytes"] = serde_json::json!(manifest_defaults.credit_bytes.unwrap_or(credit_bytes));
+    if let Some(bytes) = manifest_defaults.max_unacked_bytes {
+        out["max_unacked_bytes"] = serde_json::json!(bytes);
     }
     out["is_critical_path"] =
         serde_json::json!(manifest_defaults.is_critical_path.unwrap_or(false));
@@ -643,6 +654,14 @@ impl NodeSpec {
             delivery: DeliverySpec::resolve(&config.runtime, &defaults),
             launch,
             max_event_bytes,
+            flow: crate::modules::hub::Flow {
+                credit_window: config.runtime.credit_window.or(defaults.credit_window),
+                credit_bytes: config.runtime.credit_bytes.or(defaults.credit_bytes),
+                max_unacked_bytes: config
+                    .runtime
+                    .max_unacked_bytes
+                    .or(defaults.max_unacked_bytes),
+            },
             state: manifest
                 .state
                 .as_ref()
@@ -663,6 +682,7 @@ impl NodeSpec {
             out_schema: self.out_schema.clone(),
             auth,
             max_event_bytes: self.max_event_bytes,
+            flow: self.flow,
             scope: self.scope(),
             state: (self.state == Some(flwrs_plugin::package::StateKind::Server))
                 .then(|| {
@@ -702,7 +722,13 @@ mod defaults_tests {
     #[test]
     fn node_defaults_follow_the_manifest_then_the_builtins() {
         // Nothing from the manifest: the built-in values and the server's.
-        let builtin = node_defaults(&RuntimeConfig::default(), true, Some(2), "sqlite");
+        let builtin = node_defaults(
+            &RuntimeConfig::default(),
+            true,
+            Some(2),
+            "sqlite",
+            (64, 1 << 26),
+        );
         assert_eq!(builtin["queue"]["capacity"], json!(DEFAULT_QUEUE_CAPACITY));
         assert_eq!(
             builtin["queue"]["block_timeout_ms"],
@@ -721,6 +747,9 @@ mod defaults_tests {
         }
         assert!(builtin.get("max_restarts").is_none());
         assert_eq!(builtin["is_critical_path"], json!(false));
+        assert_eq!(builtin["credit_window"], json!(64));
+        assert_eq!(builtin["credit_bytes"], json!(1 << 26));
+        assert!(builtin.get("max_unacked_bytes").is_none());
 
         // The manifest's runtime_defaults win.
         let manifest = RuntimeConfig::parse(&json!({
@@ -728,10 +757,12 @@ mod defaults_tests {
             "delivery": {"retry_delay_ms": 250},
             "max_restarts": 3,
             "is_critical_path": true,
-            "threads": 1
+            "threads": 1,
+            "credit_window": 4,
+            "max_unacked_bytes": 2048
         }))
         .unwrap();
-        let ours = node_defaults(&manifest, true, Some(2), "sqlite");
+        let ours = node_defaults(&manifest, true, Some(2), "sqlite", (64, 1 << 26));
         assert_eq!(ours["queue"]["capacity"], json!(7));
         assert_eq!(ours["queue"]["when_full"], json!("drop_oldest"));
         assert_eq!(ours["queue"]["durable"], json!(true));
@@ -740,11 +771,20 @@ mod defaults_tests {
         assert_eq!(ours["max_restarts"], json!(3));
         assert_eq!(ours["is_critical_path"], json!(true));
         assert_eq!(ours["threads"], json!(1));
+        assert_eq!(ours["credit_window"], json!(4));
+        assert_eq!(ours["credit_bytes"], json!(1 << 26));
+        assert_eq!(ours["max_unacked_bytes"], json!(2048));
         // `threads: 0` and no server value: the plugin decides.
         assert!(
-            node_defaults(&RuntimeConfig::default(), false, Some(0), "sqlite")
-                .get("threads")
-                .is_none()
+            node_defaults(
+                &RuntimeConfig::default(),
+                false,
+                Some(0),
+                "sqlite",
+                (64, 1 << 26)
+            )
+            .get("threads")
+            .is_none()
         );
     }
 }

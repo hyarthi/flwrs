@@ -309,7 +309,7 @@ impl HubClient {
             confirms: HashMap::new(),
         });
         self.stage.send_replace(Stage::Down);
-        self.credits.reset(id, false);
+        self.credits.reset(id, false, false);
         Ok((id, reader))
     }
 
@@ -392,7 +392,7 @@ impl HubClient {
     /// cancel-safe. Fails while not connected, like [`HubClient::send_event`].
     pub(crate) async fn ready(&self) -> io::Result<()> {
         // Credit taken and given straight back: to the next in line, if any.
-        drop(self.acquire().await?);
+        drop(self.acquire(0).await?);
         Ok(())
     }
 
@@ -405,12 +405,12 @@ impl HubClient {
         guard.as_ref().map(|c| c.id).ok_or_else(not_connected)
     }
 
-    /// Credit to send one event on the current connection: at once, or in
-    /// turn (longest-waiting first).
-    async fn acquire(&self) -> io::Result<Grant> {
+    /// Credit to send one event of `size` body bytes on the current
+    /// connection: at once, or in turn (longest-waiting first).
+    async fn acquire(&self, size: u64) -> io::Result<Grant> {
         loop {
             let conn = self.ready_conn().await?;
-            match self.credits.try_acquire(conn) {
+            match self.credits.try_acquire(conn, size) {
                 Acquire::Granted(grant) => return Ok(grant),
                 Acquire::Wait(rx) => {
                     let mut stage = self.stage.subscribe();
@@ -442,7 +442,7 @@ impl HubClient {
         }
         .encode_to_vec();
         loop {
-            let grant = self.acquire().await?;
+            let grant = self.acquire(body.len() as u64).await?;
             let mut guard = self.conn.lock().await;
             if self.stage() < Stage::Ready {
                 return Err(not_connected());
@@ -521,7 +521,8 @@ impl HubClient {
         {
             let has = |cap: Capability| response.capabilities.contains(&(cap as i32));
             self.redirects.store(0, Ordering::Relaxed);
-            self.credits.reset(id, has(Capability::Credits));
+            self.credits
+                .reset(id, has(Capability::Credits), has(Capability::CreditBytes));
             conn.acks = has(Capability::Acks);
             conn.live_feed = has(Capability::LiveFeed) && self.live_feed.get().is_some();
             self.stage.send_replace(Stage::Ready);
@@ -712,8 +713,8 @@ impl HubClient {
         }
     }
 
-    async fn add_credit(&self, id: u64, events: u32) {
-        self.credits.add(id, events);
+    async fn add_credit(&self, id: u64, events: u32, bytes: u64) {
+        self.credits.add(id, events, bytes);
     }
 
     /// The hub's ACK / NACK of emitted events.
@@ -760,7 +761,7 @@ impl HubClient {
         }
         self.live_feed_ended();
         self.stage.send_replace(Stage::Down);
-        self.credits.reset(0, false);
+        self.credits.reset(0, false, false);
     }
 
     /// Waits until the stage is at least `min`.
@@ -996,7 +997,9 @@ async fn read_loop(
             MsgCode::Pong => None,
             MsgCode::Credit => {
                 let credit: Credit = decode(&frame)?;
-                client.add_credit(conn_id, credit.events).await;
+                client
+                    .add_credit(conn_id, credit.events, credit.bytes)
+                    .await;
                 None
             }
             MsgCode::Ack => {

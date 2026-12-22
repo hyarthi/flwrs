@@ -254,17 +254,75 @@ async fn credits_limit_what_the_source_sends() {
     hub.accept_plugin(&[Capability::Credits], 0).await;
     // No credit yet: nothing is sent.
     hub.expect_quiet(Duration::from_millis(150)).await;
-    hub.send(&Credit { events: 2 }).await;
+    hub.send(&Credit {
+        events: 2,
+        bytes: 0,
+    })
+    .await;
     let mut seq = 1;
     for _ in 0..2 {
         assert_eq!(kind(&mut hub, &mut seq).await, "event");
     }
     hub.expect_quiet(Duration::from_millis(150)).await;
-    hub.send(&Credit { events: 10 }).await;
+    hub.send(&Credit {
+        events: 10,
+        bytes: 0,
+    })
+    .await;
     for _ in 0..3 {
         assert_eq!(kind(&mut hub, &mut seq).await, "event");
     }
     hub.expect_quiet(Duration::from_millis(100)).await;
+    stop(&mut hub, started).await;
+}
+
+#[tokio::test]
+async fn byte_credit_limits_what_the_source_sends() {
+    let _serial = SERIAL.lock().await;
+    let (listener, port) = listen().await;
+    let started = start(port, Mode::Burst(5));
+
+    let (mut hub, init) = FakeHub::handshake(&listener).await;
+    assert!(
+        init.capabilities
+            .contains(&(Capability::CreditBytes as i32))
+    );
+    hub.accept_plugin(&[Capability::Credits, Capability::CreditBytes], 0)
+        .await;
+    // Event credit but no bytes: nothing is sent.
+    hub.send(&Credit {
+        events: 10,
+        bytes: 0,
+    })
+    .await;
+    hub.expect_quiet(Duration::from_millis(150)).await;
+    // One byte: one event goes (overdrawing it), then nothing.
+    hub.send(&Credit {
+        events: 0,
+        bytes: 1,
+    })
+    .await;
+    let mut seq = 1;
+    let first = hub.next().await;
+    let size = first.body.len() as u64;
+    assert!(size > 1);
+    seq += 1;
+    hub.expect_quiet(Duration::from_millis(150)).await;
+    // Back to exactly 0: still nothing; then enough for the rest.
+    hub.send(&Credit {
+        events: 0,
+        bytes: size - 1,
+    })
+    .await;
+    hub.expect_quiet(Duration::from_millis(150)).await;
+    hub.send(&Credit {
+        events: 0,
+        bytes: 10 * size,
+    })
+    .await;
+    for _ in 0..4 {
+        assert_eq!(kind(&mut hub, &mut seq).await, "event");
+    }
     stop(&mut hub, started).await;
 }
 
@@ -279,13 +337,21 @@ async fn ready_waits_for_credit_without_sending() {
     // No credit: `ready` doesn't return, and cancelling it sends nothing.
     hub.expect_quiet(Duration::from_millis(250)).await;
     assert_eq!(outcome(&mut started).await, Err("late".to_string()));
-    hub.send(&Credit { events: 1 }).await;
+    hub.send(&Credit {
+        events: 1,
+        bytes: 0,
+    })
+    .await;
     let mut seq = 1;
     assert_eq!(kind(&mut hub, &mut seq).await, "event");
     // The source drops tries until the next grant.
     while outcome(&mut started).await.is_ok() {}
     hub.expect_quiet(Duration::from_millis(150)).await;
-    hub.send(&Credit { events: 1 }).await;
+    hub.send(&Credit {
+        events: 1,
+        bytes: 0,
+    })
+    .await;
     assert_eq!(kind(&mut hub, &mut seq).await, "event");
     stop(&mut hub, started).await;
 }

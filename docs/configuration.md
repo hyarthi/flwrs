@@ -151,7 +151,7 @@ Cluster mode: several servers sharing a Postgres or MySQL / MariaDB server (the 
 | `secret` | none | The secret instances sign their messages to each other with: 16 bytes or more, the same on every instance. Prefer `secret_file` or `FLWRS_CLUSTER_SECRET`. Required in cluster mode. |
 | `secret_file` | none | A file holding the secret (surrounding whitespace ignored). |
 | `labels` | `{}` | This instance's labels, `name = "value"` (names: letters, digits, `.`, `_`, `-`, `/`; values: letters, digits, `.`, `_`, `-`; at most 63 characters each). Listed with the instance; placement will use them. |
-| `lease_ttl` | `"15s"` | How long a lease lasts without a renewal, on the database's clock (at least `3s`): roughly how long a dead instance's work waits to be taken over. Each instance takes its leases as gone a little earlier (a fifth of this, at most 2 s), so it stops before another can start. |
+| `lease_ttl` | `"15s"` | How long a lease lasts without a renewal, on the database's clock (at least `3s`): roughly how long a dead instance's work waits to be taken over. Each instance takes its leases as gone a little earlier (a fifth of this, at most 2 s), so it stops before another can start. Also how long one of the server's database sessions may sit idle inside a transaction before the database ends it. |
 | `lease_renew_every` | `"5s"` | How often leases are renewed and the heartbeat written; at most a third of `lease_ttl`. |
 | `check_every` | `"5s"` | How often the cluster's change counter is read, as a backup for change notices that got lost. |
 | `drain_timeout` | `"60s"` | At a graceful stop, how long the instance waits for its scenes to stop (each handed to its next instance as it stops) before it leaves anyway, which frees the rest (at least `1s`). Also how long a drain-move waits for a leaving scene's memory and spill queues to empty, unless the scene sets its own `defaults.drain_timeout` ([cluster docs](cluster.md)). |
@@ -257,9 +257,11 @@ Where plugins connect. The hub binds its port at start-up, before any plugin is 
 | `max_pending_connections` | `256` | Connections still in their handshake, both listeners together; more are closed as soon as they're accepted. Each node has at most one connection past the handshake, so this bounds the total too. `0` = no limit. |
 | `max_pending_per_ip` | `8` | The same per source address, so one address can't take every slot. Loopback isn't counted (every local plugin connects from it). `0` = no limit. |
 | `heartbeat_interval_ms` | `10000` | The hub pings every connection this often (announced to the plugin); a connection silent for three intervals is closed. `0` = no heartbeats. |
-| `credit_window` | `64` | For producers with `CREDITS`: events they may have sent that the hub hasn't finished routing. Larger: more throughput per producer, more memory per producer. |
+| `credit_window` | `64` | For producers with `CREDITS`: events they may have sent that the hub hasn't finished routing. Larger: more throughput per producer, more memory per producer. A node can set its own (`runtime.credit_window`). |
+| `credit_bytes` | `67108864` (64 MiB) | For producers with `CREDIT_BYTES` too: event bytes they may have sent that the hub hasn't finished routing; never below the event size limit, so any event can go. While `max_inflight_bytes` runs short, grants are held back from the producers holding more than an even share of it. A node can set its own (`runtime.credit_bytes`). |
 | `max_unacked` | `1024` | The most a consumer may ask to have in flight unacknowledged (`max_unacked` in its `Initialize`). |
 | `default_max_unacked` | `64` | The window for a consumer that asks for `0` (no preference). |
+| `max_unacked_bytes` | `0` | The most event bytes a consumer may have in flight unacknowledged: its own `max_unacked_bytes` and its node's `runtime.max_unacked_bytes` are lowered to this. `0` = no bound (a consumer then has a byte window only if it or its node asks for one). |
 
 A flood of connections that never authenticate is bounded by the pending limits; one from many addresses, or one that fills the OS accept backlog, needs a firewall or proxy in front of the hub.
 

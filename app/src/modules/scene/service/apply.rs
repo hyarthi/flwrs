@@ -202,7 +202,8 @@ impl Service {
     /// Makes the live graph equal `target` in `tx`: settings, then edges
     /// that go or change, nodes that go, nodes added or changed (and their
     /// uploads), edges added or changed. Unchanged rows aren't touched. Then
-    /// the graph rules, and one revision.
+    /// the graph rules, and one revision. (Configurators' files are shared
+    /// before `tx`: `publish_configured`.)
     pub(super) async fn apply_graph(
         &self,
         tx: &mut (impl Ops + ?Sized),
@@ -444,6 +445,9 @@ impl Service {
         self.refuse_group_problems(scene.enabled, &target.groups, &entries)
             .await?;
 
+        for node in &target.nodes {
+            self.publish_configured(node.configured.as_ref()).await?;
+        }
         let mut conn = self.conn().await?;
         let mut tx = conn.begin().await?;
         let applied = self.apply_graph(&mut *tx, &scene, &target).await?;

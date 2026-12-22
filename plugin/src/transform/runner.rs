@@ -18,15 +18,32 @@ pub struct TransformRunnerConfig {
     /// The most inputs the hub may have sent that the transform hasn't
     /// finished yet. See [`DEFAULT_MAX_UNACKED`].
     pub max_unacked: u32,
+    /// The most body bytes of events the hub may have sent that the plugin
+    /// hasn't finished yet (0 = no byte limit); one event may go past it
+    /// when nothing else is outstanding. The hub may lower it.
+    pub max_unacked_bytes: u64,
 }
 
 impl TransformRunnerConfig {
+    /// Sets [`Self::max_unacked`].
+    pub fn with_max_unacked(mut self, max_unacked: u32) -> Self {
+        self.max_unacked = max_unacked;
+        self
+    }
+
+    /// Sets [`Self::max_unacked_bytes`].
+    pub fn with_max_unacked_bytes(mut self, bytes: u64) -> Self {
+        self.max_unacked_bytes = bytes;
+        self
+    }
+
     pub fn new(plugin_id: String, log_level: LogLevel, hub_connection: ConnectionConfig) -> Self {
         Self {
             plugin_id,
             log_level,
             hub_connection,
             max_unacked: DEFAULT_MAX_UNACKED,
+            max_unacked_bytes: 0,
         }
     }
 }
@@ -37,6 +54,7 @@ pub struct TransformRunner<T: Transform> {
     log_level: LogLevel,
     connection: ConnectionConfig,
     max_unacked: u32,
+    max_unacked_bytes: u64,
     client: Arc<HubClient>,
 }
 
@@ -51,6 +69,7 @@ impl<T: Transform> TransformRunner<T> {
             log_level: config.log_level,
             connection: config.hub_connection,
             max_unacked: config.max_unacked,
+            max_unacked_bytes: config.max_unacked_bytes,
             client,
         })
     }
@@ -87,6 +106,7 @@ impl<T: Transform> TransformRunner<T> {
         let mut init = request.into_initialize(PluginType::Transform);
         init.token = self.connection.resolved_token();
         init.max_unacked = self.max_unacked;
+        init.max_unacked_bytes = self.max_unacked_bytes;
 
         let mut backoff = Backoff::new(self.connection.reconnect);
         let end = loop {

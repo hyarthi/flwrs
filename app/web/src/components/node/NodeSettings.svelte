@@ -398,9 +398,19 @@
     { path: ['kill_grace_ms'], label: 'Kill grace (ms)', type: 'number', unit: 'ms' },
   ];
   const LOSSY = { path: ['allow_lossy_moves'], label: 'Rebalancing may lose its local state', hint: 'cluster mode: automatic rebalancing may move the scene though a move loses what this node keeps in its folder (unset: the scene’s default); failover and drains move it regardless', type: 'tri' as const };
+  // Flow limits: a change reconnects the plugin (no restart).
+  const PRODUCER_FLOW = [
+    { path: ['credit_window'], label: 'Credit window (events)', hint: 'events the plugin may have sent that the server hasn’t routed yet', type: 'number' as const },
+    { path: ['credit_bytes'], label: 'Credit window (bytes)', hint: 'event bytes the plugin may have sent that the server hasn’t routed yet (plugins that count bytes; never below the event size limit)', type: 'number' as const, unit: 'bytes' as const },
+  ];
+  const CONSUMER_FLOW = [
+    { path: ['max_unacked_bytes'], label: 'Unacked bytes at most', hint: 'event bytes sent to the plugin and not acknowledged yet (one event may go past it); lowers what the plugin asks for', type: 'number' as const, unit: 'bytes' as const },
+  ];
   const runtimeFields = $derived([
     ...(plugin?.takes_threads && launch === 'local' ? [{ path: ['threads'], label: 'Cores the plugin may use', type: 'number' as const }] : []),
     ...RUNTIME,
+    ...(node.type !== 'SINK' ? PRODUCER_FLOW : []),
+    ...(node.type !== 'SOURCE' ? CONSUMER_FLOW : []),
     ...(cluster.instanceId && launch === 'local' ? [LOSSY] : []),
   ]);
 

@@ -1,10 +1,8 @@
 name = "a session's events step, and its window closes with their sum (the state elsewhere)"
 # The launch args are the test's: sum.json with the state on the server or
-# in a database.
+# in a database, and a longer gap.
 
 [[steps]]
-# The first event also makes the node's tables: slow on a busy database.
-within_ms = 15000
 send = "payloads/a1.json"
 expect_ack = "ack"
 expect_outputs = [{ path = "n", eq = 1 }]
@@ -14,9 +12,9 @@ send = "payloads/a2.json"
 expect_ack = "ack"
 expect_outputs = [{ path = "n", eq = 2 }]
 
-# The session ends 300 ms after the last event: the timer closes it.
+# The session ends 1.5 s after the last event: the timer closes it.
 [[steps]]
-wait_ms = 1000
+wait_ms = 2500
 expect_outputs = [{ path = "sum", eq = 3.0 }]
 
 # A new process: the state is kept where it was (a timer of the next

@@ -196,16 +196,18 @@ impl State {
     pub async fn ready(&self) -> Result<(), StateError> {
         self.client()?;
         let mut rx = self.inner.offered.subscribe();
-        if !self.waits() && *rx.borrow() == Offered::Unknown {
-            return Err(StateError::Interrupted);
-        }
-        let offered = *rx
-            .wait_for(|o| *o != Offered::Unknown)
-            .await
-            .map_err(|_| StateError::Stopped)?;
+        // Looked at once: between a look and a wait, the connection may end.
+        let offered = if self.waits() {
+            *rx.wait_for(|o| *o != Offered::Unknown)
+                .await
+                .map_err(|_| StateError::Stopped)?
+        } else {
+            *rx.borrow()
+        };
         match offered {
             Offered::Yes => Ok(()),
-            _ => Err(StateError::NotOffered),
+            Offered::Unknown => Err(StateError::Interrupted),
+            Offered::No => Err(StateError::NotOffered),
         }
     }
 
@@ -324,10 +326,14 @@ impl State {
             .map_err(|_| StateError::Stopped)?;
         loop {
             let client = self.client()?;
-            if !self.waits() && client.stage() != Stage::Ready {
+            if self.waits() {
+                client.wait_for(Stage::Ready).await;
+            } else if client.stage() != Stage::Ready {
+                // No waiting after this look, even for a moment: the
+                // connection may end right now, and the caller blocks the
+                // task that would make the next. (Sending fails then.)
                 return Err(StateError::Interrupted);
             }
-            client.wait_for(Stage::Ready).await;
             let request_id = self.inner.next_id.fetch_add(1, Ordering::Relaxed) + 1;
             let (tx, rx) = oneshot::channel();
             self.inner.pending.lock().insert(request_id, tx);

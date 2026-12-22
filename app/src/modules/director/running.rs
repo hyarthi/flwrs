@@ -187,9 +187,13 @@ const FIRST_RUN_MAX_RESTARTS: u64 = 5;
 /// by the director alone, whether a lossy move is allowed by the assigner, groups only matter through the threads they
 /// give the node (`NodeKey::threads`), and inject presets are the director's
 /// (a kept node takes the new ones), so changing them doesn't restart the
-/// plugin.
+/// plugin. Its flow limits are the hub's: a kept node's plugin reconnects
+/// with the new ones.
 fn restart_config(config: &NodeConfig) -> NodeConfig {
     let mut config = config.clone();
+    config.runtime.credit_window = None;
+    config.runtime.credit_bytes = None;
+    config.runtime.max_unacked_bytes = None;
     config.runtime.is_critical_path = None;
     config.runtime.allow_lossy_moves = None;
     config.runtime.threads = None;
@@ -1377,6 +1381,7 @@ impl RunningScene {
                     kept.extend(entry.map(|(id, mut node)| {
                         node.critical = planned.spec.critical;
                         node.set_presets(&planned.inject);
+                        node.handle.sender().set_flow(planned.spec.flow);
                         (id, node)
                     }));
                 }
@@ -2222,8 +2227,10 @@ struct InFlight {
 
 /// Hands a node's queued events to its plugin, waiting while it isn't
 /// running. With ACKS, keeps each event until the plugin acks it (at most
-/// `max_unacked` at a time), and redelivers it after a disconnect or a NACK
-/// with retry; without, an event counts as delivered once sent.
+/// `max_unacked` at a time, and while under `max_unacked_bytes` if it has
+/// one: the event that goes past it is the last until acks come), and
+/// redelivers it after a disconnect or a NACK with retry; without, an event
+/// counts as delivered once sent.
 async fn deliver(mut d: Deliverer) {
     let dead_log = RateLimit::new(DROP_LOG_INTERVAL);
     let mut flight = InFlight {
@@ -2240,7 +2247,12 @@ async fn deliver(mut d: Deliverer) {
         }
         let running = d.status.borrow().state == NodeState::Running && flight.conn.is_some();
         let window = match flight.conn {
-            Some((_, n)) if n.acks => flight.items.len() < n.max_unacked.max(1) as usize,
+            Some((_, n)) if n.acks => {
+                flight.items.len() < n.max_unacked.max(1) as usize
+                    && (n.max_unacked_bytes == 0
+                        || (flight.items.values().map(|i| i.size as u64).sum::<u64>())
+                            < n.max_unacked_bytes)
+            }
             _ => true,
         };
         let paused = paused_until.is_some_and(|t| Instant::now() < t);

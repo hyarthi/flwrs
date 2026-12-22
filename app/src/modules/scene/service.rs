@@ -1941,6 +1941,8 @@ impl Service {
             self.refuse_group_problems(scene.enabled, &scene.groups, &entries)
                 .await?;
         }
+        self.publish_configured(prepared.configured.as_ref())
+            .await?;
         let mut tx = conn.begin().await?;
         if store == Store::Live {
             unchanged_since(&mut *tx, &scene).await?;
@@ -2593,6 +2595,20 @@ impl Service {
         }
     }
 
+    /// What [`Service::store_configured`] stores, shared with the cluster:
+    /// before its transaction, which mustn't wait for an upload.
+    pub(super) async fn publish_configured(
+        &self,
+        configured: Option<&Configured>,
+    ) -> Result<(), ServiceError> {
+        match configured {
+            Some(c) => configurator::publish_files(&self.files.files_dir, c)
+                .await
+                .map_err(ServiceError::Unknown),
+            None => Ok(()),
+        }
+    }
+
     /// Stores a configurator's files as the node's uploads (in `tx`).
     pub(super) async fn store_configured(
         &self,
@@ -2695,6 +2711,8 @@ impl Service {
             configured: Some(configured),
             refusal: None,
         };
+        self.publish_configured(prepared.configured.as_ref())
+            .await?;
         let mut tx = conn.begin().await?;
         if store == Store::Live {
             unchanged_since(&mut *tx, &scene).await?;

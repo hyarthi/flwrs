@@ -205,6 +205,7 @@ impl InitializeRequest {
         let mut capabilities = vec![
             Capability::Acks as i32,
             Capability::Credits as i32,
+            Capability::CreditBytes as i32,
             Capability::Redirect as i32,
         ];
         if self.live_feed.is_some() {
@@ -232,6 +233,7 @@ impl InitializeRequest {
             max_protocol_version: PROTOCOL_VERSION,
             capabilities,
             max_unacked: 0,
+            max_unacked_bytes: 0,
             event_log,
             state,
         }

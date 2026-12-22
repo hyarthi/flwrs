@@ -83,14 +83,26 @@ impl Transform for AccumulatorTransform {
     }
 
     fn process_event(&mut self, event: InboundEvent) -> Result<Vec<PluginPayload>, TransformError> {
-        let result =
-            self.engine
-                .lock()
-                .process_at(&event.payload, event.metadata.as_ref(), now_ms());
+        let result = with_engine(&self.engine, |engine| {
+            engine.process_at(&event.payload, event.metadata.as_ref(), now_ms())
+        });
         match result {
             Ok(outputs) => Ok(outputs),
             Err(e) => flwrs_script_transform::plugin::rejected(e, self.on_error),
         }
+    }
+}
+
+/// Runs `f` on the engine. The wait for the lock blocks this thread, and
+/// whoever holds it may be waiting on the state store, whose own tasks (a
+/// database connection's) need a worker: so the runtime is told before the
+/// wait, not only in the store's calls, and hands this worker's tasks over.
+/// On a single-threaded runtime nothing waits (the state is a local file).
+fn with_engine<T>(engine: &Shared, f: impl FnOnce(&mut Accumulator) -> T) -> T {
+    let run = || f(&mut engine.lock());
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(run),
+        _ => run(),
     }
 }
 
@@ -99,13 +111,12 @@ impl Transform for AccumulatorTransform {
 async fn run_timers(engine: Shared, sink: LocalSink) {
     loop {
         tokio::time::sleep(TICK).await;
-        let batch = {
-            let mut engine = engine.lock();
+        let batch = with_engine(&engine, |engine| {
             if let Err(e) = engine.close_due(now_ms()) {
                 log::warn!("closing windows failed (retried): {e}");
             }
             engine.pending(now_ms(), SEND_BATCH)
-        };
+        });
         let batch = match batch {
             Ok(batch) => batch,
             Err(e) => {
@@ -124,7 +135,7 @@ async fn run_timers(engine: Shared, sink: LocalSink) {
             }
         }
         if !sent.is_empty()
-            && let Err(e) = engine.lock().sent(&sent)
+            && let Err(e) = with_engine(&engine, |engine| engine.sent(&sent))
         {
             log::warn!("removing sent window outputs failed (they may be sent again): {e}");
         }

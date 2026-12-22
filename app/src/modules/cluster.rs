@@ -121,6 +121,9 @@ pub(crate) async fn init() -> Result<(), String> {
     if let Some(settings) = &settings {
         // Every server log line from here on names this instance.
         flwrs_core::logging::set_tag(&settings.instance_id);
+        // Before any store is opened: an instance that stalls inside a
+        // transaction gives its locks up about when its leases run out.
+        flwrs_core::store::limit_idle_transactions(settings.lease_ttl);
         let db = flwrs_core::db::build_db_or(
             "cluster",
             &main_store(),

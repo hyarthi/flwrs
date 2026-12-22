@@ -3,6 +3,7 @@
 //! uses it through [`Hub::expect`] and [`NodeLink`].
 
 pub(crate) mod config;
+mod credit;
 pub(crate) mod event_log;
 mod link_stats;
 pub(crate) mod live;
@@ -21,7 +22,7 @@ pub(crate) use config::HubConfig;
 pub(crate) use link_stats::{ConnectionStats, HeartbeatStats};
 pub(crate) use link_stats::{HubConnections, LinkReport};
 pub(crate) use service::{
-    ExpectedNode, Hub, HubError, HubEvent, LinkSender, NodeAuth, NodeLink, Routed,
+    ExpectedNode, Flow, Hub, HubError, HubEvent, LinkSender, NodeAuth, NodeLink, Routed,
 };
 // Cluster mode's redirector and proxy.
 #[cfg(feature = "cluster")]
@@ -41,6 +42,13 @@ pub(crate) async fn init() -> std::io::Result<&'static Hub> {
     }
     let hub = Hub::bind(HubConfig::read()).await?;
     Ok(HUB.get_or_init(|| hub))
+}
+
+/// `[hub] credit_window` and `credit_bytes`: what a producer gets when
+/// neither its node nor its plugin says (the defaults before [`init`]).
+pub(crate) fn flow_defaults() -> (u32, u64) {
+    let config = HUB.get().map(|h| h.config().clone()).unwrap_or_default();
+    (config.credit_window, config.credit_bytes)
 }
 
 /// The hub bound at start-up. Panics if [`init`] hasn't run.

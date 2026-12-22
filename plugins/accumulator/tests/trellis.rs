@@ -43,6 +43,9 @@ async fn closes_windows_on_time() {
 async fn run_kept(state: serde_json::Value, vars: &[(&str, String)]) {
     let mut args = launch_args();
     args["state"] = state;
+    // Longer than making the tables takes on a busy database: that's within
+    // the first event's session.
+    args["window"]["gap"] = "1500ms".into();
     let mut tester = Tester::new(target().with_launch_args(args).unwrap());
     for (k, v) in vars {
         tester = tester.var(*k, v.clone());
@@ -60,6 +63,42 @@ async fn run_kept(state: serde_json::Value, vars: &[(&str, String)]) {
 #[tokio::test]
 async fn closes_windows_with_the_state_on_the_server() {
     run_kept(serde_json::json!({"backend": "server"}), &[]).await;
+}
+
+/// With two threads (what a server's `plugin_threads = 1` comes to), a worker
+/// waiting for the engine mustn't keep the store's own tasks from running:
+/// the timer looks for due windows ten times a second, while events come.
+#[tokio::test]
+async fn events_and_timers_share_two_threads() {
+    use flwrs_plugin_kit::sql::{postgres, testing::test_name};
+    let Some(pg) = postgres::test_config() else {
+        eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set");
+        return;
+    };
+    let schema = test_name();
+    let _cleanup = postgres::drop_later(&pg, &schema);
+    let mut args = launch_args();
+    args["state"] = serde_json::json!({"backend": "database", "database": {
+        "connection": {"type": "postgres", "url": pg.url, "tls": "disable"},
+        "schema": schema}});
+    let dir = tempfile::tempdir().unwrap();
+    let payload = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/trellis/payloads/a1.json");
+    std::fs::copy(payload, dir.path().join("a1.json")).unwrap();
+    let mut file = "name = \"events and timers on two threads\"\nargs = [\"--threads\", \"2\"]\n\n[[steps]]\nsend = \"a1.json\"\nwithin_ms = 15000\nexpect_ack = \"ack\"\n"
+        .to_string();
+    for _ in 0..150 {
+        file += "\n[[steps]]\nsend = \"a1.json\"\nwithin_ms = 5000\nexpect_ack = \"ack\"\n";
+    }
+    let path = dir.path().join("threads.test.toml");
+    std::fs::write(&path, file).unwrap();
+    let mut tester = Tester::new(target().with_launch_args(args).unwrap());
+    let result = tester.run_file(&path).await;
+    assert_eq!(
+        result.outcome,
+        Outcome::Pass,
+        "{}",
+        flwrs_trellis::testing::report(std::slice::from_ref(&result))
+    );
 }
 
 /// Windows closed by the timer task commit through the database too.

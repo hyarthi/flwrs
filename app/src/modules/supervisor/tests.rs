@@ -158,6 +158,7 @@ impl Env {
                 &RuntimeConfig::default(),
             ),
             max_event_bytes: None,
+            flow: Default::default(),
             state: None,
         }
     }
@@ -294,6 +295,7 @@ async fn run_raw(mode: &str, id: &str, addr: &str, token: &str) {
         max_protocol_version: PROTOCOL_VERSION,
         capabilities: vec![],
         max_unacked: 0,
+        max_unacked_bytes: 0,
         event_log: None,
         state: None,
     };

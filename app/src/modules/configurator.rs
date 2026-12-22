@@ -559,6 +559,9 @@ fn remote_client(
 /// Stores the files a configurator returned as the node's uploads (the
 /// caller's transaction; the stored files themselves are written first and
 /// are collected as garbage if the transaction doesn't commit).
+///
+/// Cluster mode: the files are in the shared store already
+/// ([`publish_files`], before the transaction).
 pub(crate) async fn store_files(
     conn: &mut (impl Ops + ?Sized),
     store: Store,
@@ -567,31 +570,7 @@ pub(crate) async fn store_files(
     configured: &Configured,
 ) -> Result<(), String> {
     for file in &configured.files {
-        let (source, dir) = (file.path.clone(), files_dir.to_path_buf());
-        let name = file.name.clone();
-        let (sha, size) = tokio::task::spawn_blocking(move || -> std::io::Result<(String, u64)> {
-            let size = std::fs::metadata(&source)?.len();
-            let sha = sha256::try_digest(source.as_path())?;
-            let stored = dir.join(stored_name(&name, &sha));
-            if !stored.exists() {
-                std::fs::create_dir_all(&dir)?;
-                let partial = dir.join(format!(".configured-{}", ulid::Ulid::generate()));
-                std::fs::copy(&source, &partial)?;
-                std::fs::rename(&partial, &stored)?;
-                let mut perms = std::fs::metadata(&stored)?.permissions();
-                perms.set_readonly(true);
-                std::fs::set_permissions(&stored, perms)?;
-            }
-            Ok((sha, size))
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("storing {}: {e}", file.name))?;
-        crate::modules::shared_files::publish(
-            &files_dir.join(stored_name(&file.name, &sha)),
-            &stored_name(&file.name, &sha),
-        )
-        .await?;
+        let (sha, size) = store_local(files_dir, &file.name, &file.path).await?;
         conn.put_upload(
             store,
             node_id,
@@ -605,6 +584,48 @@ pub(crate) async fn store_files(
     store_warnings(conn, node_id, configured)
         .await
         .map_err(|e| e.to_string())
+}
+
+/// Before the transaction [`store_files`] runs in: the files a configurator
+/// returned, in the cluster's shared store (a single server: nothing to do).
+/// A transaction must not wait for an upload: it holds the database's write
+/// lock, and one that sits idle is ended
+/// (`flwrs_core::store::limit_idle_transactions`).
+pub(crate) async fn publish_files(files_dir: &Path, configured: &Configured) -> Result<(), String> {
+    if !crate::modules::shared_files::shared() {
+        return Ok(());
+    }
+    for file in &configured.files {
+        let (sha, _) = store_local(files_dir, &file.name, &file.path).await?;
+        let stored = stored_name(&file.name, &sha);
+        crate::modules::shared_files::publish(&files_dir.join(&stored), &stored).await?;
+    }
+    Ok(())
+}
+
+/// `source` as the stored file of upload `name` in `files_dir`, copied
+/// there unless it's there already: its SHA-256 and size.
+async fn store_local(files_dir: &Path, name: &str, source: &Path) -> Result<(String, u64), String> {
+    let (source, dir) = (source.to_path_buf(), files_dir.to_path_buf());
+    let file = name.to_string();
+    tokio::task::spawn_blocking(move || -> std::io::Result<(String, u64)> {
+        let size = std::fs::metadata(&source)?.len();
+        let sha = sha256::try_digest(source.as_path())?;
+        let stored = dir.join(stored_name(&file, &sha));
+        if !stored.exists() {
+            std::fs::create_dir_all(&dir)?;
+            let partial = dir.join(format!(".configured-{}", ulid::Ulid::generate()));
+            std::fs::copy(&source, &partial)?;
+            std::fs::rename(&partial, &stored)?;
+            let mut perms = std::fs::metadata(&stored)?.permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&stored, perms)?;
+        }
+        Ok((sha, size))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("storing {name}: {e}"))
 }
 
 /// How many runs' warnings are kept per node (live, the draft, and a few

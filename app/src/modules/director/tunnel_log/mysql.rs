@@ -11,8 +11,8 @@ use crate::modules::hub::wire::DataEvent;
 use crate::modules::tunnel::StartFrom;
 use async_trait::async_trait;
 use flwrs_core::mysql::Pool;
+use flwrs_core::mysql::mysql_async::Value;
 use flwrs_core::mysql::mysql_async::prelude::Queryable;
-use flwrs_core::mysql::mysql_async::{TxOpts, Value};
 use flwrs_core::store::{MysqlStore, StoreError};
 use std::sync::Arc;
 use tokio::sync::OnceCell;
@@ -180,7 +180,7 @@ impl TunnelLog for MysqlLog {
             return Err(fenced("tunnel log", fence, None));
         }
         let mut c = self.pool.get().await?;
-        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         tx.exec_drop(
             "UPDATE tunnels SET writer_epoch = GREATEST(writer_epoch, ?) WHERE store = ? AND broadcast_id = ?",
             (fence, &self.store, &self.broadcast_id),
@@ -208,7 +208,7 @@ impl TunnelLog for MysqlLog {
         fence: Option<i64>,
     ) -> Result<i64, StoreError> {
         let mut c = self.pool.get().await?;
-        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         let (last, epoch): (i64, i64) = tx
             .exec_first(
                 "SELECT last_seq, writer_epoch FROM tunnels WHERE store = ? AND broadcast_id = ? FOR UPDATE",
@@ -304,7 +304,7 @@ impl TunnelLog for MysqlLog {
             }
         };
         let epoch = fence.unwrap_or(0);
-        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         tx.exec_drop(
             format!(
                 "INSERT INTO {} (reader, position, epoch) VALUES (?, ?, ?) \
@@ -386,7 +386,7 @@ impl TunnelLog for MysqlLog {
     async fn trim(&self, before: i64, max_bytes: u64) -> Result<u64, StoreError> {
         let max_bytes = i64::try_from(max_bytes).unwrap_or(i64::MAX);
         let mut c = self.pool.get().await?;
-        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         let _: Option<i64> = tx
             .exec_first(
                 "SELECT last_seq FROM tunnels WHERE store = ? AND broadcast_id = ? FOR UPDATE",

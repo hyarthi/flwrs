@@ -83,7 +83,11 @@ async fn outputs_are_tied_to_their_input_and_followed_by_its_ack() {
     assert!(init.in_schema.is_some() && init.out_schema.is_some());
     hub.accept_plugin(&[Capability::Acks, Capability::Credits], 0)
         .await;
-    hub.send(&Credit { events: 100 }).await;
+    hub.send(&Credit {
+        events: 100,
+        bytes: 0,
+    })
+    .await;
 
     // One output: tied to input 1, then input 1 is acked.
     hub.send_event(payload(vec![text("text", "hello")]), None)

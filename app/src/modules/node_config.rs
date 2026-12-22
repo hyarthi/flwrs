@@ -285,6 +285,22 @@ pub(crate) struct RuntimeConfig {
     /// regardless. Changing it doesn't restart the node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_lossy_moves: Option<bool>,
+    /// Producers with `CREDITS`: events the plugin may have sent that the
+    /// hub hasn't finished routing. `None`: `[hub] credit_window`. Changing
+    /// it reconnects the plugin (no restart).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_window: Option<u32>,
+    /// Producers with `CREDIT_BYTES`: body bytes it may have sent that the
+    /// hub hasn't finished routing (never below the event size limit).
+    /// `None`: `[hub] credit_bytes`. Reconnects the plugin when changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_bytes: Option<u64>,
+    /// Consumers with `ACKS`: body bytes the hub may have sent and the
+    /// plugin not acked yet (one event may go past it); lowers what the
+    /// plugin asks for. `None`: what the plugin asks for, within `[hub]
+    /// max_unacked_bytes`. Reconnects the plugin when changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_unacked_bytes: Option<u64>,
 }
 
 /// Redelivery of events to a plugin that acknowledges them (capability ACKS).
@@ -608,6 +624,12 @@ pub(crate) const MAX_DELIVERY_ATTEMPTS: u64 = 1000;
 /// Upper bound for `runtime.threads`.
 pub(crate) const MAX_THREADS: u32 = 4096;
 
+/// Upper bound for `runtime.credit_window`.
+pub(crate) const MAX_CREDIT_WINDOW: u32 = 1_000_000;
+
+/// Lower bound for `runtime.credit_bytes` and `max_unacked_bytes`.
+pub(crate) const MIN_FLOW_BYTES: u64 = 1024;
+
 impl RuntimeConfig {
     fn is_empty(&self) -> bool {
         *self == RuntimeConfig::default()
@@ -667,6 +689,23 @@ impl RuntimeConfig {
             && n > MAX_THREADS
         {
             errors.push(format!("{prefix}.threads can't exceed {MAX_THREADS}"));
+        }
+        if let Some(n) = self.credit_window
+            && !(1..=MAX_CREDIT_WINDOW).contains(&n)
+        {
+            errors.push(format!(
+                "{prefix}.credit_window must be 1 to {MAX_CREDIT_WINDOW}"
+            ));
+        }
+        for (key, n) in [
+            ("credit_bytes", self.credit_bytes),
+            ("max_unacked_bytes", self.max_unacked_bytes),
+        ] {
+            if let Some(n) = n
+                && n < MIN_FLOW_BYTES
+            {
+                errors.push(format!("{prefix}.{key} must be at least {MIN_FLOW_BYTES}"));
+            }
         }
         if let Some(n) = self.delivery.as_ref().and_then(|d| d.max_attempts)
             && n > MAX_DELIVERY_ATTEMPTS

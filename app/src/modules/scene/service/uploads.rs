@@ -139,6 +139,10 @@ impl Service {
         crate::modules::shared_files::publish(&stored, &stored_name(name, &sha256))
             .await
             .map_err(ServiceError::Unknown)?;
+        if let Some(prepared) = &reconfigured {
+            self.publish_configured(prepared.configured.as_ref())
+                .await?;
+        }
         let mut tx = conn.begin().await?;
         if store == Store::Live {
             unchanged_since(&mut *tx, &scene).await?;

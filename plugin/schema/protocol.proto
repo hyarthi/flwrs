@@ -126,6 +126,9 @@ message Capability {
     // STATE_GET, STATE_SCAN, STATE_OUTBOX, STATE_COMMIT and STATE_RESULT.
     // The hub enables it only for nodes set to keep their state there.
     STATE = 7;
+    // Byte credit next to event credit (needs CREDITS): Credit.bytes, and a
+    // producer sends only while its byte balance is positive.
+    CREDIT_BYTES = 8;
   }
 }
 
@@ -160,6 +163,10 @@ message Initialize {
   EventLogFeatures event_log = 11;
   // With STATE: how the hub keeps the node's outbox.
   StateOptions state = 12;
+  // With ACKS, for a consumer: the most body bytes of events the hub has sent
+  // it and it hasn't ACKed or NACKed yet. 0 = no byte limit. One event may
+  // go past it when nothing else is outstanding.
+  uint64 max_unacked_bytes = 13;
 }
 
 // How the hub keeps a node's outbox records (STATE).
@@ -194,6 +201,9 @@ message InitializeResponse {
   // previous owner (in a cluster, after the node's scene moved) can't write
   // over the new owner's. 0 = no fencing (a single server).
   uint64 fence = 5;
+  // With ACKS, for a consumer: the byte window the hub will use (at most the
+  // plugin's max_unacked_bytes, unless that was 0). 0 = no byte limit.
+  uint64 max_unacked_bytes = 6;
 }
 
 // ---------------------------------------------------------------------------
@@ -229,6 +239,8 @@ message Nack {
 // EVENT frames. Grants add up; credit isn't carried over to a new connection.
 message Credit {
   uint32 events = 1;
+  // With CREDIT_BYTES: body bytes added to the producer's byte balance.
+  uint64 bytes = 2;
 }
 
 // ---------------------------------------------------------------------------

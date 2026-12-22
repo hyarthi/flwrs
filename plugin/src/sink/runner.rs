@@ -21,6 +21,10 @@ pub struct SinkRunnerConfig {
     /// yet; a window larger than `max_concurrent` lets the hub send ahead.
     /// See [`DEFAULT_MAX_UNACKED`].
     pub max_unacked: u32,
+    /// The most body bytes of events the hub may have sent that the plugin
+    /// hasn't finished yet (0 = no byte limit); one event may go past it
+    /// when nothing else is outstanding. The hub may lower it.
+    pub max_unacked_bytes: u64,
     /// How many [`Sink::consume_event`] calls may run at once (at least 1).
     /// With 1 (the default) events are handled one at a time, in the order
     /// the hub sent them; with more, they may finish (and be acked) in any
@@ -35,6 +39,7 @@ impl SinkRunnerConfig {
             log_level,
             hub_connection,
             max_unacked: DEFAULT_MAX_UNACKED,
+            max_unacked_bytes: 0,
             max_concurrent: 1,
         }
     }
@@ -42,6 +47,12 @@ impl SinkRunnerConfig {
     /// Sets [`Self::max_unacked`].
     pub fn with_max_unacked(mut self, max_unacked: u32) -> Self {
         self.max_unacked = max_unacked;
+        self
+    }
+
+    /// Sets [`Self::max_unacked_bytes`].
+    pub fn with_max_unacked_bytes(mut self, bytes: u64) -> Self {
+        self.max_unacked_bytes = bytes;
         self
     }
 
@@ -58,6 +69,7 @@ pub struct SinkRunner<T: Sink> {
     log_level: LogLevel,
     connection: ConnectionConfig,
     max_unacked: u32,
+    max_unacked_bytes: u64,
     max_concurrent: usize,
     client: Arc<HubClient>,
 }
@@ -73,6 +85,7 @@ impl<T: Sink> SinkRunner<T> {
             log_level: config.log_level,
             connection: config.hub_connection,
             max_unacked: config.max_unacked,
+            max_unacked_bytes: config.max_unacked_bytes,
             max_concurrent: config.max_concurrent.max(1),
             client,
         })
@@ -109,6 +122,7 @@ impl<T: Sink> SinkRunner<T> {
         let mut init = request.into_initialize(PluginType::Sink);
         init.token = self.connection.resolved_token();
         init.max_unacked = self.max_unacked;
+        init.max_unacked_bytes = self.max_unacked_bytes;
 
         let mut backoff = Backoff::new(self.connection.reconnect);
         let end = loop {

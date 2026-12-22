@@ -1038,6 +1038,37 @@ async fn a_reload_keeps_unchanged_nodes_and_swaps_edges_mappings_and_hop_limit()
     let source = status.nodes.iter().find(|n| n.node_id == ticker).unwrap();
     assert!(source.counters.emitted as usize > a_count, "{source:?}");
 
+    // A flow limit changes: the plugin reconnects with it, no restart.
+    let accepted = |status: &SceneStatus| {
+        status
+            .nodes
+            .iter()
+            .find(|n| n.node_id == ticker)
+            .map_or(0, |n| n.link.connections.accepted)
+    };
+    let before_flow = accepted(&s.status(&scene).await);
+    s.f.service
+        .update_node(
+            &scene,
+            &ticker,
+            node_input("t-ticker", json!({"runtime": {"credit_window": 2}})),
+        )
+        .await
+        .unwrap();
+    s.director.reload(&scene).await.unwrap();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while accepted(&s.status(&scene).await) <= before_flow {
+        assert!(tokio::time::Instant::now() < deadline, "no reconnect");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(s.processes(&scene).await, after, "nothing restarted");
+    // Events still flow.
+    let b_count = s.count(&b);
+    while s.count(&b) < b_count + 3 {
+        assert!(tokio::time::Instant::now() < deadline, "no more events");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
     // A removed node stops; the rest keep running.
     s.f.service.delete_node(&scene, &a).await.unwrap();
     s.director.reload(&scene).await.unwrap();
@@ -1149,6 +1180,94 @@ async fn a_changed_remote_node_keeps_its_plugin_connected() {
         node.status.state,
         crate::modules::supervisor::NodeState::Running
     );
+}
+
+/// A consumer's byte window: with one byte, the hub sends an event only
+/// while nothing else is unacked (one event may go past the window).
+#[cfg(feature = "remote")] // creates remote nodes
+#[tokio::test]
+async fn a_consumers_byte_window_holds_back_what_it_sends() {
+    use flwrs_plugin::plugin::frame::{PROTOCOL_VERSION, read_frame, write_message};
+    use flwrs_plugin::schema::protocol::{
+        Ack, Initialize, InitializeResponse, capability::Enum as Capability,
+        msg_code::Enum as MsgCode, plugin_type::Enum as PbPluginType,
+    };
+    let mut s = setup().await;
+    s.start_director(32).await;
+    let scene = s.enabled_scene().await;
+    let source = s.node(&scene, "t-source").await;
+    let token = "byte-window-token";
+    let remote =
+        s.f.service
+            .create_node(
+                &scene,
+                node_input(
+                    "t-sink",
+                    json!({"launch": "remote", "remote_id": "far-sink", "token": token}),
+                ),
+            )
+            .await
+            .unwrap()
+            .id;
+    s.edge(&scene, &source, &remote).await;
+    s.director.reload(&scene).await.unwrap();
+
+    let mut conn = tokio::net::TcpStream::connect(s.hub_addr.unwrap())
+        .await
+        .unwrap();
+    let init = Initialize {
+        instance_id: "far-sink".into(),
+        plugin_version: "1.0.0".into(),
+        plugin_type: PbPluginType::Sink as i32,
+        token: token.into(),
+        in_schema: Some(text_schema().into()),
+        min_protocol_version: PROTOCOL_VERSION,
+        max_protocol_version: PROTOCOL_VERSION,
+        capabilities: vec![Capability::Acks as i32],
+        max_unacked: 10,
+        max_unacked_bytes: 1,
+        ..Default::default()
+    };
+    write_message(&mut conn, &init).await.unwrap();
+    let next = async |conn: &mut tokio::net::TcpStream, wait: Duration| loop {
+        match tokio::time::timeout(wait, read_frame(conn)).await {
+            Err(_) => return None,
+            Ok(frame) => {
+                let frame = frame.unwrap().expect("the hub closed the connection");
+                if !matches!(frame.code(), MsgCode::Ping | MsgCode::Credit) {
+                    return Some(frame);
+                }
+            }
+        }
+    };
+    let response: InitializeResponse = next(&mut conn, WAIT)
+        .await
+        .expect("InitializeResponse")
+        .decode()
+        .unwrap();
+    assert_eq!(response.max_unacked_bytes, 1);
+    let mut texts = vec![];
+    for _ in 0..3 {
+        let frame = next(&mut conn, WAIT).await.expect("an event");
+        assert_eq!(frame.code(), MsgCode::Event);
+        let event: flwrs_plugin::schema::protocol::Event = frame.decode().unwrap();
+        texts.push(text_of(&event.payload.unwrap()));
+        // Nothing more while this one is unacked.
+        assert!(
+            next(&mut conn, Duration::from_millis(200)).await.is_none(),
+            "a second event sent within the byte window"
+        );
+        write_message(
+            &mut conn,
+            &Ack {
+                up_to: frame.header.seq,
+                seqs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(texts, ["a", "b", "c"]);
 }
 
 #[tokio::test]

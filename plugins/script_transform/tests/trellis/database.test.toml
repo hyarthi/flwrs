@@ -2,8 +2,6 @@ name = "state in a database, exactly once, across restarts, fenced"
 launch_args = "database.json"
 
 [[steps]]
-# The first event also makes the node's tables: slow on a busy database.
-within_ms = 15000
 send = "payloads/a.json"
 expect_ack = "ack"
 expect_outputs = [{ path = "n", eq = 1 }]

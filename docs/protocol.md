@@ -162,12 +162,12 @@ The definitions are in [`plugin/schema/protocol.proto`](../plugin/schema/protoco
 
 | Message | Fields |
 |---|---|
-| `Initialize` | `instance_id`, `plugin_version`, `plugin_type`, `token`, `in_schema`, `out_schema`, `min_protocol_version`, `max_protocol_version`, `capabilities`, `max_unacked`, `event_log` (`EventLogFeatures`: `text_search`) |
-| `InitializeResponse` | `protocol_version`, `capabilities`, `heartbeat_interval_ms`, `max_unacked` |
+| `Initialize` | `instance_id`, `plugin_version`, `plugin_type`, `token`, `in_schema`, `out_schema`, `min_protocol_version`, `max_protocol_version`, `capabilities`, `max_unacked`, `max_unacked_bytes`, `event_log` (`EventLogFeatures`: `text_search`) |
+| `InitializeResponse` | `protocol_version`, `capabilities`, `heartbeat_interval_ms`, `max_unacked`, `fence`, `max_unacked_bytes` |
 | `Event` | `payload` (a `PluginPayload`) |
 | `Ack` | `up_to`, `seqs` |
 | `Nack` | `seq`, `reason`, `retry` |
-| `Credit` | `events` |
+| `Credit` | `events`, `bytes` (with `CREDIT_BYTES`) |
 | `Ping`, `Pong` | `nonce` |
 | `LogEvent` | `level`, `message`, `details` |
 | `ErrorEvent` | `message`, `details` |
@@ -206,7 +206,7 @@ The hub may also close a new connection right away, before reading anything, whe
 - `instance_id`, `plugin_version`, `plugin_type` and `token` (empty when the node uses a client certificate instead, [section 14](#14-security));
 - the payload schemas: `in_schema` for sinks and transforms, `out_schema` for sources and transforms ([section 11](#11-payloads-and-schemas));
 - the protocol versions the plugin speaks, `min_protocol_version` ..= `max_protocol_version`. Version 2 is the one described here;
-- the optional `capabilities` it supports (`ACKS`, `CREDITS`, `LIVE_FEED`, `EVENT_LOG`, `RESERVATIONS`, `REDIRECT`, `STATE`), and, for a consumer with `ACKS`, its `max_unacked` window; with `EVENT_LOG`, what its log offers (`event_log`); with `STATE`, how its outbox is kept (`state`).
+- the optional `capabilities` it supports (`ACKS`, `CREDITS`, `CREDIT_BYTES`, `LIVE_FEED`, `EVENT_LOG`, `RESERVATIONS`, `REDIRECT`, `STATE`), and, for a consumer with `ACKS`, its `max_unacked` and `max_unacked_bytes` windows; with `EVENT_LOG`, what its log offers (`event_log`); with `STATE`, how its outbox is kept (`state`).
 
 The hub then checks, in order:
 
@@ -280,7 +280,7 @@ The hub remembers the metadata of every input it delivered that hasn't been acke
 With `ACKS`, the transform's `ACK` of an input means "done with this input": its outputs are sent, or it's been taken into the transform's state. Two rules follow:
 
 - **Outputs before the ACK.** Whatever outputs a transform sends for an input before acking it are routed before the hub treats the input as done, so a crash in between can't lose them.
-- **Ack when you absorb.** A stateful transform MUST ack an input once it has taken it into its state, not hold the ack until it emits. Otherwise the consumer window (section 8.3) fills with inputs waiting for an output that's waiting for more inputs, and both sides wait forever. Keeping that state across a crash is up to the plugin (for example, a checkpoint file). After an ack the hub won't deliver the input again.
+- **Ack when you absorb.** A stateful transform MUST ack an input once it has taken it into its state, not hold the ack until it emits. Otherwise the consumer window (section 8.4) fills with inputs waiting for an output that's waiting for more inputs, and both sides wait forever. Keeping that state across a crash is up to the plugin (for example, a checkpoint file). After an ack the hub won't deliver the input again.
 
 The ack also gives the hub the transform's processing time per event.
 
@@ -305,9 +305,23 @@ With `CREDITS`, a producer may send an `EVENT` only while it holds credit:
 
 A producer out of credit waits, or applies its own policy: buffer, coalesce, sample or drop. Sources that read from the outside world (sensors, sockets) can then choose what to lose, instead of losing whatever the hub would drop.
 
-### 8.3 Consumer window (capability `ACKS`)
+### 8.3 Byte credit (capability `CREDIT_BYTES`)
+
+Event credit says little about memory when event sizes vary (a camera source: small status events, then large frames). With `CREDIT_BYTES`, which needs `CREDITS`, a producer also keeps a **byte balance**:
+
+- It starts at 0 on every connection. `Credit.bytes` adds to it; the initial grant, right after `INITIALIZE_RESPONSE`, is at least the hub's event size limit, so any legal event can go.
+- What counts is an event's body: the length of the encoded `Event` message the frame carries, not the payload's logical size.
+- A producer may send an `EVENT` only while it holds event credit **and** its byte balance is positive. The event's body length comes off the balance, which may go negative: one event may overdraw it (otherwise an event larger than any grant could never be sent). With a balance of 0 or less, the producer waits for more.
+- The hub returns bytes as it returns event credit ([section 8.2](#82-credits-capability-credits)), event by event, in batches. While it's short of room overall, it may hold back grants from the producers holding the most of it; a producer always gets its grants once its own events come back.
+- An `EVENT` sent with a byte balance of 0 or less is a protocol violation.
+
+Both are counted only when the hub lists `CREDIT_BYTES` in `InitializeResponse.capabilities`; otherwise `Credit.bytes` is 0 and only events count. A plugin that doesn't offer it never sees byte credit.
+
+### 8.4 Consumer window (capability `ACKS`)
 
 A consumer with `ACKS` declares `max_unacked` in `Initialize`: the most events it's willing to have received but not yet acked or nacked. The hub caps it (1024 by default; 0 means the hub's default of 64) and reports the value in effect in `InitializeResponse`. It never has more than that many events outstanding to the plugin. A consumer that processes one event at a time can declare 1. One that pipelines (an HTTP sink with concurrent requests, a batching ML transform) declares more.
+
+It may also declare `max_unacked_bytes`: the most event body bytes (the encoded `Event`, as in [section 8.3](#83-byte-credit-capability-credit_bytes)) it's willing to have outstanding. 0 means no byte limit. The hub may lower it (its own bound, the node's settings) or set one where the plugin declared none, and reports the value in effect in `InitializeResponse.max_unacked_bytes` (0: none). The hub sends a further event only while the bytes outstanding are below it, so the event that goes past it is the last until acks come back; with nothing outstanding, one event always goes, whatever its size. No capability is needed: a plugin that reads 0 there (or talks to an older hub) has only the event window.
 
 ## 9. Acknowledgements and delivery
 
@@ -427,7 +441,7 @@ Protobuf itself allows messages up to 2 GiB, and most libraries limit decoding t
 ## 13. Errors and protocol violations
 
 - **Frame errors**: an unknown framing version, `packet_len` out of range, `header_len` over 4 KiB or past the end of the packet, a header that doesn't decode. The receiver closes the connection, since the stream position can't be trusted.
-- **Protocol violations**: a second `INITIALIZE` or `INITIALIZE_RESPONSE` on a connection, an unknown or `UNDEFINED` code, a code the sender may not send or the receiver may not receive ([section 4.2](#42-message-codes); for example `ACK` to a sink, or `EVENT` from one), a body that doesn't decode as its code's type, data before acceptance, a `seq` out of order, an `EVENT` without credit, unknown `flags` bits. The receiver logs it and closes the connection. A plugin then reconnects (section 6.5). An exception: the hub doesn't decode event bodies it only forwards, so it notices a broken event body only where an edge maps it, and counts it as a mapping error.
+- **Protocol violations**: a second `INITIALIZE` or `INITIALIZE_RESPONSE` on a connection, an unknown or `UNDEFINED` code, a code the sender may not send or the receiver may not receive ([section 4.2](#42-message-codes); for example `ACK` to a sink, or `EVENT` from one), a body that doesn't decode as its code's type, data before acceptance, a `seq` out of order, an `EVENT` without credit (or, with `CREDIT_BYTES`, with a byte balance of 0 or less), unknown `flags` bits. The receiver logs it and closes the connection. A plugin then reconnects (section 6.5). An exception: the hub doesn't decode event bodies it only forwards, so it notices a broken event body only where an edge maps it, and counts it as a mapping error.
 - **Failures inside the plugin** aren't protocol errors. Report them with `ERROR` (logged), or with a `NACK` for the event concerned.
 
 ## 14. Security
@@ -476,11 +490,10 @@ That's a few dozen lines in most languages: see the demo plugins in [`examples/p
 
 Feedback is especially welcome on these:
 
-1. **Credit units.** Credits count events only. Should they also count bytes (`Credit.bytes`), for producers whose event sizes vary a lot?
-2. **Acks from the hub to producers** mean "routed". Is that the right point, or should there be an option for "delivered to (and acked by) every consumer", end to end?
-3. **Batching and compression** are reserved in `flags` but not specified. Is per-frame compression worth it for the expected event sizes, or is batching (several events per frame) the better first step?
-4. **Heartbeat defaults**: a 10 s interval with three missed intervals, about 30 s to notice a dead link. Too slow for some deployments, too chatty for others?
-5. **How far back a transform's output can refer**: the hub remembers every unacked input and the last 1024 delivered. Should that window be negotiable, for accumulators with long windows? Or should an output be able to name several inputs (span links in tracing terms)?
+1. **Acks from the hub to producers** mean "routed". Is that the right point, or should there be an option for "delivered to (and acked by) every consumer", end to end?
+2. **Batching and compression** are reserved in `flags` but not specified. Is per-frame compression worth it for the expected event sizes, or is batching (several events per frame) the better first step?
+3. **Heartbeat defaults**: a 10 s interval with three missed intervals, about 30 s to notice a dead link. Too slow for some deployments, too chatty for others?
+4. **How far back a transform's output can refer**: the hub remembers every unacked input and the last 1024 delivered. Should that window be negotiable, for accumulators with long windows? Or should an output be able to name several inputs (span links in tracing terms)?
 
 ## 18. Live feed (capability `LIVE_FEED`)
 

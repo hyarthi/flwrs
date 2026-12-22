@@ -608,6 +608,7 @@ async fn run_once(
             .await
             .send(&Credit {
                 events: file.credit_window.max(1),
+                bytes: 0,
             })
             .await?;
     }
@@ -937,7 +938,11 @@ async fn read_loop(
             MsgCode::Event if produces => {
                 let mut w = writer.lock().await;
                 if negotiated.credits {
-                    w.send(&Credit { events: 1 }).await?;
+                    w.send(&Credit {
+                        events: 1,
+                        bytes: 0,
+                    })
+                    .await?;
                 }
                 if negotiated.acks {
                     w.send(&Ack {

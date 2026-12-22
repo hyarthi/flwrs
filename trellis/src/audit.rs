@@ -68,6 +68,10 @@ pub const CASES: &[(&str, &str)] = &[
         "a frame with an unknown framing version closes the connection",
     ),
     (
+        "credit-bytes",
+        "with CREDIT_BYTES: no event at a byte balance of 0 or less; one event may overdraw a positive balance (passes for plugins without it)",
+    ),
+    (
         "follows-redirect",
         "a plugin offering REDIRECT follows a redirect over its hubs with the same Initialize, then comes back (passes for plugins without it)",
     ),
@@ -162,6 +166,7 @@ impl Audit {
             "stops-when-rejected" => stops_when_rejected(&mut fixture).await,
             "reconnects" => reconnects(&mut fixture).await,
             "closes-on-violation" => closes_on_violation(&mut fixture).await,
+            "credit-bytes" => credit_bytes(&mut fixture, self.stimulus.as_mut(), self.port).await,
             "follows-redirect" => follows_redirect(&mut fixture).await,
             "live-feed" => live_feed(&mut fixture).await,
             "reservations" => reservations(&mut fixture).await,
@@ -276,7 +281,12 @@ async fn answers_ping(f: &mut Fixture) -> CaseResultInner {
     let (mut conn, _, negotiated) = f.accepted().await?;
     if negotiated.credits {
         // A source shouldn't be blocked from answering by having no credit.
-        conn.writer.send(&Credit { events: 0 }).await?;
+        conn.writer
+            .send(&Credit {
+                events: 0,
+                bytes: 0,
+            })
+            .await?;
     }
     conn.writer.send(&Ping { nonce: 4242 }).await?;
     let produces = f.target.produces();
@@ -324,7 +334,12 @@ async fn data_events(
     // Like a hub: an initial grant, and a credit back for each event routed.
     let mut granted: u64 = if negotiated.credits { 3 } else { u64::MAX };
     if negotiated.credits {
-        conn.writer.send(&Credit { events: 3 }).await?;
+        conn.writer
+            .send(&Credit {
+                events: 3,
+                bytes: 0,
+            })
+            .await?;
     }
     let mut problems = vec![];
     let stimulated = stimulus.is_some();
@@ -395,7 +410,12 @@ async fn data_events(
                     problems.push(format!("sent {outputs} events with {granted} credit"));
                 }
                 if negotiated.credits && outputs <= MORE_CREDIT {
-                    conn.writer.send(&Credit { events: 1 }).await?;
+                    conn.writer
+                        .send(&Credit {
+                            events: 1,
+                            bytes: 0,
+                        })
+                        .await?;
                     granted += 1;
                 }
                 if frame.header.flags != 0 {
@@ -458,6 +478,122 @@ async fn data_events(
             "the source emitted nothing within 5 s (give it a stimulus if it waits for the outside world)".into(),
         ));
     }
+    Ok(Outcome::Pass)
+}
+
+/// With `CREDIT_BYTES`: the byte balance as the plugin should keep it. No
+/// bytes first (nothing may go), then one byte (one event, overdrawing it),
+/// then plenty.
+async fn credit_bytes(
+    f: &mut Fixture,
+    stimulus: Option<&mut Box<dyn Stimulus>>,
+    port: u16,
+) -> CaseResultInner {
+    let (mut conn, init, negotiated) = f.accepted_with(&[Capability::CreditBytes]).await?;
+    let offered = init
+        .capabilities
+        .contains(&(Capability::CreditBytes as i32));
+    if !offered || !negotiated.credits {
+        return Ok(Outcome::Pass); // nothing to break
+    }
+    // Plenty of event credit: only bytes hold it back.
+    conn.writer
+        .send(&Credit {
+            events: 1000,
+            bytes: 0,
+        })
+        .await?;
+    if let Some(stimulus) = stimulus {
+        let ctx = StimulusCtx {
+            iteration: 0,
+            intended: std::time::Instant::now(),
+            launch_args: f.target.launch_args.clone(),
+            port,
+        };
+        stimulus
+            .fire(ctx)
+            .await
+            .map_err(|e| format!("the stimulus failed: {e}"))?;
+    }
+    if f.target.consumes() {
+        let schema = f.target.in_schema.clone().unwrap_or_default();
+        let window = if negotiated.acks {
+            negotiated.max_unacked.min(5)
+        } else {
+            5
+        };
+        for n in 0..window as usize {
+            conn.writer
+                .send_event(sample_payload(&schema), &format!("audit-{n}"), 1)
+                .await?;
+        }
+    }
+    let mut balance: i128 = 0;
+    let mut events = 0u64;
+    // Reads frames for `wait`, checking each event against the balance;
+    // returns early once the balance is spent, after a short spell more.
+    let watch = async |conn: &mut crate::hub::Conn,
+                       balance: &mut i128,
+                       events: &mut u64,
+                       wait: Duration|
+           -> Result<(), String> {
+        let mut until = tokio::time::Instant::now() + wait;
+        loop {
+            let left = until.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            let frame = match conn.reader.next(left).await {
+                Err(_) => return Ok(()),
+                Ok(None) => return Err("the plugin closed the connection".into()),
+                Ok(Some(frame)) => frame,
+            };
+            if frame.code() != MsgCode::Event {
+                continue;
+            }
+            if *balance <= 0 {
+                return Err(format!(
+                    "sent an event of {} bytes with a byte balance of {balance}",
+                    frame.body.len()
+                ));
+            }
+            *events += 1;
+            *balance -= frame.body.len() as i128;
+            if *balance <= 0 {
+                until = until.min(tokio::time::Instant::now() + OVERRUN_WATCH);
+            }
+        }
+    };
+    // No bytes: nothing may go.
+    watch(&mut conn, &mut balance, &mut events, OVERRUN_WATCH).await?;
+    // One byte: one event, overdrawing it.
+    conn.writer
+        .send(&Credit {
+            events: 0,
+            bytes: 1,
+        })
+        .await?;
+    balance += 1;
+    watch(&mut conn, &mut balance, &mut events, Duration::from_secs(3)).await?;
+    if events == 0 && f.target.plugin_type == PluginType::Source {
+        return Ok(Outcome::Skip(
+            "the plugin emitted nothing within 3 s (give it a stimulus if it waits for the outside world)".into(),
+        ));
+    }
+    if events == 0 {
+        // A transform may refuse the sample inputs: nothing to break.
+        return Ok(Outcome::Pass);
+    }
+    // Plenty: whatever it has goes, still within the balance.
+    let plenty: i128 = 64 << 20;
+    conn.writer
+        .send(&Credit {
+            events: 0,
+            bytes: (plenty - balance) as u64,
+        })
+        .await?;
+    balance = plenty;
+    watch(&mut conn, &mut balance, &mut events, OVERRUN_WATCH).await?;
     Ok(Outcome::Pass)
 }
 

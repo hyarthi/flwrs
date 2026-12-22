@@ -14,6 +14,7 @@
 //! to the director in the order they arrived.
 
 use super::config::HubConfig;
+use super::credit::{ByteBudget, ByteCredit, Credits};
 use super::event_log::{EventLogInfo, EventLogs};
 use super::link_stats::{HubConnections, LinkReport, LinkStats, Lost, Pings};
 use super::live::{self, LiveFeeds};
@@ -91,6 +92,18 @@ pub(crate) struct ExpectedNode {
     /// The node's state on the server, when its plugin keeps it there
     /// (capability `STATE`).
     pub state: Option<Arc<crate::modules::plugin_state::NodeState>>,
+    /// The node's own flow limits (its runtime settings, or its plugin's
+    /// defaults); `None` in each: the hub's.
+    pub flow: Flow,
+}
+
+/// A node's flow limits (`runtime.credit_window`, `credit_bytes`,
+/// `max_unacked_bytes`). Changing them reconnects the plugin.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Flow {
+    pub credit_window: Option<u32>,
+    pub credit_bytes: Option<u64>,
+    pub max_unacked_bytes: Option<u64>,
 }
 
 /// How a node's plugin authenticates.
@@ -279,6 +292,8 @@ struct Inner {
     #[cfg(feature = "remote")]
     tls: Mutex<Option<Arc<super::tls::TlsListener>>>,
     nodes: Mutex<HashMap<String, NodeEntry>>,
+    /// The room for producers' byte grants.
+    byte_budget: Arc<ByteBudget>,
     next_id: AtomicU64,
     /// Cancelled when the hub stops; every connection's token is a child.
     shutdown: CancellationToken,
@@ -371,33 +386,6 @@ impl InputMemory {
     }
 }
 
-/// Credit given to a producer, and what it has used.
-struct Credits {
-    window: u64,
-    granted: AtomicU64,
-    received: AtomicU64,
-    /// Returned by the director, not yet granted again.
-    pending: AtomicU64,
-}
-
-impl Credits {
-    /// Credit to grant now, if any: when a quarter of the window has come
-    /// back, or the producer has none left.
-    fn take_grant(&self) -> Option<u32> {
-        let pending = self.pending.load(Ordering::Acquire);
-        let balance = self
-            .granted
-            .load(Ordering::Acquire)
-            .saturating_sub(self.received.load(Ordering::Acquire));
-        if pending == 0 || (pending < (self.window / 4).max(1) && balance > 0) {
-            return None;
-        }
-        let n = self.pending.swap(0, Ordering::AcqRel);
-        self.granted.fetch_add(n, Ordering::AcqRel);
-        u32::try_from(n).ok()
-    }
-}
-
 impl Hub {
     /// Binds the listener. Call [`Hub::run`] to start accepting.
     pub(crate) async fn bind(config: HubConfig) -> std::io::Result<Self> {
@@ -425,6 +413,7 @@ impl Hub {
         let pending = PendingLimits::new(config.max_pending_connections, config.max_pending_per_ip);
         Ok(Self {
             inner: Arc::new(Inner {
+                byte_budget: ByteBudget::new(config.max_inflight_bytes as u64),
                 config,
                 local_addr,
                 listener: Mutex::new(Some(listener)),
@@ -448,6 +437,12 @@ impl Hub {
 
     pub(crate) fn config(&self) -> &HubConfig {
         &self.inner.config
+    }
+
+    /// How much of `[hub] max_inflight_bytes` the node queues hold: byte
+    /// grants are held back from the largest holders when it runs short.
+    pub(crate) fn set_queued_bytes(&self, queued: impl Fn() -> u64 + Send + Sync + 'static) {
+        self.inner.byte_budget.set_queued(queued);
     }
 
     /// Connections now, and refusals so far.
@@ -504,7 +499,8 @@ impl Hub {
     /// Starts expecting `node`. Replaces an earlier expectation for the same
     /// node id (its link stops receiving events and its connection is closed).
     pub(crate) fn expect(&self, node: ExpectedNode) -> NodeLink {
-        let capacity = EVENTS_CAPACITY + self.inner.config.credit_window as usize;
+        let window = node.flow.credit_window.unwrap_or(0);
+        let capacity = EVENTS_CAPACITY + self.inner.config.credit_window.max(window) as usize;
         let (tx, rx) = mpsc::channel(capacity);
         let link_id = self.inner.next_id();
         let node_id = node.node_id.clone();
@@ -666,6 +662,22 @@ impl LinkSender {
             .get_mut(&*self.node_id)
             .filter(|entry| entry.link_id == self.link_id)
             .map(f)
+    }
+
+    /// Takes the node's new flow limits. A connection made under others is
+    /// closed: the plugin reconnects and gets the new ones.
+    pub(crate) fn set_flow(&self, flow: Flow) {
+        self.with_entry(|entry| {
+            if entry.expected.flow == flow {
+                return;
+            }
+            let mut expected = (*entry.expected).clone();
+            expected.flow = flow;
+            entry.expected = Arc::new(expected);
+            if let Some(conn) = entry.conn.take() {
+                conn.close.cancel();
+            }
+        });
     }
 
     fn current_conn(&self) -> Option<ConnHandle> {
@@ -839,7 +851,12 @@ enum Verdict {
 }
 
 /// What the hub enables for a plugin of `plugin_type` that offered `init`.
-fn negotiate(config: &HubConfig, plugin_type: PluginType, init: &InitInfo) -> Negotiated {
+fn negotiate(
+    config: &HubConfig,
+    plugin_type: PluginType,
+    init: &InitInfo,
+    flow: &Flow,
+) -> Negotiated {
     let acks = init.capabilities.contains(&Capability::Acks);
     let credits =
         init.capabilities.contains(&Capability::Credits) && plugin_type != PluginType::Sink;
@@ -854,10 +871,26 @@ fn negotiate(config: &HubConfig, plugin_type: PluginType, init: &InitInfo) -> Ne
     } else {
         0
     };
+    // The lowest of what the plugin, its node and the hub say (0: none).
+    let max_unacked_bytes = if acks && consumer {
+        [
+            init.max_unacked_bytes,
+            flow.max_unacked_bytes.unwrap_or(0),
+            config.max_unacked_bytes,
+        ]
+        .into_iter()
+        .filter(|n| *n > 0)
+        .min()
+        .unwrap_or(0)
+    } else {
+        0
+    };
     Negotiated {
         acks,
         credits,
+        credit_bytes: credits && init.capabilities.contains(&Capability::CreditBytes),
         max_unacked,
+        max_unacked_bytes,
         live_feed: init.capabilities.contains(&Capability::LiveFeed),
         event_log: init.capabilities.contains(&Capability::EventLog),
         reservations: init.capabilities.contains(&Capability::Reservations),
@@ -941,17 +974,26 @@ fn authenticate(
         };
     }
     let plugin_type = entry.expected.plugin_type;
-    let mut negotiated = negotiate(&inner.config, plugin_type, init);
+    let mut negotiated = negotiate(&inner.config, plugin_type, init, &entry.expected.flow);
     negotiated.state =
         init.capabilities.contains(&Capability::State) && entry.expected.state.is_some();
+    let flow = entry.expected.flow;
     let credit = negotiated.credits.then(|| {
-        let window = u64::from(inner.config.credit_window.max(1));
-        Credits {
-            window,
-            granted: AtomicU64::new(window),
-            received: AtomicU64::new(0),
-            pending: AtomicU64::new(0),
-        }
+        let window = flow.credit_window.unwrap_or(inner.config.credit_window);
+        let bytes = negotiated.credit_bytes.then(|| {
+            // Never below the event size limit: any legal event can go.
+            let max_event = inner
+                .config
+                .max_event_bytes
+                .min(entry.expected.max_event_bytes.unwrap_or(usize::MAX));
+            let window = flow
+                .credit_bytes
+                .unwrap_or(inner.config.credit_bytes)
+                .max(max_event as u64)
+                .max(1);
+            ByteCredit::new(window, inner.byte_budget.clone())
+        });
+        Credits::new(u64::from(window.max(1)), bytes)
     });
     let conn = ConnHandle {
         id: inner.next_id(),
@@ -1294,6 +1336,7 @@ async fn serve_connection(
         capabilities: conn.negotiated.capabilities(),
         heartbeat_interval_ms: heartbeat_ms,
         max_unacked: conn.negotiated.max_unacked,
+        max_unacked_bytes: conn.negotiated.max_unacked_bytes,
         // Read now: a connection is accepted only while this instance holds
         // the scene, and a takeover ends it.
         fence: crate::modules::cluster::fence(&expected.scene_id)
@@ -1303,6 +1346,7 @@ async fn serve_connection(
     if let Some(credit) = &conn.shared.credit {
         accept.extend(encode_message(&Credit {
             events: u32::try_from(credit.window).unwrap_or(u32::MAX),
+            bytes: credit.bytes.as_ref().map_or(0, |b| b.window),
         }));
     }
     if let Err(err) = write_and_flush(&mut writer, &accept).await {
@@ -1483,7 +1527,7 @@ impl Running {
         }
         let event = match code {
             MsgCode::Event => {
-                let seq = self.data_frame(&frame.header)?;
+                let seq = self.data_frame(&frame.header, frame.body.len())?;
                 let metadata = match (&self.conn.shared.memory, frame.header.input_seq) {
                     (Some(memory), input) if input > 0 => {
                         let found = memory.lock().get(input);
@@ -1645,7 +1689,7 @@ impl Running {
                 self.max_event_bytes
             ));
         }
-        let seq = self.data_frame(&header)?;
+        let seq = self.data_frame(&header, body_len)?;
         log::error!(
             "Hub: {} dropped an event of {body_len} bytes (limit {})",
             self.tag,
@@ -1844,13 +1888,10 @@ impl Running {
     }
 
     /// Checks an EVENT frame's seq and credit. Returns its seq.
-    fn data_frame(&mut self, header: &FrameHeader) -> Result<u64, String> {
+    fn data_frame(&mut self, header: &FrameHeader, size: usize) -> Result<u64, String> {
         self.seqs.accept(header.seq)?;
         if let Some(credit) = &self.conn.shared.credit {
-            let received = credit.received.fetch_add(1, Ordering::AcqRel) + 1;
-            if received > credit.granted.load(Ordering::Acquire) {
-                return Err("event sent without credit".into());
-            }
+            credit.received(header.seq, size as u64)?;
         }
         Ok(header.seq)
     }
@@ -1881,11 +1922,13 @@ async fn send_routed(conn: &ConnHandle, seq: u64, outcome: Routed) {
             return;
         }
     }
-    if let Some(credit) = &conn.shared.credit {
-        credit.pending.fetch_add(1, Ordering::AcqRel);
-        if let Some(events) = credit.take_grant() {
-            let _ = conn.out.send(encode_message(&Credit { events })).await;
-        }
+    if let Some(credit) = &conn.shared.credit
+        && let Some((events, bytes)) = credit.returned(seq)
+    {
+        let _ = conn
+            .out
+            .send(encode_message(&Credit { events, bytes }))
+            .await;
     }
 }
 
@@ -2127,19 +2170,14 @@ mod unit_tests {
 
     #[test]
     fn credit_is_granted_back_in_batches() {
-        let credit = Credits {
-            window: 8,
-            granted: AtomicU64::new(8),
-            received: AtomicU64::new(1),
-            pending: AtomicU64::new(1),
-        };
+        let credit = Credits::new(8, None);
+        credit.test_set(1, 1);
         // 1 of 8 back, 7 left: wait for more.
         assert_eq!(credit.take_grant(), None);
-        credit.pending.store(2, Ordering::Release);
+        credit.test_set(2, 1);
         assert_eq!(credit.take_grant(), Some(2));
         // None left: grant even a single one.
-        credit.received.store(10, Ordering::Release);
-        credit.pending.store(1, Ordering::Release);
+        credit.test_set(1, 10);
         assert_eq!(credit.take_grant(), Some(1));
     }
 
@@ -2157,23 +2195,44 @@ mod unit_tests {
             max_protocol_version: 2,
             capabilities: caps,
             max_unacked,
+            max_unacked_bytes: 0,
             event_log_text_search: false,
             state_options: Default::default(),
         };
         let both = vec![Capability::Acks, Capability::Credits];
-        let sink = negotiate(&config, PluginType::Sink, &init(both.clone(), 0));
+        let sink = negotiate(
+            &config,
+            PluginType::Sink,
+            &init(both.clone(), 0),
+            &Flow::default(),
+        );
         assert_eq!(
             (sink.acks, sink.credits, sink.max_unacked),
             (true, false, 64)
         );
-        let source = negotiate(&config, PluginType::Source, &init(both.clone(), 5));
+        let source = negotiate(
+            &config,
+            PluginType::Source,
+            &init(both.clone(), 5),
+            &Flow::default(),
+        );
         assert_eq!(
             (source.acks, source.credits, source.max_unacked),
             (true, true, 0)
         );
-        let transform = negotiate(&config, PluginType::Transform, &init(both, 100_000));
+        let transform = negotiate(
+            &config,
+            PluginType::Transform,
+            &init(both, 100_000),
+            &Flow::default(),
+        );
         assert_eq!(transform.max_unacked, 1024);
-        let plain = negotiate(&config, PluginType::Transform, &init(vec![], 8));
+        let plain = negotiate(
+            &config,
+            PluginType::Transform,
+            &init(vec![], 8),
+            &Flow::default(),
+        );
         assert_eq!(plain, Negotiated::default());
     }
 }

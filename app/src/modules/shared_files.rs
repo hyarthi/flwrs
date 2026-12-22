@@ -82,6 +82,15 @@ pub(crate) async fn publish(local: &Path, stored: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether uploads are shared with other instances ([`publish`] uploads).
+pub(crate) fn shared() -> bool {
+    #[cfg(feature = "cluster")]
+    if crate::modules::cluster::files().is_some() {
+        return true;
+    }
+    false
+}
+
 /// The stored file of upload `name` with content `sha256`, fetched into
 /// `files_dir` if it isn't there.
 pub(crate) async fn ensure(files_dir: &Path, name: &str, sha256: &str) -> Result<PathBuf, String> {

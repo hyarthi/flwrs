@@ -12,12 +12,20 @@
 //! `flwrs_write_lock` table held until the transaction ends: the same
 //! one-writer-at-a-time rule SQLite gives the SQLite backends.
 //!
+//! In cluster mode the server ends sessions that sit idle inside a
+//! transaction ([`crate::store::limit_idle_transactions`]). MariaDB has a
+//! setting for that. MySQL only has `wait_timeout`, for idle sessions of any
+//! kind, so it's lowered while a transaction is open: start transactions
+//! with [`begin`], or [`limit_idle`] and [`unlimit_idle`] around them.
+//!
 //! Connections are reset when they go back to the pool (rolling back what
 //! a dropped transaction left, releasing its locks), and set up again.
 
 use crate::store::{MysqlStore, PostgresTls, StoreError};
 use mysql_async::prelude::Queryable;
-use mysql_async::{Conn, Opts, OptsBuilder, PoolConstraints, PoolOpts, SslOpts};
+use mysql_async::{
+    Conn, Opts, OptsBuilder, PoolConstraints, PoolOpts, SslOpts, Transaction, TxOpts,
+};
 use std::time::Duration;
 
 pub use mysql_async;
@@ -35,6 +43,52 @@ const SETUP: [&str; 3] = [
     "SET SESSION time_zone = '+00:00'",
     "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
 ];
+
+/// The session variable holding the limit of [`limit_idle`] (MySQL, set up
+/// only on connections that have one).
+const IDLE_VARIABLE: &str = "@flwrs_idle_transaction_limit";
+
+/// What makes a connection's session keep to `idle` (see the module's notes).
+fn idle_setup(idle: Duration, mariadb: bool) -> String {
+    let seconds = idle.as_secs().max(1);
+    match mariadb {
+        true => format!("SET SESSION idle_transaction_timeout = {seconds}"),
+        false => format!("SET {IDLE_VARIABLE} = {seconds}"),
+    }
+}
+
+/// Whether `conn` needs [`limit_idle`] around its transactions.
+fn idle_by_hand(conn: &Conn) -> bool {
+    let mark = format!("SET {IDLE_VARIABLE} ");
+    conn.opts().setup().iter().any(|s| s.starts_with(&mark))
+}
+
+/// Before a transaction: the server ends this session once it sits idle for
+/// longer than the limit (nothing to do without one, or on MariaDB, whose
+/// own setting covers it). Lasts until [`unlimit_idle`], or the connection
+/// goes back to its pool.
+pub async fn limit_idle(conn: &mut Conn) -> Result<(), mysql_async::Error> {
+    if idle_by_hand(conn) {
+        conn.query_drop(format!("SET SESSION wait_timeout = {IDLE_VARIABLE}"))
+            .await?;
+    }
+    Ok(())
+}
+
+/// After a transaction, on a connection that's kept.
+pub async fn unlimit_idle(conn: &mut Conn) -> Result<(), mysql_async::Error> {
+    if idle_by_hand(conn) {
+        conn.query_drop("SET SESSION wait_timeout = DEFAULT")
+            .await?;
+    }
+    Ok(())
+}
+
+/// Starts a transaction, under [`limit_idle`].
+pub async fn begin(conn: &mut Conn) -> Result<Transaction<'_>, mysql_async::Error> {
+    limit_idle(conn).await?;
+    conn.start_transaction(TxOpts::default()).await
+}
 
 /// Whether `name` is a database name we use as is in SQL: lowercase
 /// letters, digits and `_`, not starting with a digit, at most 64 bytes.
@@ -86,6 +140,16 @@ impl Pool {
 /// missing, with its `flwrs_write_lock` table). The first connection is
 /// opened here, so a store that can't be reached fails now.
 pub async fn open(store: &MysqlStore, database: &str) -> Result<Pool, StoreError> {
+    open_limited(store, database, crate::store::idle_transaction_limit()).await
+}
+
+/// [`open`], the server ending sessions idle inside a transaction for longer
+/// than `idle` ([`crate::store::limit_idle_transactions`]).
+async fn open_limited(
+    store: &MysqlStore,
+    database: &str,
+    idle: Option<Duration>,
+) -> Result<Pool, StoreError> {
     if !valid_database(database) {
         return Err(StoreError::other(format!(
             "database \"{database}\": use lowercase letters, digits and '_'"
@@ -105,6 +169,7 @@ pub async fn open(store: &MysqlStore, database: &str) -> Result<Pool, StoreError
         .query_first("SELECT VERSION()")
         .await?
         .unwrap_or_default();
+    let mariadb = version.to_ascii_lowercase().contains("mariadb");
     let exists: Option<u8> = first
         .exec_first(
             "SELECT 1 FROM information_schema.schemata WHERE schema_name = ?",
@@ -121,7 +186,13 @@ pub async fn open(store: &MysqlStore, database: &str) -> Result<Pool, StoreError
     first.disconnect().await?;
     let opts = opts
         .db_name(Some(database))
-        .setup(SETUP.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        .setup(
+            SETUP
+                .iter()
+                .map(|s| s.to_string())
+                .chain(idle.map(|idle| idle_setup(idle, mariadb)))
+                .collect::<Vec<_>>(),
+        )
         .pool_opts(
             PoolOpts::default()
                 .with_constraints(
@@ -132,7 +203,7 @@ pub async fn open(store: &MysqlStore, database: &str) -> Result<Pool, StoreError
     let pool = Pool {
         pool: mysql_async::Pool::new(opts),
         database: database.to_string(),
-        mariadb: version.to_ascii_lowercase().contains("mariadb"),
+        mariadb,
     };
     let mut conn = tokio::time::timeout(timeout, pool.pool.get_conn())
         .await
@@ -298,6 +369,49 @@ pub fn drop_database_later(store: &MysqlStore, database: &str) -> crate::testing
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_idle_transaction_is_ended() {
+        for var in ["FLWRS_TEST_MYSQL", "FLWRS_TEST_MARIADB"] {
+            let Some(store) = test_store_from(var) else {
+                continue;
+            };
+            let (database, _cleanup) = test_database(&store);
+            let limit = Duration::from_secs(1);
+            let pool = open_limited(&store, &database, Some(limit)).await.unwrap();
+            // Idle outside a transaction: never used, after `begin` (back in
+            // the pool) and after `unlimit_idle` (kept).
+            let mut idle = pool.get().await.unwrap();
+            limit_idle(&mut idle).await.unwrap();
+            unlimit_idle(&mut idle).await.unwrap();
+            let mut used = pool.get().await.unwrap();
+            begin(&mut used).await.unwrap().commit().await.unwrap();
+            drop(used);
+
+            let mut stalled = pool.get().await.unwrap();
+            let mut tx = begin(&mut stalled).await.unwrap();
+            tx.query_drop(WRITE_LOCK).await.unwrap();
+            // Another writer gets the lock without the first one's help.
+            let mut other = pool.get().await.unwrap();
+            let mut next = begin(&mut other).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(20), next.query_drop(WRITE_LOCK))
+                .await
+                .unwrap_or_else(|_| panic!("{var}: the lock is given up"))
+                .unwrap();
+            next.commit().await.unwrap();
+            let err: StoreError = tx.query_drop("SELECT 1").await.unwrap_err().into();
+            assert!(matches!(err, StoreError::Unavailable(_)), "{var}: {err:?}");
+            drop(tx);
+            drop(stalled);
+            drop(other);
+
+            tokio::time::sleep(limit * 2).await;
+            idle.query_drop("SELECT 1").await.unwrap();
+            for _ in 0..3 {
+                pool.ping().await.unwrap();
+            }
+        }
+    }
 
     #[test]
     fn database_names_are_plain() {

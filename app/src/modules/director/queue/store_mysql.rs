@@ -35,7 +35,7 @@ use crate::modules::hub::wire::DataEvent;
 use async_trait::async_trait;
 use flwrs_core::mysql::Pool;
 use flwrs_core::mysql::mysql_async::prelude::Queryable;
-use flwrs_core::mysql::mysql_async::{Conn, TxOpts, Value};
+use flwrs_core::mysql::mysql_async::{Conn, Value};
 use flwrs_core::store::{MysqlStore, StoreError};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -145,7 +145,7 @@ async fn claim(c: &mut Conn, store: &str, scene: &str, epoch: i64) -> Result<(),
     if epoch < 1 {
         return Err(fenced(scene, epoch, None));
     }
-    let mut tx = c.start_transaction(TxOpts::default()).await?;
+    let mut tx = flwrs_core::mysql::begin(c).await?;
     tx.exec_drop(
         "INSERT INTO scene_fences (store, scene_id, epoch) VALUES (?, ?, ?) \
          ON DUPLICATE KEY UPDATE epoch = GREATEST(epoch, VALUES(epoch))",
@@ -276,7 +276,7 @@ impl Place {
     ) -> Result<u64, StoreError> {
         if self.per_queue {
             let n = self.count(c).await.unwrap_or(0);
-            let mut tx = c.start_transaction(TxOpts::default()).await?;
+            let mut tx = flwrs_core::mysql::begin(c).await?;
             if let Some(key) = fence {
                 check(&mut tx, key).await?;
             }
@@ -287,7 +287,7 @@ impl Place {
                 .await?;
             Ok(n)
         } else {
-            let mut tx = c.start_transaction(TxOpts::default()).await?;
+            let mut tx = flwrs_core::mysql::begin(c).await?;
             if let Some(key) = fence {
                 check(&mut tx, key).await?;
             }
@@ -789,7 +789,7 @@ impl QueueStore for MysqlQueue {
         let first = take_seqs(&mut c, batch.len() as u64).await?;
         let seqs: Vec<i64> = (first..).take(batch.len()).collect();
         let (table, (columns, prefix)) = (self.place.table(), self.place.insert());
-        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         self.check_fence(&mut tx).await?;
         let mut rows = batch.iter().zip(&seqs).peekable();
         let mut total = 0u64;
@@ -887,7 +887,7 @@ impl QueueStore for MysqlQueue {
 
     async fn delete_through(&self, last: i64) -> Result<(), StoreError> {
         let mut c = self.pool.get().await?;
-        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         self.check_fence(&mut tx).await?;
         tx.exec_drop(
             format!(
@@ -907,7 +907,7 @@ impl QueueStore for MysqlQueue {
             return Ok(());
         }
         let mut c = self.pool.get().await?;
-        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         self.check_fence(&mut tx).await?;
         for chunk in seqs.chunks(1000) {
             tx.exec_drop(

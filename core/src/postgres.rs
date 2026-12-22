@@ -40,6 +40,16 @@ pub fn valid_schema(schema: &str) -> bool {
 /// missing). The first connection is opened here, so a store that can't be
 /// reached fails now.
 pub async fn open(store: &PostgresStore, schema: &str) -> Result<Pool, StoreError> {
+    open_limited(store, schema, crate::store::idle_transaction_limit()).await
+}
+
+/// [`open`], the server ending sessions idle inside a transaction for longer
+/// than `idle` ([`crate::store::limit_idle_transactions`]).
+async fn open_limited(
+    store: &PostgresStore,
+    schema: &str,
+    idle: Option<Duration>,
+) -> Result<Pool, StoreError> {
     if !valid_schema(schema) {
         return Err(StoreError::other(format!(
             "schema \"{schema}\": use lowercase letters, digits and '_'"
@@ -55,7 +65,13 @@ pub async fn open(store: &PostgresStore, schema: &str) -> Result<Pool, StoreErro
     config
         .connect_timeout(Duration::from_millis(store.connect_timeout_ms))
         .application_name("flwrs")
-        .options(format!("-c search_path={schema}"));
+        .options(match idle {
+            None => format!("-c search_path={schema}"),
+            Some(idle) => format!(
+                "-c search_path={schema} -c idle_in_transaction_session_timeout={}s",
+                idle.as_secs().max(1)
+            ),
+        });
     let manager_config = ManagerConfig {
         recycling_method: RecyclingMethod::Fast,
     };
@@ -253,6 +269,41 @@ mod tests {
         assert!(!valid_schema("1x"));
         assert!(!valid_schema("a;drop"));
         assert!(!valid_schema(""));
+    }
+
+    #[tokio::test]
+    async fn an_idle_transaction_is_ended() {
+        let Some(store) = test_store() else { return };
+        let (schema, _cleanup) = test_schema(&store);
+        let pool = open_limited(&store, &schema, Some(Duration::from_secs(1)))
+            .await
+            .unwrap();
+        let idle = pool.get().await.unwrap();
+        idle.query_one("SELECT 1", &[]).await.unwrap();
+        let mut stalled = pool.get().await.unwrap();
+        let tx = stalled.transaction().await.unwrap();
+        tx.batch_execute(WRITE_LOCK).await.unwrap();
+        // Another writer gets the lock without the first one's help.
+        let mut other = pool.get().await.unwrap();
+        let next = other.transaction().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), next.batch_execute(WRITE_LOCK))
+            .await
+            .expect("the lock is given up")
+            .unwrap();
+        next.commit().await.unwrap();
+        let err: StoreError = tx.batch_execute("SELECT 1").await.unwrap_err().into();
+        assert!(matches!(err, StoreError::Unavailable(_)), "{err:?}");
+        drop(tx);
+        drop(stalled);
+        // A session idle outside a transaction lives on, and the pool
+        // replaces the ended one.
+        idle.query_one("SELECT 1", &[]).await.unwrap();
+        pool.get()
+            .await
+            .unwrap()
+            .query_one("SELECT 1", &[])
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

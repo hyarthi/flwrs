@@ -282,6 +282,7 @@ impl From<tokio_postgres::Error> for StoreError {
             | SqlState::TOO_MANY_CONNECTIONS
             | SqlState::CONNECTION_EXCEPTION
             | SqlState::CONNECTION_FAILURE
+            | SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT
             | SqlState::INVALID_PASSWORD
             | SqlState::INVALID_AUTHORIZATION_SPECIFICATION => {
                 StoreError::Unavailable(e.to_string())
@@ -310,8 +311,8 @@ impl From<mysql_async::Error> for StoreError {
                 1062 | 1586 => StoreError::Unique(s.message.clone()),
                 1216 | 1217 | 1451 | 1452 => StoreError::ForeignKey(s.message.clone()),
                 // Too many connections, shutting down, access denied, read
-                // only (a failover), killed.
-                1040 | 1045 | 1053 | 1290 | 1792 | 1836 | 1927 => {
+                // only (a failover), killed, idle for too long.
+                1040 | 1045 | 1053 | 1290 | 1792 | 1836 | 1927 | 4031 => {
                     StoreError::Unavailable(e.to_string())
                 }
                 _ => StoreError::Other(Box::new(e)),
@@ -327,6 +328,26 @@ impl From<rusqlite::Error> for StoreError {
     fn from(e: rusqlite::Error) -> Self {
         crate::sqlite::Error::from(e).into()
     }
+}
+
+/// See [`limit_idle_transactions`].
+static IDLE_TRANSACTION_LIMIT: std::sync::OnceLock<std::time::Duration> =
+    std::sync::OnceLock::new();
+
+/// Has the database servers end every session of ours that sits idle inside
+/// a transaction for longer than `limit` (whole seconds, at least one), for
+/// the stores opened from here on. Cluster mode asks for it before it opens
+/// any: an instance that stalls (or loses its network) in the middle of a
+/// transaction would otherwise keep its locks, and so keep the others from
+/// taking over, for as long as its connections last. Set once.
+pub fn limit_idle_transactions(limit: std::time::Duration) {
+    let _ = IDLE_TRANSACTION_LIMIT.set(limit);
+}
+
+/// The limit asked for, if any.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub(crate) fn idle_transaction_limit() -> Option<std::time::Duration> {
+    IDLE_TRANSACTION_LIMIT.get().copied()
 }
 
 /// The stores the config defines, plus [`BUILT_IN`].

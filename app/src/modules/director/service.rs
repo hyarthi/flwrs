@@ -59,8 +59,13 @@ impl registry::Service for Service {
             shutdown_token.clone(),
         ));
         let config = DirectorConfig::read();
+        let budget = Budget::new(hub.config().max_inflight_bytes);
+        {
+            let budget = budget.clone();
+            hub.set_queued_bytes(move || (budget.total() - budget.available()) as u64);
+        }
         let ctx = Context {
-            budget: Budget::new(hub.config().max_inflight_bytes),
+            budget,
             spill: SpillShared::new(
                 self.stores.clone(),
                 config.spill_default,

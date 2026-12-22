@@ -30,6 +30,8 @@ pub(crate) struct InitInfo {
     pub max_protocol_version: u32,
     pub capabilities: Vec<Capability>,
     pub max_unacked: u32,
+    /// A consumer's byte window (0: none).
+    pub max_unacked_bytes: u64,
     /// With EVENT_LOG: what the plugin's event log can do.
     pub event_log_text_search: bool,
     /// With STATE: how the hub keeps the node's outbox.
@@ -60,6 +62,7 @@ impl From<Initialize> for InitInfo {
                 .filter_map(|c| Capability::try_from(*c).ok())
                 .collect(),
             max_unacked: i.max_unacked,
+            max_unacked_bytes: i.max_unacked_bytes,
             event_log_text_search: i.event_log.is_some_and(|f| f.text_search),
             state_options: i.state.unwrap_or_default(),
         }
@@ -120,8 +123,13 @@ pub(crate) struct Negotiated {
     pub acks: bool,
     /// Credit-based flow control for what the plugin produces.
     pub credits: bool,
+    /// With `credits`: a byte balance too (`CREDIT_BYTES`).
+    pub credit_bytes: bool,
     /// With `acks`, for consumers: the most unacked events in flight.
     pub max_unacked: u32,
+    /// With `acks`, for consumers: the most unacked body bytes in flight
+    /// (one event may go past it). `0` = no byte limit.
+    pub max_unacked_bytes: u64,
     /// Live observation data (stats, preview frames).
     pub live_feed: bool,
     /// The plugin's event log, readable by the hub.
@@ -140,6 +148,9 @@ impl Negotiated {
         }
         if self.credits {
             caps.push(Capability::Credits as i32);
+        }
+        if self.credit_bytes {
+            caps.push(Capability::CreditBytes as i32);
         }
         if self.live_feed {
             caps.push(Capability::LiveFeed as i32);

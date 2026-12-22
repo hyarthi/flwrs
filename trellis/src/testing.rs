@@ -554,7 +554,10 @@ impl Tester {
         } else if let Some(n) = step.grant {
             s.conn
                 .writer
-                .send(&Credit { events: n })
+                .send(&Credit {
+                    events: n,
+                    bytes: 0,
+                })
                 .await
                 .map_err(|e| fail(&action, e))?;
         } else if step.disconnect {
@@ -884,6 +887,7 @@ impl Session {
                 .writer
                 .send(&Credit {
                     events: self.initial_credit,
+                    bytes: 0,
                 })
                 .await?;
         }
@@ -949,7 +953,13 @@ impl Session {
                         payload: event.payload.unwrap_or_default(),
                     });
                     if self.negotiated.credits && self.return_credit {
-                        self.conn.writer.send(&Credit { events: 1 }).await?;
+                        self.conn
+                            .writer
+                            .send(&Credit {
+                                events: 1,
+                                bytes: 0,
+                            })
+                            .await?;
                     }
                     if self.negotiated.acks {
                         self.conn

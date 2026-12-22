@@ -42,10 +42,17 @@ pub(crate) struct HubConfig {
     /// Credit window for producers with `CREDITS`: events they may have sent
     /// that the hub hasn't finished routing.
     pub credit_window: u32,
+    /// Byte window for producers with `CREDIT_BYTES`: body bytes they may
+    /// have sent that the hub hasn't finished routing (never below the event
+    /// size limit, so any legal event can go).
+    pub credit_bytes: u64,
     /// Upper bound for a consumer's `max_unacked`.
     pub max_unacked: u32,
     /// The window for a consumer that sends `max_unacked = 0`.
     pub default_max_unacked: u32,
+    /// Upper bound for a consumer's byte window (`max_unacked_bytes`, its own
+    /// or its node's). `0` = none.
+    pub max_unacked_bytes: u64,
     /// `[hub.tls]`: a second listener, with TLS, for remote plugins (feature
     /// `remote`). Local plugins keep using the plain one.
     pub tls: Option<HubTlsConfig>,
@@ -94,8 +101,10 @@ impl Default for HubConfig {
             max_pending_per_ip: 8,
             heartbeat_interval_ms: 10_000,
             credit_window: 64,
+            credit_bytes: 64 * 1024 * 1024,
             max_unacked: 1024,
             default_max_unacked: 64,
+            max_unacked_bytes: 0,
             tls: None,
         }
     }

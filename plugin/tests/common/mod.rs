@@ -93,6 +93,7 @@ impl FakeHub {
             heartbeat_interval_ms: heartbeat_ms,
             max_unacked: 16,
             fence: 0,
+            max_unacked_bytes: 0,
         })
         .await;
     }

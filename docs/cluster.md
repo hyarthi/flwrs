@@ -213,6 +213,19 @@ among themselves.
   database does (a fifth of `lease_ttl`, at most 2 s, counted from when it
   sent the renewal), so it stops before another can start; a renewal that
   fails or doesn't answer in time loses the lease by that deadline.
+- **Locks of a stalled instance.** An instance that freezes, or loses its
+  network, in the middle of a transaction would keep its database locks,
+  and so block the others, for as long as its connection lasts. So in
+  cluster mode the database ends any of the server's sessions that sits
+  idle inside a transaction for `lease_ttl`, which undoes the transaction
+  (Postgres `idle_in_transaction_session_timeout`, MariaDB
+  `idle_transaction_timeout`, MySQL `wait_timeout` while a transaction is
+  open; set per session, nothing to configure). The instance gets an error
+  for that write when it goes on, and opens a new connection. Writes it had
+  waiting for the same lock each get it in turn, so several can add up to a
+  few times `lease_ttl`. Plugins' own connections (the SQL plugins, or
+  `state.backend = "database"`) aren't covered: set such a timeout for
+  their user on the database server.
 - **The assigner.** One instance holds the `cluster/assigner` lease: it
   decides where scenes run ([Where scenes run](#where-scenes-run)). When it
   dies, another takes the lease once it expires.
@@ -828,7 +841,9 @@ places them elsewhere (if the dead instance was the assigner, another takes
 that role meanwhile), then their start: about 20 s plus the plugins' start
 by default. A shorter `lease_ttl` (3 s at least) narrows the window, at the
 price of more database writes and an instance more easily taken for dead
-when the database is slow.
+when the database is slow. An instance that froze in the middle of a
+database write can hold the others up for another `lease_ttl`, or a few
+([locks of a stalled instance](#how-instances-work-together)).
 
 **What a move would lose, scene by scene.** Each scene's check (in
 cluster mode) says what moving it would lose, and the Cluster page shows it

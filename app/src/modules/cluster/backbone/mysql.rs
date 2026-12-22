@@ -8,8 +8,8 @@ use super::{
 };
 use async_trait::async_trait;
 use flwrs_core::mysql::Pool;
+use flwrs_core::mysql::mysql_async::Transaction;
 use flwrs_core::mysql::mysql_async::prelude::Queryable;
-use flwrs_core::mysql::mysql_async::{Transaction, TxOpts};
 use flwrs_core::store::StoreError;
 use std::time::Duration;
 
@@ -57,7 +57,7 @@ async fn bump(tx: &mut Transaction<'_>) -> Result<i64, StoreError> {
 impl Backbone for MysqlBackbone {
     async fn join(&self, m: &Member, ttl: Duration) -> Result<Joined, StoreError> {
         let mut c = self.pool.get().await?;
-        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         // A row to lock, so two newcomers with the same id take turns.
         tx.exec_drop(
             "INSERT INTO instances (id, incarnation, \"state\", addresses, labels, capabilities, heartbeat_time)
@@ -121,7 +121,7 @@ impl Backbone for MysqlBackbone {
         capabilities: &serde_json::Value,
     ) -> Result<Option<i64>, StoreError> {
         let mut c = self.pool.get().await?;
-        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         // Matched rows, not changed ones: the same capabilities again still
         // count as this incarnation's row.
         let rows: Option<String> = tx
@@ -146,7 +146,7 @@ impl Backbone for MysqlBackbone {
 
     async fn set_draining(&self, id: &str, draining: bool) -> Result<Option<i64>, StoreError> {
         let mut c = self.pool.get().await?;
-        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         // Matched rows, not changed ones: draining twice still finds it.
         let found: Option<String> = tx
             .exec_first(
@@ -170,7 +170,7 @@ impl Backbone for MysqlBackbone {
 
     async fn leave(&self, id: &str, incarnation: &str) -> Result<i64, StoreError> {
         let mut c = self.pool.get().await?;
-        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         tx.exec_drop(
             "UPDATE instances SET \"state\" = 'left' WHERE id = ? AND incarnation = ?",
             (id, incarnation),
@@ -269,7 +269,7 @@ impl Backbone for MysqlBackbone {
         ttl: Duration,
     ) -> Result<Option<Grant>, StoreError> {
         let mut c = self.pool.get().await?;
-        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         let member: Option<i64> = tx
             .exec_first(
                 "SELECT 1 FROM instances
@@ -369,7 +369,7 @@ impl Backbone for MysqlBackbone {
         epoch: i64,
     ) -> Result<Option<i64>, StoreError> {
         let mut c = self.pool.get().await?;
-        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         tx.exec_drop(
             "UPDATE leases SET owner = NULL, owner_incarnation = NULL, expire_time = NOW(6)
              WHERE resource = ? AND owner = ? AND owner_incarnation = ? AND epoch = ?
@@ -515,7 +515,7 @@ impl Backbone for MysqlBackbone {
         remove: &[String],
     ) -> Result<Option<i64>, StoreError> {
         let mut c = self.pool.get().await?;
-        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         // Held while this commits: a takeover waits for it.
         let held: Option<i64> = tx
             .exec_first(
@@ -566,7 +566,7 @@ impl Backbone for MysqlBackbone {
         declare: Option<&[String]>,
     ) -> Result<Result<(), Vec<LocationClash>>, StoreError> {
         let mut c = self.pool.get().await?;
-        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         // The scene's lease first (as a takeover takes it), then the lock.
         let lease = format!("scene/{}", h.scene_id);
         let held: Option<i64> = tx
@@ -718,7 +718,7 @@ impl Backbone for MysqlBackbone {
         message: &str,
     ) -> Result<(), StoreError> {
         let mut c = self.pool.get().await?;
-        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         tx.exec_drop(
             "UPDATE issues SET last_time = NOW(6), \"count\" = \"count\" + 1,
                  message = ?, incarnation = ?
@@ -882,7 +882,7 @@ impl Backbone for MysqlBackbone {
         epoch: i64,
     ) -> Result<bool, StoreError> {
         let mut c = self.pool.get().await?;
-        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         let lease = format!("scene/{scene_id}");
         let held: Option<i64> = tx
             .exec_first(
@@ -963,7 +963,7 @@ impl Backbone for MysqlBackbone {
 
     async fn order_move(&self, order: &MoveOrder, pin: bool) -> Result<i64, StoreError> {
         let mut c = self.pool.get().await?;
-        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         let target = order.target.to_string();
         tx.exec_drop(
             "INSERT INTO move_orders (scene_id, order_id, target, order_time)
@@ -1035,7 +1035,7 @@ impl Backbone for MysqlBackbone {
 
     async fn unpin(&self, scene_id: &str) -> Result<Option<i64>, StoreError> {
         let mut c = self.pool.get().await?;
-        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         tx.exec_drop("DELETE FROM scene_pins WHERE scene_id = ?", (scene_id,))
             .await?;
         if tx.affected_rows() == 0 {
@@ -1070,7 +1070,7 @@ impl Backbone for MysqlBackbone {
 
     async fn order_rebalance(&self, order_id: &str) -> Result<i64, StoreError> {
         let mut c = self.pool.get().await?;
-        let mut tx = c.start_transaction(TxOpts::default()).await?;
+        let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         tx.exec_drop(
             "INSERT INTO rebalance_orders (id, order_id, order_time) VALUES (1, ?, NOW(6))
              ON DUPLICATE KEY UPDATE order_id = VALUES(order_id), order_time = VALUES(order_time)",

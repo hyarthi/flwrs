@@ -66,6 +66,7 @@ pub(super) fn expected(node_id: &str, plugin_type: PluginType) -> ExpectedNode {
         out_schema,
         auth: NodeAuth::local(TOKEN.into()),
         max_event_bytes: None,
+        flow: Default::default(),
         scope: crate::modules::reservations::Scope::Local {
             node_dir: std::env::temp_dir().join("flwrs-hub-tests").join(node_id),
         },
@@ -133,6 +134,7 @@ pub(super) fn init(plugin_type: PbPluginType, id: &str, token: &str) -> Initiali
         max_protocol_version: PROTOCOL_VERSION,
         capabilities: vec![],
         max_unacked: 0,
+        max_unacked_bytes: 0,
         event_log: None,
         state: None,
     }
@@ -807,6 +809,149 @@ async fn credits_are_enforced_and_returned() {
         }
         other => panic!("expected Disconnected, got {other:?}"),
     }
+}
+
+/// The body length of an event carrying `text`.
+fn body_len(text: &str) -> u64 {
+    Event {
+        payload: Some(text_payload(text)),
+    }
+    .encode_to_vec()
+    .len() as u64
+}
+
+#[tokio::test]
+async fn byte_credit_may_be_overdrawn_once_then_is_enforced() {
+    let hub = start_hub(HubConfig {
+        max_event_bytes: 64,
+        credit_bytes: 100,
+        ..config()
+    })
+    .await;
+    let mut link = hub.hub.expect(expected("src", PluginType::Source));
+    let (mut plugin, conn_id, response) = connected(
+        &hub.hub,
+        &mut link,
+        with_caps(
+            init(PbPluginType::Source, "src", TOKEN),
+            &[Capability::Credits, Capability::CreditBytes],
+        ),
+    )
+    .await;
+    assert_eq!(
+        response.capabilities,
+        [Capability::Credits as i32, Capability::CreditBytes as i32]
+    );
+    let credit: Credit = plugin.recv_msg().await;
+    assert_eq!((credit.events, credit.bytes), (4, 100));
+    // 60 + 60 bytes: the second overdraws the balance (40 left), which is
+    // allowed once.
+    let text = "x".repeat(usize::try_from(60 - body_len("")).unwrap());
+    assert_eq!(body_len(&text), 60);
+    plugin.send_event(text_payload(&text), 0).await;
+    plugin.send_event(text_payload(&text), 0).await;
+    let sender = link.sender();
+    for seq in 1..=2 {
+        assert!(matches!(next(&mut link).await, HubEvent::Event { .. }));
+        sender.routed(conn_id, seq, Routed::Accepted).await;
+    }
+    // Back: 120 bytes (a quarter of the window came back, and none was
+    // left), in two grants with the events' credit.
+    let mut bytes = 0;
+    while bytes < 120 {
+        let credit: Credit = plugin.recv_msg().await;
+        bytes += credit.bytes;
+    }
+    assert_eq!(bytes, 120);
+    // The balance is 100 again: 60 + 60 go, then nothing more.
+    plugin.send_event(text_payload(&text), 0).await;
+    plugin.send_event(text_payload(&text), 0).await;
+    plugin.send_event(text_payload("one too many"), 0).await;
+    plugin.expect_closed().await;
+    for _ in 0..2 {
+        assert!(matches!(next(&mut link).await, HubEvent::Event { .. }));
+    }
+    match next(&mut link).await {
+        HubEvent::Disconnected { reason, .. } => {
+            assert!(reason.contains("byte balance"), "{reason}")
+        }
+        other => panic!("expected Disconnected, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_byte_window_is_never_below_the_event_size_limit() {
+    let hub = start_hub(HubConfig {
+        max_event_bytes: 4096,
+        credit_bytes: 100,
+        ..config()
+    })
+    .await;
+    let mut link = hub.hub.expect(expected("src", PluginType::Source));
+    let (mut plugin, _, _) = connected(
+        &hub.hub,
+        &mut link,
+        with_caps(
+            init(PbPluginType::Source, "src", TOKEN),
+            &[Capability::Credits, Capability::CreditBytes],
+        ),
+    )
+    .await;
+    let credit: Credit = plugin.recv_msg().await;
+    assert_eq!(credit.bytes, 4096);
+}
+
+#[tokio::test]
+async fn node_flow_limits_apply_and_a_change_reconnects() {
+    let hub = start_hub(HubConfig {
+        max_unacked_bytes: 10_000,
+        max_event_bytes: 1000,
+        ..config()
+    })
+    .await;
+    let node = |flow| ExpectedNode {
+        flow,
+        ..expected("t", PluginType::Transform)
+    };
+    let mut link = hub.hub.expect(node(super::Flow {
+        credit_window: Some(2),
+        credit_bytes: Some(5000),
+        max_unacked_bytes: Some(3000),
+    }));
+    let mut asked = with_caps(
+        init(PbPluginType::Transform, "t", TOKEN),
+        &[
+            Capability::Acks,
+            Capability::Credits,
+            Capability::CreditBytes,
+        ],
+    );
+    asked.max_unacked_bytes = 4000;
+    let (mut plugin, _, response) = connected(&hub.hub, &mut link, asked.clone()).await;
+    // The lowest of the plugin's, the node's and the hub's.
+    assert_eq!(response.max_unacked_bytes, 3000);
+    let credit: Credit = plugin.recv_msg().await;
+    assert_eq!((credit.events, credit.bytes), (2, 5000));
+
+    // New limits: the connection made under the old ones ends.
+    link.sender().set_flow(super::Flow::default());
+    plugin.expect_closed().await;
+    let (mut plugin, _, response) = connected(&hub.hub, &mut link, asked).await;
+    // The plugin's, within the hub's bound.
+    assert_eq!(response.max_unacked_bytes, 4000);
+    let credit: Credit = plugin.recv_msg().await;
+    assert_eq!(credit.events, 4);
+
+    // Without CREDIT_BYTES, bytes aren't counted; a plugin asking for no
+    // byte window gets the hub's bound.
+    let mut link = hub.hub.expect(expected("s", PluginType::Sink));
+    let (_, _, response) = connected(
+        &hub.hub,
+        &mut link,
+        with_caps(sink_init("s", TOKEN), &[Capability::Acks]),
+    )
+    .await;
+    assert_eq!(response.max_unacked_bytes, 10_000);
 }
 
 #[tokio::test]

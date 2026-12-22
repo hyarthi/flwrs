@@ -194,6 +194,7 @@ impl Fixture {
                     0
                 },
                 fence: self.fence,
+                max_unacked_bytes: 0,
             })
             .await?;
         Ok((conn, init, negotiated))

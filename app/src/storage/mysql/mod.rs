@@ -21,7 +21,7 @@ mod scenes;
 use super::*;
 use flwrs_core::mysql::mysql_async::prelude::Queryable;
 use flwrs_core::mysql::mysql_async::{Conn, Row, Value};
-use flwrs_core::mysql::{Pool, WRITE_LOCK};
+use flwrs_core::mysql::{Pool, WRITE_LOCK, limit_idle, unlimit_idle};
 use std::sync::Arc;
 
 type Result<T, E = StoreError> = std::result::Result<T, E>;
@@ -165,7 +165,11 @@ impl Handle<'_> {
             Slot::Borrowed(c) => c,
         };
         for statement in pending {
+            let ended = statement == rollback(1);
             c.query_drop(statement).await?;
+            if ended {
+                unlimit_idle(c).await?;
+            }
         }
         Ok(c)
     }
@@ -206,6 +210,7 @@ impl Ops for Handle<'_> {
         let depth = self.depth + 1;
         let c = self.ready().await?;
         if depth == 1 {
+            limit_idle(c).await?;
             c.query_drop("START TRANSACTION").await?;
             if let Err(e) = c.query_drop(WRITE_LOCK).await {
                 undo.lock().push(rollback(1));
@@ -238,6 +243,9 @@ impl WriteTx for Handle<'_> {
                 c.query_drop((feed.bump)(topic)).await?;
             }
             c.query_drop("COMMIT").await?;
+            // Committed, whatever this says: a connection it fails on is
+            // gone, which its next statement finds.
+            let _ = unlimit_idle(c).await;
         } else {
             c.query_drop(format!("RELEASE SAVEPOINT flwrs_{depth}"))
                 .await?;

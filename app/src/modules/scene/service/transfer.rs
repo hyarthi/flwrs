@@ -269,6 +269,37 @@ impl Service {
         let plan = plan_import(file)?;
 
         let _guard = self.lock.lock().await;
+        // The files first: the transaction mustn't wait for them (copies, and
+        // in a cluster uploads to the shared store).
+        tokio::fs::create_dir_all(&self.files.files_dir)
+            .await
+            .map_err(|e| ServiceError::Unknown(format!("storing imported files: {e}")))?;
+        for upload in plan.nodes.iter().flat_map(|n| &n.files) {
+            let Some(source) = files.get(&upload.sha256).cloned() else {
+                continue; // missing: said below, by node
+            };
+            let stored = self
+                .files
+                .files_dir
+                .join(stored_name(&upload.name, &upload.sha256));
+            if !stored.exists() {
+                // Moved the first time; later uses (another name) copy it.
+                let moved = source.starts_with(self.files.files_dir.join(".incoming"))
+                    && tokio::fs::rename(&source, &stored).await.is_ok();
+                if !moved {
+                    tokio::fs::copy(&source, &stored).await.map_err(|e| {
+                        ServiceError::Unknown(format!("storing an imported file: {e}"))
+                    })?;
+                }
+                files.insert(upload.sha256.clone(), stored.clone());
+            }
+            crate::modules::shared_files::publish(
+                &stored,
+                &stored_name(&upload.name, &upload.sha256),
+            )
+            .await
+            .map_err(ServiceError::Unknown)?;
+        }
         let mut conn = self.conn().await?;
         let mut tx = conn.begin().await?;
         let scene_id = Ulid::generate().to_string();
@@ -292,9 +323,6 @@ impl Service {
         };
         let mut ids: HashMap<&str, String> = HashMap::new();
         let mut missing = vec![];
-        tokio::fs::create_dir_all(&self.files.files_dir)
-            .await
-            .map_err(|e| ServiceError::Unknown(format!("storing imported files: {e}")))?;
         for node in &plan.nodes {
             let id = next_id();
             let values = NodeValues {
@@ -310,34 +338,13 @@ impl Service {
                     .await?;
             }
             for upload in &node.files {
-                let Some(source) = files.get(&upload.sha256).cloned() else {
+                if !files.contains_key(&upload.sha256) {
                     missing.push(format!(
                         "node {id}: the uploaded file {:?} isn't in the import; upload it again",
                         upload.name
                     ));
                     continue;
-                };
-                let stored = self
-                    .files
-                    .files_dir
-                    .join(stored_name(&upload.name, &upload.sha256));
-                if !stored.exists() {
-                    // Moved the first time; later uses (another name) copy it.
-                    let moved = source.starts_with(self.files.files_dir.join(".incoming"))
-                        && tokio::fs::rename(&source, &stored).await.is_ok();
-                    if !moved {
-                        tokio::fs::copy(&source, &stored).await.map_err(|e| {
-                            ServiceError::Unknown(format!("storing an imported file: {e}"))
-                        })?;
-                    }
-                    files.insert(upload.sha256.clone(), stored.clone());
                 }
-                crate::modules::shared_files::publish(
-                    &stored,
-                    &stored_name(&upload.name, &upload.sha256),
-                )
-                .await
-                .map_err(ServiceError::Unknown)?;
                 let size = i64::try_from(upload.size).unwrap_or(i64::MAX);
                 tx.put_upload(Store::Live, &id, &upload.name, &upload.sha256, size)
                     .await?;

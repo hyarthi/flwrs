@@ -2657,3 +2657,163 @@ async fn counts_in_a_database_survive_a_move_on_postgres() {
         None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
     }
 }
+
+/// The main database's write lock, held by the test: instances' writes queue
+/// up behind it, inside their transactions.
+#[cfg(unix)]
+enum WriteLock {
+    Postgres(Box<flwrs_core::postgres::deadpool_postgres::Object>),
+    Mysql(flwrs_core::mysql::mysql_async::Conn),
+}
+
+#[cfg(unix)]
+impl WriteLock {
+    async fn take(backbone: &Backbone, prefix: &str) -> Self {
+        let name = format!("{prefix}_main");
+        let mut lock = match backbone.backend {
+            "postgres" => {
+                let mut store = flwrs_core::store::PostgresStore::at(&backbone.url);
+                if backbone.tls == "disable" {
+                    store.tls = flwrs_core::store::PostgresTls::Disable;
+                }
+                let pool = flwrs_core::postgres::open(&store, &name).await.unwrap();
+                Self::Postgres(Box::new(pool.get().await.unwrap()))
+            }
+            _ => {
+                let mut store = flwrs_core::store::MysqlStore::at(&backbone.url);
+                store.tls = flwrs_core::store::PostgresTls::Disable;
+                let pool = flwrs_core::mysql::open(&store, &name).await.unwrap();
+                Self::Mysql(pool.get().await.unwrap())
+            }
+        };
+        lock.run("START TRANSACTION").await;
+        let sql = match lock {
+            Self::Postgres(_) => flwrs_core::postgres::WRITE_LOCK,
+            Self::Mysql(_) => flwrs_core::mysql::WRITE_LOCK,
+        };
+        lock.run(sql).await;
+        lock
+    }
+
+    async fn run(&mut self, sql: &str) {
+        use flwrs_core::mysql::mysql_async::prelude::Queryable;
+        match self {
+            Self::Postgres(c) => c.batch_execute(sql).await.unwrap(),
+            Self::Mysql(c) => c.query_drop(sql).await.unwrap(),
+        }
+    }
+}
+
+/// An instance freezes in the middle of a transaction that holds the main
+/// database's write lock: the database ends its session once a lease's time
+/// has passed, so the other instance writes again and takes its scene over.
+/// Let go, the frozen one finds its write refused, and joins again.
+///
+/// To freeze it just there: the test holds the lock, the instance's write
+/// waits for it, the instance is frozen, the test lets go. The lock is then
+/// the frozen instance's.
+#[cfg(unix)]
+async fn a_frozen_transaction_is_ended(backbone: Backbone) {
+    let binary = server_binary();
+    let prefix = unique_name("cl");
+    let _dropped = dropped_after(&backbone, &prefix);
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let client = reqwest::Client::new();
+    let mut servers = vec![];
+    for (i, dir) in dirs.iter().enumerate() {
+        let port = free_port();
+        let config = cluster_config(port, &backbone, &prefix, Some(&format!("node-{i}")));
+        let server = spawn(dir.path(), &binary, &config, port, &[]);
+        wait_for_port(port, "an instance");
+        wait_ready(&client, &server).await;
+        servers.push(server);
+    }
+    let (status, scene) = call(
+        &client,
+        Method::POST,
+        &format!("{}/scenes", servers[0].base),
+        Some(json!({"name": unique_name("frozen")})),
+    )
+    .await;
+    assert!(status < 300, "{status} {scene}");
+    let scene = scene["id"].as_str().unwrap().to_string();
+    set_enabled(&client, &servers[0], &scene, true).await;
+    let one = [scene.clone()];
+    let body = until_instances(&client, &servers[0], "the scene placed", |b| {
+        placed(b, &one).is_some()
+    })
+    .await;
+    let first = placed(&body, &one).unwrap()[&scene].clone();
+    let (frozen, other) = match first.as_str() {
+        "node-0" => (&servers[0], &servers[1]),
+        _ => (&servers[1], &servers[0]),
+    };
+
+    let mut lock = WriteLock::take(&backbone, &prefix).await;
+    let lost = unique_name("lost");
+    let write = tokio::spawn({
+        let (client, url) = (client.clone(), format!("{}/scenes", frozen.base));
+        let body = json!({"name": lost});
+        async move { call(&client, Method::POST, &url, Some(body)).await }
+    });
+    // Time for the write to reach the lock. (Had it not, it would succeed
+    // once the instance goes on: checked below.)
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!write.is_finished(), "the write waits for the lock");
+    common::pause(frozen, true);
+    lock.run("COMMIT").await;
+
+    let (status, body) = tokio::time::timeout(
+        FAILOVER,
+        call(
+            &client,
+            Method::POST,
+            &format!("{}/scenes", other.base),
+            Some(json!({"name": unique_name("goes-on")})),
+        ),
+    )
+    .await
+    .expect("the frozen instance's lock is given up");
+    assert!(status < 300, "{status} {body}");
+    until_instances(&client, other, "the scene taken over", |b| {
+        placed(b, &one).is_some_and(|on| on[&scene] != first)
+    })
+    .await;
+
+    common::pause(frozen, false);
+    let (status, body) = tokio::time::timeout(FAILOVER, write)
+        .await
+        .expect("the frozen write ends")
+        .unwrap();
+    assert!(status >= 500, "its transaction was ended: {status} {body}");
+    until_instances(&client, other, "both back", |b| live(b).0.len() == 2).await;
+    let (status, body) = get(&client, frozen, &format!("/scenes?q={lost}")).await;
+    assert_eq!((status, &body["total"]), (200, &json!(0)), "{body}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frozen_transaction_is_ended_on_postgres() {
+    match postgres() {
+        Some(backbone) => a_frozen_transaction_is_ended(backbone).await,
+        None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frozen_transaction_is_ended_on_mysql() {
+    match mysql("FLWRS_TEST_MYSQL") {
+        Some(backbone) => a_frozen_transaction_is_ended(backbone).await,
+        None => eprintln!("skipped: FLWRS_TEST_MYSQL isn't set"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frozen_transaction_is_ended_on_mariadb() {
+    match mysql("FLWRS_TEST_MARIADB") {
+        Some(backbone) => a_frozen_transaction_is_ended(backbone).await,
+        None => eprintln!("skipped: FLWRS_TEST_MARIADB isn't set"),
+    }
+}

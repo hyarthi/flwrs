@@ -129,6 +129,7 @@ async fn start(dir: &Path, live: Option<serde_json::Value>) -> (Hub, Initialize)
         heartbeat_interval_ms: 0,
         max_unacked: 0,
         fence: 0,
+        max_unacked_bytes: 0,
     };
     write_message(&mut writer, &response).await.unwrap();
     let (tx, feed) = mpsc::unbounded_channel();

@@ -258,7 +258,13 @@ impl Service {
         let defaults = manifest
             .and_then(|m| crate::modules::supervisor::runtime_defaults(m).ok())
             .unwrap_or_default();
-        crate::modules::supervisor::node_defaults(&defaults, spill, threads, &store)
+        crate::modules::supervisor::node_defaults(
+            &defaults,
+            spill,
+            threads,
+            &store,
+            crate::modules::hub::flow_defaults(),
+        )
     }
 
     #[cfg(test)]
@@ -658,6 +664,16 @@ impl Service {
             return Err(ServiceError::InvalidPackage(errors));
         }
         let (reconfigured, checked) = self.check_nodes_against(&package, &staged).await?;
+
+        // Their configurators' files: before the transaction below, which
+        // mustn't wait for an upload.
+        if let Some(env) = self.configure_env.get() {
+            for node in &reconfigured {
+                crate::modules::configurator::publish_files(&env.files_dir, &node.configured)
+                    .await
+                    .map_err(ServiceError::Internal)?;
+            }
+        }
 
         // Shared: a new version (or the same one again) is a new entry in
         // the shared store, written before the row; nothing local changes.
