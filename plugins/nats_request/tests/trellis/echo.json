@@ -1,0 +1,8 @@
+{
+  "url": "${url}",
+  "subject": "${subject}.echo",
+  "allowed_subjects": ["${subject}.nobody"],
+  "keep": { "fields": [{ "key": "id", "type": "U64" }] },
+  "request_timeout_ms": 1000,
+  "as_text": true
+}

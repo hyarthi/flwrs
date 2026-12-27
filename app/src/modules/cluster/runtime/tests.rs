@@ -157,6 +157,25 @@ impl Backbone for Fake {
         self.check()?;
         Ok(true)
     }
+    async fn acquire_slots(
+        &self,
+        scene: &str,
+        range: crate::modules::slots::SlotRange,
+        id: &str,
+        inc: &str,
+        ttl: Duration,
+    ) -> Result<Option<Grant>, StoreError> {
+        self.acquire(
+            &super::super::backbone::slot_lease(scene, range),
+            id,
+            inc,
+            ttl,
+        )
+        .await
+    }
+    async fn last_epoch_under(&self, _: &str) -> Result<Option<i64>, StoreError> {
+        Ok(None)
+    }
     async fn release(
         &self,
         resource: &str,
@@ -271,9 +290,15 @@ impl Backbone for Fake {
     async fn order_move(
         &self,
         _: &super::super::backbone::MoveOrder,
-        _: bool,
+        _: super::super::backbone::Pinning,
     ) -> Result<i64, StoreError> {
         Ok(0)
+    }
+    async fn set_taints(&self, _: &str, _: Option<&serde_json::Value>) -> Result<i64, StoreError> {
+        Ok(0)
+    }
+    async fn taints(&self) -> Result<Vec<super::super::backbone::TaintRow>, StoreError> {
+        Ok(vec![])
     }
     async fn move_orders(&self) -> Result<Vec<super::super::backbone::MoveOrder>, StoreError> {
         Ok(vec![])
@@ -327,6 +352,7 @@ async fn start(fake: Arc<Fake>) -> (Arc<Runtime>, CancellationToken, tokio::task
         instance_id: "me".into(),
         secret: b"0123456789abcdef".to_vec(),
         labels: BTreeMap::new(),
+        taints: vec![],
         lease_ttl: TTL,
         renew_every: Duration::from_secs(5),
         check_every: Duration::from_secs(5),
@@ -346,6 +372,9 @@ async fn start(fake: Arc<Fake>) -> (Arc<Runtime>, CancellationToken, tokio::task
         remote_plugins: Default::default(),
         capacity: Default::default(),
         rebalance: super::super::config::RebalanceConfig::default()
+            .resolve(&mut vec![])
+            .unwrap(),
+        autoscale: super::super::config::AutoscaleConfig::default()
             .resolve(&mut vec![])
             .unwrap(),
     };
@@ -638,7 +667,7 @@ fn assign_to(fake: &Fake, scenes: &[(&str, &str)]) {
 async fn assigned_scenes_are_owned_and_given_up_once_stopped() {
     let fake = Arc::new(Fake::default());
     // s2's lease is still held by its previous owner.
-    fake.taken.lock().insert("scene/s2".into());
+    fake.taken.lock().insert("scene/s2/0-1".into());
     assign_to(&fake, &[("s1", "me"), ("s2", "me"), ("s3", "other")]);
     let (rt, stop, task) = start(fake.clone()).await;
     let owned = rt.owned();
@@ -656,11 +685,11 @@ async fn assigned_scenes_are_owned_and_given_up_once_stopped() {
     tokio::time::sleep(TTL).await;
     assert!(fake.released.lock().is_empty(), "released before stopping");
     rt.stopped("s1");
-    until("s1 released", || *fake.released.lock() == ["scene/s1"]).await;
+    until("s1 released", || *fake.released.lock() == ["scene/s1/0-1"]).await;
     // A scene stopped while still assigned here (a reload) keeps its lease.
     rt.stopped("s2");
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(*fake.released.lock(), ["scene/s1"]);
+    assert_eq!(*fake.released.lock(), ["scene/s1/0-1"]);
     // Shutting down: nothing owned, the lease released once stopped, then
     // it leaves.
     stop.cancel();
@@ -671,8 +700,69 @@ async fn assigned_scenes_are_owned_and_given_up_once_stopped() {
     );
     rt.stopped("s2");
     task.await.unwrap();
-    assert_eq!(*fake.released.lock(), ["scene/s1", "scene/s2"]);
+    assert_eq!(*fake.released.lock(), ["scene/s1/0-1", "scene/s2/0-1"]);
     assert_eq!(fake.left.lock().len(), 1);
+}
+
+fn spread_to(fake: &Fake, scene: &str, hosts: &[(&str, u32, u32)]) {
+    *fake.assignments.lock() = vec![Assignment {
+        scene_id: scene.to_string(),
+        instance_id: Some(hosts[0].0.to_string()),
+        hosts: hosts
+            .iter()
+            .map(|(id, from, to)| crate::modules::slots::HostSlots {
+                instance_id: id.to_string(),
+                slots: vec![SlotRange {
+                    from: *from,
+                    to: *to,
+                }],
+            })
+            .collect(),
+        ..Default::default()
+    }];
+}
+
+/// Part of a held range moving away: the new assignment is published
+/// before the lease is split, and the scene stays owned throughout (it
+/// isn't stopped and started again), with what it keeps of the range.
+#[tokio::test(start_paused = true)]
+async fn a_scene_keeping_part_of_its_slots_stays_owned() {
+    let fake = Arc::new(Fake::default());
+    spread_to(&fake, "s", &[("me", 0, 2), ("other", 2, 4)]);
+    let (rt, stop, task) = start(fake.clone()).await;
+    let (owned, slots) = (rt.owned(), rt.slots());
+    let ranges = || {
+        slots
+            .borrow()
+            .get("s")
+            .map(|r| r.iter().map(|(r, _)| r.to_string()).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    until("s owned", || ranges() == ["0-2"]).await;
+    // Slot 0 goes; the lease of what's left can't be taken yet.
+    fake.taken.lock().insert("scene/s/1-2".into());
+    let mut watching = rt.owned();
+    watching.borrow_and_update();
+    spread_to(
+        &fake,
+        "s",
+        &[("other", 0, 1), ("me", 1, 2), ("other", 2, 4)],
+    );
+    rt.committed();
+    until("slot 0 not held", || ranges() == ["1-2"]).await;
+    assert!(owned.borrow().contains_key("s"), "given up meanwhile");
+    // Taken at a later tick: still owned, at the same epoch.
+    fake.taken.lock().clear();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(ranges(), ["1-2"]);
+    assert!(
+        !watching.has_changed().unwrap(),
+        "ownership changed: {:?}",
+        owned.borrow()
+    );
+    stop.cancel();
+    rt.stopped(super::ALL_STOPPED);
+    task.await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -697,6 +787,6 @@ async fn at_shutdown_every_scene_lease_goes_once_the_director_has_stopped() {
     );
     let mut released = fake.released.lock().clone();
     released.sort();
-    assert_eq!(released, ["scene/s1", "scene/s2"]);
+    assert_eq!(released, ["scene/s1/0-1", "scene/s2/0-1"]);
     assert_eq!(fake.left.lock().len(), 1);
 }

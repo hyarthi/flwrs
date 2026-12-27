@@ -1,0 +1,6 @@
+# A server that doesn't answer: retryable.
+name = "pre-flight: no server"
+mode = "preflight"
+launch_args = "down.json"
+expect = "error"
+retryable = true

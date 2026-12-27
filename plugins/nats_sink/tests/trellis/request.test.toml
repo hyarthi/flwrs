@@ -1,0 +1,17 @@
+# Requests to the responder tests/trellis.rs runs: acknowledged once
+# answered; a service error and a subject nobody answers are worth trying
+# again.
+name = "requests wait for their reply"
+launch_args = "request.json"
+
+[[steps]]
+send = "payloads/default.json"
+expect_ack = "ack"
+
+[[steps]]
+send = "payloads/request_fail.json"
+expect_ack = { nack = { retryable = true } }
+
+[[steps]]
+send = "payloads/nobody.json"
+expect_ack = { nack = { retryable = true } }

@@ -68,6 +68,104 @@ pub struct Placement {
     /// takes them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
+    /// For a preference: how much it counts against others (1–100; none =
+    /// 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u32>,
+    /// The machines' taints the members may be placed despite.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tolerations: Vec<Toleration>,
+    /// Tags of others (at the scene level: other scenes) the members keep
+    /// away from: never on a machine running one (`required`), or
+    /// preferably not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apart_from: Vec<String>,
+    /// Tags of others the members prefer to run beside (a preference only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<String>,
+    /// Spread evenly over the values of a machine label among others with a
+    /// tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spread: Option<Spread>,
+}
+
+/// What a machine accepts only from those that tolerate it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Taint {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub effect: TaintEffect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaintEffect {
+    /// Nothing new is placed there unless it tolerates it; what runs there
+    /// stays.
+    NoSchedule,
+    /// Placed there only when nowhere else fits.
+    PreferNoSchedule,
+    /// As `no_schedule`, and what runs there without tolerating it moves
+    /// off.
+    NoExecute,
+}
+
+impl TaintEffect {
+    pub fn name(self) -> &'static str {
+        match self {
+            TaintEffect::NoSchedule => "no_schedule",
+            TaintEffect::PreferNoSchedule => "prefer_no_schedule",
+            TaintEffect::NoExecute => "no_execute",
+        }
+    }
+}
+
+impl Taint {
+    /// `key=value:effect`.
+    pub fn describe(&self) -> String {
+        match &self.value {
+            Some(v) => format!("{}={v}:{}", self.key, self.effect.name()),
+            None => format!("{}:{}", self.key, self.effect.name()),
+        }
+    }
+}
+
+/// A taint the members may be placed despite: its key, and its value and
+/// effect where given (left out: any).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Toleration {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<TaintEffect>,
+}
+
+impl Toleration {
+    pub fn tolerates(&self, taint: &Taint) -> bool {
+        self.key == taint.key
+            && self
+                .value
+                .as_ref()
+                .is_none_or(|v| taint.value.as_ref() == Some(v))
+            && self.effect.is_none_or(|e| e == taint.effect)
+    }
+}
+
+/// Spread over a machine label's values.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spread {
+    /// The machine label whose values are the domains (`zone`).
+    pub label: String,
+    /// The tag of those spread (the members count with them).
+    pub among: String,
+    /// How far apart the most and least used domains may be (none = 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_skew: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,9 +376,41 @@ mod tests {
     }
 
     #[test]
+    fn tolerations_match_taints() {
+        let taint = |key: &str, value: Option<&str>, effect| Taint {
+            key: key.into(),
+            value: value.map(String::from),
+            effect,
+        };
+        let tol = |key: &str, value: Option<&str>, effect| Toleration {
+            key: key.into(),
+            value: value.map(String::from),
+            effect,
+        };
+        let gpu = taint("gpu", Some("a100"), TaintEffect::NoSchedule);
+        assert!(tol("gpu", None, None).tolerates(&gpu));
+        assert!(tol("gpu", Some("a100"), Some(TaintEffect::NoSchedule)).tolerates(&gpu));
+        assert!(!tol("gpu", Some("t4"), None).tolerates(&gpu));
+        assert!(!tol("gpu", None, Some(TaintEffect::NoExecute)).tolerates(&gpu));
+        assert!(!tol("team", None, None).tolerates(&gpu));
+        assert!(!tol("gpu", Some("x"), None).tolerates(&taint(
+            "gpu",
+            None,
+            TaintEffect::NoSchedule
+        )));
+        assert_eq!(gpu.describe(), "gpu=a100:no_schedule");
+    }
+
+    #[test]
     fn the_agreed_shapes_round_trip() {
         for v in [
             json!({"id": "vision", "family": "placement", "policy": {"strategy": "pack", "required": true}}),
+            json!({"id": "where", "family": "placement", "policy": {
+                "strategy": "pack", "required": false, "labels": {"zone": "a"}, "weight": 5,
+                "tolerations": [{"key": "gpu"}, {"key": "team", "value": "ml", "effect": "no_execute"}],
+                "apart_from": ["db"], "with": ["cache"],
+                "spread": {"label": "zone", "among": "ha", "max_skew": 2}
+            }}),
             json!({"id": "edge-budget", "family": "resources", "policy": {"limits": {"cpu": 4}}}),
             json!({"id": "pose", "family": "execution", "policy": {"device": "gpu", "mode": "parallel", "threads": 2, "priority": 10}}),
         ] {
@@ -291,7 +421,7 @@ mod tests {
     #[test]
     fn unknown_keys_and_a_policy_of_another_family_are_refused() {
         for v in [
-            json!({"id": "a", "family": "placement", "policy": {"strategy": "pack", "weight": 1}}),
+            json!({"id": "a", "family": "placement", "policy": {"strategy": "pack", "affinity": 1}}),
             json!({"id": "a", "family": "resources", "policy": {"requests": {"cpu": 1}, "limits": {}}}),
             json!({"id": "a", "family": "execution", "policy": {"strategy": "pack"}}),
             json!({"id": "a", "family": "other", "policy": {}}),

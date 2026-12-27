@@ -93,6 +93,9 @@ pub(crate) struct Orders {
     pub moves: BTreeMap<String, Target>,
     /// Scenes kept somewhere.
     pub pins: BTreeMap<String, Target>,
+    /// Pinned scenes that run nowhere while no instance of their target
+    /// can run them.
+    pub held: std::collections::BTreeSet<String>,
     /// A pinned scene running elsewhere goes back once it has been there
     /// this long, so an instance that comes and goes doesn't pull it along.
     pub settle_ms: i64,
@@ -118,6 +121,11 @@ impl Orders {
             pins: pins
                 .iter()
                 .filter_map(|p| target(&p.scene_id, &p.target))
+                .collect(),
+            held: pins
+                .iter()
+                .filter(|p| p.hold)
+                .map(|p| p.scene_id.clone())
                 .collect(),
             settle_ms: settle.as_millis() as i64,
         }

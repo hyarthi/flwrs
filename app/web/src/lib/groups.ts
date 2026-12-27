@@ -2,6 +2,8 @@
 // Membership is stored on the node (`config.groups`); a group's member list
 // is derived. Plain functions, so the rules can be checked without a browser.
 
+import { fromForm, placementSummary, toForm, type PlacementForm } from './placement';
+
 export interface SceneGroup {
   id: string;
   family: string;
@@ -34,8 +36,8 @@ export const FAMILIES = [
   { id: 'placement', label: 'Placement' },
 ] as const;
 
-/** The families edited here; placement groups (where the scene runs) are set through the API and shown read-only. */
-export const SCENE_FAMILIES: readonly string[] = ['resources'];
+/** The families a scene's own groups may have (resources: a core budget; placement: where the scene runs). */
+export const SCENE_FAMILIES: readonly string[] = ['resources', 'placement'];
 
 export const isEditable = (g: Pick<SceneGroup, 'family'>) => SCENE_FAMILIES.includes(g.family);
 export const familyLabel = (family: string) => FAMILIES.find((f) => f.id === family)?.label ?? family;
@@ -244,12 +246,7 @@ export function policySummary(g: SceneGroup): string {
     const cpu = (g.policy.limits as { cpu?: number } | undefined)?.cpu;
     return cpu === undefined ? 'no core limit' : `${cpu} ${cpu === 1 ? 'core' : 'cores'}`;
   }
-  if (g.family === 'placement') {
-    const labels = Object.entries((g.policy.labels as Record<string, string> | undefined) ?? {})
-      .map(([k, v]) => `${k}=${v}`)
-      .join(', ');
-    return labels ? `${g.policy.required ? 'runs only' : 'prefers'} where ${labels}` : 'no labels';
-  }
+  if (g.family === 'placement') return placementSummary(g.policy);
   const parts = Object.entries(g.policy).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`);
   return parts.join(', ') || 'defaults';
 }
@@ -280,16 +277,26 @@ export interface GroupRow {
   policy: Record<string, unknown>;
   /** `limits.cpu` as typed (resources). */
   cpu: string;
+  /** The policy as typed (placement). */
+  placement?: PlacementForm;
 }
 
 export function toRows(groups: readonly SceneGroup[]): GroupRow[] {
   return groups.map((g) => {
     const cpu = g.family === 'resources' ? (g.policy.limits as { cpu?: number } | undefined)?.cpu : undefined;
-    return { original: g.id, id: g.id, family: g.family, policy: g.policy, cpu: cpu === undefined ? '' : String(cpu) };
+    return {
+      original: g.id,
+      id: g.id,
+      family: g.family,
+      policy: g.policy,
+      cpu: cpu === undefined ? '' : String(cpu),
+      ...(g.family === 'placement' ? { placement: toForm(g.policy) } : {}),
+    };
   });
 }
 
 export function rowToGroup(row: GroupRow): SceneGroup {
+  if (row.family === 'placement' && row.placement) return { id: row.id, family: row.family, policy: fromForm(row.placement, row.policy).policy };
   if (row.family !== 'resources') return { id: row.id, family: row.family, policy: row.policy };
   const { cpu: _, ...limits } = (row.policy.limits ?? {}) as Record<string, unknown>;
   return {
@@ -311,6 +318,10 @@ export function rowProblems(rows: readonly GroupRow[]): Map<number, string> {
     if (!out.has(i) && row.family === 'resources' && row.cpu.trim() !== '') {
       const n = Number(row.cpu);
       if (!Number.isInteger(n) || n < 1) out.set(i, 'Cores: a whole number, at least 1');
+    }
+    if (!out.has(i) && row.placement) {
+      const problems = fromForm(row.placement, row.policy).problems;
+      if (problems.length) out.set(i, problems.join('; '));
     }
   });
   return out;

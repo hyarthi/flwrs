@@ -1,0 +1,13 @@
+Trademarks of third parties used in flwrs' plugin packages
+
+Apache Kafka, Kafka and the Kafka logo are trademarks of the Apache Software
+Foundation in the United States and/or other countries. The Kafka source and
+Kafka sink plugins use the Kafka mark as their icon to show the system they
+connect to; flwrs isn't endorsed by or affiliated with the Apache Software
+Foundation. Logo: https://www.apache.org/logos/
+
+NATS and the NATS logo are trademarks of The Linux Foundation (the NATS project
+is part of the Cloud Native Computing Foundation). The NATS source, sink and
+request plugins use the NATS icon to show the system they connect to; flwrs
+isn't endorsed by or affiliated with The Linux Foundation or the CNCF.
+Logo: https://github.com/cncf/artwork/tree/main/projects/nats

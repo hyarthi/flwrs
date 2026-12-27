@@ -69,6 +69,22 @@ const VERSION_HEADER: &str = "x-flwrs-version";
 /// How long connecting to the other instance (and its hellos) may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long the other instance may take to start its answer (its status
+/// and headers) at least: one that stalls (frozen, overloaded) fails the
+/// call instead of holding it, and its caller, for ever. A streamed answer's
+/// body isn't bounded: it goes on as long as it streams.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long the other instance may take to start its answer: at least
+/// [`ANSWER_TIMEOUT`], and longer than a configurator may take, so a
+/// pre-flight check passed on gets its whole time.
+fn answer_timeout() -> Duration {
+    let configure = crate::modules::plugin::try_service()
+        .map(|s| Duration::from_millis(s.config().configure_timeout_ms))
+        .unwrap_or_default();
+    ANSWER_TIMEOUT.max(configure + Duration::from_secs(30))
+}
+
 /// Request headers not passed on: credentials (the asker checked them) and
 /// those about one hop.
 const NOT_PASSED: [HeaderName; 7] = [
@@ -105,6 +121,15 @@ pub(crate) fn scene_of(path: &str) -> Option<&str> {
     (run_time && !id.is_empty()).then_some(id)
 }
 
+/// The node a run-time path is about (`scene_of`'s node routes).
+pub(crate) fn node_of(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/scenes/by-id/")?;
+    let (_, rest) = rest.split_once('/')?;
+    let rest = rest.strip_prefix("nodes/by-id/")?;
+    let (node, _) = rest.split_once('/')?;
+    (!node.is_empty()).then_some(node)
+}
+
 /// The middleware on the API routes: a request about a scene another
 /// instance runs goes there, as does one for the server page pinned to
 /// another instance; everything else is answered here.
@@ -124,7 +149,11 @@ pub(crate) async fn route(request: Request, next: Next) -> Response {
             }
         }
     } else if let Some(scene_id) = scene_of(path) {
-        match super::scene_peer(scene_id).await {
+        let peer = match node_of(path) {
+            Some(node_id) => super::node_peer(scene_id, node_id).await,
+            None => super::scene_peer(scene_id).await,
+        };
+        match peer {
             Some(peer) => (peer, "the instance running this scene"),
             None => return answered_here(next.run(request).await),
         }
@@ -189,7 +218,7 @@ pub(crate) async fn call(
 ) -> io::Result<Response> {
     let (secret, me) =
         super::internal_identity().ok_or_else(|| io::Error::other("cluster mode isn't running"))?;
-    call_as(peer, &secret, &me, uri, request).await
+    call_as(peer, &secret, &me, uri, request, answer_timeout()).await
 }
 
 /// [`call`] as instance `me`, with the cluster `secret`.
@@ -199,6 +228,7 @@ async fn call_as(
     me: &str,
     uri: axum::http::Uri,
     request: Request,
+    answer_within: Duration,
 ) -> io::Result<Response> {
     let connect = proxy::connect(
         (peer.address.0.as_str(), peer.address.1),
@@ -252,10 +282,18 @@ async fn call_as(
             .unwrap_or_else(|_| axum::http::HeaderValue::from_static("flwrs")),
     );
     parts.extensions = Default::default();
-    let response = sender
-        .send_request(Request::from_parts(parts, body))
-        .await
-        .map_err(io::Error::other)?;
+    let response = tokio::time::timeout(
+        answer_within,
+        sender.send_request(Request::from_parts(parts, body)),
+    )
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("no answer within {} s", answer_within.as_secs()),
+        )
+    })?
+    .map_err(io::Error::other)?;
     drop(sender);
     let (mut parts, body) = response.into_parts();
     for name in [header::CONNECTION, header::TRANSFER_ENCODING] {
@@ -373,6 +411,10 @@ mod tests {
         ),
     )
         .route(
+            "/api/hang",
+            get(std::future::pending::<&'static str>),
+        )
+        .route(
             "/api/client",
             get(|request: Request| async move {
                 request
@@ -428,7 +470,9 @@ mod tests {
                     .header("x-kept", "yes")
                     .body(Body::empty())
                     .unwrap();
-                let response = call_as(&peer, SECRET, "a", uri, request).await.unwrap();
+                let response = call_as(&peer, SECRET, "a", uri, request, ANSWER_TIMEOUT)
+                    .await
+                    .unwrap();
                 assert_eq!(response.status(), StatusCode::OK);
                 let body = axum::body::to_bytes(response.into_body(), usize::MAX)
                     .await
@@ -463,7 +507,9 @@ mod tests {
                         .insert(axum::extract::ConnectInfo(client));
                 }
                 let uri: axum::http::Uri = "/api/client".parse().unwrap();
-                let response = call_as(&peer, SECRET, "a", uri, request).await.unwrap();
+                let response = call_as(&peer, SECRET, "a", uri, request, ANSWER_TIMEOUT)
+                    .await
+                    .unwrap();
                 let body = axum::body::to_bytes(response.into_body(), 1024)
                     .await
                     .unwrap();
@@ -498,6 +544,23 @@ mod tests {
         assert_eq!(pinned(&request("/plugins", "b")), None);
     }
 
+    /// An instance that never starts its answer fails the call in time.
+    #[tokio::test]
+    async fn an_answer_that_never_starts_times_out() {
+        set_router(test_router());
+        let peer = answering().await;
+        let request = Request::builder().body(Body::empty()).unwrap();
+        let uri: axum::http::Uri = "/api/hang".parse().unwrap();
+        let answer = tokio::time::timeout(
+            Duration::from_secs(10),
+            call_as(&peer, SECRET, "a", uri, request, Duration::from_millis(300)),
+        )
+        .await
+        .expect("the call's own deadline ends it");
+        let err = answer.expect_err("no answer");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+    }
+
     /// An instance without the secret gets nowhere.
     #[tokio::test]
     async fn another_secret_is_refused() {
@@ -506,7 +569,14 @@ mod tests {
         let uri: axum::http::Uri = "/api/count/1".parse().unwrap();
         let answer = tokio::time::timeout(
             Duration::from_secs(5),
-            call_as(&peer, b"another secret, long enough", "a", uri, request),
+            call_as(
+                &peer,
+                b"another secret, long enough",
+                "a",
+                uri,
+                request,
+                ANSWER_TIMEOUT,
+            ),
         )
         .await
         .unwrap();
@@ -532,6 +602,7 @@ mod tests {
             "/scenes/by-id/s1/nodes/by-id/n1/preflight",
         ] {
             assert_eq!(scene_of(path), Some("s1"), "{path}");
+            assert_eq!(node_of(path).is_some(), path.contains("/nodes/"), "{path}");
         }
         for path in [
             "/scenes",

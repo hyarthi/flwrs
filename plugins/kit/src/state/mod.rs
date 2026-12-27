@@ -9,7 +9,11 @@
 //! - `<prefix>_meta` (one row: the node's scene and node ids, its totals,
 //!   the outbox's last seq, and the **fence**: the highest ownership epoch
 //!   seen). Commits lock it, so a node's commits go one at a time, and are
-//!   refused once a newer owner raised the fence.
+//!   refused once a newer owner raised the fence;
+//! - `<prefix>_fences` (slot, epoch): a partitioned scene's fences per slot,
+//!   for a node whose slots several instances hold at different epochs
+//!   ([`Fence::Slot`]). Keys aren't the slots': a plugin keys its state by
+//!   what decides an event's slot, so each key is written from one slot.
 //!
 //! The operations work on a connection the caller holds, per backend:
 //! [`sqlite`] (rusqlite), [`postgres`] (tokio-postgres), [`mysql`]
@@ -211,6 +215,16 @@ pub fn check_key(key: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// What a commit is fenced by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fence {
+    /// The node's fence (its meta row), at this epoch.
+    Node(i64),
+    /// One slot's (`<prefix>_fences`), at this epoch: a partitioned scene's
+    /// node, whose instances hold their slots at epochs of their own.
+    Slot { slot: u32, epoch: i64 },
 }
 
 /// The outbox seq below which records go (the window's oldest kept is the

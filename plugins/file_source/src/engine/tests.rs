@@ -292,3 +292,84 @@ async fn parquet_from_an_object_store_is_copied_to_read() {
         0
     );
 }
+
+/// Two hosts over the same folder, each holding half of the slots: each
+/// file is read by one of them, by its key's slot (a key of the file's
+/// fields).
+#[tokio::test]
+async fn files_split_by_slot() {
+    use flwrs_plugin::plugin::partition::{KeyPath, key_hash, slot_of};
+    split_by("path", |path| {
+        let payload = flwrs_types::value::Value::Object(vec![(
+            "path".into(),
+            flwrs_types::value::Value::String(path.into()),
+        )])
+        .into_payload()
+        .unwrap();
+        slot_of(key_hash(&payload, &[KeyPath::parse("path").unwrap()]), 4)
+    })
+    .await;
+}
+
+/// A key of what's in the files (not the files' own fields): they're split
+/// by path, and the hub sends each event on by its key.
+#[tokio::test]
+async fn files_split_by_path_for_other_keys() {
+    use flwrs_plugin::plugin::partition::{slot_of, text_hash};
+    split_by("text", |path| slot_of(text_hash(path), 4)).await;
+}
+
+async fn split_by(key: &str, slot: impl Fn(&str) -> u32) {
+    use flwrs_plugin::plugin::partition::KeyPath;
+    use flwrs_plugin::plugin::slots::{Held, Slots};
+    let host = |slots: std::ops::Range<u32>| {
+        let s = Slots::new();
+        s.hold_for_tests(Held {
+            enabled: true,
+            slots: 4,
+            epochs: slots.map(|slot| (slot, 1)).collect(),
+            key: std::sync::Arc::new(vec![KeyPath::parse(key).unwrap()]),
+            ..Default::default()
+        });
+        s
+    };
+    let settings = json!({"min_age": "0s", "as_text": true});
+    let files = fixture(settings.clone());
+    let names: Vec<String> = (0..12).map(|i| format!("f{i}.txt")).collect();
+    for name in &names {
+        files.write(name, name);
+    }
+    // A host: an engine over the folder, with a state file of its own.
+    let engine = |state: &std::path::Path, slots: Slots| {
+        let mut form = settings.clone();
+        form["location"] = json!({"type": "local", "root": files.dir.path().join("in")});
+        let settings = Form::parse(&form).unwrap().check_in(state).unwrap();
+        let location = settings.location.open(state).unwrap();
+        let state = State::open(&state.join(crate::state::FILE)).unwrap();
+        Engine::new(settings, location, state, None).with_slots(slots)
+    };
+    let (a_dir, b_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a_engine = engine(a_dir.path(), host(0..2));
+    let b = engine(b_dir.path(), host(2..4));
+    let (out_a, out_b) = (Collect::default(), Collect::default());
+    a_engine.pass(&out_a).await.unwrap();
+    b.pass(&out_b).await.unwrap();
+    let paths = |events: Vec<Json>| -> Vec<String> {
+        events
+            .iter()
+            .map(|e| e["path"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let (pa, pb) = (paths(out_a.take()), paths(out_b.take()));
+    assert!(pa.iter().all(|p| slot(p) < 2), "{pa:?}");
+    assert!(pb.iter().all(|p| slot(p) >= 2), "{pb:?}");
+    let mut all: Vec<String> = pa.into_iter().chain(pb).collect();
+    all.sort();
+    let mut expected = names.clone();
+    expected.sort();
+    assert_eq!(all, expected);
+    // Nothing again.
+    a_engine.pass(&out_a).await.unwrap();
+    b.pass(&out_b).await.unwrap();
+    assert!(out_a.take().is_empty() && out_b.take().is_empty());
+}

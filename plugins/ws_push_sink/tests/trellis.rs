@@ -55,7 +55,7 @@ async fn connect(port: u16, path: &str, headers: &[(&str, &str)]) -> Result<Ws, 
     }
 }
 
-/// A client that keeps every message it gets in `seen`.
+/// A client that keeps every data message it gets in `seen`.
 fn listen(port: u16, path: &'static str, delay: Duration, seen: Arc<Mutex<Vec<Message>>>) {
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
@@ -63,7 +63,10 @@ fn listen(port: u16, path: &'static str, delay: Duration, seen: Arc<Mutex<Vec<Me
             return;
         };
         while let Some(Ok(m)) = ws.next().await {
-            seen.lock().push(m);
+            // The plugin closes its clients (1001) when the test stops it.
+            if !m.is_close() {
+                seen.lock().push(m);
+            }
         }
     });
 }

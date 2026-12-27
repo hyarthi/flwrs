@@ -1,6 +1,7 @@
 //! Stored checks, check keys and scene states (`CheckOps`).
 
 use crate::storage::{AttentionRow, CheckRow, PageQuery, StateCounts, StateRow, StoredCheck};
+use flwrs_core::postgres::JsonParam;
 use flwrs_core::postgres::tokio_postgres::Row;
 use flwrs_core::postgres::tokio_postgres::types::ToSql;
 
@@ -99,7 +100,7 @@ pub(super) async fn put_check(c: &impl Client, row: &CheckRow) -> Result<()> {
         c,
         "INSERT INTO scene_checks (scene_id, revision, enabled, problem_count, warning_count, \
              problems, warnings, summary, mobility, check_time) \
-         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, now() \
+         SELECT $1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9::jsonb, now() \
          WHERE EXISTS (SELECT 1 FROM scenes WHERE id = $1) \
          ON CONFLICT (scene_id) DO UPDATE SET revision = excluded.revision, \
              enabled = excluded.enabled, problem_count = excluded.problem_count, \
@@ -115,7 +116,7 @@ pub(super) async fn put_check(c: &impl Client, row: &CheckRow) -> Result<()> {
             &json_text(&row.problems)?,
             &json_text(&row.warnings)?,
             &row.summary,
-            &row.mobility,
+            &row.mobility.as_deref().map(JsonParam),
         ],
     )
     .await?;
@@ -125,8 +126,8 @@ pub(super) async fn put_check(c: &impl Client, row: &CheckRow) -> Result<()> {
 /// A stored check's lists, read from a row's `check_problems` /
 /// `check_warnings` (NULL: none stored).
 pub(super) fn stored_check(r: &Row) -> Result<Option<StoredCheck>> {
-    let problems: Option<String> = r.try_get("check_problems")?;
-    let warnings: Option<String> = r.try_get("check_warnings")?;
+    let problems = super::rows::json_opt(r, "check_problems")?;
+    let warnings = super::rows::json_opt(r, "check_warnings")?;
     let list = |text: Option<String>| -> Result<Vec<String>> {
         Ok(match text {
             Some(t) => {

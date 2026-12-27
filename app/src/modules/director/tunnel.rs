@@ -16,8 +16,8 @@
 //! subscription queue: it reads the log from its position
 //! ([`log_relay`]), confirmed in the store once routed.
 
-use super::queue::store::Fence;
 use super::queue::{NodeQueue, Pushed, Queued};
+use super::tunnel_log::Fence;
 use super::tunnel_log::{TunnelLog, TunnelLogs, now_ms};
 use crate::modules::hub::wire::DataEvent;
 use crate::modules::rate_limit::RateLimit;

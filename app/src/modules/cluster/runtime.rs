@@ -22,10 +22,11 @@
 //! renewal (an error, no answer) keeps the lease until that deadline and is
 //! retried; a refused one (no longer held as that epoch) loses it at once.
 
-use super::backbone::{Assignment, Backbone, Joined, Member, MemberRow};
+use super::backbone::{Assignment, Backbone, Joined, Member, MemberRow, lease_slots, slot_lease};
 use super::config::ClusterSettings;
 use super::gossip::{Gossip, Received};
 use crate::modules::rate_limit::RateLimit;
+use crate::modules::slots::{OwnedSlots, SlotRange};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -48,11 +49,11 @@ const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// What the director reports once it has stopped every scene (scene ids
 /// are never empty).
 pub(crate) const ALL_STOPPED: &str = "";
-/// Scenes' leases: `scene/<id>`.
-pub(crate) const SCENE_PREFIX: &str = "scene/";
+pub(crate) use super::backbone::SCENE_PREFIX;
 
+/// The scene a slot lease is for.
 fn scene_of(resource: &str) -> Option<&str> {
-    resource.strip_prefix(SCENE_PREFIX)
+    super::backbone::lease_slots(resource).map(|(scene, _)| scene)
 }
 
 /// Issue kinds (the `issues` table's `kind`).
@@ -146,6 +147,18 @@ fn bump(c: &AtomicU64) {
     c.fetch_add(1, Ordering::Relaxed);
 }
 
+/// What the director reports to the run loop.
+pub(crate) enum Stopped {
+    /// It stopped running the scene.
+    Scene(String),
+    /// It handed these slots of the scene over.
+    Slots(String, SlotRange),
+}
+
+/// How long past the drain timeout a slot range assigned elsewhere is held
+/// for the director to hand it over, before it's released anyway.
+const SURPLUS_MARGIN: Duration = Duration::from_secs(30);
+
 pub(crate) struct Runtime {
     settings: ClusterSettings,
     backbone: Arc<dyn Backbone>,
@@ -163,9 +176,18 @@ pub(crate) struct Runtime {
     /// Every scene whose lease it holds (those it's stopping too): id →
     /// the lease's epoch.
     held: watch::Sender<BTreeMap<String, i64>>,
+    /// The slots of each scene it runs (`owned`): the ranges assigned here,
+    /// every one of whose leases it holds.
+    slots: watch::Sender<Arc<OwnedSlots>>,
+    /// The cool scenes it runs replicas of (in `owned` too) and their
+    /// nodes with a replica here.
+    replicas: watch::Sender<BTreeMap<String, BTreeSet<String>>>,
+    /// Keyed nodes' partitions it holds: unit (`<scene>/<node>`) → the
+    /// assigned ranges whose leases it holds, with their epochs.
+    partitions: watch::Sender<Arc<OwnedSlots>>,
     /// Scenes the director stopped, for the run loop.
-    stopped_tx: tokio::sync::mpsc::UnboundedSender<String>,
-    stopped_rx: parking_lot::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<String>>>,
+    stopped_tx: tokio::sync::mpsc::UnboundedSender<Stopped>,
+    stopped_rx: parking_lot::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Stopped>>>,
     /// Why this build can't go on with the cluster's databases (a schema
     /// past its compatibility floor): it drains itself, gives up the
     /// assigner role and isn't ready. `None` while it can.
@@ -202,6 +224,9 @@ impl Runtime {
             assignments: watch::channel(vec![]).0,
             owned: watch::channel(BTreeMap::new()).0,
             held: watch::channel(Default::default()).0,
+            slots: watch::channel(Default::default()).0,
+            replicas: watch::channel(Default::default()).0,
+            partitions: watch::channel(Default::default()).0,
             stopped_tx,
             stopped_rx: parking_lot::Mutex::new(Some(stopped_rx)),
             incompatible: watch::channel(None).0,
@@ -213,6 +238,22 @@ impl Runtime {
     /// change.
     pub(crate) fn owned(&self) -> watch::Receiver<BTreeMap<String, i64>> {
         self.owned.subscribe()
+    }
+
+    /// The slots of the scenes it runs, as they change.
+    pub(crate) fn slots(&self) -> watch::Receiver<Arc<OwnedSlots>> {
+        self.slots.subscribe()
+    }
+
+    /// The cool scenes it runs replicas of, and their nodes here, as they
+    /// change.
+    pub(crate) fn replicas(&self) -> watch::Receiver<BTreeMap<String, BTreeSet<String>>> {
+        self.replicas.subscribe()
+    }
+
+    /// The keyed nodes' partitions it holds, as they change.
+    pub(crate) fn partitions(&self) -> watch::Receiver<Arc<OwnedSlots>> {
+        self.partitions.subscribe()
     }
 
     /// Whether it holds `scene_id`'s lease now (running the scene, or
@@ -234,7 +275,15 @@ impl Runtime {
     /// The director stopped `scene_id` here: its lease can go, if the scene
     /// is assigned elsewhere now.
     pub(crate) fn stopped(&self, scene_id: &str) {
-        let _ = self.stopped_tx.send(scene_id.to_string());
+        let _ = self.stopped_tx.send(Stopped::Scene(scene_id.to_string()));
+    }
+
+    /// The director handed `range` of `scene_id` over (it runs none of
+    /// those slots now): their leases can go.
+    pub(crate) fn slots_released(&self, scene_id: &str, range: SlotRange) {
+        let _ = self
+            .stopped_tx
+            .send(Stopped::Slots(scene_id.to_string(), range));
     }
 
     /// Every assignment, as last read.
@@ -376,14 +425,14 @@ impl Runtime {
                     Err(e) => log::debug!("Cluster: internal channel: {e}"),
                 },
                 _ = sleep_until(next_deadline) => work.expire_leases().await,
-                Some(scene) = stopped.recv() => {
+                Some(stop) = stopped.recv() => {
                     // A stop at shutdown (the director is cancelled with
                     // this loop): its lease goes now, else `stop_scenes`
                     // would wait for a report already taken.
                     if shutdown.is_cancelled() {
                         work.stopping = true;
                     }
-                    work.scene_stopped(&scene).await;
+                    work.stopped(stop).await;
                 }
             }
         }
@@ -401,6 +450,7 @@ async fn sleep_until(deadline: Option<Instant>) {
 }
 
 /// A lease held, valid by this instance's clock until `deadline`.
+#[derive(Clone, Copy)]
 struct Held {
     epoch: i64,
     deadline: Instant,
@@ -430,10 +480,18 @@ struct Work<'a> {
     members: Vec<MemberRow>,
     alive: Option<BTreeSet<String>>,
     assigner_holder: Option<Option<String>>,
-    /// The scenes assigned to this instance, as last read.
-    assigned: BTreeSet<String>,
+    /// The scenes assigned to this instance and the slots it runs of
+    /// each, as last read.
+    assigned: BTreeMap<String, Vec<SlotRange>>,
+    /// The cool scenes with replicas here and their nodes, as last read
+    /// (no leases: the assignment is the ownership).
+    cool: BTreeMap<String, BTreeSet<String>>,
     /// Scenes assigned here whose lease it doesn't hold yet, since when.
     waiting: BTreeMap<String, Instant>,
+    /// Slot leases of scenes still assigned here whose ranges went
+    /// elsewhere: held until the director has handed them over
+    /// (`slots_released`), since when.
+    surplus: BTreeMap<String, Instant>,
     /// Shutting down: no scene is taken any more.
     stopping: bool,
     /// The highest change counter seen.
@@ -461,8 +519,10 @@ impl<'a> Work<'a> {
             members: vec![],
             alive: None,
             assigner_holder: None,
-            assigned: BTreeSet::new(),
+            assigned: BTreeMap::new(),
+            cool: BTreeMap::new(),
             waiting: BTreeMap::new(),
+            surplus: BTreeMap::new(),
             stopping: false,
             seen: 0,
             outage: None,
@@ -927,11 +987,23 @@ impl<'a> Work<'a> {
             return;
         };
         let me = self.id().to_string();
-        let assigned: BTreeSet<String> = assignments
+        let mut assigned: BTreeMap<String, Vec<SlotRange>> = assignments
             .iter()
-            .filter(|a| a.instance_id.as_deref() == Some(me.as_str()))
-            .map(|a| a.scene_id.clone())
+            .filter(|a| !a.is_cool())
+            .map(|a| (a.scene_id.clone(), a.slots_of(&me)))
+            .filter(|(_, slots)| !slots.is_empty())
             .collect();
+        // Keyed nodes' partitions here: leased like a scene's slots.
+        assigned.extend(assignments.iter().flat_map(|a| a.partitions_on(&me)));
+        let cool: BTreeMap<String, BTreeSet<String>> = assignments
+            .iter()
+            .map(|a| (a.scene_id.clone(), a.replicas_on(&me)))
+            .filter(|(_, nodes)| !nodes.is_empty())
+            .collect();
+        if cool != self.cool {
+            self.cool = cool;
+            self.publish_owned();
+        }
         self.rt.assignments.send_if_modified(|had| {
             let moved = *had != assignments;
             *had = assignments;
@@ -1020,55 +1092,114 @@ impl<'a> Work<'a> {
         self.take_scenes().await;
     }
 
-    /// Takes the leases of the scenes assigned here that it doesn't hold
-    /// (one held by the previous owner is tried again at the next tick).
+    /// Takes the slot leases of the scenes assigned here that it doesn't
+    /// hold (one held by the previous owner is tried again at the next
+    /// tick), and gives up the slots of a scene still assigned here that it
+    /// no longer runs.
     async fn take_scenes(&mut self) {
         if !self.joined || self.stopping {
             return;
         }
-        let missing: Vec<String> = self
+        let missing: Vec<(String, SlotRange)> = self
             .assigned
             .iter()
-            .filter(|id| !self.leases.contains_key(&format!("{SCENE_PREFIX}{id}")))
-            .cloned()
+            .flat_map(|(id, ranges)| ranges.iter().map(move |r| (id.clone(), *r)))
+            .filter(|(id, r)| !self.leases.contains_key(&slot_lease(id, *r)))
             .collect();
         let now = Instant::now();
-        self.waiting.retain(|id, _| missing.contains(id));
-        for scene in &missing {
+        self.waiting
+            .retain(|id, _| missing.iter().any(|(m, _)| m == id));
+        for (scene, _) in &missing {
             self.waiting.entry(scene.clone()).or_insert(now);
         }
         let mut announce = None;
-        for scene in missing {
-            let resource = format!("{SCENE_PREFIX}{scene}");
+        for (scene, range) in missing {
             let b = self.rt.backbone.clone();
             let (id, inc, ttl) = (self.id().to_string(), self.incarnation.clone(), self.ttl());
             let sent = Instant::now();
             let Some(Some(grant)) = self
-                .call("acquire", b.acquire(&resource, &id, &inc, ttl))
+                .call(
+                    "acquire_slots",
+                    b.acquire_slots(&scene, range, &id, &inc, ttl),
+                )
                 .await
             else {
                 continue;
             };
-            log::info!(
-                "Cluster: running scene [{scene}] here (epoch {})",
-                grant.epoch
+            // What it held of those slots is this range's lease now; what it
+            // held beside them stays as it was (as the backbone did).
+            let overlapping: Vec<(String, SlotRange, Held)> = self
+                .leases
+                .iter()
+                .filter_map(|(r, h)| {
+                    let (s, held) = lease_slots(r)?;
+                    (s == scene && held.overlaps(&range)).then(|| (r.clone(), held, *h))
+                })
+                .collect();
+            for (resource, held, h) in overlapping {
+                self.leases.remove(&resource);
+                for left in held.minus(&range) {
+                    self.leases.insert(slot_lease(&scene, left), h);
+                }
+            }
+            self.leases.insert(
+                slot_lease(&scene, range),
+                Held {
+                    epoch: grant.epoch,
+                    deadline: sent + ttl - margin(ttl),
+                },
             );
-            bump(&self.rt.counters.scenes_taken);
-            if let Some(since) = self.waiting.remove(&scene) {
+            if grant.version.is_some() {
+                log::info!(
+                    "Cluster: running scene [{scene}] slots {range} here (epoch {})",
+                    grant.epoch
+                );
+                bump(&self.rt.counters.scenes_taken);
+            }
+            let complete = self.assigned.get(&scene).is_some_and(|want| {
+                want.iter()
+                    .all(|w| self.leases.contains_key(&slot_lease(&scene, *w)))
+            });
+            if complete && let Some(since) = self.waiting.remove(&scene) {
                 let waited = since.elapsed().as_millis() as u64;
                 self.rt
                     .counters
                     .handover_ms
                     .fetch_add(waited, Ordering::Relaxed);
             }
-            self.leases.insert(
-                resource,
-                Held {
-                    epoch: grant.epoch,
-                    deadline: sent + ttl - margin(ttl),
-                },
-            );
             announce = announce.max(grant.version);
+        }
+        // Slots of a scene still assigned here that went elsewhere: held
+        // (and renewed) until the director has handed them over, so their
+        // next host takes them only then; given up anyway past the drain
+        // timeout and a margin (a director that never answers).
+        // A keyed node's partitions not assigned here at all likewise (its
+        // director may have nothing running to report them for).
+        let surplus: Vec<String> = self
+            .leases
+            .keys()
+            .filter(|r| {
+                lease_slots(r).is_some_and(|(scene, range)| match self.assigned.get(scene) {
+                    Some(want) => !want.contains(&range),
+                    None => super::backbone::unit_node(scene).is_some(),
+                })
+            })
+            .cloned()
+            .collect();
+        self.surplus.retain(|r, _| surplus.contains(r));
+        let give_up = self.rt.settings.drain_timeout + SURPLUS_MARGIN;
+        let mut overdue = vec![];
+        for resource in surplus {
+            let since = *self.surplus.entry(resource.clone()).or_insert(now);
+            if since.elapsed() > give_up {
+                log::warn!(
+                    "Cluster: {resource} wasn't handed over within {give_up:?}; releasing it anyway"
+                );
+                overdue.push(resource);
+            }
+        }
+        for resource in overdue {
+            announce = announce.max(self.release_lease(&resource).await);
         }
         self.publish_owned();
         if let Some(version) = announce {
@@ -1076,19 +1207,146 @@ impl<'a> Work<'a> {
         }
     }
 
-    /// `owned`: the scenes whose lease it holds and that are assigned here.
+    /// Releases one held lease; the change's version.
+    async fn release_lease(&mut self, resource: &str) -> Option<i64> {
+        let held = self.leases.remove(resource)?;
+        self.surplus.remove(resource);
+        let b = self.rt.backbone.clone();
+        let (id, inc) = (self.id().to_string(), self.incarnation.clone());
+        self.call("release", b.release(resource, &id, &inc, held.epoch))
+            .await
+            .flatten()
+    }
+
+    /// What the director reported: a scene stopped, or slots handed over.
+    async fn stopped(&mut self, stop: Stopped) {
+        match stop {
+            Stopped::Scene(scene) => self.scene_stopped(&scene).await,
+            Stopped::Slots(scene, range) => self.slots_released(&scene, range).await,
+        }
+    }
+
+    /// The director handed `range` of `scene` over: its leases not assigned
+    /// here go (one assigned here again meanwhile stays).
+    async fn slots_released(&mut self, scene: &str, range: SlotRange) {
+        let wanted = self.assigned.get(scene).cloned().unwrap_or_default();
+        let going: Vec<String> = self
+            .leases
+            .keys()
+            .filter(|r| {
+                lease_slots(r).is_some_and(|(s, held)| {
+                    s == scene && held.overlaps(&range) && !wanted.contains(&held)
+                })
+            })
+            .cloned()
+            .collect();
+        let mut announce = None;
+        for resource in going {
+            log::info!("Cluster: {resource} handed over; releasing it");
+            announce = announce.max(self.release_lease(&resource).await);
+        }
+        if let Some(version) = announce {
+            self.announce(version).await;
+        }
+        self.publish_owned();
+    }
+
+    /// What it holds of `want` (a scene's or a keyed node's assigned
+    /// ranges), with the epochs of the leases holding it. By overlap, not
+    /// by exact range: a new assignment is published before its leases are
+    /// taken, and a range cut out of a lease held here is still held (the
+    /// lease is split when it's taken), so a scene keeping part of its
+    /// slots never looks given up meanwhile.
+    fn held_of(&self, unit: &str, want: &[SlotRange]) -> Vec<(SlotRange, i64)> {
+        let mut out: Vec<(SlotRange, i64)> = self
+            .leases
+            .iter()
+            .filter_map(|(r, h)| {
+                let (s, held) = lease_slots(r)?;
+                (s == unit).then_some((held, h.epoch))
+            })
+            .flat_map(|(held, epoch)| {
+                want.iter()
+                    .filter_map(move |w| w.intersect(&held).map(|r| (r, epoch)))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// `owned`: the scenes assigned here of which it holds an assigned slot
+    /// range (the rest may still be with their previous host), with their
+    /// leases' highest epoch; `held`: every scene it holds a slot lease of,
+    /// running or stopping it; `slots`: per owned scene, the assigned ranges
+    /// it holds, with their epochs.
     fn publish_owned(&mut self) {
-        let owned: BTreeMap<String, i64> = self
-            .leases
+        // Keyed nodes' partitions: on their own watch.
+        let partitions: OwnedSlots = if self.stopping {
+            BTreeMap::new()
+        } else {
+            self.assigned
+                .iter()
+                .filter(|(unit, _)| super::backbone::unit_node(unit).is_some())
+                .map(|(unit, want)| (unit.clone(), self.held_of(unit, want)))
+                .filter(|(_, ranges)| !ranges.is_empty())
+                .collect()
+        };
+        self.rt.partitions.send_if_modified(|had| {
+            let moved = **had != partitions;
+            if moved {
+                *had = Arc::new(partitions);
+            }
+            moved
+        });
+        let mut held: BTreeMap<String, i64> = BTreeMap::new();
+        for (r, h) in &self.leases {
+            if let Some(scene) = scene_of(r)
+                && super::backbone::unit_node(scene).is_none()
+            {
+                let e = held.entry(scene.to_string()).or_insert(h.epoch);
+                *e = (*e).max(h.epoch);
+            }
+        }
+        let mut owned: BTreeMap<String, i64> = held
             .iter()
-            .filter_map(|(r, h)| Some((scene_of(r)?.to_string(), h.epoch)))
-            .filter(|(id, _)| !self.stopping && self.assigned.contains(id))
+            .filter(|_| !self.stopping)
+            .filter(|(id, _)| {
+                self.assigned
+                    .get(*id)
+                    .is_some_and(|want| !self.held_of(id, want).is_empty())
+            })
+            .map(|(id, e)| (id.clone(), *e))
             .collect();
-        let held: BTreeMap<String, i64> = self
-            .leases
-            .iter()
-            .filter_map(|(r, h)| Some((scene_of(r)?.to_string(), h.epoch)))
+        // Cool scenes: owned by their assignment alone (epoch 0: their
+        // shared queues aren't fenced; what each replica holds of them is,
+        // by its rows' lease tokens).
+        let replicas: BTreeMap<String, BTreeSet<String>> = if self.stopping {
+            BTreeMap::new()
+        } else {
+            self.cool.clone()
+        };
+        for id in replicas.keys() {
+            owned.entry(id.clone()).or_insert(0);
+        }
+        self.rt.replicas.send_if_modified(|had| {
+            let moved = *had != replicas;
+            *had = replicas;
+            moved
+        });
+        let slots: OwnedSlots = owned
+            .keys()
+            .map(|id| {
+                let want = self.assigned.get(id).map(Vec::as_slice).unwrap_or_default();
+                (id.clone(), self.held_of(id, want))
+            })
             .collect();
+        self.rt.slots.send_if_modified(|had| {
+            let moved = **had != slots;
+            if moved {
+                *had = Arc::new(slots);
+            }
+            moved
+        });
         self.rt.held.send_if_modified(|had| {
             let moved = *had != held;
             *had = held;
@@ -1121,21 +1379,28 @@ impl<'a> Work<'a> {
             }
             return;
         }
-        if !self.stopping && self.assigned.contains(scene) {
+        if !self.stopping && self.assigned.contains_key(scene) {
             return;
         }
-        let resource = format!("{SCENE_PREFIX}{scene}");
-        let Some(held) = self.leases.remove(&resource) else {
+        // The scene's leases, and its keyed nodes' partitions
+        // (`<scene>/<node>`).
+        let units = format!("{scene}/");
+        let held: Vec<String> = self
+            .leases
+            .keys()
+            .filter(|r| scene_of(r).is_some_and(|s| s == scene || s.starts_with(&units)))
+            .cloned()
+            .collect();
+        if held.is_empty() {
             return;
-        };
+        }
         log::info!("Cluster: scene [{scene}] stopped here; releasing it");
         bump(&self.rt.counters.scenes_released);
-        let b = self.rt.backbone.clone();
-        let (id, inc) = (self.id().to_string(), self.incarnation.clone());
-        if let Some(Some(version)) = self
-            .call("release", b.release(&resource, &id, &inc, held.epoch))
-            .await
-        {
+        let mut announce = None;
+        for resource in held {
+            announce = announce.max(self.release_lease(&resource).await);
+        }
+        if let Some(version) = announce {
             self.announce(version).await;
         }
         self.publish_owned();
@@ -1161,7 +1426,7 @@ impl<'a> Work<'a> {
 
     /// At shutdown: the director stops this instance's scenes; each lease
     /// is released as its scene stops (leaving frees what's left).
-    async fn stop_scenes(&mut self, stopped: &mut tokio::sync::mpsc::UnboundedReceiver<String>) {
+    async fn stop_scenes(&mut self, stopped: &mut tokio::sync::mpsc::UnboundedReceiver<Stopped>) {
         self.stopping = true;
         self.publish_owned();
         let deadline = Instant::now() + self.rt.settings.drain_timeout;
@@ -1172,8 +1437,8 @@ impl<'a> Work<'a> {
                 .map_or(renew, |d| d.min(renew))
                 .min(deadline);
             tokio::select! {
-                scene = stopped.recv() => match scene {
-                    Some(scene) => self.scene_stopped(&scene).await,
+                stop = stopped.recv() => match stop {
+                    Some(stop) => self.stopped(stop).await,
                     None => break,
                 },
                 _ = tokio::time::sleep_until(next) => {

@@ -2,6 +2,7 @@
 // events) and the draft calls the Layout tab makes. Every edit goes to the
 // scene's draft (started on the first edit); submit commits it to live.
 
+import type { Partitioning, Replicas, SceneMode, SlotFigures, SlotHost, SlotRange } from './slots';
 import { idBatches, type Paged } from './paging';
 import { api } from './api';
 import type { NodeDevice, NodeThreads, SceneGroup } from './groups';
@@ -18,14 +19,28 @@ export interface Position {
 
 export interface SceneDefaults {
   durable?: boolean;
-  /** The store spill and durable queues keep their events in. */
+  /** The store node queues keep their events in, unless one is set for their kind. */
   queue_store?: string;
+  /** Spill queues' store (a database or file store). */
+  spill_queue_store?: string;
+  /** Durable queues' store (hot scenes). */
+  durable_queue_store?: string;
+  /** Cool scenes' shared queues' store. */
+  cool_queue_store?: string;
   remote_auth?: 'token' | 'mtls';
   require_tls?: boolean;
   /** Cluster mode: automatic rebalancing may move the scene when a move loses what nodes keep in their folders. */
   allow_lossy_moves?: boolean;
   /** Cluster mode: how long a drain-move waits for the scene's queues to empty (`30s`, `5m`). */
   drain_timeout?: string;
+  /** Cluster mode: names other scenes' placement groups refer to. */
+  tags?: string[];
+  /** Cluster mode: how the scene runs: whole on its hosts (`hot`), or each node as replicas (`cool`). */
+  mode?: SceneMode;
+  /** Cluster mode, a cool scene: its nodes' replicas, for nodes that don't set theirs. */
+  replicas?: Replicas;
+  /** Cluster mode: its events hashed into slots spread over several hosts. */
+  partitioning?: Partitioning;
   /** Kept as they are (not edited in the settings dialog). */
   [other: string]: unknown;
 }
@@ -163,7 +178,7 @@ export type WhenFull = 'block' | 'drop_newest' | 'drop_oldest';
 
 /** A receiving node's inbound queue, as the director sets it up. */
 export interface NodeQueue {
-  kind: 'memory' | 'spill' | 'durable';
+  kind: 'memory' | 'spill' | 'durable' | 'shared';
   when_full: WhenFull;
 }
 
@@ -268,6 +283,13 @@ export type NodeState =
   | 'STOPPED'
   | 'FAILED';
 
+/** One replica of a cool scene's node, as its instance reports it. */
+export interface ReplicaReport {
+  instance_id: string;
+  status: NodeReport['status'];
+  counters: NodeReport['counters'];
+}
+
 export interface NodeReport {
   node_id: string;
   plugin_id: string;
@@ -296,6 +318,10 @@ export interface NodeReport {
   event_log?: { text_search: boolean } | null;
   /** A tunnel end's id and counters (a sink's: published, nobody listening, sources running). */
   tunnel?: TunnelReport | null;
+  /** A cool scene's node in a cluster: each instance's replica (`status` is the first running one's, `counters` theirs added up). */
+  replicas?: ReplicaReport[];
+  /** A cool scene's node in a cluster: the replicas placed for it (autoscaling's choice; more than run while it scales up). */
+  replicas_wanted?: number;
   link: {
     heartbeats: { last_rtt_ms: number | null; answered: number; missed: number; unexpected: number };
     connections: {
@@ -322,6 +348,8 @@ export interface QueueStats {
   evicted: number;
   spill: boolean;
   durable: boolean;
+  /** A cool scene's node in a cluster: the queue its replicas share (`len`: every replica's waiting events). */
+  shared?: boolean;
   spilling: boolean;
   disk_len: number;
   disk_bytes: number;
@@ -348,8 +376,24 @@ export interface SceneStatusEvent {
   failed_update: { errors: string[]; problems: PreflightIssue[]; fail_time: number } | null;
   /** Cluster mode: leaving this instance by a drain-move (ingest stopped while its queues empty). */
   drain?: { start_time: number; deadline_time: number; pending: number };
+  /** A partitioned scene: its slots on the instance that answered, and events forwarded between its hosts. */
+  partition?: {
+    slots: number;
+    here: SlotRange[];
+    /** Slots being handed over to their next hosts now. */
+    handing_over: SlotRange[];
+    /** Ranges handed over, and how many of those at their timeout. */
+    handovers: number;
+    handover_timeouts: number;
+    forwarded: number;
+    arrived: number;
+    /** Its slots here, slot by slot. */
+    figures?: SlotFigures;
+  };
   /** Cluster mode: the instance running the scene, which answered. */
   answered_by?: string | null;
+  /** A partitioned scene: its slots on each host (in cluster mode as each last reported them). */
+  slot_hosts?: SlotHost[];
 }
 
 export interface PreflightIssue {
@@ -390,6 +434,10 @@ export interface Plugin {
   configured_fields: string[];
   /** Whether a node's `runtime.threads` reaches the plugin. */
   takes_threads: boolean;
+  /** Where a source's nodes run in a scene spread over instances when they don't say. */
+  partitioning: 'one_host' | 'every_host' | 'filtered';
+  /** With `filtered`: the kinds of key it can filter by. */
+  filter_keys?: ('fields' | 'template')[];
   /**
    * What a node gets for each run-time setting it leaves out, shaped like a
    * node's `runtime` (manifest, else built-in, else the server's). Absent:

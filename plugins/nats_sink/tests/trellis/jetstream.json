@@ -1,0 +1,6 @@
+{
+  "url": "${url}",
+  "mode": "jetstream",
+  "subject": "${stream}.orders",
+  "expected_stream": "${stream}"
+}

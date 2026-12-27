@@ -17,6 +17,8 @@ pub struct SqlSource {
     /// The node's state store (`server`, `database`): what the hub is asked
     /// for (the state, or the ownership epoch).
     pub node: Option<std::sync::Arc<flwrs_plugin_kit::state::node::NodeStore>>,
+    /// Its slots (the engine reads them to split the rows by slot).
+    pub slots: flwrs_plugin::plugin::slots::Slots,
 }
 
 struct Hub<'a>(&'a LocalSink);
@@ -39,7 +41,8 @@ impl Source for SqlSource {
         let request = InitializeRequest::new()
             .with_id(plugin_id)
             .with_version(VERSION.to_string())
-            .with_out_schema(self.engine.out_schema().clone().into());
+            .with_out_schema(self.engine.out_schema().clone().into())
+            .with_slots(self.slots.clone());
         Ok(match &self.node {
             Some(node) => node.attach(request),
             None => request,

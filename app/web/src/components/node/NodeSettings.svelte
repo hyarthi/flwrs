@@ -42,10 +42,13 @@
     type Upload,
   } from '../../lib/sceneView';
   import { codeFieldScope } from '../../lib/lua/scope';
+  import CodeEditor from '../form/CodeEditor.svelte';
   import type { Scope } from '../../lib/lua/types';
   import { formatBytes, safeUploadName } from './uploads';
-  import { getInfo } from '../../lib/server';
+  import { getInfo, type ServerInfo } from '../../lib/server';
+  import { fits, pickStore, type StoreRole } from '../../lib/queueStores';
   import { cluster } from '../../lib/cluster.svelte';
+  import { readReplicas, toReplicaForm, type Replicas } from '../../lib/slots';
   import { familyLabel, isEditable, joinGroup, leaveGroup, policySummary, threadsText, withGroups, type NodeThreads, type SceneGroup } from '../../lib/groups';
 
   let {
@@ -108,6 +111,69 @@
   );
   let args = $state<Record<string, unknown>>(clone((original.launch_args as Record<string, unknown>) ?? {}));
   let runtime = $state<Record<string, unknown>>(clone((original.runtime as Record<string, unknown>) ?? {}));
+  // A partitioned scene: the key its new traces' slots come from, and
+  // whether it runs on every host (cluster mode).
+  const originalPartition =
+    (original.partition as
+      | { key?: string[]; constant?: string; template?: string; lua?: string; run?: 'every_host' | 'one_host' }
+      | undefined) ?? {};
+  let partitionKey = $state((originalPartition.key ?? []).join(', '));
+  let partitionConstant = $state(originalPartition.constant ?? '');
+  let partitionTemplate = $state(originalPartition.template ?? '');
+  let partitionLua = $state(originalPartition.lua ?? '');
+  let keyKind = $state<'fields' | 'constant' | 'template' | 'lua'>(
+    originalPartition.constant !== undefined
+      ? 'constant'
+      : originalPartition.template !== undefined
+        ? 'template'
+        : originalPartition.lua !== undefined
+          ? 'lua'
+          : 'fields',
+  );
+  /** The key it has, filled in. */
+  const keyed = $derived(
+    (keyKind === 'fields' && !!partitionKey.trim()) ||
+      (keyKind === 'template' && !!partitionTemplate.trim()),
+  );
+  /** '': the plugin's default. */
+  let partitionRun = $state<'' | 'every_host' | 'one_host'>(originalPartition.run ?? '');
+  /** Where it runs when it doesn't say, by its type and its plugin's manifest. */
+  const defaultRun = $derived.by(() => {
+    if (node.type !== 'SOURCE') return 'every instance running the scene';
+    switch (plugin?.partitioning) {
+      case 'every_host':
+        return 'every instance running the scene (each gets its share of the input)';
+      case 'filtered':
+        return keyed && (plugin?.filter_keys ?? ['fields']).includes(keyKind as 'fields' | 'template')
+          ? 'every instance running the scene (each reads its slots’ share)'
+          : `one instance (slot 0’s); with ${(plugin?.filter_keys ?? ['fields']).includes('template') ? 'key fields or a template' : 'key fields'}, every instance, each reading its slots’ share`;
+      default:
+        return 'one instance (slot 0’s)';
+    }
+  });
+  /** A cool scene (cluster mode): its nodes run as replicas. */
+  const cool = $derived(!!cluster.instanceId && sceneDefaults.mode === 'cool');
+  // A partitioned scene's producers, and a cool scene's sources (the key
+  // their traces get, which keyed nodes fall back on).
+  const partitioned = $derived(
+    !!cluster.instanceId && ((!!sceneDefaults.partitioning && node.type !== 'SINK') || (cool && node.type === 'SOURCE')),
+  );
+  // A cool scene's node: its replicas, and how they share its queue.
+  type Delivery = { type: 'shared' | 'keyed' | 'broadcast'; partitions?: number; key?: string[]; constant?: string; template?: string; lua?: string };
+  const originalDelivery = (original.delivery as Delivery | undefined) ?? { type: 'shared' };
+  let replicaForm = $state(toReplicaForm(original.replicas as Replicas | undefined));
+  const replicaCheck = $derived(readReplicas(replicaForm));
+  let deliveryType = $state<Delivery['type']>(originalDelivery.type);
+  let deliveryPartitions = $state(originalDelivery.partitions !== undefined ? String(originalDelivery.partitions) : '');
+  let deliveryKey = $state((originalDelivery.key ?? []).join(', '));
+  /** A key the form doesn't edit (a constant, template or script set through the API), kept while no fields are given. */
+  const otherKey = originalDelivery.constant !== undefined || originalDelivery.template !== undefined || originalDelivery.lua !== undefined;
+  const partitionsProblem = $derived.by(() => {
+    const t = deliveryPartitions.trim();
+    if (!t || deliveryType !== 'keyed') return null;
+    const n = Number(t);
+    return Number.isInteger(n) && n >= 1 && n <= 4096 ? null : 'Partitions: a whole number from 1 to 4096';
+  });
   let remote = $state<Config>({
     remote_id: original.remote_id,
     auth: original.auth,
@@ -337,6 +403,41 @@
     // The presets as last saved (the Inject tab may have changed them since).
     if (inject.length) config.inject = inject;
     else delete config.inject;
+    const key = partitionKey
+      .split(',')
+      .map((k) => k.trim())
+      .filter(Boolean);
+    if (cool) {
+      if (replicaCheck.value) config.replicas = replicaCheck.value;
+      else delete config.replicas;
+      if (node.type === 'SOURCE' || deliveryType === 'shared') delete config.delivery;
+      else if (deliveryType === 'broadcast') config.delivery = { type: 'broadcast' };
+      else {
+        const fields = deliveryKey
+          .split(',')
+          .map((k) => k.trim())
+          .filter(Boolean);
+        const kept = fields.length
+          ? { key: fields }
+          : Object.fromEntries(Object.entries(originalDelivery).filter(([k]) => ['constant', 'template', 'lua'].includes(k)));
+        config.delivery = {
+          type: 'keyed',
+          ...(deliveryPartitions.trim() ? { partitions: Number(deliveryPartitions.trim()) } : {}),
+          ...kept,
+        };
+      }
+    }
+    if (partitioned) {
+      const partition = {
+        ...(keyKind === 'fields' && key.length ? { key } : {}),
+        ...(keyKind === 'constant' && partitionConstant ? { constant: partitionConstant } : {}),
+        ...(keyKind === 'template' && partitionTemplate.trim() ? { template: partitionTemplate } : {}),
+        ...(keyKind === 'lua' && partitionLua.trim() ? { lua: partitionLua } : {}),
+        ...(partitionRun && !cool ? { run: partitionRun } : {}),
+      };
+      if (Object.keys(partition).length) config.partition = partition;
+      else delete config.partition;
+    }
     const launchArgs: Record<string, unknown> = { ...args };
     for (const [key, value] of Object.entries(secretEdits)) launchArgs[key] = value;
     config = setPath(config, ['launch_args'], Object.keys(launchArgs).length ? launchArgs : undefined);
@@ -387,7 +488,9 @@
     { path: ['queue', 'block_timeout_ms'], label: 'Block timeout (ms)', type: 'number', unit: 'ms' },
     { path: ['queue', 'durable'], label: 'Durable queue (survives a restart)', type: 'tri' },
     { path: ['queue', 'spill', 'enabled'], label: 'Spill to disk when memory is short', type: 'tri' },
-    { path: ['queue', 'store'], label: 'Queue store', hint: 'where a spill or durable queue keeps its events (a store in the server’s [stores])', type: 'store' },
+    { path: ['queue', 'store'], label: 'Queue store', hint: 'where its queue keeps its events (a store in the server’s [stores]), unless one is set below for its kind of queue', type: 'store' },
+    { path: ['queue', 'spill_store'], label: 'Spill queue store', hint: 'a spill queue’s store (a database or file store, never a message broker)', type: 'store' },
+    { path: ['queue', 'durable_store'], label: 'Durable queue store', hint: 'a durable queue’s store, in a hot scene', type: 'store' },
     { path: ['delivery', 'max_attempts'], label: 'Delivery attempts', hint: 'then the event is dead-lettered', type: 'number' },
     { path: ['delivery', 'retry_delay_ms'], label: 'Retry delay (ms)', type: 'number', unit: 'ms' },
     { path: ['init_timeout_ms'], label: 'Start timeout (ms)', type: 'number', unit: 'ms' },
@@ -397,7 +500,13 @@
     { path: ['shutdown_grace_ms'], label: 'Shutdown grace (ms)', type: 'number', unit: 'ms' },
     { path: ['kill_grace_ms'], label: 'Kill grace (ms)', type: 'number', unit: 'ms' },
   ];
+  // What the assigner sets aside for the node on an instance (cluster mode).
+  const REQUESTS = [
+    { path: ['requests', 'cpu'], label: 'Requested cores', hint: 'cluster mode: the scene goes only to an instance with this much left of its capacity (its nodes’ requests summed); fractions allowed', type: 'number' as const, step: 'any' },
+    { path: ['requests', 'memory_bytes'], label: 'Requested memory (bytes)', hint: 'cluster mode: as the cores, against the instance’s memory where it’s known', type: 'number' as const, unit: 'bytes' as const },
+  ];
   const LOSSY = { path: ['allow_lossy_moves'], label: 'Rebalancing may lose its local state', hint: 'cluster mode: automatic rebalancing may move the scene though a move loses what this node keeps in its folder (unset: the scene’s default); failover and drains move it regardless', type: 'tri' as const };
+  const COOL_STORE = { path: ['queue', 'cool_store'], label: 'Shared queue store', hint: 'cluster mode: the store of this cool node’s queue, shared by its replicas (a database or message broker)', type: 'store' as const };
   // Flow limits: a change reconnects the plugin (no restart).
   const PRODUCER_FLOW = [
     { path: ['credit_window'], label: 'Credit window (events)', hint: 'events the plugin may have sent that the server hasn’t routed yet', type: 'number' as const },
@@ -411,7 +520,8 @@
     ...RUNTIME,
     ...(node.type !== 'SINK' ? PRODUCER_FLOW : []),
     ...(node.type !== 'SOURCE' ? CONSUMER_FLOW : []),
-    ...(cluster.instanceId && launch === 'local' ? [LOSSY] : []),
+    ...(cool ? [COOL_STORE] : []),
+    ...(cluster.instanceId && launch === 'local' ? [...REQUESTS, LOSSY] : []),
   ]);
 
   // ---- what an empty setting means: its actual default ----
@@ -427,7 +537,14 @@
       return durable ? 'on' : 'off';
     }
     if (key === 'queue.when_full') return typeof value === 'string' ? (WHEN_FULL[value] ?? value) : 'block';
-    if (key === 'queue.store') return sceneDefaults.queue_store ?? (typeof value === 'string' ? value : '');
+    if (key === 'queue.store') return sceneDefaults.queue_store ?? serverInfo?.queue_store ?? '';
+    const role = ROLE_OF[key];
+    if (role) {
+      const scene = { any: sceneDefaults.queue_store, [role]: sceneDefaults[`${role}_queue_store`] };
+      const server = serverInfo ? { any: serverInfo.queue_store, [role]: serverInfo[`${role}_queue_store`] } : {};
+      const own = getPath(runtime, ['queue', 'store']);
+      return pickStore(role, { any: typeof own === 'string' ? own : null }, scene, server);
+    }
     if (!plugin) return '';
     if (key === 'max_restarts' && value === undefined) return 'automatic';
     if (key === 'max_restarts' && value === -1) return 'try forever';
@@ -438,6 +555,8 @@
     if (unit === 'ms') return `${value} = ${ms(value)}`;
     return String(value);
   }
+  /** A store setting's kind of queue (the umbrella has none). */
+  const ROLE_OF: Record<string, StoreRole> = { 'queue.spill_store': 'spill', 'queue.durable_store': 'durable', 'queue.cool_store': 'cool' };
   /** The plugin sets no when-full policy: it depends on the graph. */
   const whenFullByGraph = $derived(!plugin || getPath(plugin.node_defaults, ['queue', 'when_full']) === undefined);
   const defaultLabel = (path: string[], unit?: Unit) => {
@@ -449,11 +568,14 @@
   let tlsAvailable = $state<boolean | null>(null);
   /** The server's stores (for the queue store). */
   let stores = $state<{ name: string; backend: string }[]>([]);
+  /** The server's settings (its queue stores). */
+  let serverInfo = $state<ServerInfo | null>(null);
   $effect(() => {
     getInfo()
       .then((info) => {
         tlsAvailable = info.hub_tls_address !== null;
         stores = info.stores;
+        serverInfo = info;
       })
       .catch(() => {});
   });
@@ -743,6 +865,96 @@
       <p class="muted small">This plugin takes no settings.</p>
     {/if}
 
+    {#if partitioned}
+      <details class="section" open={!!partitionKey || !!partitionConstant || !!partitionTemplate || !!partitionLua || !!partitionRun}>
+        <summary><ChevronRight size={14} strokeWidth={2} />Partition</summary>
+        <div class="fields">
+          <label class="field" title="What picks the slot of each trace it starts: fields of its events, one value for all of them (so they all go to one slot), a template or a Lua script.">
+            Key
+            <select class="input" bind:value={keyKind} onchange={touch}>
+              <option value="fields">Fields of its events</option>
+              <option value="constant">One value for all its events</option>
+              <option value="template">A template</option>
+              <option value="lua">A Lua script</option>
+            </select>
+          </label>
+          {#if keyKind === 'template'}
+            <label class="field" title="Jinja syntax with the event's fields as variables (and payload, the whole event): the rendered text is the key. Needs a server built with templates.">
+              Key template
+              <input class="input mono" bind:value={partitionTemplate} placeholder={'e.g. {{ site }}/{{ device.id }}'} maxlength="4096" oninput={touch} />
+            </label>
+          {:else if keyKind === 'lua'}
+            <div class="field" title="The body of function(payload, meta): return the key, a string, a number or a boolean (nil: the empty key). A source keyed by Lua runs on one instance. Needs a server built with Lua.">
+              Key script
+              <CodeEditor value={partitionLua} language="lua" compact params={['payload', 'meta']} expandable title="Key script" onchange={(v) => { partitionLua = v; touch(); }} />
+            </div>
+          {:else if keyKind === 'fields'}
+            <label class="field" title="Dot paths into the events it produces, separated by commas: the trace's key, whose hash picks its slot (one integer field: the number itself). Empty: its events stay on the instance that produced them.">
+              Key fields
+              <input class="input mono" bind:value={partitionKey} placeholder="e.g. device.id, site" oninput={touch} />
+            </label>
+          {:else}
+            <label class="field" title="Every trace it starts gets this key, so all of them go to the slot its hash picks (up to 1024 bytes).">
+              Constant key
+              <input class="input mono" bind:value={partitionConstant} placeholder="e.g. orders" maxlength="1024" oninput={touch} />
+            </label>
+          {/if}
+          {#if !cool}
+          <label class="field" title="On every instance running the scene (each its share), or only on the one running slot 0 (one camera, one timer).">
+            Runs on
+            <select class="input" bind:value={partitionRun} onchange={touch}>
+              <option value="">Default ({defaultRun})</option>
+              <option value="every_host">Every instance running the scene</option>
+              <option value="one_host">One instance (slot 0’s)</option>
+            </select>
+          </label>
+          {/if}
+        </div>
+      </details>
+    {/if}
+
+    {#if cool}
+      <details class="section" open={!!(replicaForm.min || replicaForm.max || replicaForm.target) || deliveryType !== 'shared'}>
+        <summary><ChevronRight size={14} strokeWidth={2} />Replicas</summary>
+        <div class="fields">
+          <label class="field" title="How many replicas of this node run at least, at most one per instance.">
+            Replicas
+            <input class="input" inputmode="numeric" bind:value={replicaForm.min} placeholder={`Default (${sceneDefaults.replicas?.min ?? 1}, the scene’s)`} oninput={touch} />
+          </label>
+          <label class="field" title="Above the least: replicas are added while its backlog per replica is over the target, and taken away once it has stayed low ([cluster.autoscale]).">
+            At most
+            <input class="input" inputmode="numeric" bind:value={replicaForm.max} placeholder={sceneDefaults.replicas?.max ? `Default (${sceneDefaults.replicas.max}, the scene’s)` : 'Default (no scaling)'} oninput={touch} />
+          </label>
+          <label class="field" title="Events waiting in its queue per replica it aims at while scaling.">
+            Target backlog
+            <input class="input" inputmode="numeric" bind:value={replicaForm.target} placeholder={sceneDefaults.replicas?.target_backlog ? `Default (${sceneDefaults.replicas.target_backlog}, the scene’s)` : 'Default (the server’s)'} oninput={touch} />
+          </label>
+          {#each replicaCheck.problems as p, i (i)}<p class="error">{p}</p>{/each}
+          {#if node.type !== 'SOURCE'}
+            <label class="field" title="How its replicas share its queue.">
+              Delivery
+              <select class="input" bind:value={deliveryType} onchange={touch}>
+                <option value="shared">Shared: each replica takes the next event</option>
+                <option value="keyed">Keyed: a key’s events to one replica, in order</option>
+                <option value="broadcast">Broadcast: every replica gets every event</option>
+              </select>
+            </label>
+            {#if deliveryType === 'keyed'}
+              <label class="field" title="Its events are split into this many partitions by their key; the partitions are spread over its replicas, each to one at a time. Changing it starts over where keys go.">
+                Partitions
+                <input class="input" inputmode="numeric" bind:value={deliveryPartitions} placeholder="Default (64)" oninput={touch} />
+              </label>
+              {#if partitionsProblem}<p class="error">{partitionsProblem}</p>{/if}
+              <label class="field" title="Dot paths into the events it receives (after the edge's mapping), separated by commas. Empty: the key the event's source gave its trace, else its event id.">
+                Key fields
+                <input class="input mono" bind:value={deliveryKey} placeholder={otherKey ? 'Set through the API (kept)' : 'e.g. device.id'} oninput={touch} />
+              </label>
+            {/if}
+          {/if}
+        </div>
+      </details>
+    {/if}
+
     {#if sceneGroups.length}
       <details class="section" open={memberOf.length > 0}>
         <summary><ChevronRight size={14} strokeWidth={2} />Groups{memberOf.length ? ` (${memberOf.length})` : ''}</summary>
@@ -767,11 +979,11 @@
           <label class="field">
             {f.label}
             {#if f.type === 'number'}
-              <input class="input" type="number" min={f.path[0] === 'max_restarts' ? -1 : 0} placeholder={defaultLabel(f.path, f.unit)} value={typeof value === 'number' ? value : ''} oninput={(e) => setRuntime(f.path, e.currentTarget.value === '' ? undefined : Number(e.currentTarget.value))} />
+              <input class="input" type="number" min={f.path[0] === 'max_restarts' ? -1 : 0} step={'step' in f ? (f.step as string) : undefined} placeholder={defaultLabel(f.path, f.unit)} value={typeof value === 'number' ? value : ''} oninput={(e) => setRuntime(f.path, e.currentTarget.value === '' ? undefined : Number(e.currentTarget.value))} />
             {:else if f.type === 'store'}
               <select class="input" value={(value as string) ?? ''} onchange={(e) => setRuntime(f.path, e.currentTarget.value || undefined)}>
                 <option value="">{defaultLabel(f.path)}</option>
-                {#each stores as store (store.name)}
+                {#each stores.filter((st) => fits(ROLE_OF[f.path.join('.')] ?? 'durable', st.backend)) as store (store.name)}
                   <option value={store.name}>{store.name} ({store.backend})</option>
                 {/each}
                 {#if typeof value === 'string' && !stores.some((s) => s.name === value)}
@@ -811,7 +1023,7 @@
   <div class="actions">
     {#if saveMessage}<span class="muted small">{saveMessage}</span>{/if}
     {#if dirty}<span class="muted small">Unsaved changes</span>{/if}
-    <button class="btn primary" type="submit" disabled={saving || !dirty}>{saving ? 'Saving…' : 'Save to draft'}</button>
+    <button class="btn primary" type="submit" disabled={saving || !dirty || (cool && (replicaCheck.problems.length > 0 || !!partitionsProblem))}>{saving ? 'Saving…' : 'Save to draft'}</button>
   </div>
 </form>
 

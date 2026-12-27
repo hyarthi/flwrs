@@ -1764,6 +1764,9 @@ mod tests {
             configurator: None,
             threads: None,
             state: None,
+            slots: false,
+            partitioning: None,
+            filter_keys: None,
             extensions: Default::default(),
         }
     }

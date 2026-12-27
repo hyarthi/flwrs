@@ -2,6 +2,7 @@
   // Moves between instances: worked out (`planned`) or made, with why.
   import { instancePath, type Move } from '../../lib/cluster.svelte';
   import { percent } from '../../lib/load';
+  import { describeSlots } from '../../lib/slots';
 
   let { moves, names, planned = false, self = null }: { moves: Move[]; /** Scene names by id. */ names: Record<string, string>; planned?: boolean; /** The instance the page is about: not a link. */ self?: string | null } = $props();
 
@@ -25,6 +26,7 @@
         <td>{@render instance(m.to, m.to_before, m.to_after)}</td>
         <td>
           <span class="badge">{causes[m.cause] ?? m.cause}</span>
+          {#if m.slots?.length}<span class="badge" title="These slots move to another of the scene's hosts; the scene stays where it runs">slots {describeSlots(m.slots)}</span>{/if}
           {#if m.drains}<span class="badge" title="Its queues empty before it stops">drained first</span>{/if}
           {#if m.abandonable}<span class="badge" title="Kept where it is if its queues don’t empty in time">may be given up</span>{/if}
         </td>

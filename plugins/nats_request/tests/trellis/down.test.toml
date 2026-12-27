@@ -1,0 +1,7 @@
+# Without a server, events are refused at once, retryably.
+name = "server down"
+launch_args = "down.json"
+
+[[steps]]
+send = "payloads/plain.json"
+expect_ack = { nack = { retryable = true } }

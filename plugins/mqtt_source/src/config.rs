@@ -176,6 +176,30 @@ pub struct Settings {
     pub last_will: Option<LastWill>,
 }
 
+/// Set by the server (to its instance's id) when the node runs on several
+/// instances at once.
+pub const SPREAD_ENV: &str = "FLWRS_SPREAD";
+
+impl Settings {
+    /// The node runs on several instances at once (`instance`: this one's
+    /// id): each subscription is shared among them
+    /// (`$share/flwrs-<node>/<filter>`, so each message goes to one of
+    /// them; filters already shared are left alone), and the client id gets
+    /// the instance's id (one session per instance).
+    pub fn spread_over(&mut self, node: &str, instance: &str) {
+        let group: String = format!("flwrs-{node}")
+            .chars()
+            .map(|c| if matches!(c, '/' | '+' | '#') { '_' } else { c })
+            .collect();
+        for sub in &mut self.subscriptions {
+            if !sub.filter.starts_with("$share/") {
+                sub.filter = format!("$share/{group}/{}", sub.filter);
+            }
+        }
+        self.client_id = format!("{}-{instance}", self.client_id);
+    }
+}
+
 /// `mqtt://host[:port]` / `mqtts://host[:port]` → (host, port, tls).
 pub fn parse_broker_url(url: &str) -> Result<(String, u16, bool), String> {
     let bad = || format!("--broker-url {url:?} must be mqtt://host[:port] or mqtts://host[:port]");
@@ -379,6 +403,20 @@ mod tests {
         assert_eq!((s.session_expiry_s, s.ack_mode), (None, AckMode::OnEmit));
         let (_d, a) = args(r#"[{"filter": "a"}]"#, &["--protocol-version", "3.1.1"]);
         assert_eq!(a.settings_with(None).unwrap().session_expiry_s, None);
+    }
+
+    #[test]
+    fn spread_nodes_share_their_subscriptions() {
+        let (_d, a) = args(
+            r#"[{"filter": "plant/+/temp"}, {"filter": "$share/mine/x"}]"#,
+            &[],
+        );
+        let mut s = a.settings_with(None).unwrap();
+        let id = s.client_id.clone();
+        s.spread_over("n/1", "node-0");
+        assert_eq!(s.subscriptions[0].filter, "$share/flwrs-n_1/plant/+/temp");
+        assert_eq!(s.subscriptions[1].filter, "$share/mine/x");
+        assert_eq!(s.client_id, format!("{id}-node-0"));
     }
 
     #[test]

@@ -1,0 +1,50 @@
+{
+  "manifest_version": 3,
+  "id": "nats-source",
+  "name": "NATS source",
+  "version": "0.0.1",
+  "type": "SOURCE",
+  "partitioning": "one_host",
+  "description": "Turns NATS messages into events: core subjects (queue groups, requests' reply subjects), JetStream consumers (acknowledged once the hub has the events), KV bucket changes and object store objects; data as bytes, text or decoded by a format.",
+  "executable": "bin/flwrs-nats-source",
+  "launch_args_schema": "schema/launch_args.json",
+  "launch_args_style": "flags",
+  "threads": {
+    "via": "arg",
+    "name": "threads"
+  },
+  "payload_schemas": {
+    "out": {
+      "from_launch_args": "/out_schema"
+    }
+  },
+  "configurator": {
+    "executable": "bin/flwrs-nats-source-config",
+    "fields": [
+      "out_schema"
+    ],
+    "preflight": true
+  },
+  "state": {
+    "setting": "/state/backend",
+    "values": {
+      "database": "durable",
+      "local": "local",
+      "server": "server"
+    },
+    "default": "local",
+    "lossless_drain": true
+  },
+  "runtime_defaults": {
+    "is_critical_path": false
+  },
+  "ui": {
+    "icon": "ui/nats.svg",
+    "categories": [
+      "Inputs",
+      "NATS",
+      "Messaging"
+    ],
+    "docs": "README.md"
+  }
+}

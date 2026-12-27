@@ -372,6 +372,9 @@ pub(crate) enum Purpose {
     Plugin(Open),
     /// One forwarded API request.
     Http,
+    /// Events of a partitioned scene for the slots the answering instance
+    /// runs (`director::partition::forward`).
+    Events { scene_id: String },
 }
 
 /// A plugin passed through: what the opener knows of it.
@@ -533,6 +536,10 @@ async fn answer(mut stream: TcpStream, hub: &Hub, secret: &[u8], me: &str) -> io
     let open = match purpose {
         Purpose::Plugin(open) => open,
         Purpose::Http => return super::forward::serve(stream, keys, &them).await,
+        Purpose::Events { scene_id } => {
+            return crate::modules::director::partition::forward::serve(stream, keys, &scene_id)
+                .await;
+        }
     };
     let initialize = open.initialize()?;
     let (hub_side, relay_side) = tokio::io::duplex(2 * MAX_PLAIN);

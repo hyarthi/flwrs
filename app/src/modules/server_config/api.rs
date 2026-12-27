@@ -74,6 +74,14 @@ pub(crate) struct ServerInfo {
     /// `[director] queue_store`: the store node queues use unless a node or
     /// scene says otherwise.
     pub queue_store: String,
+    /// `[director] spill_queue_store`: spill queues' store, if set.
+    pub spill_queue_store: Option<String>,
+    /// `[director] durable_queue_store`: hot scenes' durable queues' store,
+    /// if set.
+    pub durable_queue_store: Option<String>,
+    /// `[director] cool_queue_store`: cool scenes' shared queues' store, if
+    /// set.
+    pub cool_queue_store: Option<String>,
     /// This instance's id in cluster mode (`[cluster]`); null otherwise.
     pub instance_id: Option<String>,
 }
@@ -126,6 +134,9 @@ async fn info() -> Json<ServerInfo> {
             })
             .collect(),
         queue_store: director.queue_store,
+        spill_queue_store: director.spill_queue_store,
+        durable_queue_store: director.durable_queue_store,
+        cool_queue_store: director.cool_queue_store,
         instance_id: crate::modules::cluster::instance_id().map(str::to_string),
     })
 }

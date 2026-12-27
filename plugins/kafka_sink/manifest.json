@@ -1,0 +1,37 @@
+{
+  "manifest_version": 3,
+  "id": "kafka-sink",
+  "name": "Kafka sink",
+  "version": "0.0.1",
+  "type": "SINK",
+  "description": "Writes each event to Apache Kafka as a record (topic, key, partition, headers, timestamp), with the idempotent producer or in transactions, acknowledged once the brokers have it. Values as bytes or text, or encoded as JSON, Avro, Protobuf and more (also through a schema registry).",
+  "executable": "bin/flwrs-kafka-sink",
+  "launch_args_schema": "schema/launch_args.json",
+  "launch_args_style": "flags",
+  "threads": {
+    "via": "arg",
+    "name": "threads"
+  },
+  "payload_schemas": {
+    "in": {
+      "from_launch_args": "/in_schema",
+      "default": "schema/in.json"
+    }
+  },
+  "configurator": {
+    "executable": "bin/flwrs-kafka-sink-config",
+    "fields": [
+      "in_schema"
+    ],
+    "preflight": true
+  },
+  "ui": {
+    "icon": "ui/kafka.svg",
+    "categories": [
+      "Outputs",
+      "Kafka",
+      "Messaging"
+    ],
+    "docs": "README.md"
+  }
+}

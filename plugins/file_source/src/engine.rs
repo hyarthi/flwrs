@@ -16,7 +16,7 @@ use flwrs_plugin::plugin::error::SourceError;
 use flwrs_plugin::schema::payload::{FieldDefinition, PluginPayload, SchemaDefinition};
 use flwrs_plugin_kit::storage::{Entry, IfExists, Location, StorageError, join, transfer};
 use flwrs_types::value::Value;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -45,6 +45,10 @@ const CHECKPOINT_EVERY: Duration = Duration::from_secs(1);
 /// Where remote files a format seeks in (Parquet) are copied to be read.
 pub const DOWNLOADS: &str = ".flwrs-file-source/downloads";
 
+/// The fields every event has from its file alone: a key of only these
+/// splits files by it; any other key splits them by path.
+pub const FILE_FIELDS: [&str; 4] = ["path", "name", "size", "modify_time"];
+
 pub struct Engine {
     settings: Settings,
     location: Arc<dyn Location>,
@@ -55,6 +59,9 @@ pub struct Engine {
     once_done: AtomicBool,
     /// Where remote files a format seeks in are copied (the node's folder).
     download_dir: std::path::PathBuf,
+    /// The node's slots, when its plugin offers `SLOTS`: on several hosts
+    /// at once, each reads the files whose key falls in its slots.
+    slots: Option<flwrs_plugin::plugin::slots::Slots>,
 }
 
 /// One run's identity, in every event.
@@ -219,7 +226,30 @@ impl Engine {
             record_def,
             once_done: AtomicBool::new(false),
             download_dir: DOWNLOADS.into(),
+            slots: None,
         }
+    }
+
+    /// Splits its files by slot when the server says so (capability
+    /// `SLOTS`): a file's slot is its key's when the key reads only the
+    /// file's own fields ([`FILE_FIELDS`]), else its path's (the hub sends
+    /// each event on to its key's slot).
+    pub fn with_slots(mut self, slots: flwrs_plugin::plugin::slots::Slots) -> Engine {
+        self.slots = Some(slots);
+        self
+    }
+
+    /// What's held now (none: not split), once there's something to go
+    /// by: with `SLOTS` on, the claims come right after the handshake.
+    async fn held(&self) -> flwrs_plugin::plugin::slots::Held {
+        let Some(slots) = &self.slots else {
+            return Default::default();
+        };
+        let mut held = slots.held();
+        while held.enabled && held.slots == 0 {
+            held = slots.changed(&held).await;
+        }
+        held
     }
 
     /// Remote files a format seeks in are copied into `dir` (default:
@@ -286,6 +316,7 @@ impl Engine {
 
     /// One run; answers how soon a file that was too young is ready.
     pub async fn pass(&self, out: &impl Output) -> Result<Option<Duration>, SourceError> {
+        let held = self.held().await;
         let listed = self
             .location
             .list("", self.settings.recursive)
@@ -302,13 +333,51 @@ impl Engine {
             .filter(|e| self.settings.filter.matches(&e.key))
             .collect();
         entries.sort_by(|a, b| a.key.cmp(&b.key));
-        let present: HashSet<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+        let listed_keys: Vec<String> = entries.iter().map(|e| e.key.clone()).collect();
+        let present: HashSet<&str> = listed_keys.iter().map(String::as_str).collect();
+        // Split by slot: the files of slots held here, each file's state
+        // asked for in its slot.
+        let mut slot_of: HashMap<String, u32> = HashMap::new();
+        self.state.at(None);
+        if held.filters() {
+            let run = Run {
+                id: String::new(),
+                time_ms: 0,
+                count: 0,
+            };
+            let by_file = held.key_template.is_none()
+                && held.key.iter().all(|p| FILE_FIELDS.contains(&p.root()));
+            entries.retain(|entry| {
+                let slot = if by_file {
+                    let Ok(payload) = self.event(&run, Some((entry, 0)), "file", vec![]) else {
+                        return true;
+                    };
+                    held.slot_for(&payload)
+                } else {
+                    Some(flwrs_plugin::plugin::partition::slot_of(
+                        flwrs_plugin::plugin::partition::text_hash(&entry.key),
+                        held.slots,
+                    ))
+                };
+                match slot {
+                    Some(slot) if held.holds(slot) => {
+                        slot_of.insert(entry.key.clone(), slot);
+                        true
+                    }
+                    Some(_) => false,
+                    None => true,
+                }
+            });
+            self.state.at(held.iter().next());
+        }
+        let at = |key: &str| self.state.at(slot_of.get(key).copied());
         self.state.retain(&present).map_err(state_error)?;
         let states = self.state.all().map_err(state_error)?;
         let now = now_ms();
         let mut young: Option<Duration> = None;
         let mut take = vec![];
         for entry in &entries {
+            at(&entry.key);
             match self.plan(entry, states.get(&entry.key), now).await? {
                 Plan::Skip => {}
                 Plan::Young(d) => young = Some(young.map_or(d, |y| y.min(d))),
@@ -340,6 +409,7 @@ impl Engine {
             count: take.len(),
         };
         for (index, (entry, from, line)) in take.into_iter().enumerate() {
+            at(&entry.key);
             let outcome = self.file(out, &run, index, entry, from, line).await;
             if outcome.is_ok() {
                 // Read (or failed for good): a copy isn't needed any more.

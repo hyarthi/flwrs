@@ -110,6 +110,15 @@ impl StateStore for SqliteState {
         format!("SQLite state in {}", self.dir.display())
     }
 
+    async fn claim_slots(&self, node: &NodeKey, slots: &[(u32, i64)]) -> Result<(), StoreError> {
+        let pool = self.node(node).await?;
+        let wanted = slots.to_vec();
+        let now = pool
+            .call(move |c| ops::claim_slots(c, &TABLES, &wanted))
+            .await?;
+        super::slots_claimed(&node.scene_id, slots, &now)
+    }
+
     async fn claim(&self, node: &NodeKey, epoch: i64) -> Result<(), StoreError> {
         let pool = self.node(node).await?;
         let now = pool.call(move |c| ops::claim(c, &TABLES, epoch)).await?;
@@ -162,7 +171,7 @@ impl StateStore for SqliteState {
     async fn commit(
         &self,
         node: &NodeKey,
-        fence: Option<i64>,
+        fence: Option<super::Fence>,
         commit: &Commit,
         rules: &Rules,
         now: i64,

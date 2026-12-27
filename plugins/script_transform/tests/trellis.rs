@@ -16,6 +16,29 @@ fn launch_args() -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
+/// With its state on the server it offers `SLOTS`: the audit's slots case
+/// (and the state case) run.
+#[tokio::test]
+async fn follows_the_plugin_protocol_with_its_state_on_the_server() {
+    let args: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/trellis/server.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let target = target().with_launch_args(args).unwrap();
+    let results = Audit::new(target)
+        .only(&["slots".into(), "state".into(), "handshake".into()])
+        .run()
+        .await;
+    assert!(
+        results.iter().all(|r| r.outcome == Outcome::Pass),
+        "{}",
+        flwrs_trellis::report(&results)
+    );
+}
+
 #[tokio::test]
 async fn follows_the_plugin_protocol() {
     let target = target().with_launch_args(launch_args()).unwrap();

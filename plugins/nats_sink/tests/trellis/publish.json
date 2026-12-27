@@ -1,0 +1,6 @@
+{
+  "url": "${url}",
+  "subject": "${subject}.default",
+  "allowed_subjects": ["${subject}.named.*"],
+  "headers": { "x-source": "flwrs" }
+}

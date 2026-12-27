@@ -45,6 +45,66 @@ pub(crate) struct SceneStatus {
     /// (its ingest stopped; transforms and sinks still emptying its queues).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drain: Option<DrainStatus>,
+    /// A partitioned scene: its slots here and events between its hosts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partition: Option<PartitionStatus>,
+}
+
+/// A partitioned scene's slots on this instance.
+#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
+pub(crate) struct PartitionStatus {
+    /// Its slot count.
+    pub slots: u32,
+    /// The slots this instance runs.
+    pub here: Vec<crate::modules::slots::SlotRange>,
+    /// Slots it's handing over to their next hosts now.
+    pub handing_over: Vec<crate::modules::slots::SlotRange>,
+    /// Slot ranges it handed over, and how many of those were let go at
+    /// their timeout with events or plugins not finished with them.
+    pub handovers: u64,
+    pub handover_timeouts: u64,
+    /// Events sent to the hosts of their slots, and taken there.
+    pub forwarded: u64,
+    /// Events other hosts sent here, queued.
+    pub arrived: u64,
+    /// Per slot held here: events, bytes, queued.
+    pub figures: SlotFigures,
+}
+
+/// One host's slots of a partitioned scene, as it last reported them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub(crate) struct SlotHost {
+    /// Cluster mode: the instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    /// When the figures were taken (Unix ms): rates go by it.
+    pub sample_time: i64,
+    /// Its report is old (stuck, or cut off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
+    pub figures: SlotFigures,
+}
+
+/// A range of slots held here, at its lease's epoch (0 on a single server).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub(crate) struct HeldSlots {
+    pub range: crate::modules::slots::SlotRange,
+    pub epoch: i64,
+}
+
+/// A partitioned scene's slots on one host, slot by slot: `events`,
+/// `bytes` and `queued` list the held slots in order (`held`'s ranges,
+/// lowest first). Events and bytes count what was routed here since the
+/// scene started on this host (rates come from successive samples);
+/// `queued`: what its node queues hold of each slot now (spread scenes).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(default)]
+pub(crate) struct SlotFigures {
+    pub slots: u32,
+    pub held: Vec<HeldSlots>,
+    pub events: Vec<u64>,
+    pub bytes: Vec<u64>,
+    pub queued: Vec<u64>,
 }
 
 /// A drain-move under way.
@@ -234,6 +294,17 @@ pub(crate) struct SceneSummary {
     /// Cluster mode: its instance's report is old (stuck, or cut off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
+    /// A partitioned scene: its slots here, slot by slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots: Option<SlotFigures>,
+    /// A cool scene: its replicated remote nodes with a plugin connected
+    /// here (other instances send further plugins elsewhere).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connected_replicas: Vec<String>,
+    /// A cool scene: the events waiting in each shared queue of its nodes
+    /// running here, by node id (the assigner scales them by it).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub backlogs: std::collections::BTreeMap<String, u64>,
 }
 
 #[derive(Debug)]

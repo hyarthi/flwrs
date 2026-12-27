@@ -1,0 +1,8 @@
+# The request encoded as JSON, the echoed reply decoded again.
+name = "records both ways"
+launch_args = "codec.json"
+
+[[steps]]
+send = "payloads/record.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "data.name", eq = "sensor 7" }]

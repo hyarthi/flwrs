@@ -1,0 +1,18 @@
+# Values decoded as JSON into typed records; one that isn't JSON comes as
+# an event with the error (on_error emit). Each stimulus writes one record:
+# {"n": <n>, "name": "r<n>"}, the third one not JSON.
+name = "values decoded as JSON"
+launch_args = "codec.json"
+within_ms = 20000
+
+[[steps]]
+stimulus = true
+expect_outputs = [{ path = "value.n", eq = 1 }]
+
+[[steps]]
+stimulus = true
+expect_outputs = [{ path = "value.name", eq = "r2" }]
+
+[[steps]]
+stimulus = true
+expect_outputs = [{ path = "error", exists = true }]

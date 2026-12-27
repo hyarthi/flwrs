@@ -152,7 +152,11 @@ pub(crate) struct Service {
     configure_env: std::sync::OnceLock<crate::modules::configurator::Env>,
     /// `[director] spill_default` and `plugin_threads` (set at start-up), for
     /// the node defaults the API shows; unset (tests): off and none.
-    node_server_defaults: std::sync::OnceLock<(bool, Option<u32>, String)>,
+    node_server_defaults: std::sync::OnceLock<(
+        bool,
+        Option<u32>,
+        crate::modules::director::queue::picks::StorePicks,
+    )>,
 }
 
 /// A node an upgrade re-configured: its new config, and the run (its files
@@ -225,16 +229,16 @@ impl Service {
     }
 
     /// The server's part of a node's run-time defaults: `[director]
-    /// spill_default`, `plugin_threads` and `queue_store`.
+    /// spill_default`, `plugin_threads` and the queue stores.
     pub(crate) fn set_node_server_defaults(
         &self,
         spill_default: bool,
         plugin_threads: Option<u32>,
-        queue_store: String,
+        queue_stores: crate::modules::director::queue::picks::StorePicks,
     ) {
         let _ = self
             .node_server_defaults
-            .set((spill_default, plugin_threads, queue_store));
+            .set((spill_default, plugin_threads, queue_stores));
     }
 
     /// `[director] spill_default` (false until set at start-up).
@@ -250,11 +254,11 @@ impl Service {
     /// What a node of this plugin gets for each run-time setting it leaves
     /// out (`supervisor::spec::node_defaults`).
     pub(crate) fn node_defaults(&self, manifest: Option<&Manifest>) -> serde_json::Value {
-        let (spill, threads, store) = self.node_server_defaults.get().cloned().unwrap_or((
-            false,
-            None,
-            flwrs_core::store::BUILT_IN.to_string(),
-        ));
+        let (spill, threads, store) =
+            self.node_server_defaults
+                .get()
+                .cloned()
+                .unwrap_or((false, None, Default::default()));
         let defaults = manifest
             .and_then(|m| crate::modules::supervisor::runtime_defaults(m).ok())
             .unwrap_or_default();

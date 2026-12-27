@@ -24,11 +24,15 @@ fn two_stores(dir: &Path) -> QueueStores {
     QueueStores::new(
         &stores,
         &QueueStoreSettings {
-            default_store: flwrs_core::store::BUILT_IN.into(),
+            picks: crate::modules::director::queue::picks::StorePicks {
+                any: Some(flwrs_core::store::BUILT_IN.into()),
+                ..Default::default()
+            },
             spool_dir: "spool".into(),
             min_free_bytes: 0,
             postgres_schema: "flwrs_queues".into(),
             postgres_tables: Default::default(),
+            ledger: crate::modules::director::queue::ledger::Ledger::of_server(),
         },
     )
     .unwrap()
@@ -56,9 +60,16 @@ async fn durable_scene(s: &Setup, store: Option<&str>) -> (String, String) {
     (scene, sink)
 }
 
+/// Waits until the sink's queue holds `n` events and has written `n` in this
+/// run (`disk_len` counts events still waiting to be written too: a queue
+/// closed before it wrote them drops them, their producer unacknowledged).
 async fn wait_kept(s: &Setup, scene: &str, sink: &str, n: u64) {
     let deadline = tokio::time::Instant::now() + WAIT;
-    while queue_of(s, scene, sink).await.disk_len < n {
+    loop {
+        let q = queue_of(s, scene, sink).await;
+        if q.disk_len >= n && q.spilled >= n {
+            break;
+        }
         assert!(tokio::time::Instant::now() < deadline, "{n} events kept");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -123,6 +134,112 @@ async fn a_queue_store_this_server_lacks_is_a_problem() {
     );
     let err = s.f.service.set_enabled(&scene, true).await.unwrap_err();
     assert!(matches!(err, ServiceError::Conflict(..)), "{err:?}");
+}
+
+/// The built-in store, and `broker` (a NATS or Kafka store, by its section),
+/// with a ledger of the test's own.
+#[cfg(any(feature = "nats", feature = "kafka"))]
+fn with_broker(dir: &Path, broker: &str) -> QueueStores {
+    let text = format!(
+        "[sqlite]\nbackend = \"sqlite\"\ndir = \"{}\"\n[broker]\n{broker}",
+        dir.display()
+    );
+    let stores = Stores::parse(&text.parse::<toml::Table>().unwrap()).unwrap();
+    QueueStores::new(
+        &stores,
+        &QueueStoreSettings {
+            picks: crate::modules::director::queue::picks::StorePicks {
+                any: Some(flwrs_core::store::BUILT_IN.into()),
+                ..Default::default()
+            },
+            spool_dir: "spool".into(),
+            min_free_bytes: 0,
+            postgres_schema: "flwrs_queues".into(),
+            postgres_tables: Default::default(),
+            ledger: crate::modules::director::queue::ledger::Ledger::fixed(Arc::new(
+                crate::modules::director::queue::ledger::MemoryLedger::default(),
+            )),
+        },
+    )
+    .unwrap()
+}
+
+/// A durable queue on a broker (`runtime.queue.durable_store`) keeps its
+/// events across a stop and a start, and a purge drops them.
+#[cfg(any(feature = "nats", feature = "kafka"))]
+async fn durable_on_a_broker(broker: &str) {
+    let mut s = setup().await;
+    s.queue_stores = Some(with_broker(s.dir.path(), broker));
+    s.start_director(32).await;
+    let scene = s.f.scene().await.id;
+    let input = SceneInput {
+        name: "durable".into(),
+        defaults: crate::modules::node_config::SceneDefaults {
+            durable: Some(true),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    s.f.service.update_scene(&scene, &input).await.unwrap();
+    let source = s.node(&scene, "t-source").await;
+    let sink = s
+        .node_with(
+            &scene,
+            "t-gated-sink",
+            json!({"runtime": {"queue": {"durable_store": "broker"}}}),
+        )
+        .await;
+    s.edge(&scene, &source, &sink).await;
+    s.f.service.set_enabled(&scene, true).await.unwrap();
+    s.director.reload(&scene).await.unwrap();
+    wait_kept(&s, &scene, &sink, 3).await;
+    assert_eq!(
+        files_in(&s.dir.path().join("spool").join(&scene)),
+        0,
+        "nothing in the SQLite store"
+    );
+
+    // Stopped and started again: the queue is adopted, its events kept.
+    s.f.service.set_enabled(&scene, false).await.unwrap();
+    s.director.reload(&scene).await.unwrap();
+    s.f.service.set_enabled(&scene, true).await.unwrap();
+    s.director.reload(&scene).await.unwrap();
+    wait_kept(&s, &scene, &sink, 3).await;
+
+    s.f.service.set_enabled(&scene, false).await.unwrap();
+    s.director.reload(&scene).await.unwrap();
+    let purged = s.director.purge(&scene, Some(&sink)).await.unwrap();
+    assert!(purged >= 3, "purged {purged}");
+}
+
+#[cfg(feature = "nats")]
+#[tokio::test]
+async fn a_durable_queue_on_nats_survives_a_restart() {
+    let Some(store) = flwrs_core::nats::test_store() else {
+        return;
+    };
+    let prefix = flwrs_core::testing::test_name();
+    let _dropped = flwrs_core::nats::drop_streams_later(&store, &prefix);
+    durable_on_a_broker(&format!(
+        "backend = \"nats\"\nurl = \"{}\"\ntls = \"disable\"\nstream_prefix = \"{prefix}\"",
+        store.url
+    ))
+    .await;
+}
+
+#[cfg(feature = "kafka")]
+#[tokio::test]
+async fn a_durable_queue_on_kafka_survives_a_restart() {
+    let Some(store) = flwrs_core::kafka::test_store() else {
+        return;
+    };
+    let prefix = flwrs_core::testing::test_name();
+    let _dropped = flwrs_core::kafka::drop_topics_later(&store, &prefix);
+    durable_on_a_broker(&format!(
+        "backend = \"kafka\"\nbootstrap = [\"{}\"]\ntls = \"disable\"\ntopic_prefix = \"{prefix}\"\nreplication_factor = 1",
+        store.bootstrap.join("\", \"")
+    ))
+    .await;
 }
 
 /// The built-in SQLite backend, noting each lifecycle call.

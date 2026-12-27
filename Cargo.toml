@@ -23,6 +23,11 @@ members = [
     "plugins/trigger",
     "plugins/mqtt_sink",
     "plugins/mqtt_source",
+    "plugins/kafka_source",
+    "plugins/kafka_sink",
+    "plugins/nats_source",
+    "plugins/nats_sink",
+    "plugins/nats_request",
     "plugins/ws_sink",
     "plugins/kit",
     "plugins/http_source",
@@ -49,7 +54,7 @@ members = [
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 license = "Apache-2.0"
 repository = "https://github.com/hyarthi/flwrs"
 
@@ -59,7 +64,7 @@ repository = "https://github.com/hyarthi/flwrs"
 # internal crates
 flwrs-core = { path = "core" }
 # Without default features: crates opt into the SDK's TLS client (feature `tls`).
-flwrs-plugin = { path = "plugin", version = "0.0.14", default-features = false }
+flwrs-plugin = { path = "plugin", version = "0.0.15", default-features = false }
 # The value tree, dot paths and Lua sandbox (unpublished; server and in-repo plugins).
 flwrs-types = { path = "types" }
 # The script transform's state store and Lua host (the accumulator builds on them).
@@ -133,6 +138,8 @@ tokio-postgres = { version = "0.7.19", default-features = false, features = ["ru
 deadpool-postgres = { version = "0.15.0", default-features = false, features = ["rt_tokio_1"] }
 tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["aws-lc-rs"] }
 mysql_async = { version = "0.37.1", default-features = false, features = ["default-rustls"] } # the SQL plugins' MySQL / MariaDB back-end (rustls on aws-lc-rs); the kit adds `binlog` for the change stream
+async-nats = { version = "0.53.0", default-features = false, features = ["aws-lc-rs", "jetstream", "nkeys"] } # NATS JetStream stores for node queues (rustls on aws-lc-rs)
+krafka = { version = "0.42.0", default-features = false, features = ["rustls-aws-lc-rs", "zstd"] } # Kafka stores for node queues (pure Rust; rustls on aws-lc-rs, no ring; share groups)
 postgres-protocol = "0.6.13" # the SQL CDC source's replication connection (tokio-postgres has none)
 rust-embed = { version = "8.13.0", features = ["debug-embed", "interpolate-folder-path", "mime-guess"] }
 sha256 = "1.6.0"

@@ -1,0 +1,17 @@
+# Core messages on the subjects subscribed to, in a queue group: each
+# stimulus publishes m<n> on <subject>.<n> with a header trace = t<n>.
+name = "core messages as events"
+launch_args = "core.json"
+
+[[steps]]
+stimulus = true
+within_ms = 5000
+expect_outputs = [{ path = "data", eq = "m1" }]
+
+[[steps]]
+stimulus = true
+expect_outputs = [{ path = "data", eq = "m2" }]
+
+[[steps]]
+stimulus = true
+expect_outputs = [{ path = "headers.trace[0]", eq = "t3" }]

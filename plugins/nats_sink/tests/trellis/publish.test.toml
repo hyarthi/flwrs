@@ -1,0 +1,17 @@
+# Core publishes, checked by a subscriber in tests/trellis.rs: the node's
+# subject, one an event names within allowed_subjects, and one outside them
+# (refused for good).
+name = "publishes core messages"
+launch_args = "publish.json"
+
+[[steps]]
+send = "payloads/default.json"
+expect_ack = "ack"
+
+[[steps]]
+send = "payloads/named.json"
+expect_ack = "ack"
+
+[[steps]]
+send = "payloads/outside.json"
+expect_ack = { nack = { retryable = false } }

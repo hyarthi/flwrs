@@ -1,0 +1,7 @@
+# A stream that isn't there: permanent.
+name = "pre-flight: no stream"
+mode = "preflight"
+launch_args = "missing.json"
+expect = "error"
+problems_contain = ["doesn't exist"]
+retryable = false

@@ -1,5 +1,6 @@
 use crate::plugin::core::{InboundEvent, InitializeRequest};
 use crate::plugin::error::{InitializeError, ShutdownError, SinkError};
+use crate::plugin::slots::{Claim, SlotRange};
 use crate::schema::protocol::log_level::Enum as LogLevel;
 
 /// A plugin that consumes events, e.g. writes them somewhere.
@@ -32,6 +33,23 @@ pub trait Sink {
     fn shutdown_started(&self) {}
 
     fn version(&self) -> String;
+
+    /// `SLOTS` (offered with `InitializeRequest::with_slots`): the hub
+    /// claimed slots for this plugin here, before any of their events. Load
+    /// what's kept for them, if anything. The default does nothing.
+    #[allow(async_fn_in_trait)]
+    async fn claim_slots(&self, claim: Claim) {
+        let _ = claim;
+    }
+
+    /// `SLOTS`: the hub moves these slots elsewhere. Every event of them
+    /// received before is done; save what's kept in memory for them and let
+    /// it go. The runner answers the hub when this returns. The default does
+    /// nothing.
+    #[allow(async_fn_in_trait)]
+    async fn release_slots(&self, ranges: &[SlotRange]) {
+        let _ = ranges;
+    }
 
     /// Handles one event. The event is acknowledged to the hub when the
     /// future returns `Ok`, so finish the work (e.g. wait for the response)

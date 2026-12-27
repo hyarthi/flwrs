@@ -296,3 +296,113 @@ async fn runs_on_notifications() {
     );
     db.drop().await;
 }
+
+/// Two hosts, each holding half of the slots: each row is emitted by one of
+/// them, once, and each keeps its own slots' progress.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_split_by_slot_in_sqlite() {
+    use flwrs_plugin::plugin::partition::KeyPath;
+    use flwrs_plugin::plugin::slots::{Held, Slots};
+    let db = Db::sqlite();
+    let values: Vec<String> = (1..=40).map(|i| format!("({i}, 'v{i}')")).collect();
+    db.exec(&format!("INSERT INTO $s.t VALUES {}", values.join(", ")))
+        .await;
+    let settings = json!({
+        "query": "SELECT id, v FROM $s.t WHERE id > :@cursor ORDER BY id LIMIT 7",
+        "emit": "new", "cursor": "id", "cursor_start": 0,
+    });
+    let host = |slots: std::ops::Range<u32>| {
+        let s = Slots::new();
+        s.hold_for_tests(Held {
+            enabled: true,
+            slots: 4,
+            epochs: slots.map(|slot| (slot, 1)).collect(),
+            key: std::sync::Arc::new(vec![KeyPath::parse("id").unwrap()]),
+            ..Default::default()
+        });
+        s
+    };
+    let (a_dir, b_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = db
+        .engine(a_dir.path(), settings.clone())
+        .await
+        .with_slots(host(0..2));
+    let b = db
+        .engine(b_dir.path(), settings.clone())
+        .await
+        .with_slots(host(2..4));
+    let (out_a, out_b) = (Collect::default(), Collect::default());
+    a.catch_up(&out_a).await.unwrap();
+    b.catch_up(&out_b).await.unwrap();
+    let ids =
+        |rows: Vec<Json>| -> Vec<i64> { rows.iter().map(|r| r["id"].as_i64().unwrap()).collect() };
+    let (ids_a, ids_b) = (ids(out_a.take()), ids(out_b.take()));
+    // An integer key is its own hash: the slot is id % 4.
+    assert!(ids_a.iter().all(|id| id % 4 < 2), "{ids_a:?}");
+    assert!(ids_b.iter().all(|id| id % 4 >= 2), "{ids_b:?}");
+    let mut all: Vec<i64> = ids_a.iter().chain(&ids_b).copied().collect();
+    all.sort();
+    assert_eq!(all, (1..=40).collect::<Vec<_>>());
+    // Nothing again; a new row goes to its slot's host only.
+    db.exec("INSERT INTO $s.t VALUES (41, 'x'), (42, 'y')")
+        .await;
+    a.catch_up(&out_a).await.unwrap();
+    b.catch_up(&out_b).await.unwrap();
+    assert_eq!(ids(out_a.take()), [41]);
+    assert_eq!(ids(out_b.take()), [42]);
+    // Slot 1 moves to b (its file holds no cursor for it): b starts it at
+    // the node's cursor (none here), so it sends slot 1's rows again: with
+    // state on the server, the slot's cursor goes with it.
+    let moved = db
+        .engine(b_dir.path(), settings)
+        .await
+        .with_slots(host(1..4));
+    moved.catch_up(&out_b).await.unwrap();
+    assert!(ids(out_b.take()).iter().all(|id| id % 4 == 1));
+}
+
+/// A key template (the claim's `key_template`): each row goes to the host
+/// of its rendered key's slot, as the hub renders it.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_split_by_a_key_template() {
+    use flwrs_plugin::plugin::partition::{slot_of, text_hash};
+    use flwrs_plugin::plugin::slots::{ClaimTemplate, Held, Slots};
+    let db = Db::sqlite();
+    let values: Vec<String> = (1..=20).map(|i| format!("({i}, 'v{}')", i % 5)).collect();
+    db.exec(&format!("INSERT INTO $s.t VALUES {}", values.join(", ")))
+        .await;
+    let settings = json!({"query": "SELECT id, v FROM $s.t ORDER BY id", "emit": "all"});
+    let host = |slots: std::ops::Range<u32>| {
+        let s = Slots::new();
+        s.hold_for_tests(Held {
+            enabled: true,
+            slots: 4,
+            epochs: slots.map(|slot| (slot, 1)).collect(),
+            key_template: Some(std::sync::Arc::new(ClaimTemplate::new("group-{{ v }}"))),
+            ..Default::default()
+        });
+        s
+    };
+    let (a_dir, b_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = db
+        .engine(a_dir.path(), settings.clone())
+        .await
+        .with_slots(host(0..2));
+    let b = db
+        .engine(b_dir.path(), settings)
+        .await
+        .with_slots(host(2..4));
+    let (out_a, out_b) = (Collect::default(), Collect::default());
+    a.pass(&out_a).await.unwrap();
+    b.pass(&out_b).await.unwrap();
+    let slot = |row: &Json| {
+        slot_of(
+            text_hash(&format!("group-{}", row["v"].as_str().unwrap())),
+            4,
+        )
+    };
+    let (rows_a, rows_b) = (out_a.take(), out_b.take());
+    assert!(rows_a.iter().all(|r| slot(r) < 2), "{rows_a:?}");
+    assert!(rows_b.iter().all(|r| slot(r) >= 2), "{rows_b:?}");
+    assert_eq!(rows_a.len() + rows_b.len(), 20);
+}

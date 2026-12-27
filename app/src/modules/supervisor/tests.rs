@@ -160,6 +160,9 @@ impl Env {
             max_event_bytes: None,
             flow: Default::default(),
             state: None,
+            slots: None,
+            filter_key: Default::default(),
+            replicated: false,
         }
     }
 

@@ -29,7 +29,11 @@ pub(crate) mod mysql;
 pub(crate) mod postgres;
 pub(crate) mod sqlite;
 
-use super::queue::store::{Fence, Row};
+use super::queue::store::Row;
+
+/// The epoch of the scene lease a tunnel log's writer or reader works
+/// under (cluster mode), or `None` (a single server: nothing fenced).
+pub(crate) type Fence = Option<i64>;
 use crate::modules::hub::wire::DataEvent;
 use crate::modules::tunnel::StartFrom;
 use async_trait::async_trait;
@@ -227,6 +231,15 @@ impl TunnelLogs {
         let mut refused = BTreeMap::new();
         for (name, config) in stores.iter() {
             let backend: Arc<dyn TunnelLogBackend> = match config {
+                StoreConfig::Nats(_) | StoreConfig::Kafka(_) => {
+                    refused.insert(
+                        name.to_string(),
+                        format!(
+                            "store \"{name}\" is a message broker: tunnel logs need a database or file store"
+                        ),
+                    );
+                    continue;
+                }
                 StoreConfig::Sqlite(_) if shared_only => {
                     refused.insert(
                         name.to_string(),

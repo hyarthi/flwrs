@@ -41,6 +41,11 @@ pub(crate) async fn main_db() -> &'static dyn MainStore {
     .as_ref()
 }
 
+/// The main database as the core layer opened it, once [`main_db`] has.
+pub(crate) fn main_database() -> Option<&'static Database> {
+    MAIN.get()
+}
+
 /// Where the main database's schema stands for this build (rolling
 /// upgrades: a newer instance may have migrated it); `None` before it's open.
 #[cfg_attr(
@@ -177,6 +182,61 @@ pub(crate) async fn test_db(
         test_sqlite_db(path).await,
         flwrs_core::testing::Cleanup::none(),
     )
+}
+
+/// Tests: a fresh, migrated main database on SQLite (at `path`) and on
+/// every database server the test variables name (`FLWRS_TEST_POSTGRES`,
+/// `FLWRS_TEST_MYSQL`, `FLWRS_TEST_MARIADB`), each with its clean-up.
+#[cfg(test)]
+pub(crate) async fn test_databases(
+    path: &std::path::Path,
+) -> Vec<(&'static str, Database, flwrs_core::testing::Cleanup)> {
+    #[cfg_attr(
+        not(any(feature = "postgres", feature = "mysql")),
+        allow(unused_mut, reason = "only database servers add to it")
+    )]
+    let mut out = vec![(
+        "sqlite",
+        flwrs_core::db::build_db_at("main", &path.to_string_lossy(), migrations().unwrap(), None)
+            .await
+            .unwrap(),
+        flwrs_core::testing::Cleanup::none(),
+    )];
+    #[cfg(feature = "postgres")]
+    if let Some(store) = flwrs_core::postgres::test_store() {
+        let (schema, cleanup) = flwrs_core::postgres::test_schema(&store);
+        let db = flwrs_core::db::build_db_in_postgres(
+            "main",
+            &store,
+            &schema,
+            migrations().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        out.push(("postgres", db, cleanup));
+    }
+    #[cfg(feature = "mysql")]
+    for (label, var) in [
+        ("mysql", "FLWRS_TEST_MYSQL"),
+        ("mariadb", "FLWRS_TEST_MARIADB"),
+    ] {
+        let Some(store) = flwrs_core::mysql::test_store_from(var) else {
+            continue;
+        };
+        let (database, cleanup) = flwrs_core::mysql::test_database(&store);
+        let db = flwrs_core::db::build_db_in_mysql(
+            "main",
+            &store,
+            &database,
+            migrations().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        out.push((label, db, cleanup));
+    }
+    out
 }
 
 /// [`test_db`] in SQLite, whatever the tests run on (SQLite-only tests).

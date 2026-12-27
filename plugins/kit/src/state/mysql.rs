@@ -4,7 +4,7 @@
 //! keys and outbox ids are `VARBINARY`, so they sort and compare by their
 //! bytes.
 
-use super::{Commit, Committed, Page, Rules, Tables, Usage, entry_size, plan, trim_below};
+use super::{Commit, Committed, Fence, Page, Rules, Tables, Usage, entry_size, plan, trim_below};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Error, TxOpts, Value};
 use std::collections::HashMap;
@@ -14,6 +14,7 @@ struct Names {
     state: String,
     outbox: String,
     meta: String,
+    fences: String,
 }
 
 fn names(t: &Tables) -> Names {
@@ -23,6 +24,7 @@ fn names(t: &Tables) -> Names {
         state: format!("{database}.`{p}_state`"),
         outbox: format!("{database}.`{p}_outbox`"),
         meta: format!("{database}.`{p}_meta`"),
+        fences: format!("{database}.`{p}_fences`"),
         database,
     }
 }
@@ -60,6 +62,7 @@ pub async fn ensure(
         state,
         outbox,
         meta,
+        fences,
     } = names(t);
     if create_schema {
         c.query_drop(format!(
@@ -98,11 +101,57 @@ pub async fn ensure(
         ) ENGINE = InnoDB"
     ))
     .await?;
+    c.query_drop(format!(
+        "CREATE TABLE IF NOT EXISTS {fences} (
+            slot  INT    NOT NULL PRIMARY KEY,
+            epoch BIGINT NOT NULL
+        ) ENGINE = InnoDB"
+    ))
+    .await?;
     c.exec_drop(
         format!("INSERT IGNORE INTO {meta} (one, scene_id, node_id) VALUES (1, ?, ?)"),
         (scene, node),
     )
     .await
+}
+
+/// Raises the fences of `slots` to their epochs; the epochs they stand at
+/// afterwards.
+pub async fn claim_slots(
+    c: &mut Conn,
+    t: &Tables,
+    slots: &[(u32, i64)],
+) -> Result<Vec<(u32, i64)>, Error> {
+    if slots.is_empty() {
+        return Ok(vec![]);
+    }
+    let fences = names(t).fences;
+    let mut tx = c.start_transaction(TxOpts::default()).await?;
+    let mut params: Vec<Value> = vec![];
+    for (slot, epoch) in slots {
+        params.extend([Value::from(*slot), Value::from(*epoch)]);
+    }
+    tx.exec_drop(
+        format!(
+            "INSERT INTO {fences} (slot, epoch) VALUES {} \
+             ON DUPLICATE KEY UPDATE epoch = GREATEST(epoch, VALUES(epoch))",
+            vec!["(?, ?)"; slots.len()].join(", ")
+        ),
+        params,
+    )
+    .await?;
+    let numbers: Vec<Value> = slots.iter().map(|(s, _)| Value::from(*s)).collect();
+    let now: Vec<(u32, i64)> = tx
+        .exec(
+            format!(
+                "SELECT slot, epoch FROM {fences} WHERE slot IN ({})",
+                marks(slots.len())
+            ),
+            numbers,
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(now)
 }
 
 /// Raises the fence to `epoch`; the epoch it stands at afterwards.
@@ -204,7 +253,7 @@ pub async fn outbox(
 pub async fn commit(
     c: &mut Conn,
     t: &Tables,
-    fence: Option<i64>,
+    fence: Option<Fence>,
     commit: &Commit,
     rules: &Rules,
     now: i64,
@@ -213,6 +262,7 @@ pub async fn commit(
         state,
         outbox,
         meta,
+        fences,
         ..
     } = names(t);
     let mut tx = c.start_transaction(TxOpts::default()).await?;
@@ -223,10 +273,24 @@ pub async fn commit(
         ))
         .await?
         .unwrap_or_default();
-    if let Some(ours) = fence
-        && ours != epoch
-    {
-        return Ok(Committed::Fenced { theirs: epoch });
+    match fence {
+        Some(Fence::Node(ours)) if ours != epoch => {
+            return Ok(Committed::Fenced { theirs: epoch });
+        }
+        Some(Fence::Slot { slot, epoch: ours }) => {
+            // In share mode: a claim of the slot waits for this commit.
+            let theirs: i64 = tx
+                .exec_first(
+                    format!("SELECT epoch FROM {fences} WHERE slot = ? LOCK IN SHARE MODE"),
+                    (slot,),
+                )
+                .await?
+                .unwrap_or(0);
+            if ours != theirs {
+                return Ok(Committed::Fenced { theirs });
+            }
+        }
+        _ => {}
     }
     if let Some((id, _)) = &commit.outbox
         && let Some(data) = tx
@@ -374,8 +438,11 @@ pub async fn drop(c: &mut Conn, t: &Tables) -> Result<(), Error> {
         state,
         outbox,
         meta,
+        fences,
         ..
     } = names(t);
-    c.query_drop(format!("DROP TABLE IF EXISTS {state}, {outbox}, {meta}"))
-        .await
+    c.query_drop(format!(
+        "DROP TABLE IF EXISTS {state}, {outbox}, {meta}, {fences}"
+    ))
+    .await
 }

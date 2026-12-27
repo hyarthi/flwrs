@@ -12,8 +12,12 @@
 #[cfg(feature = "http")]
 pub mod broadcast;
 pub mod configurator;
+#[cfg(feature = "kafka")]
+pub mod kafka;
 #[cfg(feature = "kv")]
 pub mod kv;
+#[cfg(feature = "nats")]
+pub mod nats;
 #[cfg(feature = "schedule")]
 pub mod schedule;
 #[cfg(feature = "json-schema")]

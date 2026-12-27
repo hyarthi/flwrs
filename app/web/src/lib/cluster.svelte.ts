@@ -2,11 +2,13 @@
 // (read once from `/server/info`), the instances feed's types
 // (`GET /api/cluster/stream`) and draining.
 
+import type { HostSlots, SceneMode, SlotRange } from './slots';
 import { api } from './api';
 import { getInfo } from './server';
 import type { Capacity, InstanceLoad } from './load';
 import type { InstanceOverview, Rates } from './overview';
 import type { Paged } from './paging';
+import type { Taint } from './placement';
 
 /** `instanceId`: this instance's id in cluster mode, else null (or not known yet). */
 export const cluster = $state<{ instanceId: string | null; known: boolean }>({ instanceId: null, known: false });
@@ -75,6 +77,9 @@ export interface Instance {
   scenes_running: number;
   /** What it runs against its capacity (null: gone, or it advertises none). */
   load: InstanceLoad | null;
+  /** Its taints in effect, and whether they were set through the API or come from its config. */
+  taints: Taint[];
+  taints_from: 'set' | 'config';
 }
 
 /** The capacity an instance advertises. */
@@ -120,10 +125,25 @@ export interface Placement {
   running_on: string | null;
   /** Where an operator pinned it (kept there while it can run there). */
   pin?: Target | null;
+  /** The pin holds it: while its target can't run it, it runs nowhere. */
+  pin_held?: boolean;
   /** What it costs, and that against the capacity of the instance running it (null until measured). */
   load: InstanceLoad | null;
   /** What moving it would lose, as its last check found (absent until checked). */
   mobility?: SceneMobility | null;
+  /** How it runs (null when the server doesn't know the scene). */
+  mode?: SceneMode | null;
+  /** The slot map: the instances running it and their slots. */
+  hosts?: HostSlots[];
+  /** A cool scene: where each node's replicas run (a keyed node's partitions too). */
+  replicas?: NodeReplicas[];
+}
+
+/** Where a cool scene's node runs its replicas. */
+export interface NodeReplicas {
+  node_id: string;
+  instances: string[];
+  partitions?: HostSlots[];
 }
 
 /** Where an operator sends a scene: an instance, or any instance meeting `requires` (exactly one of the two). */
@@ -233,6 +253,17 @@ export interface Drained {
 export const setDraining = (id: string, draining: boolean) =>
   api<Drained>(drainPath(id), { method: draining ? 'POST' : 'DELETE' });
 
+/** An instance's taints now: set through the API, or its config's. */
+export interface Tainted {
+  instance_id: string;
+  taints: Taint[];
+  taints_from: 'set' | 'config';
+}
+
+/** Replaces an instance's taints (`null`: drops them, so its config's apply again). */
+export const setTaints = (id: string, taints: Taint[] | null) =>
+  api<Tainted>(`/cluster/instances/by-id/${encodeURIComponent(id)}/taints`, taints === null ? { method: 'DELETE' } : { method: 'PUT', json: { taints } });
+
 /** Closes an open issue (someone dealt with it); its kind's next occurrence opens a new one. */
 export const closeIssue = (id: number) =>
   api<{ id: number }>(`/cluster/issues/by-id/${id}/close`, { method: 'POST' });
@@ -248,6 +279,7 @@ export interface Ordered {
   /** The same as `from`: it's there already. */
   to: string;
   pinned: boolean;
+  held?: boolean;
   drains: boolean;
   warnings: string[];
   dry_run: boolean;
@@ -255,9 +287,9 @@ export interface Ordered {
 
 const scenePath = (id: string) => `/cluster/scenes/by-id/${encodeURIComponent(id)}`;
 
-/** Orders a scene moved (and kept there with `pin`); `dryRun`: only says what would happen. */
-export const moveScene = (id: string, target: Target, pin: boolean, dryRun = false) =>
-  api<Ordered>(`${scenePath(id)}/move`, { method: 'POST', json: { target, pin, dry_run: dryRun } });
+/** Orders a scene moved (kept there with `pin`, and only there with `hold`); `dryRun`: only says what would happen. */
+export const moveScene = (id: string, target: Target, pin: boolean, dryRun = false, hold = false) =>
+  api<Ordered>(`${scenePath(id)}/move`, { method: 'POST', json: { target, pin: pin || hold, hold, dry_run: dryRun } });
 
 /** Drops a scene's pin; it stays where it runs. */
 export const unpinScene = (id: string) => api<{ was_pinned: boolean }>(`${scenePath(id)}/pin`, { method: 'DELETE' });
@@ -293,6 +325,8 @@ export interface Move {
   abandonable: boolean;
   /** Unix ms, for moves made. */
   time?: number;
+  /** A partitioned scene's slots moving between two of its hosts; none: the whole scene. */
+  slots?: SlotRange[];
 }
 
 export interface Imbalance {

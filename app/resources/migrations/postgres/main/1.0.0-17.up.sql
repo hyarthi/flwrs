@@ -10,8 +10,8 @@ CREATE TABLE scene_checks
     enabled       BOOLEAN     NOT NULL,
     problem_count BIGINT      NOT NULL CHECK (problem_count >= 0),
     warning_count BIGINT      NOT NULL CHECK (warning_count >= 0),
-    problems      TEXT        NOT NULL CHECK (json_typeof(problems::json) = 'array'),
-    warnings      TEXT        NOT NULL CHECK (json_typeof(warnings::json) = 'array'),
+    problems      JSONB       NOT NULL CHECK (jsonb_typeof(problems) = 'array'),
+    warnings      JSONB       NOT NULL CHECK (jsonb_typeof(warnings) = 'array'),
     -- `2 problems: <the first>`; NULL without problems.
     summary       TEXT,
     check_time    TIMESTAMPTZ NOT NULL DEFAULT now()

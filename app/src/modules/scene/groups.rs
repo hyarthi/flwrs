@@ -28,12 +28,21 @@ pub(crate) struct SceneGroup {
     /// `resources` or `placement`. `execution` is refused at the scene level.
     family: String,
     /// For `resources`: `{"limits": {"cpu": <cores>}}`. For `placement`:
-    /// `{"strategy": "pack", "required": <bool>, "labels": {<label>: <value>}}`:
-    /// the scene runs on a machine with these labels (`required`), or
-    /// prefers one.
+    /// `{"strategy": "pack", "required": <bool>, "labels": {<label>: <value>},
+    /// "weight": <1–100>, "tolerations": [{"key", "value"?, "effect"?}],
+    /// "apart_from": [<tag>], "with": [<tag>], "spread": {"label", "among",
+    /// "max_skew"?}}`: in a cluster, the scene runs on an instance with these
+    /// labels (`required`), or prefers one (by `weight`); it may be placed
+    /// on instances whose taints it tolerates; it keeps away from instances
+    /// running scenes tagged `apart_from`, prefers those running scenes
+    /// tagged `with` (a preference only), and spreads with the scenes tagged
+    /// `among` over the values of the instances' `label`.
     #[schema(value_type = Object)]
     policy: serde_json::Value,
 }
+
+/// The largest weight of a preferred `placement` group.
+pub(crate) const MAX_WEIGHT: u32 = 100;
 
 /// The policies a scene can't honour, and limits out of range.
 fn level_problems(groups: &[Group]) -> Vec<String> {
@@ -53,6 +62,48 @@ fn level_problems(groups: &[Group]) -> Vec<String> {
                             "group {}: label {k:?}: names are 1–128 characters, values at most 256",
                             g.id
                         ));
+                    }
+                }
+                if let Some(w) = p.weight {
+                    if p.required {
+                        problems.push(format!(
+                            "group {}: weight is for preferences: leave it out of a required group",
+                            g.id
+                        ));
+                    } else if !(1..=MAX_WEIGHT).contains(&w) {
+                        problems.push(format!("group {}: weight is 1–{MAX_WEIGHT}", g.id));
+                    }
+                }
+                if p.required && !p.with.is_empty() {
+                    problems.push(format!(
+                        "group {}: with is a preference: put it in a group that isn't required",
+                        g.id
+                    ));
+                }
+                for t in &p.tolerations {
+                    if t.key.is_empty() || t.key.len() > 128 || t.value.as_ref().is_some_and(|v| v.len() > 256) {
+                        problems.push(format!(
+                            "group {}: toleration {:?}: keys are 1–128 characters, values at most 256",
+                            g.id, t.key
+                        ));
+                    }
+                }
+                let spread_tag = p.spread.as_ref().map(|s| &s.among);
+                for tag in p.apart_from.iter().chain(&p.with).chain(spread_tag) {
+                    problems.extend(
+                        crate::modules::node_config::tag_problem(tag)
+                            .map(|e| format!("group {}: {e}", g.id)),
+                    );
+                }
+                if let Some(spread) = &p.spread {
+                    if spread.label.is_empty() || spread.label.len() > 128 {
+                        problems.push(format!(
+                            "group {}: spread.label is 1–128 characters",
+                            g.id
+                        ));
+                    }
+                    if spread.max_skew == Some(0) {
+                        problems.push(format!("group {}: spread.max_skew is at least 1", g.id));
                     }
                 }
             }

@@ -110,10 +110,12 @@ message FrameHeader {
   EventMetadata metadata = 4;  // EVENT from the hub: routing metadata (section 7.2)
   uint32 attempt = 5;          // EVENT from the hub: delivery attempt (section 9.3)
   uint32 flags = 6;            // reserved, must be 0
+  optional uint32 slot = 7;    // EVENT, with SLOTS: the event's slot (section 24)
+  uint64 slot_epoch = 8;       // EVENT from the hub, with SLOTS: the slot's epoch here
 }
 ```
 
-Only `code` is used by every frame. The other fields are for `EVENT` frames, and a receiver ignores them on other codes. `flags` is reserved for features negotiated in a later version (batching, compression). A sender MUST leave it 0, and a receiver MUST treat any bit it doesn't know as a protocol violation, since it can't decode the body correctly without knowing what the bit means. Field numbers 7 and 8 are planned for clustering (slot id and ownership epoch).
+Only `code` is used by every frame. The other fields are for `EVENT` frames, and a receiver ignores them on other codes. `flags` is reserved for features negotiated in a later version (batching, compression). A sender MUST leave it 0, and a receiver MUST treat any bit it doesn't know as a protocol violation, since it can't decode the body correctly without knowing what the bit means. `slot` and `slot_epoch` are only used with capability `SLOTS` ([section 24](#24-slots-capability-slots)).
 
 ### 4.2 Message codes
 
@@ -146,13 +148,16 @@ Each code names exactly one body type. The table also says who may send it.
 | 23 | `STATE_OUTBOX` | `StateOutbox` | plugin | Only with capability `STATE`. |
 | 24 | `STATE_COMMIT` | `StateCommit` | plugin | Only with capability `STATE`. |
 | 25 | `STATE_RESULT` | `StateResult` | hub | Only with capability `STATE`. |
+| 26 | `SLOT_CLAIM` | `SlotClaim` | hub | Only with capability `SLOTS` ([section 24](#24-slots-capability-slots)). |
+| 27 | `SLOT_RELEASE` | `SlotRelease` | hub | Only with capability `SLOTS`. |
+| 28 | `SLOT_RELEASED` | `SlotReleased` | plugin | Only with capability `SLOTS`. |
 
 Code `0` (`UNDEFINED`) is never valid. What each plugin type may send and receive after the handshake:
 
 | | Source | Transform | Sink |
 |---|---|---|---|
-| plugin → hub | `EVENT`, `LOG`, `ERROR`, `EXIT`, `PING`, `PONG`, `LIVE_FEED`, `EVENT_LOG_RESULT`, `RESERVE`, `RELEASE` | all of the source's, plus `ACK`, `NACK` | `LOG`, `ERROR`, `EXIT`, `PING`, `PONG`, `LIVE_FEED`, `EVENT_LOG_RESULT`, `RESERVE`, `RELEASE`, `ACK`, `NACK` |
-| hub → plugin | `SHUTDOWN`, `PING`, `PONG`, `CREDIT`, `ACK`, `NACK`, `LIVE_FEED_CONTROL`, `EVENT_LOG_QUERY`, `EVENT_LOG_CANCEL`, `RESERVE_RESULT` | all of the source's, plus `EVENT` | `SHUTDOWN`, `PING`, `PONG`, `EVENT`, `LIVE_FEED_CONTROL`, `EVENT_LOG_QUERY`, `EVENT_LOG_CANCEL`, `RESERVE_RESULT` |
+| plugin → hub | `EVENT`, `LOG`, `ERROR`, `EXIT`, `PING`, `PONG`, `LIVE_FEED`, `EVENT_LOG_RESULT`, `RESERVE`, `RELEASE`, the `STATE_*` requests, `SLOT_RELEASED` | all of the source's, plus `ACK`, `NACK` | `LOG`, `ERROR`, `EXIT`, `PING`, `PONG`, `LIVE_FEED`, `EVENT_LOG_RESULT`, `RESERVE`, `RELEASE`, the `STATE_*` requests, `SLOT_RELEASED`, `ACK`, `NACK` |
+| hub → plugin | `SHUTDOWN`, `PING`, `PONG`, `CREDIT`, `ACK`, `NACK`, `LIVE_FEED_CONTROL`, `EVENT_LOG_QUERY`, `EVENT_LOG_CANCEL`, `RESERVE_RESULT`, `STATE_RESULT`, `SLOT_CLAIM`, `SLOT_RELEASE` | all of the source's, plus `EVENT` | `SHUTDOWN`, `PING`, `PONG`, `EVENT`, `LIVE_FEED_CONTROL`, `EVENT_LOG_QUERY`, `EVENT_LOG_CANCEL`, `RESERVE_RESULT`, `STATE_RESULT`, `SLOT_CLAIM`, `SLOT_RELEASE` |
 
 `ACK` and `NACK` go from consumers to the hub (for events the hub delivered), and from the hub to producers (for events they sent). A code outside its row is a protocol violation ([section 13](#13-errors-and-protocol-violations)).
 
@@ -206,7 +211,7 @@ The hub may also close a new connection right away, before reading anything, whe
 - `instance_id`, `plugin_version`, `plugin_type` and `token` (empty when the node uses a client certificate instead, [section 14](#14-security));
 - the payload schemas: `in_schema` for sinks and transforms, `out_schema` for sources and transforms ([section 11](#11-payloads-and-schemas));
 - the protocol versions the plugin speaks, `min_protocol_version` ..= `max_protocol_version`. Version 2 is the one described here;
-- the optional `capabilities` it supports (`ACKS`, `CREDITS`, `CREDIT_BYTES`, `LIVE_FEED`, `EVENT_LOG`, `RESERVATIONS`, `REDIRECT`, `STATE`), and, for a consumer with `ACKS`, its `max_unacked` and `max_unacked_bytes` windows; with `EVENT_LOG`, what its log offers (`event_log`); with `STATE`, how its outbox is kept (`state`).
+- the optional `capabilities` it supports (`ACKS`, `CREDITS`, `CREDIT_BYTES`, `LIVE_FEED`, `EVENT_LOG`, `RESERVATIONS`, `REDIRECT`, `STATE`, `SLOTS`), and, for a consumer with `ACKS`, its `max_unacked` and `max_unacked_bytes` windows; with `EVENT_LOG`, what its log offers (`event_log`); with `STATE`, how its outbox is kept (`state`).
 
 The hub then checks, in order:
 
@@ -263,6 +268,10 @@ The hub owns each event's `EventMetadata`, and puts it in the header of every ev
 | `hops` | Handovers since the original source event. The hub drops events over its hop limit (32 by default, configurable per scene), which stops runaway loops in cyclic scenes. |
 | `origin_node_id` | The node that produced the trace's original event. |
 | `create_time` | When the trace's original event entered the hub. |
+| `partition_key` | In a partitioned scene: the trace's partition key, which the hub read from the event that started it (canonical bytes, below). Empty otherwise. |
+| `partition_hash` | Set with `partition_key` (absent otherwise): the key's 64-bit hash. The event belongs to slot `partition_hash mod <the scene's slot count>`; every event of the trace keeps it. |
+
+A partitioned scene's events are split between the server instances running it by their slot. The key's canonical bytes: a string's UTF-8 bytes, a byte string's bytes, an integer as its decimal text, anything else as its JSON text; a key of several fields joins its parts, each preceded by its length (u32, little-endian), and a missing field is an empty part. The hash is the key itself for a key of one integer field (as an unsigned 64-bit number; a negative one in two's complement), else XXH3-64 of the canonical bytes. A node's key may also be a **template** (Jinja syntax, rendered by MiniJinja's rules): the variables are the event's top-level fields and `payload` (all of them), each as its JSON form above (times as RFC 3339 text, bytes as base64), a missing variable renders as nothing, nothing is escaped, and only the template language's built-in filters and tests are available. The key is the rendered text (its UTF-8 bytes) and the hash XXH3-64 of it. A key may also come from a script the hub runs (Lua); plugins never compute those. Plugins may read both fields (for example to keep state per key), and never set them.
 
 Producers never set `metadata`, and the hub ignores it on events it receives. A source's events start new traces. A transform's outputs continue the trace of their input (section 7.3).
 
@@ -611,6 +620,7 @@ Keys are UTF-8 text of 1 to 1024 bytes; values are bytes, at most 4 MiB each. Re
 - `REFUSED`: the request is wrong (a key that's empty or too long, a value too large, a scan limit out of range), or the server's limits for a node (keys, bytes) would be exceeded; `message` says which. Nothing changed; the connection stays.
 - `FENCED`: the node's scene runs on another server now (in a cluster, after a failover); nothing changed. The hub then sends `Shutdown`: the plugin MUST stop using the state.
 - `UNAVAILABLE`: the store didn't answer; nothing is known to have changed. Try again later (a consumer NACKs the event with `retry`).
+- `NOT_HELD`: with `SLOTS`, the request names a slot this hub doesn't hold for the plugin (released, or never claimed); nothing was done ([section 24](#24-slots-capability-slots)).
 
 **Lost connections.** A request whose answer was cut off by a lost connection may or may not have been handled. Reads and commits with an outbox id can simply be sent again on the next connection (a commit applied already is answered `ALREADY_APPLIED`); a commit without an outbox id may have been applied, and only the plugin knows whether sending it again is safe.
 
@@ -626,4 +636,18 @@ A plugin fencing its store keeps, beside the node's state, the highest epoch see
 - every write checks it in the write's own transaction (read with a shared lock, `FOR SHARE`), and is refused, changing nothing, when it's higher than the plugin's epoch. A refused write is the plugin's cue to stop using the store: its node runs elsewhere now.
 
 With epoch 0 it fences nothing (and raises nothing). A plugin that reconnects with a higher epoch than before carries on with the new one.
+
+## 24. Slots (capability `SLOTS`)
+
+In a cluster, a **partitioned scene** can run on several servers at once, each handling a share of its events: every event belongs to a slot (its trace's `partition_hash` modulo the scene's slot count, [section 7.2](#72-metadata)), and each slot is handled by one server at a time. A plugin that keeps state per key, on the server ([section 22](#22-state-capability-state)), offers `SLOTS`, so the hub can tell it which slots are its own here and fence its state by slot: when a slot moves to another server, its keys' state moves with it, and the previous server can't write it any more. A plugin offers `SLOTS` for nodes keeping their state on the server, when its manifest says it splits state by slots (`slots`, [plugin specification](plugin-spec.md#23-state)), and a source that reads a shared input (a table, a folder) offers it to emit only its share when several servers run it ("Filtering" below); the hub enables it for any scene (one that isn't partitioned has one slot, 0, held at its owner's epoch). Without it, the plugin sees nothing of this: slots are the hub's business, events simply arrive, and its state is fenced by node.
+
+**Claims.** Right after `InitializeResponse`, and before any event, the hub sends a `SlotClaim` (`slots`: the scene's slot count; `ranges`: `SlotRange { from, to }`, `to` excluded; `epoch`; `key`, below): the plugin handles these slots here from now on. Claims add up: a slot stays the plugin's until a `SlotRelease` names it. A new connection starts from nothing, and the hub claims what it holds again. A slot's epoch rises each time it moves between servers.
+
+**Events.** With `SLOTS`, every `EVENT` the hub sends has `slot` and `slot_epoch` in its header: the event's slot and the epoch it's held at here. A plugin sending an output that starts a new trace (`input_seq = 0`, for example a timer's) may put the slot it belongs to in `slot`: it must be one claimed to it, else the event is NACKed (not to retry); the output then stays in that slot. Without `slot`, a new trace's slot comes from the scene's partition key as usual. An output linked to an input stays on its input's slot.
+
+**Releases.** Before a slot moves to another server, the hub stops sending its events and sends `SlotRelease { request_id, ranges }`: the plugin stops using those slots (it finishes what's in flight, saves what it keeps in memory for them) and answers `SlotReleased { request_id }`. No event of a released slot follows. A plugin that doesn't answer delays the move until the hub's drain timeout; a lost connection counts as an answer.
+
+**Filtering.** When a source runs on several servers at once and is to read only its share of an input they all see, its claims carry `key`: the node's partition key, as dot paths into the events it emits (`a.b`, `a[0]`, `a["k"]`). The source then emits only the events whose key falls in a slot claimed to it, so each event is emitted by one server: the slot is the key's hash modulo `slots`, the hash as the hub computes it for `partition_hash` ([section 7.2](#72-metadata)): with one path naming an integer, the integer itself (two's complement as u64); otherwise XXH3-64 (seed 0) of the key's bytes: a string's UTF-8, bytes as they are, an integer in decimal, anything else (a missing field: nothing) its JSON form (keys sorted, times RFC 3339 in UTC with 0, 3, 6 or 9 fraction digits, bytes base64); several paths: each part as a u32 LE length and its bytes. Its progress (a cursor, what it has read) is best kept per slot, in its state on the server under each slot, so a slot's progress moves with it. A source whose manifest says it can filter by templates (`filter_keys`, [plugin specification](plugin-spec.md)) may get `key_template` instead of `key`: the node's key as a template, rendered from each event as [section 7.2](#72-metadata) says; the slot is the rendered text's XXH3-64 modulo `slots`. A source that can't render it (it didn't declare it) emits everything. Without `key` (empty) and `key_template`, it emits everything, as without `SLOTS`. A source that waits for the first claim before reading never reads a slot it doesn't hold.
+
+**State by slot.** Keys stay the node's (one key space, whatever the slot: a slot count change doesn't strand them), but each request says which slot it's made for: `StateGet`, `StateScan` and `StateCommit` carry `slot` (unset: slot 0). The hub answers `NOT_HELD` for a slot it doesn't hold here, and fences the request by the slot's epoch: a server that lost the slot gets `FENCED`. A plugin keeps the keys of one partition key within the slot of that key's events (the events of one key all come in one slot); one whose own timers scan its state per slot (windows, scheduled outputs) puts the slot in those keys, so each server scans only its own. `StateOutbox` isn't fenced (it only reads).
 

@@ -3,10 +3,10 @@
 use crate::modules::api_error::{ApiError, ErrorBody};
 use crate::modules::director::handle::SceneStatus;
 use crate::modules::scene::api::Svc;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::routing::{delete, get};
 use axum::{Json, Router};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 #[derive(Serialize, ToSchema)]
@@ -26,6 +26,14 @@ pub(crate) struct SceneStatusResponse {
     pub answered_by: Option<String>,
 }
 
+#[derive(Deserialize, utoipa::IntoParams)]
+pub(super) struct StatusParams {
+    /// Cluster mode, a cool scene: only this instance's replicas (what an
+    /// instance gathering the others' asks for).
+    #[serde(default)]
+    pub here: bool,
+}
+
 /// Where the cluster's assigner placed an enabled scene.
 #[derive(Serialize, ToSchema)]
 pub(crate) struct Placement {
@@ -41,8 +49,8 @@ pub(crate) struct Placement {
     path = "/by-id/{id}/status",
     operation_id = "scene-status",
     summary = "What the scene is doing: its state, and each node's state, queue and counters",
-    description = "In cluster mode any instance takes the request and passes it to the instance running the scene (or, while none does, the one it's assigned to): the status is that instance's (`answered_by`), and `placement` says which instance runs the scene (or why none can). `state` is RUNNING, STOPPED (disabled, or not started since the server started), WAITING (a pre-flight check is running or waiting out retryable problems: `preflight`, `preflight_retry`; on a reload, the nodes keep running the old graph meanwhile) or FAILED (with `errors`). Per node: the plugin's state (LAUNCHING, WAITING, RUNNING, DISCONNECTED, UNHEALTHY, STOPPING, STOPPED, FAILED), launches and the last error; `counters` (emitted, received, dropped, mapping errors, restarts); and the inbound queue (depth, drops by reason, time blocked, spill).",
-    params(("id" = String, Path, description = "Scene ID")),
+    description = "In cluster mode any instance takes the request and passes it to the instance running the scene (or, while none does, the one it's assigned to): the status is that instance's (`answered_by`); a cool scene's nodes run as replicas on several instances, so the instance asked gathers theirs: one report per node, with its counters added up over the replicas and `replicas` listing each instance's (`here=true`: only the asked instance's). And `placement` says which instance runs the scene (or why none can). `state` is RUNNING, STOPPED (disabled, or not started since the server started), WAITING (a pre-flight check is running or waiting out retryable problems: `preflight`, `preflight_retry`; on a reload, the nodes keep running the old graph meanwhile) or FAILED (with `errors`). Per node: the plugin's state (LAUNCHING, WAITING, RUNNING, DISCONNECTED, UNHEALTHY, STOPPING, STOPPED, FAILED), launches and the last error; `counters` (emitted, received, dropped, mapping errors, restarts); and the inbound queue (depth, drops by reason, time blocked, spill).",
+    params(("id" = String, Path, description = "Scene ID"), StatusParams),
     responses(
         (status = 200, description = "Status", body = SceneStatusResponse),
         (status = 404, description = "Not found", body = ErrorBody),
@@ -52,7 +60,8 @@ pub(crate) struct Placement {
 pub(super) async fn scene_status(
     State(service): State<Svc>,
     Path(id): Path<String>,
-) -> Result<Json<SceneStatusResponse>, ApiError> {
+    Query(params): Query<StatusParams>,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let (scene, status) = service.runtime_status(&id).await?;
     let placement =
         crate::modules::cluster::assignment(&scene.id).map(|(instance_id, problem)| Placement {
@@ -61,13 +70,21 @@ pub(super) async fn scene_status(
             instance_id,
             problem,
         });
-    Ok(Json(SceneStatusResponse {
+    let response = SceneStatusResponse {
         scene_id: scene.id,
         enabled: scene.enabled,
         status,
         placement,
         answered_by: crate::modules::cluster::instance_id().map(str::to_string),
-    }))
+    };
+    let value = serde_json::to_value(&response)
+        .map_err(|e| crate::modules::api_error::internal("scene status", e))?;
+    if params.here {
+        return Ok(Json(value));
+    }
+    Ok(Json(
+        crate::modules::cluster::cool_status(&response.scene_id, value).await,
+    ))
 }
 
 #[derive(Serialize, ToSchema)]
@@ -180,6 +197,7 @@ mod tests {
             preflight_retry: None,
             failed_update: None,
             drain: None,
+            partition: None,
         };
         let ((code, body), ()) = tokio::join!(get(f.service, &uri), answer(Some(failed)));
         assert_eq!(code, StatusCode::OK);

@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "id": "nats-sink",
+  "name": "NATS sink",
+  "version": "0.0.1",
+  "type": "SINK",
+  "description": "Sends each event to NATS: core publishes, replies to requests and requests (acknowledged once answered), JetStream publishes (deduplicated by event id), KV writes and object store puts; data as bytes, text or encoded by a format.",
+  "executable": "bin/flwrs-nats-sink",
+  "launch_args_schema": "schema/launch_args.json",
+  "launch_args_style": "flags",
+  "threads": {
+    "via": "arg",
+    "name": "threads"
+  },
+  "payload_schemas": {
+    "in": {
+      "from_launch_args": "/in_schema"
+    }
+  },
+  "configurator": {
+    "executable": "bin/flwrs-nats-sink-config",
+    "fields": [
+      "in_schema"
+    ],
+    "preflight": true
+  },
+  "ui": {
+    "icon": "ui/nats.svg",
+    "categories": [
+      "Outputs",
+      "NATS",
+      "Messaging"
+    ],
+    "docs": "README.md"
+  }
+}

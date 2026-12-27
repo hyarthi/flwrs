@@ -65,4 +65,40 @@ impl LocalSink {
             .map(|_| ())
             .map_err(TransformError::new)
     }
+
+    /// [`Self::emit`] into `slot` (`SLOTS`: one of the slots the plugin
+    /// holds; e.g. a timer's output for a slot's state). Without the
+    /// capability the slot is left out.
+    pub async fn emit_in_slot(
+        &self,
+        slot: u32,
+        payload: PluginPayload,
+    ) -> Result<(), TransformError> {
+        self.client
+            .send_event_in(payload, None, Some(slot), false)
+            .await
+            .map(|_| ())
+            .map_err(TransformError::new)
+    }
+
+    /// [`Self::emit_confirmed`] into `slot`.
+    pub async fn emit_confirmed_in_slot(
+        &self,
+        slot: u32,
+        payload: PluginPayload,
+    ) -> Result<(), TransformError> {
+        let (_, confirmation) = self
+            .client
+            .send_event_in(payload, None, Some(slot), true)
+            .await
+            .map_err(TransformError::new)?;
+        match confirmation {
+            Some(rx) => match rx.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(unconfirmed)) => Err(TransformError::new(unconfirmed.to_string())),
+                Err(_) => Err(TransformError::new("the connection to the hub was lost")),
+            },
+            None => Ok(()),
+        }
+    }
 }

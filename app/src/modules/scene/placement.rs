@@ -11,6 +11,7 @@ use crate::modules::capabilities::fit_on;
 use crate::modules::plugin::manifest::Manifest;
 use crate::modules::reservations::Resource;
 use flwrs_plugin::package::{Capabilities, Needed};
+use flwrs_types::groups::{Taint, TaintEffect, Toleration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -21,6 +22,39 @@ pub(crate) struct Selector {
     pub labels: BTreeMap<String, String>,
     /// Must hold; otherwise preferred.
     pub required: bool,
+    /// How much a preferred one counts.
+    pub weight: u32,
+}
+
+/// Keep away from instances running scenes with these tags (a `placement`
+/// group's `apart_from`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Apart {
+    pub group: String,
+    pub tags: BTreeSet<String>,
+    /// Never; otherwise preferably not (by `weight`).
+    pub required: bool,
+    pub weight: u32,
+}
+
+/// Prefer instances running scenes with these tags (`with`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct With {
+    pub group: String,
+    pub tags: BTreeSet<String>,
+    pub weight: u32,
+}
+
+/// Spread with the scenes tagged `among` over the values of an instance
+/// label (`spread`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SpreadRule {
+    pub group: String,
+    pub label: String,
+    pub among: String,
+    pub max_skew: u32,
+    pub required: bool,
+    pub weight: u32,
 }
 
 impl Selector {
@@ -37,6 +71,28 @@ impl Selector {
             .map(|(k, v)| format!("{k}={v}"))
             .collect();
         format!("labels {} (group {})", labels.join(", "), self.group)
+    }
+}
+
+/// Cores and memory requested (`runtime.requests`, summed).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Requested {
+    pub cpu: f64,
+    pub memory_bytes: u64,
+}
+
+impl Requested {
+    pub(crate) fn add(&mut self, other: &Requested) {
+        self.cpu += other.cpu;
+        self.memory_bytes = self.memory_bytes.saturating_add(other.memory_bytes);
+    }
+
+    #[cfg_attr(
+        not(feature = "cluster"),
+        allow(dead_code, reason = "the assigner's (cluster mode)")
+    )]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cpu == 0.0 && self.memory_bytes == 0
     }
 }
 
@@ -63,6 +119,15 @@ pub(crate) struct Needs {
     /// preference.
     pub settings: Vec<(String, Needed)>,
     pub selectors: Vec<Selector>,
+    /// The taints it may be placed despite (its `placement` groups').
+    pub tolerations: Vec<Toleration>,
+    /// Its tags (`defaults.tags`), which other scenes' rules name.
+    pub tags: BTreeSet<String>,
+    pub apart: Vec<Apart>,
+    pub with: Vec<With>,
+    pub spread: Vec<SpreadRule>,
+    /// What its nodes request of the instance, summed: cores, memory.
+    pub requests: Requested,
     /// The broadcast ids of its tunnel nodes: the assigner prefers to put
     /// scenes sharing one on one instance.
     pub tunnels: BTreeSet<String>,
@@ -74,6 +139,38 @@ pub(crate) struct Needs {
     /// What moving it would lose, and whether automatic rebalancing may
     /// (filled for the assigner's input only).
     pub mobility: super::mobility::SceneMobility,
+    /// Its slots and how many hosts run them (`defaults.partitioning`).
+    pub layout: crate::modules::slots::Layout,
+    /// A partitioned scene's hosts as last measured: each one's part of
+    /// its load and the rates of its slots (the assigner's input only).
+    #[cfg(feature = "cluster")]
+    pub hosts: BTreeMap<String, crate::modules::cluster::balance::HostFigures>,
+    /// A cool scene: its nodes, each placed on its own (the assigner's
+    /// input only; `None` for a hot scene).
+    pub cool: Option<Vec<NodeNeeds>>,
+}
+
+/// A cool scene's node as the assigner places it: its own needs (the
+/// scene's placement rules with its own plugin, devices, settings and
+/// mappings), and how many replicas run, each on another instance.
+#[cfg_attr(
+    not(feature = "cluster"),
+    allow(dead_code, reason = "the assigner's (cluster mode)")
+)]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NodeNeeds {
+    pub node_id: String,
+    /// How many replicas run: `replicas.min`, or what autoscaling chose
+    /// (the assigner sets it before placing).
+    pub replicas: u32,
+    /// The most autoscaling may run (`replicas.max`, else `min`).
+    pub max_replicas: u32,
+    /// The node's or the scene's `replicas.target_backlog` (none: the
+    /// server's).
+    pub target_backlog: Option<u64>,
+    /// A keyed node's partition count (`config.delivery`).
+    pub partitions: Option<u32>,
+    pub needs: Needs,
 }
 
 /// The build features each live instance advertises, by instance id.
@@ -127,18 +224,45 @@ impl Needs {
             .collect()
     }
 
-    /// How many of its preferred (not required) selectors `caps` matches.
+    /// The weights of its preferred (not required) selectors `caps`
+    /// matches, plus 1 for each settings' need with fallback it meets.
     #[cfg_attr(not(feature = "cluster"), allow(dead_code, reason = "the assigner's"))]
-    pub(crate) fn preference(&self, caps: &Capabilities) -> usize {
+    pub(crate) fn preference(&self, caps: &Capabilities) -> u64 {
         self.selectors
             .iter()
             .filter(|s| !s.required && s.matches(caps))
-            .count()
+            .map(|s| u64::from(s.weight))
+            .sum::<u64>()
             + self
                 .settings
                 .iter()
                 .filter(|(_, n)| n.falls_back && n.unmet(caps).is_none())
-                .count()
+                .count() as u64
+    }
+
+    #[cfg_attr(
+        not(feature = "cluster"),
+        allow(dead_code, reason = "the assigner's (cluster mode)")
+    )]
+    /// Whether one of its tolerations tolerates `taint`.
+    pub(crate) fn tolerates(&self, taint: &Taint) -> bool {
+        self.tolerations.iter().any(|t| t.tolerates(taint))
+    }
+
+    #[cfg_attr(
+        not(feature = "cluster"),
+        allow(dead_code, reason = "the assigner's (cluster mode)")
+    )]
+    /// The taints of `taints` with one of `effects` it doesn't tolerate.
+    pub(crate) fn untolerated<'a>(
+        &self,
+        taints: &'a [Taint],
+        effects: &[TaintEffect],
+    ) -> Vec<&'a Taint> {
+        taints
+            .iter()
+            .filter(|t| effects.contains(&t.effect) && !self.tolerates(t))
+            .collect()
     }
 }
 
@@ -237,14 +361,17 @@ mod tests {
                     group: "site".into(),
                     labels: BTreeMap::from([("site".into(), "plant-2".into())]),
                     required: true,
+                    weight: 1,
                 },
                 Selector {
                     group: "fast".into(),
                     labels: BTreeMap::from([("disk".into(), "ssd".into())]),
                     required: false,
+                    weight: 1,
                 },
             ],
             tunnels: BTreeSet::new(),
+            ..Needs::default()
         };
         let mut good = caps(
             &[("site", "plant-2"), ("disk", "ssd")],

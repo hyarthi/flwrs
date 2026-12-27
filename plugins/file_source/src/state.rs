@@ -3,7 +3,9 @@
 //! got (bytes for lines, records for records). Kept across restarts: in a
 //! SQLite file in the node's folder (`state.backend` local), by the server
 //! or in the node's own tables in a database (the kit's node state; keys
-//! `f/<file key>`).
+//! `f/<file key>`). A node splitting its files by slot asks the node store
+//! about each file in its slot (`State::at`), so a slot's files' progress
+//! moves with it.
 
 use flwrs_plugin_kit::state::node::NodeStore;
 use parking_lot::Mutex;
@@ -60,7 +62,9 @@ pub struct FileState {
 
 pub enum State {
     Local(Mutex<Connection>),
-    Node(Arc<NodeStore>),
+    /// The node's store, and the slot the next requests are about (`None`:
+    /// the node's).
+    Node(Arc<NodeStore>, Mutex<Option<u32>>),
 }
 
 /// The node store's key of a file.
@@ -116,7 +120,23 @@ fn err(e: rusqlite::Error) -> String {
 impl State {
     /// The node's store (`server`, `database`).
     pub fn node(store: Arc<NodeStore>) -> State {
-        State::Node(store)
+        State::Node(store, Mutex::new(None))
+    }
+
+    /// The slot the following requests are about (a local file keeps no
+    /// slots).
+    pub fn at(&self, slot: Option<u32>) {
+        if let State::Node(_, at) = self {
+            *at.lock() = slot;
+        }
+    }
+
+    /// The node store, for requests about the current slot.
+    fn store(store: &NodeStore, at: &Mutex<Option<u32>>) -> NodeStore {
+        match *at.lock() {
+            Some(slot) => store.in_slot(slot),
+            None => store.clone(),
+        }
     }
 
     pub fn open(path: &Path) -> Result<State, String> {
@@ -141,7 +161,8 @@ impl State {
     pub fn all(&self) -> Result<HashMap<String, FileState>, String> {
         let conn = match self {
             State::Local(conn) => conn.lock(),
-            State::Node(store) => {
+            State::Node(store, at) => {
+                let store = Self::store(store, at);
                 return store
                     .load_prefix(KEY)
                     .map_err(node_err)?
@@ -174,7 +195,8 @@ impl State {
     pub fn get(&self, key: &str) -> Result<Option<FileState>, String> {
         let conn = match self {
             State::Local(conn) => conn.lock(),
-            State::Node(store) => {
+            State::Node(store, at) => {
+                let store = Self::store(store, at);
                 return store
                     .load(&format!("{KEY}{key}"))
                     .map_err(node_err)?
@@ -203,7 +225,8 @@ impl State {
     pub fn put(&self, key: &str, s: &FileState) -> Result<(), String> {
         let conn = match self {
             State::Local(conn) => conn,
-            State::Node(store) => {
+            State::Node(store, at) => {
+                let store = Self::store(store, at);
                 return store
                     .save(vec![(format!("{KEY}{key}"), Some(encode(s)))])
                     .map_err(node_err);
@@ -232,7 +255,8 @@ impl State {
     pub fn remove(&self, key: &str) -> Result<(), String> {
         let conn = match self {
             State::Local(conn) => conn,
-            State::Node(store) => {
+            State::Node(store, at) => {
+                let store = Self::store(store, at);
                 return store
                     .save(vec![(format!("{KEY}{key}"), None)])
                     .map_err(node_err);
@@ -251,7 +275,8 @@ impl State {
             .into_keys()
             .filter(|k| !present.contains(k.as_str()))
             .collect();
-        if let State::Node(store) = self {
+        if let State::Node(store, at) = self {
+            let store = Self::store(store, at);
             return store
                 .save(
                     gone.into_iter()

@@ -6,6 +6,6 @@ CREATE TABLE status_reports
 (
     instance_id TEXT        PRIMARY KEY,
     incarnation TEXT        NOT NULL,
-    report      TEXT        NOT NULL CHECK (json_typeof(report::json) = 'object'),
+    report      JSONB       NOT NULL CHECK (jsonb_typeof(report) = 'object'),
     report_time TIMESTAMPTZ NOT NULL DEFAULT now()
 );

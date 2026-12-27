@@ -1,0 +1,5 @@
+{
+  "url": "${url}",
+  "mode": "kv",
+  "bucket": "${bucket}"
+}

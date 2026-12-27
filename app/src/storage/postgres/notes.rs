@@ -98,8 +98,8 @@ pub(super) async fn run_notes(
          WHERE node_id = $1 AND args_key = $2",
         &[&node_id, &key],
         |r| {
-            let warnings: String = r.try_get(0)?;
-            let errors: String = r.try_get(1)?;
+            let warnings = super::rows::json_str(r, "warnings")?;
+            let errors = super::rows::json_str(r, "errors")?;
             Ok(RunNotes {
                 warnings: serde_json::from_str(&warnings).unwrap_or_default(),
                 errors: serde_json::from_str(&errors).unwrap_or_default(),

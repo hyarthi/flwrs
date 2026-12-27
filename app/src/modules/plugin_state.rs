@@ -29,7 +29,7 @@ use flwrs_plugin::schema::protocol::{
     StateCommit, StateEntry, StateGet, StateOptions, StateOutbox, StateResult, StateScan,
     state_status::Enum as Status,
 };
-pub(crate) use flwrs_plugin_kit::state::{Commit, Committed, Limits, Page, Rules, Tables};
+pub(crate) use flwrs_plugin_kit::state::{Commit, Committed, Fence, Limits, Page, Rules, Tables};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -52,6 +52,21 @@ impl NodeKey {
     }
 }
 
+/// After a claim of `slots`: refused if one stands higher than ours.
+pub(crate) fn slots_claimed(
+    scene: &str,
+    slots: &[(u32, i64)],
+    now: &[(u32, i64)],
+) -> Result<(), StoreError> {
+    for (slot, ours) in slots {
+        let theirs = now.iter().find(|(s, _)| s == slot).map_or(0, |(_, e)| *e);
+        if theirs != *ours {
+            return Err(fenced(scene, *ours, theirs));
+        }
+    }
+    Ok(())
+}
+
 /// The fence message: another instance's epoch.
 pub(crate) fn fenced(scene: &str, ours: i64, theirs: i64) -> StoreError {
     StoreError::Fenced(format!(
@@ -64,6 +79,10 @@ pub(crate) fn fenced(scene: &str, ours: i64, theirs: i64) -> StoreError {
 #[async_trait]
 pub(crate) trait StateStore: Send + Sync {
     fn describe(&self) -> String;
+
+    /// Raises the fences of the node's `slots` to their epochs (a
+    /// partitioned scene's), or refuses if one stands higher.
+    async fn claim_slots(&self, node: &NodeKey, slots: &[(u32, i64)]) -> Result<(), StoreError>;
 
     /// Raises the node's fence to `epoch`, or refuses a lower one
     /// ([`StoreError::Fenced`]).
@@ -102,7 +121,7 @@ pub(crate) trait StateStore: Send + Sync {
     async fn commit(
         &self,
         node: &NodeKey,
-        fence: Option<i64>,
+        fence: Option<Fence>,
         commit: &Commit,
         rules: &Rules,
         now: i64,
@@ -259,7 +278,7 @@ pub(crate) fn build(
     let what = if config.state_store.is_some() {
         "[plugins] state_store"
     } else {
-        "[plugins] state_store (unset: [director] queue_store's)"
+        "[plugins] state_store (unset: [director] spill_queue_store's, else queue_store's)"
     };
     let store: Arc<dyn StateStore> = match stores.get(name).map_err(|e| format!("{what}: {e}"))? {
         StoreConfig::Sqlite(_) if shared_only => {
@@ -269,6 +288,11 @@ pub(crate) fn build(
         }
         StoreConfig::Sqlite(sqlite) => {
             Arc::new(sqlite::SqliteState::new(sqlite.resolve(&config.state_dir)))
+        }
+        StoreConfig::Nats(_) | StoreConfig::Kafka(_) => {
+            return Err(format!(
+                "{what}: store \"{name}\" is a message broker: it holds node queues only"
+            ));
         }
         #[cfg(feature = "postgres")]
         StoreConfig::Postgres(pg) => Arc::new(postgres::PostgresState::new(
@@ -335,6 +359,21 @@ pub(crate) struct NodeState {
     pub fence: Option<i64>,
     pub limits: Limits,
     claimed: tokio::sync::OnceCell<()>,
+    /// Slots claimed (cluster mode), at their epochs.
+    slots_claimed: parking_lot::Mutex<HashMap<u32, i64>>,
+}
+
+/// What fences a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum At {
+    /// The node's fence (a plugin without `SLOTS`).
+    Node,
+    /// A slot and the epoch this instance holds it at (`SLOTS`): a
+    /// partitioned scene's instances fence their slots each.
+    Slot(u32, i64),
+    /// Nothing: a read that names no slot on a connection with `SLOTS`
+    /// (an outbox read), which mustn't raise the node's fence.
+    Unfenced,
 }
 
 impl std::fmt::Debug for NodeState {
@@ -366,6 +405,7 @@ impl NodeState {
             fence,
             limits,
             claimed: tokio::sync::OnceCell::new(),
+            slots_claimed: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 
@@ -384,24 +424,40 @@ impl NodeState {
         ))
     }
 
-    /// Before the node's first request: its fence raised.
-    async fn claim(&self) -> Result<(), StoreError> {
-        let Some(epoch) = self.fence else {
+    /// Before the node's first request: its fence raised. A request naming
+    /// its slot claims that slot instead (the node's fence is the whole
+    /// node's: instances holding its slots at other epochs would fence each
+    /// other).
+    async fn claim(&self, at: At) -> Result<(), StoreError> {
+        let Some(node_epoch) = self.fence else {
             return Ok(());
         };
+        match at {
+            At::Unfenced => return Ok(()),
+            At::Slot(slot, epoch) => {
+                if self.slots_claimed.lock().get(&slot) == Some(&epoch) {
+                    return Ok(());
+                }
+                self.store.claim_slots(&self.key, &[(slot, epoch)]).await?;
+                self.slots_claimed.lock().insert(slot, epoch);
+                return Ok(());
+            }
+            At::Node => {}
+        }
+        let epoch = node_epoch;
         self.claimed
             .get_or_try_init(|| async { self.store.claim(&self.key, epoch).await })
             .await
             .map(|_| ())
     }
 
-    pub(crate) async fn get(&self, request: StateGet) -> StateResult {
+    pub(crate) async fn get(&self, request: StateGet, at: At) -> StateResult {
         let id = request.request_id;
         if let Err(m) = check_keys(request.keys.iter()) {
             return refused(id, m);
         }
         let answer = async {
-            self.claim().await?;
+            self.claim(at).await?;
             self.store.get(&self.key, &request.keys, now_ms()).await
         };
         match answer.await {
@@ -415,13 +471,13 @@ impl NodeState {
         }
     }
 
-    pub(crate) async fn scan(&self, request: StateScan) -> StateResult {
+    pub(crate) async fn scan(&self, request: StateScan, at: At) -> StateResult {
         let id = request.request_id;
         if request.limit == 0 || request.limit > MAX_SCAN {
             return refused(id, format!("a scan's limit must be 1..{MAX_SCAN}"));
         }
         let answer = async {
-            self.claim().await?;
+            self.claim(at).await?;
             self.store
                 .scan(
                     &self.key,
@@ -444,10 +500,15 @@ impl NodeState {
         }
     }
 
-    pub(crate) async fn outbox(&self, request: StateOutbox, options: &StateOptions) -> StateResult {
+    pub(crate) async fn outbox(
+        &self,
+        request: StateOutbox,
+        options: &StateOptions,
+        at: At,
+    ) -> StateResult {
         let id = request.request_id;
         let answer = async {
-            self.claim().await?;
+            self.claim(at).await?;
             self.store
                 .outbox(&self.key, &request.id, oldest(options))
                 .await
@@ -464,7 +525,12 @@ impl NodeState {
         }
     }
 
-    pub(crate) async fn commit(&self, request: StateCommit, options: &StateOptions) -> StateResult {
+    pub(crate) async fn commit(
+        &self,
+        request: StateCommit,
+        options: &StateOptions,
+        at: At,
+    ) -> StateResult {
         let id = request.request_id;
         if let Err(m) = check_keys(request.changes.iter().map(|c| &c.key)) {
             return refused(id, m);
@@ -501,9 +567,9 @@ impl NodeState {
             outbox_oldest: oldest(options),
         };
         let answer = async {
-            self.claim().await?;
+            self.claim(at).await?;
             self.store
-                .commit(&self.key, self.fence, &commit, &rules, now)
+                .commit(&self.key, self.commit_fence(at), &commit, &rules, now)
                 .await
         };
         let answer = answer.await;
@@ -532,12 +598,27 @@ impl NodeState {
                 id,
                 broken.message("[plugins] state_max_keys", "[plugins] state_max_bytes"),
             ),
-            Ok(Committed::Fenced { theirs }) => failed(
-                id,
-                fenced(&self.key.scene_id, self.fence.unwrap_or_default(), theirs),
-            ),
+            Ok(Committed::Fenced { theirs }) => {
+                let ours = match at {
+                    At::Slot(_, epoch) => epoch,
+                    _ => self.fence.unwrap_or_default(),
+                };
+                failed(id, fenced(&self.key.scene_id, ours, theirs))
+            }
             Err(e) => failed(id, e),
         }
+    }
+}
+
+impl NodeState {
+    /// What a commit is fenced by (cluster mode): its slot's fence, or the
+    /// node's.
+    fn commit_fence(&self, at: At) -> Option<Fence> {
+        let node = self.fence?;
+        Some(match at {
+            At::Slot(slot, epoch) => Fence::Slot { slot, epoch },
+            At::Node | At::Unfenced => Fence::Node(node),
+        })
     }
 }
 

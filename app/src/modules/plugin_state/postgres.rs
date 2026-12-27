@@ -114,6 +114,12 @@ impl StateStore for PostgresState {
         format!("Postgres state in schemas {}_*", self.prefix)
     }
 
+    async fn claim_slots(&self, node: &NodeKey, slots: &[(u32, i64)]) -> Result<(), StoreError> {
+        let (t, client) = self.node(node).await?;
+        let now = ops::claim_slots(&client, &t, slots).await.map_err(pg)?;
+        super::slots_claimed(&node.scene_id, slots, &now)
+    }
+
     async fn claim(&self, node: &NodeKey, epoch: i64) -> Result<(), StoreError> {
         let (t, client) = self.node(node).await?;
         let now = ops::claim(&client, &t, epoch).await.map_err(pg)?;
@@ -161,7 +167,7 @@ impl StateStore for PostgresState {
     async fn commit(
         &self,
         node: &NodeKey,
-        fence: Option<i64>,
+        fence: Option<super::Fence>,
         commit: &Commit,
         rules: &Rules,
         now: i64,

@@ -10,8 +10,8 @@ CREATE TABLE scene_checks
     enabled       BOOLEAN      NOT NULL,
     problem_count BIGINT       NOT NULL CHECK (problem_count >= 0),
     warning_count BIGINT       NOT NULL CHECK (warning_count >= 0),
-    problems      LONGTEXT     NOT NULL CHECK (JSON_TYPE(problems) = 'ARRAY'),
-    warnings      LONGTEXT     NOT NULL CHECK (JSON_TYPE(warnings) = 'ARRAY'),
+    problems      JSON         NOT NULL CHECK (JSON_TYPE(problems) = 'ARRAY'),
+    warnings      JSON         NOT NULL CHECK (JSON_TYPE(warnings) = 'ARRAY'),
     -- `2 problems: <the first>`; NULL without problems.
     summary       LONGTEXT,
     check_time    DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),

@@ -1,0 +1,655 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "allowed_subjects": {
+      "description": "publish, jetstream, request: the subjects events may name (* stands for one token, > at the end for the rest). Empty: events can't name one.",
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": "Allowed subjects",
+      "type": "array",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 3
+    },
+    "api_timeout_ms": {
+      "default": 10000,
+      "description": "How long JetStream calls and publish acknowledgements may take.",
+      "minimum": 1,
+      "title": "JetStream timeout (ms)",
+      "type": "integer",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-order": 211
+    },
+    "as_text": {
+      "default": false,
+      "description": "Without a codec: the data field is a STRING instead of BYTES.",
+      "title": "Data as text",
+      "type": "boolean",
+      "x-flwrs-order": 40
+    },
+    "bucket": {
+      "description": "kv, object: the KV bucket or object store written to.",
+      "minLength": 1,
+      "title": "Bucket",
+      "type": "string",
+      "x-flwrs-group": "KV and object store",
+      "x-flwrs-order": 20
+    },
+    "codec": {
+      "additionalProperties": false,
+      "description": "The data field is a typed record, encoded by a format (the codec plugin's settings). Left out: data as it is.",
+      "properties": {
+        "as_text": {
+          "default": false,
+          "description": "The document is a STRING field instead of BYTES (not for the binary formats: MessagePack, spreadsheets, Parquet, Avro, Protobuf).",
+          "title": "Document as text",
+          "type": "boolean"
+        },
+        "avro": {
+          "additionalProperties": false,
+          "properties": {
+            "compression": {
+              "default": "snappy",
+              "description": "Writing container files.",
+              "enum": [
+                "null",
+                "deflate",
+                "snappy",
+                "zstandard"
+              ]
+            },
+            "framing": {
+              "default": "container",
+              "description": "container: an object container file (its rows; its schema inside); datum: one bare datum; single_object: one datum after C3 01 and the schema's fingerprint; confluent: one datum after a 0 byte and the registry's schema id (needs registry).",
+              "enum": [
+                "container",
+                "datum",
+                "single_object",
+                "confluent"
+              ]
+            },
+            "schema": {
+              "description": "The Avro schema (JSON, or its text). Needed for the datum and single_object framings; with container and confluent, what values are read as (schema resolution: defaults, promotions). Types the node's payloads when the record_schema is left out.",
+              "type": [
+                "object",
+                "array",
+                "string",
+                "null"
+              ]
+            }
+          },
+          "title": "Avro options",
+          "type": "object"
+        },
+        "csv": {
+          "additionalProperties": false,
+          "properties": {
+            "columns": {
+              "description": "Column names: instead of the header's (decode), the columns written in order (encode).",
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "comment": {
+              "description": "Lines starting with this character are skipped.",
+              "maxLength": 1,
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "delimiter": {
+              "default": ",",
+              "description": "One ASCII character, e.g. , ; | or a tab.",
+              "maxLength": 1,
+              "minLength": 1,
+              "type": "string"
+            },
+            "empty_is_null": {
+              "default": true,
+              "description": "An empty cell is null (else empty text).",
+              "type": "boolean"
+            },
+            "header": {
+              "default": true,
+              "description": "The first row names the columns (decode); a header row is written (encode).",
+              "type": "boolean"
+            },
+            "quote": {
+              "default": "\"",
+              "maxLength": 1,
+              "minLength": 1,
+              "type": "string"
+            },
+            "trim": {
+              "default": false,
+              "description": "Spaces around cells are removed.",
+              "type": "boolean"
+            }
+          },
+          "title": "CSV options",
+          "type": "object"
+        },
+        "error_field": {
+          "default": "error",
+          "description": "on_error emit: the output field holding the message.",
+          "minLength": 1,
+          "title": "Error field",
+          "type": "string"
+        },
+        "format": {
+          "description": "avro: Apache Avro (datums, single-object, container files, or through a schema registry). protobuf: Protocol Buffers messages (schema from .proto files, or a schema registry).",
+          "enum": [
+            "json",
+            "yaml",
+            "msgpack",
+            "csv",
+            "xml",
+            "avro",
+            "protobuf"
+          ],
+          "title": "Format"
+        },
+        "max_records": {
+          "default": 100000,
+          "minimum": 1,
+          "title": "Most records per event",
+          "type": "integer"
+        },
+        "on_error": {
+          "default": "nack",
+          "description": "A document that doesn't parse, a record that doesn't fit the schema or fails validate. nack: reject the event; drop: leave that record (or event) out; emit: an output with the message in error_field (and the kept fields).",
+          "enum": [
+            "nack",
+            "drop",
+            "emit"
+          ],
+          "title": "When a record fails"
+        },
+        "protobuf": {
+          "additionalProperties": false,
+          "properties": {
+            "framing": {
+              "default": "plain",
+              "description": "plain: one message; delimited: messages each after its varint length; confluent: one message after a 0 byte, the registry's schema id and the message indexes (needs registry).",
+              "enum": [
+                "plain",
+                "delimited",
+                "confluent"
+              ]
+            },
+            "message": {
+              "description": "The message's full name (package.Message). Default: the first message of the main file (proto, else the first of proto_files; with a registry, its schema's first).",
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "proto": {
+              "description": "A .proto file's text (it may import the uploaded proto_files and Google's well-known types).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "title": "Protobuf options",
+          "type": "object"
+        },
+        "record_schema": {
+          "additionalProperties": false,
+          "description": "The fields of one record (a CSV row, an XML or JSON document, …). Left out: inferred from the sample, else from the validate JSON Schema.",
+          "properties": {
+            "fields": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "fields"
+          ],
+          "title": "Record schema",
+          "type": "object"
+        },
+        "records": {
+          "default": "one",
+          "description": "one: one output per event; split: one output per record (a CSV document's, sheet's, Parquet or Avro container file's rows, delimited Protobuf messages, a YAML or MessagePack stream's documents, a top-level array's items, the list at records_path). Decoding only.",
+          "enum": [
+            "one",
+            "split"
+          ],
+          "title": "Records"
+        },
+        "records_path": {
+          "description": "Decoding: a dot path inside the document to the record, or with split to the list of records (e.g. items.item for XML).",
+          "title": "Records path",
+          "type": "string"
+        },
+        "registry": {
+          "additionalProperties": false,
+          "description": "A registry with the Confluent REST API (Confluent Schema Registry, Redpanda, Karapace, Apicurio's ccompat API), for the confluent framings.",
+          "properties": {
+            "auth": {
+              "default": "none",
+              "description": "basic: username and registry_secret as its password; bearer: registry_secret as the token.",
+              "enum": [
+                "none",
+                "basic",
+                "bearer"
+              ]
+            },
+            "auto_register": {
+              "default": false,
+              "description": "Encoding: register the node's schema under the subject when it isn't.",
+              "type": "boolean"
+            },
+            "subject": {
+              "description": "The subject written under, e.g. orders-value; without a schema of the node's own, its schema types the node.",
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "timeout_ms": {
+              "default": 10000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "url": {
+              "description": "The registry's base URL, e.g. https://registry:8081.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "username": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "version": {
+              "default": "latest",
+              "description": "The subject's version used without a schema of the node's own: latest, or a number.",
+              "type": [
+                "string",
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "url"
+          ],
+          "title": "Schema registry",
+          "type": "object"
+        },
+        "validate": {
+          "description": "A JSON Schema each record (each row of a list of rows; encoding: the value) must pass; failures go by on_error.",
+          "title": "Validate",
+          "type": "object"
+        },
+        "xml": {
+          "additionalProperties": false,
+          "properties": {
+            "attribute_prefix": {
+              "default": "@",
+              "description": "Attributes' keys: this prefix + the name.",
+              "type": "string"
+            },
+            "declaration": {
+              "default": true,
+              "description": "Encoding: an XML declaration is written first.",
+              "type": "boolean"
+            },
+            "keep_namespaces": {
+              "default": false,
+              "description": "Namespace prefixes stay in names (g:price) and xmlns attributes are kept.",
+              "type": "boolean"
+            },
+            "root": {
+              "description": "Encoding: the root element's name (default root).",
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text_key": {
+              "default": "#text",
+              "description": "The key of an element's text when it also has attributes or children.",
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "title": "XML options",
+          "type": "object"
+        }
+      },
+      "required": [
+        "format"
+      ],
+      "title": "Encode data",
+      "type": "object",
+      "x-flwrs-group": "Codec",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 300
+    },
+    "codec_proto_files": {
+      "description": "Uploaded .proto files and descriptor sets (codec format protobuf).",
+      "items": {
+        "type": "string"
+      },
+      "title": "Proto files",
+      "type": "array",
+      "uniqueItems": true,
+      "x-flwrs-group": "Codec",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 311
+    },
+    "codec_registry_ca": {
+      "description": "Uploaded PEM file: the schema registry's CA(s).",
+      "title": "Registry CA",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Codec",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 313
+    },
+    "codec_registry_secret": {
+      "description": "The schema registry's password or token.",
+      "title": "Registry password",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Codec",
+      "x-flwrs-launch": {
+        "alias": "CODEC_REGISTRY_SECRET",
+        "via": "env"
+      },
+      "x-flwrs-order": 312
+    },
+    "codec_sample": {
+      "description": "An uploaded sample document: the decoded record's fields are inferred from it when the codec's record_schema is left out.",
+      "title": "Sample",
+      "type": "string",
+      "x-flwrs-group": "Codec",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 310
+    },
+    "connect_timeout_ms": {
+      "default": 10000,
+      "minimum": 1,
+      "title": "Connect timeout (ms)",
+      "type": "integer",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-order": 210
+    },
+    "credentials": {
+      "description": "Uploaded .creds file: a user JWT and its nkey seed (decentralized auth with accounts).",
+      "title": "Credentials file",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 205
+    },
+    "expected_stream": {
+      "description": "jetstream: the stream the subject must belong to (else the event is refused for now).",
+      "minLength": 1,
+      "title": "Expected stream",
+      "type": "string",
+      "x-flwrs-group": "JetStream",
+      "x-flwrs-order": 11
+    },
+    "headers": {
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        ]
+      },
+      "description": "Headers every message carries (name → a value or a list of values); the event's headers field adds to them. Not for kv.",
+      "title": "Headers",
+      "type": "object",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 4
+    },
+    "in_schema": {
+      "description": "Set by the configurator: the events' fields.",
+      "title": "In schema",
+      "type": "object",
+      "x-flwrs-advanced": true,
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 900
+    },
+    "key": {
+      "description": "kv: the key, unless the event names one (its key field).",
+      "minLength": 1,
+      "title": "Key",
+      "type": "string",
+      "x-flwrs-group": "KV and object store",
+      "x-flwrs-order": 21
+    },
+    "max_in_flight": {
+      "default": 64,
+      "description": "Events sent at the same time; 1 keeps them in order (e.g. for expected_last_sequence).",
+      "minimum": 1,
+      "title": "Events at once",
+      "type": "integer",
+      "x-flwrs-advanced": true,
+      "x-flwrs-order": 41
+    },
+    "mode": {
+      "default": "publish",
+      "description": "publish: a core message (acknowledged once the server has it); jetstream: a stream's message (once stored); kv: a KV bucket write; object: an object store put; reply: the answer to a request (the event's reply subject); request: a request, acknowledged once answered.",
+      "enum": [
+        "publish",
+        "jetstream",
+        "kv",
+        "object",
+        "reply",
+        "request"
+      ],
+      "title": "Mode",
+      "x-flwrs-order": 1
+    },
+    "name": {
+      "description": "object: the object's name, unless the event names one (its name field).",
+      "minLength": 1,
+      "title": "Object name",
+      "type": "string",
+      "x-flwrs-group": "KV and object store",
+      "x-flwrs-order": 23
+    },
+    "nkey_seed": {
+      "description": "An nkey seed (SU…): the client signs the server's challenge with it.",
+      "title": "Nkey seed",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-launch": {
+        "alias": "NATS_NKEY_SEED",
+        "via": "env"
+      },
+      "x-flwrs-order": 204
+    },
+    "operation": {
+      "default": "put",
+      "description": "kv, unless the event names one: put, create (only a key without a value), update (only at the event's revision), delete or purge (at the event's revision, if it names one).",
+      "enum": [
+        "put",
+        "create",
+        "update",
+        "delete",
+        "purge"
+      ],
+      "title": "Operation",
+      "x-flwrs-group": "KV and object store",
+      "x-flwrs-order": 22
+    },
+    "password": {
+      "description": "The user's password.",
+      "title": "Password",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-launch": {
+        "alias": "NATS_PASSWORD",
+        "via": "env"
+      },
+      "x-flwrs-order": 202
+    },
+    "request_timeout_ms": {
+      "default": 5000,
+      "description": "request: how long to wait for the reply.",
+      "minimum": 1,
+      "title": "Reply timeout (ms)",
+      "type": "integer",
+      "x-flwrs-order": 30
+    },
+    "subject": {
+      "description": "publish, jetstream, request: the subject, unless the event names one (its subject field, within allowed_subjects).",
+      "minLength": 1,
+      "title": "Subject",
+      "type": "string",
+      "x-flwrs-order": 2
+    },
+    "tls": {
+      "default": "auto",
+      "description": "auto: as the URLs (tls://) and the server say; required: refuse a plain connection; first: the TLS handshake before the server's greeting (servers with handshake_first).",
+      "enum": [
+        "auto",
+        "required",
+        "first"
+      ],
+      "title": "TLS",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-order": 206
+    },
+    "tls_ca": {
+      "description": "Uploaded PEM file: the CA(s) the server's certificate is checked with (default: the public roots).",
+      "title": "CA certificate",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 207
+    },
+    "tls_cert": {
+      "description": "Uploaded PEM file: a client certificate (mTLS), with its key.",
+      "title": "Client certificate",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 208
+    },
+    "tls_key": {
+      "description": "Uploaded PEM file: the client certificate's private key.",
+      "title": "TLS key",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 209
+    },
+    "token": {
+      "description": "An authentication token.",
+      "title": "Token",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-launch": {
+        "alias": "NATS_TOKEN",
+        "via": "env"
+      },
+      "x-flwrs-order": 203
+    },
+    "url": {
+      "default": "nats://127.0.0.1:4222",
+      "description": "nats:// (tls:// for TLS) URLs; several servers comma-separated. The client follows the cluster's other servers as the server announces them.",
+      "minLength": 1,
+      "title": "Server URL",
+      "type": "string",
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-order": 200
+    },
+    "user": {
+      "description": "User name (with a password). One way of signing in at most: a user, a token, an nkey seed or a credentials file.",
+      "minLength": 1,
+      "title": "User",
+      "type": "string",
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-order": 201
+    },
+    "allow_duplicates": {
+      "title": "Allow duplicates",
+      "description": "jetstream: no message id (Nats-Msg-Id) from the event id. Off (the default): the stream keeps a redelivered event once, within its duplicate window. An event's msg_id field is used either way.",
+      "type": "boolean",
+      "default": false,
+      "x-flwrs-order": 10,
+      "x-flwrs-group": "JetStream"
+    },
+    "fire_and_forget": {
+      "title": "Don't wait for the server",
+      "description": "publish, reply: acknowledge an event once it's written to the connection. Off (the default): once the server has the message (a round trip).",
+      "type": "boolean",
+      "default": false,
+      "x-flwrs-order": 31,
+      "x-flwrs-advanced": true
+    }
+  },
+  "required": [
+    "url"
+  ],
+  "title": "NATS sink settings",
+  "type": "object"
+}

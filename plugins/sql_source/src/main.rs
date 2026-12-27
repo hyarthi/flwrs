@@ -31,6 +31,8 @@ fn main() -> ExitCode {
 }
 
 async fn run(args: Args) -> ExitCode {
+    // On several hosts at once, each emits its slots' share of the rows.
+    let slots = flwrs_plugin::plugin::slots::Slots::new();
     let ready = args
         .form()
         .and_then(|form| Form::parse(&form))
@@ -73,7 +75,10 @@ async fn run(args: Args) -> ExitCode {
             // database is down, and its runs are retried meanwhile.
             let db = Database::new(&s.connection.connection, &credentials)
                 .map_err(|e| vec![e.message])?;
-            Ok((Engine::new(db, s, out, state), node))
+            Ok((
+                Engine::new(db, s, out, state).with_slots(slots.clone()),
+                node,
+            ))
         });
     let (engine, node) = match ready {
         Ok(r) => r,
@@ -97,6 +102,7 @@ async fn run(args: Args) -> ExitCode {
         engine,
         sink: OnceLock::new(),
         node,
+        slots,
     };
     let mut runner = match SourceRunner::initialize(plugin, config).await {
         Ok(runner) => runner,

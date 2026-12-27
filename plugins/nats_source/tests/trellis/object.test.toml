@@ -1,0 +1,13 @@
+# Objects put into the store, with their content.
+name = "objects as events"
+launch_args = "object.json"
+
+[[steps]]
+stimulus = true
+within_ms = 5000
+expect_outputs = [{ path = "name", eq = "report-1.txt" }]
+
+[[steps]]
+stimulus = true
+within_ms = 5000
+expect_outputs = [{ path = "data", eq = "hello object" }]

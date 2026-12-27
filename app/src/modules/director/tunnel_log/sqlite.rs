@@ -4,9 +4,10 @@
 //! seq, the bytes kept, the writer's epoch), `events` and `readers`. Per
 //! instance, so cluster mode refuses it; its fences work all the same.
 
+use super::Fence;
 use super::{LogFigures, Read, ReaderRow, TunnelLog, TunnelLogBackend, fenced, fitting, tag};
 use crate::modules::director::queue::codec::{decode, encode_header};
-use crate::modules::director::queue::store::{Fence, Row};
+use crate::modules::director::queue::store::Row;
 use crate::modules::hub::wire::DataEvent;
 use crate::modules::tunnel::StartFrom;
 use async_trait::async_trait;

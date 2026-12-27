@@ -1,0 +1,8 @@
+{
+  "url": "${url}",
+  "mode": "jetstream",
+  "stream": "${stream}",
+  "consumer": "flwrs-jetstream",
+  "ack_wait_ms": 1000,
+  "as_text": true
+}

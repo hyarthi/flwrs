@@ -1,0 +1,23 @@
+# Events become records with their key, headers, partition and timestamp
+# (tests/trellis.rs reads them back); a topic allowed_topics doesn't list
+# is refused for good.
+name = "events as records"
+launch_args = "records.json"
+within_ms = 20000
+
+[[steps]]
+send = "payloads/first.json"
+expect_ack = "ack"
+
+[[steps]]
+send = "payloads/second.json"
+expect_ack = "ack"
+
+[[steps]]
+send = "payloads/elsewhere.json"
+expect_ack = { nack = { retryable = false } }
+
+# No value: a tombstone.
+[[steps]]
+send = "payloads/tombstone.json"
+expect_ack = "ack"

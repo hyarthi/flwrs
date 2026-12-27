@@ -2,12 +2,15 @@
 
 use super::{
     AbandonRow, Assignment, Backbone, Grant, Holder, IssueRow, Joined, LocationClash,
-    LocationHolder, LocationRow, Member, MemberRow, MoveOrder, PinRow, SceneLoadRow, StatusReport,
-    clashes, json, ms, not_holder,
+    LocationHolder, LocationRow, Member, MemberRow, MoveOrder, PinRow, Pinning, SceneLoadRow,
+    SlotLeaseRow, SlotsPlan, StatusReport, TaintRow, clashes, json, ms, not_holder, plan_slots,
+    scene_leases, scene_lock, slot_lease,
 };
+use crate::modules::slots::SlotRange;
 use async_trait::async_trait;
 use flwrs_core::postgres::deadpool_postgres::GenericClient;
 use flwrs_core::postgres::deadpool_postgres::Pool;
+use flwrs_core::postgres::{JsonParam, JsonText};
 use flwrs_core::store::StoreError;
 use std::time::Duration;
 
@@ -92,9 +95,9 @@ impl Backbone for PostgresBackbone {
             &[
                 &m.id,
                 &m.incarnation,
-                &m.addresses.to_string(),
-                &m.labels.to_string(),
-                &m.capabilities.to_string(),
+                &JsonParam(&m.addresses.to_string()),
+                &JsonParam(&m.labels.to_string()),
+                &JsonParam(&m.capabilities.to_string()),
             ],
         )
         .await?;
@@ -127,7 +130,7 @@ impl Backbone for PostgresBackbone {
             .execute(
                 "UPDATE instances SET capabilities = $3
                  WHERE id = $1 AND incarnation = $2 AND \"state\" <> 'left'",
-                &[&id, &incarnation, &capabilities.to_string()],
+                &[&id, &incarnation, &JsonParam(&capabilities.to_string())],
             )
             .await?;
         if n != 1 {
@@ -207,9 +210,9 @@ impl Backbone for PostgresBackbone {
                     incarnation: r.get(1),
                     alive: state != "left" && (age as f64) < ms(ttl),
                     state,
-                    addresses: json(r.get(3)),
-                    labels: json(r.get(4)),
-                    capabilities: json(r.get(5)),
+                    addresses: json(&r.get::<_, JsonText>(3).0),
+                    labels: json(&r.get::<_, JsonText>(4).0),
+                    capabilities: json(&r.get::<_, JsonText>(5).0),
                     join_time: r.get(6),
                     heartbeat_time: r.get(7),
                     heartbeat_age_ms: age,
@@ -302,6 +305,127 @@ impl Backbone for PostgresBackbone {
         };
         tx.commit().await?;
         Ok(Some(grant))
+    }
+
+    async fn acquire_slots(
+        &self,
+        scene: &str,
+        range: SlotRange,
+        id: &str,
+        incarnation: &str,
+        ttl: Duration,
+    ) -> Result<Option<Grant>, StoreError> {
+        let mut c = self.pool.get().await?;
+        let tx = c.transaction().await?;
+        let member = tx
+            .query_opt(
+                "SELECT 1 FROM instances
+                 WHERE id = $1 AND incarnation = $2 AND \"state\" <> 'left' FOR SHARE",
+                &[&id, &incarnation],
+            )
+            .await?;
+        if member.is_none() {
+            return Ok(None);
+        }
+        let lock = scene_lock(scene);
+        tx.execute(
+            "INSERT INTO leases (resource) VALUES ($1) ON CONFLICT (resource) DO NOTHING",
+            &[&lock],
+        )
+        .await?;
+        tx.execute(
+            "SELECT 1 FROM leases WHERE resource = $1 FOR UPDATE",
+            &[&lock],
+        )
+        .await?;
+        let rows: Vec<SlotLeaseRow> = tx
+            .query(
+                "SELECT resource, owner, owner_incarnation, epoch,
+                        owner IS NOT NULL AND expire_time > now()
+                 FROM leases WHERE starts_with(resource, $1) FOR UPDATE",
+                &[&scene_leases(scene)],
+            )
+            .await?
+            .iter()
+            .map(|r| SlotLeaseRow {
+                resource: r.get(0),
+                owner: r.get(1),
+                incarnation: r.get(2),
+                epoch: r.get(3),
+                live: r.get(4),
+            })
+            .collect();
+        let resource = slot_lease(scene, range);
+        let ttl = ms(ttl);
+        let grant = match plan_slots(scene, &rows, range, id, incarnation) {
+            SlotsPlan::Refused => return Ok(None),
+            SlotsPlan::Renew => {
+                tx.execute(
+                    concat!(
+                        "UPDATE leases SET expire_time = ",
+                        later!("2"),
+                        " WHERE resource = $1"
+                    ),
+                    &[&resource, &ttl],
+                )
+                .await?;
+                let epoch = rows
+                    .iter()
+                    .find(|r| r.resource == resource)
+                    .map_or(0, |r| r.epoch);
+                Grant {
+                    epoch,
+                    version: None,
+                }
+            }
+            SlotsPlan::Take {
+                copies,
+                deletes,
+                epoch,
+                fresh,
+            } => {
+                for (from, to) in &copies {
+                    tx.execute(
+                        "INSERT INTO leases
+                             (resource, owner, owner_incarnation, epoch, acquire_time, expire_time)
+                         SELECT $2, owner, owner_incarnation, epoch, acquire_time, expire_time
+                         FROM leases WHERE resource = $1",
+                        &[from, to],
+                    )
+                    .await?;
+                }
+                tx.execute("DELETE FROM leases WHERE resource = ANY($1)", &[&deletes])
+                    .await?;
+                tx.execute(
+                    concat!(
+                        "INSERT INTO leases
+                             (resource, owner, owner_incarnation, epoch, acquire_time, expire_time)
+                         VALUES ($1, $2, $3, $4, now(), ",
+                        later!("5"),
+                        ")"
+                    ),
+                    &[&resource, &id, &incarnation, &epoch, &ttl],
+                )
+                .await?;
+                Grant {
+                    epoch,
+                    version: if fresh { Some(bump(&tx).await?) } else { None },
+                }
+            }
+        };
+        tx.commit().await?;
+        Ok(Some(grant))
+    }
+
+    async fn last_epoch_under(&self, prefix: &str) -> Result<Option<i64>, StoreError> {
+        let c = self.pool.get().await?;
+        let row = c
+            .query_one(
+                "SELECT max(epoch) FROM leases WHERE starts_with(resource, $1)",
+                &[&prefix],
+            )
+            .await?;
+        Ok(row.get(0))
     }
 
     async fn renew(
@@ -397,7 +521,7 @@ impl Backbone for PostgresBackbone {
             .await?
             .iter()
             .map(|r| r.get(0))
-            .filter(|r: &String| !keep.contains(r))
+            .filter(|r: &String| !super::kept(r, prefix, keep))
             .collect();
         if stale.is_empty() {
             return Ok(0);
@@ -447,7 +571,7 @@ impl Backbone for PostgresBackbone {
                     t!("assign_time"),
                     ", cause, abandonable, ",
                     age!("assign_time"),
-                    " FROM assignments ORDER BY scene_id"
+                    ", hosts, replicas FROM assignments ORDER BY scene_id"
                 ),
                 &[],
             )
@@ -462,6 +586,8 @@ impl Backbone for PostgresBackbone {
                 cause: r.get(4),
                 abandonable: r.get(5),
                 age_ms: Some(r.get(6)),
+                hosts: super::hosts_of(&r.get::<_, JsonText>(7).0),
+                replicas: super::replicas_of(&r.get::<_, JsonText>(8).0),
             })
             .collect())
     }
@@ -492,15 +618,19 @@ impl Backbone for PostgresBackbone {
         }
         for a in set {
             tx.execute(
-                "INSERT INTO assignments (scene_id, instance_id, problem, cause, abandonable)
-                 VALUES ($1, $2, $3, $4, $5)
+                "INSERT INTO assignments
+                     (scene_id, instance_id, problem, cause, abandonable, hosts, replicas)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
                  ON CONFLICT (scene_id) DO UPDATE SET
                      instance_id = EXCLUDED.instance_id,
+                     hosts = EXCLUDED.hosts,
+                     replicas = EXCLUDED.replicas,
                      problem = EXCLUDED.problem,
                      cause = EXCLUDED.cause,
                      abandonable = EXCLUDED.abandonable,
                      assign_time = CASE
                          WHEN assignments.instance_id IS NOT DISTINCT FROM EXCLUDED.instance_id
+                             AND assignments.hosts = EXCLUDED.hosts
                          THEN assignments.assign_time ELSE now() END",
                 &[
                     &a.scene_id,
@@ -508,6 +638,8 @@ impl Backbone for PostgresBackbone {
                     &a.problem,
                     &a.cause,
                     &a.abandonable,
+                    &JsonParam(&super::hosts_json(&a.hosts)),
+                    &JsonParam(&super::replicas_json(&a.replicas)),
                 ],
             )
             .await?;
@@ -530,12 +662,12 @@ impl Backbone for PostgresBackbone {
         let mut c = self.pool.get().await?;
         let tx = c.transaction().await?;
         // The scene's lease first (as a takeover takes it), then the lock.
-        let lease = format!("scene/{}", h.scene_id);
+        let lease = scene_leases(h.scene_id);
         let held = tx
             .query_opt(
                 "SELECT 1 FROM leases
-                 WHERE resource = $1 AND owner = $2 AND owner_incarnation = $3 AND epoch = $4
-                   AND expire_time > now()
+                 WHERE starts_with(resource, $1) AND owner = $2 AND owner_incarnation = $3
+                   AND epoch = $4 AND expire_time > now()
                  FOR SHARE",
                 &[&lease, &h.instance_id, &h.incarnation, &h.epoch],
             )
@@ -787,7 +919,7 @@ impl Backbone for PostgresBackbone {
              ON CONFLICT (instance_id) DO UPDATE
              SET incarnation = EXCLUDED.incarnation, report = EXCLUDED.report,
                  report_time = EXCLUDED.report_time",
-            &[&id, &incarnation, &report.to_string()],
+            &[&id, &incarnation, &JsonParam(&report.to_string())],
         )
         .await?;
         Ok(())
@@ -806,12 +938,12 @@ impl Backbone for PostgresBackbone {
     ) -> Result<bool, StoreError> {
         let mut c = self.pool.get().await?;
         let tx = c.transaction().await?;
-        let lease = format!("scene/{scene_id}");
+        let lease = scene_leases(scene_id);
         let held = tx
             .query_opt(
                 "SELECT 1 FROM leases
-                 WHERE resource = $1 AND owner = $2 AND owner_incarnation = $3 AND epoch = $4
-                   AND expire_time > now()
+                 WHERE starts_with(resource, $1) AND owner = $2 AND owner_incarnation = $3
+                   AND epoch = $4 AND expire_time > now()
                  FOR SHARE",
                 &[&lease, &id, &incarnation, &epoch],
             )
@@ -874,7 +1006,7 @@ impl Backbone for PostgresBackbone {
             "INSERT INTO rebalance_state (id, state, update_time) VALUES (1, $1, now())
              ON CONFLICT (id) DO UPDATE SET state = EXCLUDED.state,
                  update_time = EXCLUDED.update_time",
-            &[&state.to_string()],
+            &[&JsonParam(&state.to_string())],
         )
         .await?;
         Ok(())
@@ -894,13 +1026,13 @@ impl Backbone for PostgresBackbone {
             .await?;
         Ok(row.map(|r| {
             (
-                serde_json::from_str(r.get::<_, &str>(0)).unwrap_or_default(),
+                serde_json::from_str(&r.get::<_, JsonText>(0).0).unwrap_or_default(),
                 r.get(1),
             )
         }))
     }
 
-    async fn order_move(&self, order: &MoveOrder, pin: bool) -> Result<i64, StoreError> {
+    async fn order_move(&self, order: &MoveOrder, pin: Pinning) -> Result<i64, StoreError> {
         let mut c = self.pool.get().await?;
         let tx = c.transaction().await?;
         let target = order.target.to_string();
@@ -909,15 +1041,16 @@ impl Backbone for PostgresBackbone {
              VALUES ($1, $2, $3, now())
              ON CONFLICT (scene_id) DO UPDATE SET order_id = EXCLUDED.order_id,
                  target = EXCLUDED.target, order_time = EXCLUDED.order_time",
-            &[&order.scene_id, &order.order_id, &target],
+            &[&order.scene_id, &order.order_id, &JsonParam(&target)],
         )
         .await?;
-        if pin {
+        if pin != Pinning::None {
+            let hold = pin == Pinning::Held;
             tx.execute(
-                "INSERT INTO scene_pins (scene_id, target, pin_time) VALUES ($1, $2, now())
+                "INSERT INTO scene_pins (scene_id, target, hold, pin_time) VALUES ($1, $2, $3, now())
                  ON CONFLICT (scene_id) DO UPDATE SET target = EXCLUDED.target,
-                     pin_time = EXCLUDED.pin_time",
-                &[&order.scene_id, &target],
+                     hold = EXCLUDED.hold, pin_time = EXCLUDED.pin_time",
+                &[&order.scene_id, &JsonParam(&target), &hold],
             )
             .await?;
         } else {
@@ -945,7 +1078,7 @@ impl Backbone for PostgresBackbone {
             .map(|r| MoveOrder {
                 order_id: r.get(0),
                 scene_id: r.get(1),
-                target: json(r.get(2)),
+                target: json(&r.get::<_, JsonText>(2).0),
             })
             .collect())
     }
@@ -967,7 +1100,7 @@ impl Backbone for PostgresBackbone {
         let c = self.pool.get().await?;
         let rows = c
             .query(
-                "SELECT scene_id, target FROM scene_pins ORDER BY scene_id",
+                "SELECT scene_id, target, hold FROM scene_pins ORDER BY scene_id",
                 &[],
             )
             .await?;
@@ -975,7 +1108,56 @@ impl Backbone for PostgresBackbone {
             .iter()
             .map(|r| PinRow {
                 scene_id: r.get(0),
-                target: json(r.get(1)),
+                target: json(&r.get::<_, JsonText>(1).0),
+                hold: r.get(2),
+            })
+            .collect())
+    }
+
+    async fn set_taints(
+        &self,
+        instance_id: &str,
+        taints: Option<&serde_json::Value>,
+    ) -> Result<i64, StoreError> {
+        let mut c = self.pool.get().await?;
+        let tx = c.transaction().await?;
+        match taints {
+            Some(t) => {
+                tx.execute(
+                    "INSERT INTO instance_taints (instance_id, taints, update_time)
+                     VALUES ($1, $2, now())
+                     ON CONFLICT (instance_id) DO UPDATE SET taints = EXCLUDED.taints,
+                         update_time = EXCLUDED.update_time",
+                    &[&instance_id, &JsonParam(&t.to_string())],
+                )
+                .await?;
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM instance_taints WHERE instance_id = $1",
+                    &[&instance_id],
+                )
+                .await?;
+            }
+        }
+        let version = bump(&tx).await?;
+        tx.commit().await?;
+        Ok(version)
+    }
+
+    async fn taints(&self) -> Result<Vec<TaintRow>, StoreError> {
+        let c = self.pool.get().await?;
+        let rows = c
+            .query(
+                "SELECT instance_id, taints FROM instance_taints ORDER BY instance_id",
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| TaintRow {
+                instance_id: r.get(0),
+                taints: json(&r.get::<_, JsonText>(1).0),
             })
             .collect())
     }
@@ -1059,7 +1241,7 @@ impl Backbone for PostgresBackbone {
             .iter()
             .map(|r| SceneLoadRow {
                 scene_id: r.get(0),
-                figures: serde_json::from_str(r.get::<_, &str>(1)).unwrap_or_default(),
+                figures: serde_json::from_str(&r.get::<_, JsonText>(1).0).unwrap_or_default(),
                 age_ms: r.get(2),
             })
             .collect())
@@ -1092,7 +1274,7 @@ impl Backbone for PostgresBackbone {
             .map(|r| StatusReport {
                 instance_id: r.get(0),
                 incarnation: r.get(1),
-                report: serde_json::from_str(r.get::<_, &str>(2)).unwrap_or_default(),
+                report: serde_json::from_str(&r.get::<_, JsonText>(2).0).unwrap_or_default(),
                 age_ms: r.get(3),
                 time_ms: r.get(4),
             })
@@ -1109,11 +1291,14 @@ impl PostgresBackbone {
             return Ok(());
         }
         let ids: Vec<&str> = loads.iter().map(|(id, _)| id.as_str()).collect();
-        let figures: Vec<String> = loads.iter().map(|(_, f)| f.to_string()).collect();
+        let figures: Vec<String> = loads
+            .iter()
+            .map(|(_, f)| flwrs_core::postgres::without_nul(&f.to_string()).into_owned())
+            .collect();
         let c = self.pool.get().await?;
         c.execute(
             "INSERT INTO scene_loads (scene_id, figures, update_time)
-             SELECT id, f, now() FROM unnest($1::text[], $2::text[]) AS t(id, f)
+             SELECT id, f::jsonb, now() FROM unnest($1::text[], $2::text[]) AS t(id, f)
              ON CONFLICT (scene_id) DO UPDATE
              SET figures = EXCLUDED.figures, update_time = EXCLUDED.update_time",
             &[&ids, &figures],
@@ -1125,7 +1310,7 @@ impl PostgresBackbone {
 
 /// The lease that makes a reservation row `r` count.
 const LIVE: &str = "SELECT 1 FROM leases l
-     WHERE l.resource = 'scene/' || r.scene_id AND l.owner = r.instance_id
+     WHERE starts_with(l.resource, 'scene/' || r.scene_id || '/') AND l.owner = r.instance_id
        AND l.epoch = r.epoch AND l.expire_time > now()";
 
 fn location_row(r: &flwrs_core::postgres::tokio_postgres::Row) -> LocationRow {

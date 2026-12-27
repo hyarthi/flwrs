@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) const REPORT_EVERY: Duration = Duration::from_secs(2);
 
 /// A report older than this is shown as stale.
-const STALE_AFTER: Duration = Duration::from_secs(3 * REPORT_EVERY.as_secs());
+pub(crate) const STALE_AFTER: Duration = Duration::from_secs(3 * REPORT_EVERY.as_secs());
 
 /// How long a report or the reports' read may take.
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -70,6 +70,54 @@ pub(crate) async fn merged(rt: &Runtime, local: Overview) -> Overview {
     let live: BTreeSet<String> = rt.view().members.into_iter().map(|(id, _)| id).collect();
     let now = chrono::Utc::now().timestamp_millis();
     merge(&rt.settings().instance_id, local, reports, &live, now)
+}
+
+/// A partitioned scene's slots on each live instance running it, as last
+/// reported (this instance's own report included: a few seconds old at
+/// most). Empty when the reports don't read.
+pub(crate) async fn scene_slots(
+    rt: &Runtime,
+    scene_id: &str,
+) -> Vec<crate::modules::director::handle::SlotHost> {
+    let Ok(Ok(reports)) = tokio::time::timeout(TIMEOUT, rt.backbone().status_reports()).await
+    else {
+        return vec![];
+    };
+    let live: BTreeSet<String> = rt.view().members.into_iter().map(|(id, _)| id).collect();
+    slot_hosts(scene_id, reports, &live)
+}
+
+/// [`scene_slots`]' rule, pure.
+pub(crate) fn slot_hosts(
+    scene_id: &str,
+    reports: Vec<StatusReport>,
+    live: &BTreeSet<String>,
+) -> Vec<crate::modules::director::handle::SlotHost> {
+    let stale_after = STALE_AFTER.as_millis() as i64;
+    let mut out = vec![];
+    for report in reports {
+        if !live.contains(&report.instance_id) {
+            continue;
+        }
+        let Ok(overview) = serde_json::from_value::<Overview>(report.report) else {
+            continue;
+        };
+        let figures = overview
+            .scenes
+            .into_iter()
+            .filter(|s| s.scene_id == scene_id && s.state != SceneState::Stopped)
+            .find_map(|s| s.slots);
+        if let Some(figures) = figures.filter(|f| !f.held.is_empty()) {
+            out.push(crate::modules::director::handle::SlotHost {
+                instance_id: Some(report.instance_id),
+                sample_time: report.time_ms,
+                stale: report.age_ms > stale_after,
+                figures,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.figures.held[0].range.cmp(&b.figures.held[0].range));
+    out
 }
 
 /// `id`'s part of a cluster's overview, from what it reported `age_ms` ago.
@@ -215,6 +263,59 @@ mod tests {
             age_ms,
             time_ms: 100_000 - age_ms,
         }
+    }
+
+    #[test]
+    fn each_hosts_slots_are_listed() {
+        use crate::modules::director::handle::{HeldSlots, SlotFigures};
+        use crate::modules::slots::SlotRange;
+        let on = |from, to, events: Vec<u64>| SceneSummary {
+            slots: Some(SlotFigures {
+                slots: 4,
+                held: vec![HeldSlots {
+                    range: SlotRange::new(from, to).unwrap(),
+                    epoch: 3,
+                }],
+                bytes: events.iter().map(|e| e * 10).collect(),
+                queued: vec![0; events.len()],
+                events,
+            }),
+            ..scene("s1", SceneState::Running, 0)
+        };
+        let live: BTreeSet<String> = ["a", "b"].into_iter().map(String::from).collect();
+        let hosts = slot_hosts(
+            "s1",
+            vec![
+                report("b", 500, &overview("b:1", 0, vec![on(0, 2, vec![5, 6])])),
+                report("a", 9_000, &overview("a:1", 0, vec![on(2, 4, vec![1, 2])])),
+                report("gone", 0, &overview("g:1", 0, vec![on(0, 4, vec![0; 4])])),
+                // Another scene, or one stopped there: not listed.
+                report(
+                    "a",
+                    0,
+                    &overview("a:1", 0, vec![scene("s2", SceneState::Running, 0)]),
+                ),
+            ],
+            &live,
+        );
+        let got: Vec<(Option<&str>, bool, &[u64])> = hosts
+            .iter()
+            .map(|h| {
+                (
+                    h.instance_id.as_deref(),
+                    h.stale,
+                    h.figures.events.as_slice(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Some("b"), false, &[5, 6][..]),
+                (Some("a"), true, &[1, 2][..])
+            ]
+        );
+        assert_eq!(hosts[0].sample_time, 99_500);
     }
 
     #[test]

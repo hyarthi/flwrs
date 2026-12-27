@@ -21,18 +21,21 @@
 //! scoped by store name: stores sharing a schema never touch each other's
 //! queues. Spill queues are written with `synchronous_commit = off`.
 //!
-//! In cluster mode queues are fenced ([`Fence`]): `scene_fences` keeps the
-//! highest scene-lease epoch seen per scene; opening a queue or preparing
-//! its scene raises it (or is refused under a lower one), and each write of
-//! a fenced queue first reads it `FOR SHARE` in its transaction, so a raise
-//! waits for writes under way and every later write of the old owner is
-//! refused.
+//! In cluster mode queues are fenced ([`Fence`]): `slot_fences` keeps the
+//! highest lease epoch seen per scene and slot (rows carry their slot);
+//! opening a queue, preparing its scene or taking slots over raises them (or
+//! is refused under a lower one), and each write of a fenced queue first
+//! reads its slots' fences `FOR SHARE` in its transaction, so a raise waits
+//! for writes under way and every later write of the old owner is refused.
+//! The registry names the instance that opened each queue (`owner`), so a
+//! spread scene's fresh start adopts only its own instance's queues, and
+//! collection knows a gone instance's.
 
 use super::codec::{decode, encode_header};
 use super::index::{LIST_CHUNK, Listing};
 use super::store::{
-    Durability, Fence, LiveQueues, Opened, QueueBackend, QueueId, QueueStore, Row, Stored,
-    StoredQueue,
+    Adopted, Durability, Fence, Fencing, LiveQueues, Opened, QueueBackend, QueueId, QueueStore,
+    Row, Stored, StoredQueue, claimed, fenced, standing, write_slots,
 };
 use crate::modules::director::config::QueueTables;
 use crate::modules::hub::wire::DataEvent;
@@ -57,12 +60,35 @@ CREATE TABLE IF NOT EXISTS queues (
 );
 ALTER TABLE queues ADD COLUMN IF NOT EXISTS layout TEXT NOT NULL DEFAULT 'shared'
     CHECK (layout IN ('shared', 'per_queue'));
+ALTER TABLE queues ADD COLUMN IF NOT EXISTS owner TEXT;
 CREATE INDEX IF NOT EXISTS queues__node_idx ON queues (store, scene_id, node_id);
-CREATE TABLE IF NOT EXISTS scene_fences (
+CREATE TABLE IF NOT EXISTS pull_queues (
+    id       BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     store    TEXT   NOT NULL,
     scene_id TEXT   NOT NULL,
-    epoch    BIGINT NOT NULL,
-    PRIMARY KEY (store, scene_id)
+    node_id  TEXT   NOT NULL,
+    layout   TEXT   NOT NULL CHECK (layout IN ('shared', 'per_queue')),
+    UNIQUE (store, scene_id, node_id)
+);
+CREATE TABLE IF NOT EXISTS pull_fences (
+    queue_id BIGINT  NOT NULL REFERENCES pull_queues (id) ON DELETE CASCADE,
+    part     INTEGER NOT NULL,
+    epoch    BIGINT  NOT NULL,
+    PRIMARY KEY (queue_id, part)
+);
+CREATE TABLE IF NOT EXISTS pull_readers (
+    queue_id BIGINT NOT NULL REFERENCES pull_queues (id) ON DELETE CASCADE,
+    reader      TEXT        NOT NULL,
+    seq         BIGINT      NOT NULL,
+    update_time TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (queue_id, reader)
+);
+CREATE TABLE IF NOT EXISTS slot_fences (
+    store    TEXT    NOT NULL,
+    scene_id TEXT    NOT NULL,
+    slot     INTEGER NOT NULL,
+    epoch    BIGINT  NOT NULL,
+    PRIMARY KEY (store, scene_id, slot)
 );
 ";
 
@@ -70,21 +96,38 @@ CREATE TABLE IF NOT EXISTS scene_fences (
 /// tables needs made for it beforehand (with [`REGISTRY`]).
 pub(crate) const SHARED_TABLES: &str = "
 CREATE TABLE IF NOT EXISTS durable_events (
-    queue_id     BIGINT NOT NULL REFERENCES queues (id) ON DELETE CASCADE,
-    seq          BIGINT NOT NULL DEFAULT nextval('queue_seq'),
-    enqueue_time BIGINT NOT NULL,
-    size         BIGINT NOT NULL,
-    header       BYTEA  NOT NULL,
-    event        BYTEA  NOT NULL,
+    queue_id     BIGINT  NOT NULL REFERENCES queues (id) ON DELETE CASCADE,
+    seq          BIGINT  NOT NULL DEFAULT nextval('queue_seq'),
+    enqueue_time BIGINT  NOT NULL,
+    size         BIGINT  NOT NULL,
+    header       BYTEA   NOT NULL,
+    event        BYTEA   NOT NULL,
+    slot         INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (queue_id, seq)
 );
 CREATE UNLOGGED TABLE IF NOT EXISTS spill_events (
-    queue_id     BIGINT NOT NULL,
-    seq          BIGINT NOT NULL DEFAULT nextval('queue_seq'),
-    enqueue_time BIGINT NOT NULL,
-    size         BIGINT NOT NULL,
-    header       BYTEA  NOT NULL,
-    event        BYTEA  NOT NULL,
+    queue_id     BIGINT  NOT NULL,
+    seq          BIGINT  NOT NULL DEFAULT nextval('queue_seq'),
+    enqueue_time BIGINT  NOT NULL,
+    size         BIGINT  NOT NULL,
+    header       BYTEA   NOT NULL,
+    event        BYTEA   NOT NULL,
+    slot         INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (queue_id, seq)
+);
+ALTER TABLE durable_events ADD COLUMN IF NOT EXISTS slot INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE spill_events ADD COLUMN IF NOT EXISTS slot INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS pull_events (
+    queue_id     BIGINT      NOT NULL REFERENCES pull_queues (id) ON DELETE CASCADE,
+    seq          BIGINT      NOT NULL DEFAULT nextval('queue_seq'),
+    enqueue_time BIGINT      NOT NULL,
+    size         BIGINT      NOT NULL,
+    header       BYTEA       NOT NULL,
+    event        BYTEA       NOT NULL,
+    attempt      INTEGER     NOT NULL,
+    visible_time TIMESTAMPTZ NOT NULL DEFAULT now(),
+    lease_token  TEXT,
+    part         INTEGER     NOT NULL DEFAULT 0,
     PRIMARY KEY (queue_id, seq)
 );
 ";
@@ -101,76 +144,107 @@ fn pg(e: impl Into<StoreError>) -> StoreError {
     e.into()
 }
 
-fn layout_name(tables: QueueTables) -> &'static str {
+pub(super) fn layout_name(tables: QueueTables) -> &'static str {
     match tables {
         QueueTables::PerQueue => "per_queue",
         QueueTables::Shared => "shared",
     }
 }
 
-/// A fenced queue's scene and the epoch its writes go under.
+/// A fenced queue's store and scene, and what fences it.
 #[derive(Clone, Debug)]
 struct FenceKey {
     store: String,
     scene: String,
-    epoch: i64,
+    fencing: Fencing,
 }
 
-fn fenced(scene: &str, ours: i64, theirs: Option<i64>) -> StoreError {
-    StoreError::Fenced(match theirs {
-        Some(theirs) => format!(
-            "scene {scene}'s queues are written under lease epoch {theirs} now, this instance's is {ours}: \
-             the scene runs on another instance"
-        ),
-        None if ours < 1 => format!("this instance holds no lease on scene {scene}"),
-        None => format!("scene {scene}'s queues are gone"),
-    })
-}
-
-/// Raises the scene's fence to `epoch` (in the caller's transaction, which
-/// then holds it until it ends), or refuses a lower one.
+/// Raises the fences of the slots `fencing` names (in the caller's
+/// transaction, which then holds them until it ends), or refuses if any is
+/// higher already. [`Fencing::Epoch`] raises every slot the scene has a
+/// fence for (slot 0 at least).
 async fn claim(
     c: &impl GenericClient,
     store: &str,
     scene: &str,
-    epoch: i64,
+    fencing: &Fencing,
 ) -> Result<(), StoreError> {
-    if epoch < 1 {
-        return Err(fenced(scene, epoch, None));
-    }
-    let now: i64 = c
-        .query_one(
-            "INSERT INTO scene_fences (store, scene_id, epoch) VALUES ($1, $2, $3) \
-             ON CONFLICT (store, scene_id) DO UPDATE SET epoch = GREATEST(scene_fences.epoch, EXCLUDED.epoch) \
-             RETURNING epoch",
-            &[&store, &scene, &epoch],
-        )
-        .await
-        .map_err(pg)?
-        .get(0);
-    if now == epoch {
-        Ok(())
-    } else {
-        Err(fenced(scene, epoch, Some(now)))
-    }
+    let wanted: Vec<(i32, i64)> = match fencing {
+        Fencing::Held(_) => fencing.held(),
+        Fencing::Epoch(epoch) => {
+            let mut slots: Vec<i32> = c
+                .query(
+                    "SELECT slot FROM slot_fences WHERE store = $1 AND scene_id = $2",
+                    &[&store, &scene],
+                )
+                .await
+                .map_err(pg)?
+                .iter()
+                .map(|r| r.get(0))
+                .collect();
+            if !slots.contains(&0) {
+                slots.push(0);
+            }
+            slots.into_iter().map(|slot| (slot, *epoch)).collect()
+        }
+    };
+    claim_slots(c, store, scene, &wanted).await
 }
 
-/// Whether the fence still stands at the key's epoch; read `FOR SHARE`, so
-/// it can't be raised before the caller's transaction ends.
-async fn check(c: &impl GenericClient, key: &FenceKey) -> Result<(), StoreError> {
-    let now: Option<i64> = c
-        .query_opt(
-            "SELECT epoch FROM scene_fences WHERE store = $1 AND scene_id = $2 FOR SHARE",
-            &[&key.store, &key.scene],
+/// Raises the fences of `slots` to their epochs (see [`claim`]).
+async fn claim_slots(
+    c: &impl GenericClient,
+    store: &str,
+    scene: &str,
+    slots: &[(i32, i64)],
+) -> Result<(), StoreError> {
+    if slots.is_empty() {
+        return Ok(());
+    }
+    // Nothing raised under no lease.
+    if let Some((slot, epoch)) = slots.iter().find(|(_, e)| *e < 1) {
+        return Err(fenced(scene, *slot, *epoch, None));
+    }
+    let (numbers, epochs): (Vec<i32>, Vec<i64>) = slots.iter().copied().unzip();
+    let now: Vec<(i32, i64)> = c
+        .query(
+            "INSERT INTO slot_fences (store, scene_id, slot, epoch) \
+             SELECT $1, $2, s, e FROM unnest($3::int[], $4::bigint[]) AS t(s, e) ORDER BY s \
+             ON CONFLICT (store, scene_id, slot) DO UPDATE SET epoch = GREATEST(slot_fences.epoch, EXCLUDED.epoch) \
+             RETURNING slot, epoch",
+            &[&store, &scene, &numbers, &epochs],
         )
         .await
         .map_err(pg)?
-        .map(|r| r.get(0));
-    if now == Some(key.epoch) {
-        Ok(())
-    } else {
-        Err(fenced(&key.scene, key.epoch, now))
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    claimed(scene, slots, &now)
+}
+
+/// Whether the fences of `slots` still stand at their epochs; read `FOR
+/// SHARE`, so they can't be raised before the caller's transaction ends.
+async fn check(
+    c: &impl GenericClient,
+    key: &FenceKey,
+    slots: &[(i32, i64)],
+) -> Result<(), StoreError> {
+    if slots.is_empty() {
+        return Ok(());
     }
+    let numbers: Vec<i32> = slots.iter().map(|(s, _)| *s).collect();
+    let now: Vec<(i32, i64)> = c
+        .query(
+            "SELECT slot, epoch FROM slot_fences WHERE store = $1 AND scene_id = $2 AND slot = ANY($3) \
+             ORDER BY slot FOR SHARE",
+            &[&key.store, &key.scene, &numbers],
+        )
+        .await
+        .map_err(pg)?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    standing(&key.scene, slots, &now)
 }
 
 /// Where a queue's events are, as SQL fragments (the id is ours, from the
@@ -211,13 +285,27 @@ impl Place {
     /// The column list and value prefix of an insert.
     fn insert(&self) -> (&'static str, String) {
         if self.per_queue {
-            ("(enqueue_time, size, header, event)", String::new())
+            ("(enqueue_time, size, header, event, slot)", String::new())
         } else {
             (
-                "(queue_id, enqueue_time, size, header, event)",
+                "(queue_id, enqueue_time, size, header, event, slot)",
                 format!("{}, ", self.id),
             )
         }
+    }
+
+    /// A per-queue table made before rows carried their slot gets the
+    /// column (every row then in slot 0, as such a queue's were).
+    async fn ensure_slot(&self, c: &impl GenericClient) -> Result<(), StoreError> {
+        if !self.per_queue {
+            return Ok(());
+        }
+        c.batch_execute(&format!(
+            "ALTER TABLE {} ADD COLUMN IF NOT EXISTS slot INTEGER NOT NULL DEFAULT 0",
+            self.table()
+        ))
+        .await
+        .map_err(pg)
     }
 
     /// Creates its table (per-queue layout).
@@ -233,7 +321,8 @@ impl Place {
                 enqueue_time BIGINT NOT NULL,
                 size         BIGINT NOT NULL,
                 header       BYTEA  NOT NULL,
-                event        BYTEA  NOT NULL
+                event        BYTEA  NOT NULL,
+                slot         INTEGER NOT NULL DEFAULT 0
             );
             COMMENT ON TABLE {table} IS '{}';",
             describe.replace('\'', "''")
@@ -285,10 +374,10 @@ impl Place {
 
 /// A Postgres store's node queues.
 pub(crate) struct PostgresQueues {
-    name: String,
+    pub(super) name: String,
     store: PostgresStore,
     schema: String,
-    tables: QueueTables,
+    pub(super) tables: QueueTables,
     pool: OnceCell<Pool>,
 }
 
@@ -304,7 +393,7 @@ impl PostgresQueues {
     }
 
     /// The pool (opened by `init`, or on first use).
-    async fn pool(&self) -> Result<&Pool, StoreError> {
+    pub(super) async fn pool(&self) -> Result<&Pool, StoreError> {
         self.pool
             .get_or_try_init(|| flwrs_core::postgres::open(&self.store, &self.schema))
             .await
@@ -316,12 +405,12 @@ impl PostgresQueues {
         &self,
         filter: &str,
         params: &[&(dyn ToSql + Sync)],
-        claim_first: Option<(&str, i64)>,
+        claim_first: Option<(&str, &Fencing)>,
     ) -> Result<u64, StoreError> {
         let mut client = self.pool().await?.get().await.map_err(pg)?;
         let tx = client.transaction().await.map_err(pg)?;
-        if let Some((scene, epoch)) = claim_first {
-            claim(&tx, &self.name, scene, epoch).await?;
+        if let Some((scene, fencing)) = claim_first {
+            claim(&tx, &self.name, scene, fencing).await?;
         }
         let places: Vec<Place> = tx
             .query(
@@ -351,9 +440,14 @@ impl PostgresQueues {
             .query_one(
                 "SELECT to_regclass('queue_seq') IS NOT NULL \
                      AND to_regclass('durable_events') IS NOT NULL AND to_regclass('spill_events') IS NOT NULL \
-                     AND to_regclass('scene_fences') IS NOT NULL \
-                     AND EXISTS (SELECT 1 FROM information_schema.columns \
-                         WHERE table_schema = current_schema() AND table_name = 'queues' AND column_name = 'layout')",
+                     AND to_regclass('slot_fences') IS NOT NULL \
+                     AND to_regclass('pull_queues') IS NOT NULL AND to_regclass('pull_events') IS NOT NULL \
+                     AND to_regclass('pull_fences') IS NOT NULL AND to_regclass('pull_readers') IS NOT NULL \
+                     AND (SELECT COUNT(*) = 4 FROM information_schema.columns \
+                         WHERE table_schema = current_schema() AND ( \
+                             (table_name = 'queues' AND column_name IN ('layout', 'owner')) \
+                             OR (table_name = 'durable_events' AND column_name = 'slot') \
+                             OR (table_name = 'pull_events' AND column_name = 'part')))",
                 &[],
             )
             .await
@@ -366,6 +460,10 @@ impl PostgresQueues {
 impl QueueBackend for PostgresQueues {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn pull(&self) -> Option<&dyn super::pull::PullBackend> {
+        Some(self)
     }
 
     async fn init(&self) -> Result<(), StoreError> {
@@ -417,7 +515,7 @@ impl QueueBackend for PostgresQueues {
             let client = self.pool().await?.get().await.map_err(pg)?;
             client
                 .execute(
-                    "DELETE FROM scene_fences WHERE store = $1 AND NOT (scene_id = ANY($2))",
+                    "DELETE FROM slot_fences WHERE store = $1 AND NOT (scene_id = ANY($2))",
                     &[&self.name, &live],
                 )
                 .await
@@ -453,10 +551,17 @@ impl QueueBackend for PostgresQueues {
         self.drop_where(
             "scene_id = $2 AND NOT (node_id = ANY($3) AND durable)",
             &[&self.name, &scene, &keep],
-            fence.map(|epoch| (scene, epoch)),
+            fence.as_ref().map(|f| (scene, f)),
         )
         .await?;
         Ok(())
+    }
+
+    async fn claim_slots(&self, scene: &str, slots: &[(i32, i64)]) -> Result<(), StoreError> {
+        let mut client = self.pool().await?.get().await.map_err(pg)?;
+        let tx = client.transaction().await.map_err(pg)?;
+        claim_slots(&tx, &self.name, scene, slots).await?;
+        tx.commit().await.map_err(pg)
     }
 
     async fn open(
@@ -471,15 +576,19 @@ impl QueueBackend for PostgresQueues {
         let pool = self.pool().await?.clone();
         let mut client = pool.get().await.map_err(pg)?;
         let tx = client.transaction().await.map_err(pg)?;
-        if let Some(epoch) = queue.fence {
-            claim(&tx, &self.name, &queue.scene, epoch).await?;
+        if let Some(fencing) = &queue.fence {
+            claim(&tx, &self.name, &queue.scene, fencing).await?;
         }
+        // A spread scene's other instances run their own queues of the
+        // node: only this one's earlier ones are adopted whole.
+        let owner: Option<&str> = queue.spread.then_some(()).and(queue.owner.as_deref());
         let existing: Vec<Place> = if adopt {
             tx.query(
                 "SELECT id, durable, layout FROM queues \
                  WHERE store = $1 AND scene_id = $2 AND node_id = $3 AND durable = $4 \
+                     AND ($5::text IS NULL OR owner = $5) \
                  ORDER BY id FOR UPDATE",
-                &[&self.name, &queue.scene, &queue.node, &durable],
+                &[&self.name, &queue.scene, &queue.node, &durable, &owner],
             )
             .await
             .map_err(pg)?
@@ -498,9 +607,16 @@ impl QueueBackend for PostgresQueues {
             _ => {
                 let id: i64 = tx
                     .query_one(
-                        "INSERT INTO queues (store, scene_id, node_id, durable, layout) \
-                         VALUES ($1, $2, $3, $4, $5) RETURNING id",
-                        &[&self.name, &queue.scene, &queue.node, &durable, &layout],
+                        "INSERT INTO queues (store, scene_id, node_id, durable, layout, owner) \
+                         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+                        &[
+                            &self.name,
+                            &queue.scene,
+                            &queue.node,
+                            &durable,
+                            &layout,
+                            &queue.owner,
+                        ],
                     )
                     .await
                     .map_err(pg)?
@@ -519,11 +635,13 @@ impl QueueBackend for PostgresQueues {
             }
         };
         // Merged in order, renumbered after the target's own rows.
+        place.ensure_slot(&tx).await?;
         let (columns, prefix) = place.insert();
         for other in &merge {
+            other.ensure_slot(&tx).await?;
             tx.execute(
                 &format!(
-                    "INSERT INTO {} {columns} SELECT {prefix}enqueue_time, size, header, event \
+                    "INSERT INTO {} {columns} SELECT {prefix}enqueue_time, size, header, event, slot \
                      FROM {} WHERE {} ORDER BY seq",
                     place.table(),
                     other.table(),
@@ -557,11 +675,8 @@ impl QueueBackend for PostgresQueues {
                 pool,
                 place,
                 describe,
-                queue.fence.map(|epoch| FenceKey {
-                    store: self.name.clone(),
-                    scene: queue.scene.clone(),
-                    epoch,
-                }),
+                queue,
+                self.name.clone(),
             )),
         })
     }
@@ -575,37 +690,54 @@ impl QueueBackend for PostgresQueues {
         self.drop_where(
             "scene_id = $2 AND ($3::text IS NULL OR node_id = $3)",
             &[&self.name, &scene, &node],
-            fence.map(|epoch| (scene, epoch)),
+            fence.as_ref().map(|f| (scene, f)),
         )
         .await
     }
 
     async fn stored(&self) -> Result<Stored, StoreError> {
         let client = self.pool().await?.get().await.map_err(pg)?;
-        let queues = client
+        let rows = client
             .query(
-                "SELECT id, scene_id, node_id, durable FROM queues WHERE store = $1 ORDER BY id",
+                "SELECT id, scene_id, node_id, durable, owner, layout FROM queues \
+                 WHERE store = $1 ORDER BY id",
                 &[&self.name],
             )
             .await
-            .map_err(pg)?
-            .iter()
-            .map(|r| StoredQueue {
+            .map_err(pg)?;
+        let mut queues = Vec::with_capacity(rows.len());
+        for r in rows {
+            let place = Place::from_row(r.get(0), r.get(3), r.get(5));
+            // A table gone meanwhile (dropped by its owner) counts as empty.
+            let empty = client
+                .query_one(
+                    &format!(
+                        "SELECT NOT EXISTS (SELECT 1 FROM {} WHERE {})",
+                        place.table(),
+                        place.scope()
+                    ),
+                    &[],
+                )
+                .await
+                .map_or(true, |row| row.get(0));
+            queues.push(StoredQueue {
                 id: r.get(0),
                 scene: r.get(1),
                 node: r.get(2),
                 durable: r.get(3),
-            })
-            .collect();
+                owner: r.get(4),
+                empty,
+            });
+        }
         let fences = client
             .query(
-                "SELECT scene_id, epoch FROM scene_fences WHERE store = $1",
+                "SELECT scene_id, slot, epoch FROM slot_fences WHERE store = $1 ORDER BY scene_id, slot",
                 &[&self.name],
             )
             .await
             .map_err(pg)?
             .iter()
-            .map(|r| (r.get(0), r.get(1)))
+            .map(|r| (r.get(0), r.get(1), r.get(2)))
             .collect();
         Ok(Stored { queues, fences })
     }
@@ -613,7 +745,7 @@ impl QueueBackend for PostgresQueues {
     async fn collect(
         &self,
         queues: &[StoredQueue],
-        fences: &[(String, i64)],
+        fences: &[(String, i32, i64)],
     ) -> Result<u64, StoreError> {
         let ids: Vec<i64> = queues.iter().map(|q| q.id).collect();
         let dropped = if ids.is_empty() {
@@ -623,14 +755,16 @@ impl QueueBackend for PostgresQueues {
                 .await?
         };
         if !fences.is_empty() {
-            let (scenes, epochs): (Vec<&str>, Vec<i64>) =
-                fences.iter().map(|(s, e)| (s.as_str(), *e)).unzip();
+            let scenes: Vec<&str> = fences.iter().map(|(s, _, _)| s.as_str()).collect();
+            let slots: Vec<i32> = fences.iter().map(|(_, s, _)| *s).collect();
+            let epochs: Vec<i64> = fences.iter().map(|(_, _, e)| *e).collect();
             let client = self.pool().await?.get().await.map_err(pg)?;
             client
                 .execute(
-                    "DELETE FROM scene_fences f USING unnest($2::text[], $3::bigint[]) AS g(scene_id, epoch) \
-                     WHERE f.store = $1 AND f.scene_id = g.scene_id AND f.epoch = g.epoch",
-                    &[&self.name, &scenes, &epochs],
+                    "DELETE FROM slot_fences f \
+                     USING unnest($2::text[], $3::int[], $4::bigint[]) AS g(scene_id, slot, epoch) \
+                     WHERE f.store = $1 AND f.scene_id = g.scene_id AND f.slot = g.slot AND f.epoch = g.epoch",
+                    &[&self.name, &scenes, &slots, &epochs],
                 )
                 .await
                 .map_err(pg)?;
@@ -649,7 +783,7 @@ impl QueueBackend for PostgresQueues {
             let client = self.pool().await?.get().await.map_err(pg)?;
             client
                 .execute(
-                    "DELETE FROM scene_fences WHERE store = $1 AND scene_id = $2",
+                    "DELETE FROM slot_fences WHERE store = $1 AND scene_id = $2",
                     &[&self.name, &scene],
                 )
                 .await
@@ -675,10 +809,15 @@ impl QueueBackend for PostgresQueues {
 struct PostgresQueue {
     pool: Pool,
     place: Place,
+    /// The store, scene and node, for slots taken over.
+    store_name: String,
+    scene: String,
+    node: String,
     /// Cluster mode: checked by every write.
     fence: Option<FenceKey>,
-    /// Refused once: every later write is too, without asking.
-    fenced_off: std::sync::atomic::AtomicBool,
+    /// Slots (at their epochs) refused once: every later write of theirs
+    /// is too, without asking.
+    fenced_off: parking_lot::Mutex<HashSet<(i32, i64)>>,
     describe: String,
     insert: String,
     read_range: String,
@@ -688,14 +827,15 @@ struct PostgresQueue {
 }
 
 impl PostgresQueue {
-    fn new(pool: Pool, place: Place, describe: String, fence: Option<FenceKey>) -> Self {
+    fn new(pool: Pool, place: Place, describe: String, queue: &QueueId, store: String) -> Self {
         let (table, scope) = (place.table(), place.scope());
         let (columns, prefix) = place.insert();
         Self {
             insert: format!(
                 "INSERT INTO {table} {columns} \
-                 SELECT {prefix}$1, s, h, e FROM unnest($2::bigint[], $3::bytea[], $4::bytea[]) \
-                     WITH ORDINALITY AS t(s, h, e, i) ORDER BY i \
+                 SELECT {prefix}$1, s, h, e, l \
+                 FROM unnest($2::bigint[], $3::bytea[], $4::bytea[], $5::int[]) \
+                     WITH ORDINALITY AS t(s, h, e, l, i) ORDER BY i \
                  RETURNING seq"
             ),
             read_range: format!(
@@ -710,30 +850,71 @@ impl PostgresQueue {
             describe: format!("{describe} ({table})"),
             pool,
             place,
-            fence,
-            fenced_off: std::sync::atomic::AtomicBool::new(false),
+            fence: queue.fence.clone().map(|fencing| FenceKey {
+                store: store.clone(),
+                scene: queue.scene.clone(),
+                fencing,
+            }),
+            store_name: store,
+            scene: queue.scene.clone(),
+            node: queue.node.clone(),
+            fenced_off: parking_lot::Mutex::new(HashSet::new()),
         }
     }
 
-    /// Before a write, in its transaction: the fence still stands (nothing
-    /// to check without one).
-    async fn check_fence(&self, c: &impl GenericClient) -> Result<(), StoreError> {
+    /// The slots every write but an append checks: those held (or the
+    /// scene's one epoch).
+    fn held_slots(&self) -> Vec<(i32, i64)> {
+        match &self.fence {
+            None => vec![],
+            Some(FenceKey {
+                fencing: Fencing::Epoch(epoch),
+                ..
+            }) => vec![(0, *epoch)],
+            Some(key) => key.fencing.held(),
+        }
+    }
+
+    /// Before a write, in its transaction: the fences of `slots` still
+    /// stand (nothing to check without a fence).
+    async fn check_fence(
+        &self,
+        c: &impl GenericClient,
+        slots: &[(i32, i64)],
+    ) -> Result<(), StoreError> {
         let Some(key) = &self.fence else {
             return Ok(());
         };
-        use std::sync::atomic::Ordering::Relaxed;
-        if self.fenced_off.load(Relaxed) {
-            return Err(fenced(&key.scene, key.epoch, None));
+        if let Some((slot, epoch)) = {
+            let off = self.fenced_off.lock();
+            slots.iter().find(|s| off.contains(s)).copied()
+        } {
+            return Err(fenced(&key.scene, slot, epoch, None));
         }
-        let checked = check(c, key).await;
+        let checked = check(c, key, slots).await;
         if let Err(StoreError::Fenced(_)) = &checked {
-            self.fenced_off.store(true, Relaxed);
+            // Each refused one, read again: what's no longer ours.
+            let numbers: Vec<i32> = slots.iter().map(|(s, _)| *s).collect();
+            let now: Vec<(i32, i64)> = c
+                .query(
+                    "SELECT slot, epoch FROM slot_fences WHERE store = $1 AND scene_id = $2 AND slot = ANY($3)",
+                    &[&key.store, &key.scene, &numbers],
+                )
+                .await
+                .map(|rows| rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+                .unwrap_or_default();
+            let mut off = self.fenced_off.lock();
+            for pair in slots {
+                if !now.contains(pair) {
+                    off.insert(*pair);
+                }
+            }
         }
         checked
     }
 
     /// Runs one statement as a write: alone without a fence, else in a
-    /// transaction after the fence's check.
+    /// transaction after the held slots' fences are checked.
     async fn write(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<(), StoreError> {
         let mut client = self.pool.get().await.map_err(pg)?;
         if self.fence.is_none() {
@@ -742,7 +923,7 @@ impl PostgresQueue {
             return Ok(());
         }
         let tx = client.transaction().await.map_err(pg)?;
-        self.check_fence(&tx).await?;
+        self.check_fence(&tx, &self.held_slots()).await?;
         let statement = tx.prepare_cached(sql).await.map_err(pg)?;
         tx.execute(&statement, params).await.map_err(pg)?;
         tx.commit().await.map_err(pg)
@@ -765,9 +946,18 @@ impl QueueStore for PostgresQueue {
             .collect();
         let headers: Vec<Vec<u8>> = batch.iter().map(|(e, _)| encode_header(e)).collect();
         let bodies: Vec<&[u8]> = batch.iter().map(|(e, _)| &e.body[..]).collect();
+        let fencing = self.fence.as_ref().map(|k| &k.fencing);
+        let slots: Vec<i32> = batch
+            .iter()
+            .map(|(e, _)| super::store::slot_and_epoch(fencing, e).0)
+            .collect();
+        let checked = match &self.fence {
+            Some(key) => write_slots(&key.scene, &key.fencing, batch)?,
+            None => vec![],
+        };
         let mut client = self.pool.get().await.map_err(pg)?;
         let tx = client.transaction().await.map_err(pg)?;
-        self.check_fence(&tx).await?;
+        self.check_fence(&tx, &checked).await?;
         if !self.place.durable {
             // Overflow only: no need to wait for the flush.
             tx.batch_execute("SET LOCAL synchronous_commit = off")
@@ -776,7 +966,7 @@ impl QueueStore for PostgresQueue {
         }
         let statement = tx.prepare_cached(&self.insert).await.map_err(pg)?;
         let mut seqs: Vec<i64> = tx
-            .query(&statement, &[&now, &sizes, &headers, &bodies])
+            .query(&statement, &[&now, &sizes, &headers, &bodies, &slots])
             .await
             .map_err(pg)?
             .iter()
@@ -869,7 +1059,7 @@ impl QueueStore for PostgresQueue {
         let truncated = async {
             let mut client = self.pool.get().await.map_err(pg)?;
             let tx = client.transaction().await.map_err(pg)?;
-            self.check_fence(&tx).await?;
+            self.check_fence(&tx, &self.held_slots()).await?;
             let size: i64 = tx
                 .query_one(&format!("SELECT pg_total_relation_size('{table}')"), &[])
                 .await
@@ -895,7 +1085,7 @@ impl QueueStore for PostgresQueue {
         let dropped = async {
             let mut client = self.pool.get().await.map_err(pg)?;
             let tx = client.transaction().await.map_err(pg)?;
-            self.check_fence(&tx).await?;
+            self.check_fence(&tx, &self.held_slots()).await?;
             self.place.drop(&tx).await?;
             tx.commit().await.map_err(pg)
         }
@@ -903,6 +1093,62 @@ impl QueueStore for PostgresQueue {
         if let Err(err) = dropped {
             log::warn!("Queue {}: couldn't drop it: {err}", self.describe);
         }
+    }
+
+    async fn adopt_slots(&self, slots: &[(i32, i64)]) -> Result<Adopted, StoreError> {
+        if slots.is_empty() || !self.place.durable {
+            return Ok(Adopted::default());
+        }
+        let mut client = self.pool.get().await.map_err(pg)?;
+        let tx = client.transaction().await.map_err(pg)?;
+        self.check_fence(&tx, slots).await?;
+        let others: Vec<Place> = tx
+            .query(
+                "SELECT id, durable, layout FROM queues \
+                 WHERE store = $1 AND scene_id = $2 AND node_id = $3 AND durable AND id <> $4 \
+                 ORDER BY id FOR UPDATE",
+                &[&self.store_name, &self.scene, &self.node, &self.place.id],
+            )
+            .await
+            .map_err(pg)?
+            .iter()
+            .map(|r| Place::from_row(r.get(0), r.get(1), r.get(2)))
+            .collect();
+        let numbers: Vec<i32> = slots.iter().map(|(s, _)| *s).collect();
+        let (columns, prefix) = self.place.insert();
+        let mut adopted = Adopted::default();
+        for other in &others {
+            other.ensure_slot(&tx).await?;
+            // Moved in their order, renumbered after this queue's rows.
+            let moved = tx
+                .query(
+                    &format!(
+                        "WITH moved AS (DELETE FROM {} WHERE {} AND slot = ANY($1) \
+                             RETURNING seq, enqueue_time, size, header, event, slot) \
+                         INSERT INTO {} {columns} \
+                         SELECT {prefix}enqueue_time, size, header, event, slot FROM moved ORDER BY seq \
+                         RETURNING seq, size, slot",
+                        other.table(),
+                        other.scope(),
+                        self.place.table()
+                    ),
+                    &[&numbers],
+                )
+                .await
+                .map_err(pg)?;
+            for r in moved {
+                let (seq, size, slot): (i64, i64, i32) = (r.get(0), r.get(1), r.get(2));
+                *adopted
+                    .by_slot
+                    .entry(u32::try_from(slot).unwrap_or(0))
+                    .or_default() += 1;
+                adopted.rows += 1;
+                adopted.bytes += u64::try_from(size).unwrap_or(0);
+                adopted.max_seq = adopted.max_seq.max(seq);
+            }
+        }
+        tx.commit().await.map_err(pg)?;
+        Ok(adopted)
     }
 }
 
@@ -926,6 +1172,8 @@ mod tests {
             scene: scene.into(),
             node: node.into(),
             fence: None,
+            owner: None,
+            spread: false,
         }
     }
 
@@ -958,6 +1206,24 @@ mod tests {
             backend("b", &schema, tables).await?,
             schema,
         ))
+    }
+
+    /// The per-queue pull tables in the backend's schema.
+    async fn pull_tables(q: &PostgresQueues) -> Vec<String> {
+        let client = q.pool().await.unwrap().get().await.unwrap();
+        client
+            .query(
+                "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = current_schema() AND c.relkind = 'r' AND c.relname LIKE 'pull\\_%' \
+                 AND c.relname NOT IN ('pull_queues', 'pull_events', 'pull_fences', 'pull_readers') \
+                 ORDER BY c.relname",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
     }
 
     /// The per-queue tables in the backend's schema.
@@ -1189,7 +1455,45 @@ mod tests {
                 return;
             };
             let new = backend("s", &schema, tables).await.unwrap();
-            super::super::store::check_fencing(&old, &new).await;
+            super::super::store::check_fencing(&old, &new, true).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn pull_queues_lease_and_return_their_rows() {
+        use super::super::pull::PullBackend;
+        for tables in LAYOUTS {
+            let schema = fresh_schema();
+            let Some(a) = backend("s", &schema, tables).await else {
+                return;
+            };
+            let b = backend("s", &schema, tables).await.unwrap();
+            super::super::pull::check_pull(&a, &b, true).await;
+            // The layout: a table of its own only per queue (and gone with it).
+            let q = a
+                .open_pull("scene", "node", &super::super::pull::PullMode::Shared)
+                .await
+                .unwrap();
+            let made = !pull_tables(&a).await.is_empty();
+            assert_eq!(
+                made,
+                tables == QueueTables::PerQueue,
+                "a table per queue only per queue"
+            );
+            a.drop_pull(&[q]).await.unwrap();
+            assert!(pull_tables(&a).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn slots_are_fenced_and_taken_over() {
+        for tables in LAYOUTS {
+            let schema = fresh_schema();
+            let Some(a) = backend("s", &schema, tables).await else {
+                return;
+            };
+            let b = backend("s", &schema, tables).await.unwrap();
+            super::super::store::check_slots(&a, &b).await;
         }
     }
 
@@ -1201,7 +1505,7 @@ mod tests {
                 return;
             };
             let new = backend("s", &schema, tables).await.unwrap();
-            super::super::store::check_collecting(&old, &new).await;
+            super::super::store::check_collecting(&old, &new, true).await;
         }
     }
 

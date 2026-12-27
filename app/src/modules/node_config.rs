@@ -75,6 +75,19 @@ pub(crate) struct NodeConfig {
     /// sets its plugin's configured fields itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configurator: Option<RemoteConfigurator>,
+    /// A partitioned scene's source or transform: the key its new traces'
+    /// slots come from, and where it runs (`crate::modules::slots`).
+    /// Changing it alone doesn't restart the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition: Option<crate::modules::slots::NodePartition>,
+    /// A cool scene's node: how many replicas run (else the scene's
+    /// `defaults.replicas`, else one). Changing it alone doesn't restart the
+    /// node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replicas: Option<crate::modules::cool::Replicas>,
+    /// A cool scene's node: how its replicas share its input (`shared`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<crate::modules::cool::Delivery>,
 }
 
 /// A remote node's configurator endpoint: the configurator contract, as a
@@ -301,6 +314,22 @@ pub(crate) struct RuntimeConfig {
     /// max_unacked_bytes`. Reconnects the plugin when changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_unacked_bytes: Option<u64>,
+    /// Cluster mode: what the node needs of its instance; a scene goes only
+    /// where its nodes' requests fit what's left of the instance's
+    /// capacity. `None`: the plugin's default, else nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<Requests>,
+}
+
+/// What a node needs of the instance running it (`runtime.requests`).
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Requests {
+    /// Cores (fractions allowed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
 }
 
 /// Redelivery of events to a plugin that acknowledges them (capability ACKS).
@@ -358,11 +387,35 @@ pub(crate) struct QueueConfig {
     /// hub restarts. `None` = the scene's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable: Option<bool>,
-    /// The store (`[stores.<name>]`) a spill or durable queue keeps its
-    /// events in. `None` = the scene's default, else `[director] queue_store`.
-    /// A deployment choice: manifests' `runtime_defaults` can't set it.
+    /// The store (`[stores.<name>]`) the node's queue keeps its events in,
+    /// whatever its kind, unless a store for its kind is set (below, the
+    /// scene's or the server's). `None` = the scene's `defaults.queue_store`,
+    /// else `[director] queue_store`. A deployment choice: manifests'
+    /// `runtime_defaults` can't set it (nor the three below).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<String>,
+    /// The store of a spill queue (a database or file store, never a
+    /// message broker).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spill_store: Option<String>,
+    /// The store of a durable queue in a hot scene.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable_store: Option<String>,
+    /// The store of a cool scene's shared queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cool_store: Option<String>,
+}
+
+impl QueueConfig {
+    /// The stores the node names.
+    pub(crate) fn store_picks(&self) -> crate::modules::director::queue::picks::StorePicks {
+        crate::modules::director::queue::picks::StorePicks {
+            any: self.store.clone(),
+            spill: self.spill_store.clone(),
+            durable: self.durable_store.clone(),
+            cool: self.cool_store.clone(),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
@@ -407,10 +460,23 @@ pub(crate) struct SceneDefaults {
     /// Default: false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable: Option<bool>,
-    /// The store spill and durable queues keep their events in
-    /// (`runtime.queue.store`). Default: `[director] queue_store`.
+    /// The store node queues keep their events in, whatever their kind,
+    /// unless a store for their kind is set (`runtime.queue.store`).
+    /// Default: `[director] queue_store`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_store: Option<String>,
+    /// The store spill queues keep their events in (a database or file
+    /// store; `runtime.queue.spill_store`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spill_queue_store: Option<String>,
+    /// The store durable queues keep their events in, in a hot scene
+    /// (`runtime.queue.durable_store`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable_queue_store: Option<String>,
+    /// The store a cool scene's shared queues keep their events in
+    /// (`runtime.queue.cool_store`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cool_queue_store: Option<String>,
     /// How remote nodes authenticate (a node's `auth`). Default: `token`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_auth: Option<RemoteAuth>,
@@ -433,13 +499,55 @@ pub(crate) struct SceneDefaults {
     /// never past what's left of that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drain_timeout: Option<String>,
+    /// Cluster mode: names other scenes' `placement` groups refer to
+    /// (`apart_from`, `with`, `spread.among`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Cluster mode: how the scene runs: `hot` (whole on its hosts, each
+    /// running every node for its slots) or `cool` (each node on its own,
+    /// as replicas sharing its queue). Default: `hot`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::modules::slots::SceneMode>,
+    /// Cluster mode: the scene's events hashed into slots spread over
+    /// several hosts. None: one slot, one host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partitioning: Option<crate::modules::slots::Partitioning>,
+    /// A cool scene: its nodes' replicas unless they say (one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replicas: Option<crate::modules::cool::Replicas>,
+}
+
+/// Why a scene tag isn't one: 1–64 lowercase letters, digits, `_` and `-`,
+/// starting with a letter.
+pub(crate) fn tag_problem(tag: &str) -> Option<String> {
+    let mut chars = tag.chars();
+    let ok = tag.len() <= 64
+        && chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    (!ok).then(|| {
+        format!("tag {tag:?}: use 1–64 lowercase letters, digits, _ and -, starting with a letter")
+    })
 }
 
 /// A scene's `drain_timeout` at most this long.
 const MAX_DRAIN_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 
 impl SceneDefaults {
+    /// The stores the scene names for its nodes' queues.
+    pub(crate) fn store_picks(&self) -> crate::modules::director::queue::picks::StorePicks {
+        crate::modules::director::queue::picks::StorePicks {
+            any: self.queue_store.clone(),
+            spill: self.spill_queue_store.clone(),
+            durable: self.durable_queue_store.clone(),
+            cool: self.cool_queue_store.clone(),
+        }
+    }
+
     /// The scene's own drain-move timeout, if it sets a valid one.
+    pub(crate) fn is_cool(&self) -> bool {
+        self.mode == Some(crate::modules::slots::SceneMode::Cool)
+    }
+
     pub(crate) fn drain_timeout(&self) -> Option<Duration> {
         parse_duration(self.drain_timeout.as_deref()?).ok()
     }
@@ -460,11 +568,37 @@ impl SceneDefaults {
                     .collect()
             })
             .unwrap_or_default();
-        if let Some(store) = &self.queue_store
-            && !store_name_valid(store)
-        {
-            problems
-                .push("defaults.queue_store: a store name is letters, digits, '_' and '-'".into());
+        for (key, store) in [
+            ("queue_store", &self.queue_store),
+            ("spill_queue_store", &self.spill_queue_store),
+            ("durable_queue_store", &self.durable_queue_store),
+            ("cool_queue_store", &self.cool_queue_store),
+        ] {
+            if let Some(store) = store
+                && !store_name_valid(store)
+            {
+                problems.push(format!(
+                    "defaults.{key}: a store name is letters, digits, '_' and '-'"
+                ));
+            }
+        }
+        for tag in &self.tags {
+            problems.extend(tag_problem(tag).map(|e| format!("defaults.tags: {e}")));
+        }
+        if self.tags.len() > 32 {
+            problems.push("defaults.tags: at most 32".into());
+        }
+        if let Some(p) = &self.partitioning {
+            problems.extend(p.validate());
+        }
+        if let Some(r) = &self.replicas {
+            problems.extend(r.validate("defaults.replicas"));
+        }
+        if self.is_cool() && self.partitioning.is_some() {
+            problems.push(
+                "defaults.partitioning: a cool scene has none (its nodes' replicas share their queues)"
+                    .into(),
+            );
         }
         if let Some(text) = &self.drain_timeout {
             match parse_duration(text) {
@@ -707,6 +841,18 @@ impl RuntimeConfig {
                 errors.push(format!("{prefix}.{key} must be at least {MIN_FLOW_BYTES}"));
             }
         }
+        if let Some(r) = &self.requests {
+            if let Some(cpu) = r.cpu
+                && !(cpu > 0.0 && cpu <= f64::from(MAX_THREADS))
+            {
+                errors.push(format!(
+                    "{prefix}.requests.cpu must be more than 0 and at most {MAX_THREADS}"
+                ));
+            }
+            if r.memory_bytes == Some(0) {
+                errors.push(format!("{prefix}.requests.memory_bytes must be at least 1"));
+            }
+        }
         if let Some(n) = self.delivery.as_ref().and_then(|d| d.max_attempts)
             && n > MAX_DELIVERY_ATTEMPTS
         {
@@ -743,12 +889,19 @@ impl RuntimeConfig {
                     "{prefix}.queue.spill.refill_watermark must be between 0 and 1"
                 ));
             }
-            if let Some(store) = &queue.store
-                && !store_name_valid(store)
-            {
-                errors.push(format!(
-                    "{prefix}.queue.store: a store name is letters, digits, '_' and '-'"
-                ));
+            for (key, store) in [
+                ("store", &queue.store),
+                ("spill_store", &queue.spill_store),
+                ("durable_store", &queue.durable_store),
+                ("cool_store", &queue.cool_store),
+            ] {
+                if let Some(store) = store
+                    && !store_name_valid(store)
+                {
+                    errors.push(format!(
+                        "{prefix}.queue.{key}: a store name is letters, digits, '_' and '-'"
+                    ));
+                }
             }
         }
         errors
@@ -841,6 +994,15 @@ impl NodeConfig {
     pub(crate) fn validate_own(&self) -> Vec<String> {
         let mut errors = self.runtime.validate("config.runtime");
         errors.extend(crate::modules::inject::validate(&self.inject));
+        if let Some(p) = &self.partition {
+            errors.extend(p.validate());
+        }
+        if let Some(r) = &self.replicas {
+            errors.extend(r.validate("config.replicas"));
+        }
+        if let Some(d) = &self.delivery {
+            errors.extend(d.validate());
+        }
         match self.launch {
             LaunchMode::Local => {
                 if self.token.is_some() {

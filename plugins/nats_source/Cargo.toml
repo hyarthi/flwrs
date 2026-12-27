@@ -1,0 +1,45 @@
+[package]
+name = "flwrs-nats-source"
+description = "flwrs source plugin that turns NATS messages into events: core subjects (queue groups, requests), JetStream consumers (acked once the hub has them), KV bucket changes and object store objects."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+name = "flwrs_nats_source"
+path = "src/lib.rs"
+
+[[bin]]
+name = "flwrs-nats-source"
+path = "src/main.rs"
+
+# The configurator (manifest `configurator`): the settings → the out schema;
+# also the pre-flight check.
+[[bin]]
+name = "flwrs-nats-source-config"
+path = "src/bin/config.rs"
+
+[dependencies]
+flwrs-plugin = { workspace = true, features = ["cli", "tls"] } # bootstrap args; TLS for remote use
+flwrs-plugin-kit = { workspace = true, features = ["nats", "node-state-postgres", "node-state-mysql"] } # node-state: a watch's place kept by the server or in a database
+flwrs-codec = { workspace = true, features = ["avro", "protobuf", "registry"] } # the optional `codec` setting
+flwrs-types.workspace = true # payloads as value trees
+tokio.workspace = true
+futures-util.workspace = true # message streams
+clap.workspace = true
+parking_lot.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+flwrs-plugin = { workspace = true, features = ["package"] }
+flwrs-trellis.workspace = true # tests/trellis.rs: audit and behaviour tests
+jsonschema.workspace = true # the launch-args schema against the settings
+tempfile.workspace = true

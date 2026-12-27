@@ -46,6 +46,9 @@ message MsgCode {
     STATE_OUTBOX = 23;        // StateOutbox           plugin -> hub (capability STATE)
     STATE_COMMIT = 24;        // StateCommit           plugin -> hub (capability STATE)
     STATE_RESULT = 25;        // StateResult           hub -> plugin (capability STATE)
+    SLOT_CLAIM = 26;          // SlotClaim             hub -> plugin (capability SLOTS)
+    SLOT_RELEASE = 27;        // SlotRelease           hub -> plugin (capability SLOTS)
+    SLOT_RELEASED = 28;       // SlotReleased          plugin -> hub (capability SLOTS)
   }
 }
 
@@ -68,7 +71,14 @@ message FrameHeader {
   // Reserved for negotiated features (batching, compression). Must be 0; a
   // receiver treats an unknown bit as a protocol violation.
   uint32 flags = 6;
-  // Field numbers 7 and 8 are planned for clustering (slot id, ownership epoch).
+  // EVENT, with SLOTS: from the hub, the slot the event belongs to (always
+  // set); from the plugin, on an output not linked to an input
+  // (input_seq = 0), the slot it belongs to (unset: none, as without SLOTS).
+  // Every slot named must be one the hub claimed for the plugin.
+  optional uint32 slot = 7;
+  // EVENT from the hub, with SLOTS: the epoch the slot is held at here
+  // (SlotClaim.epoch).
+  uint64 slot_epoch = 8;
 }
 
 // Hub-managed metadata of a data event, carried in FrameHeader.metadata.
@@ -85,6 +95,14 @@ message EventMetadata {
   string origin_node_id = 4;
   // When the original event of the trace entered the hub.
   google.protobuf.Timestamp create_time = 5;
+  // The trace's partition key, as the hub read it from the event that
+  // started it (a partitioned scene's sources), in its canonical bytes.
+  // Empty when the scene isn't partitioned or no key was read.
+  bytes partition_key = 6;
+  // The key's hash: the slot an event belongs to is this modulo the
+  // scene's slot count. Set with partition_key (an integer key is its own
+  // hash); kept along the trace, so outputs stay on their input's slot.
+  optional uint64 partition_hash = 7;
 }
 
 // ---------------------------------------------------------------------------
@@ -129,6 +147,11 @@ message Capability {
     // Byte credit next to event credit (needs CREDITS): Credit.bytes, and a
     // producer sends only while its byte balance is positive.
     CREDIT_BYTES = 8;
+    // Slots: the hub tells the plugin which of its scene's slots it handles
+    // here (SLOT_CLAIM), asks it to let some go (SLOT_RELEASE, answered by
+    // SLOT_RELEASED), and names each event's slot (FrameHeader.slot); state
+    // requests (STATE) name their slot. For plugins keeping per-slot state.
+    SLOTS = 9;
   }
 }
 
@@ -520,6 +543,10 @@ message Release {
 message StateGet {
   uint64 request_id = 1;
   repeated string keys = 2;
+  // With SLOTS: the slot the request is made for (the event's, or one the
+  // plugin's timers work on); the hub checks it's held here and fences the
+  // request by it. Keys are the node's, whatever the slot. Unset: slot 0.
+  optional uint32 slot = 3;
 }
 
 // Plugin -> hub: the committed, unexpired entries with from <= key < to (by
@@ -530,6 +557,10 @@ message StateScan {
   string from = 2;
   string to = 3;
   uint32 limit = 4;
+  // With SLOTS: the slot the request is made for (the event's, or one the
+  // plugin's timers work on); the hub checks it's held here and fences the
+  // request by it. Keys are the node's, whatever the slot. Unset: slot 0.
+  optional uint32 slot = 5;
 }
 
 // Plugin -> hub: the data recorded with an outbox id (a redelivered event's
@@ -560,6 +591,10 @@ message StateCommit {
   // Empty = no outbox record.
   string outbox_id = 3;
   bytes outbox_data = 4;
+  // With SLOTS: the slot the request is made for (the event's, or one the
+  // plugin's timers work on); the hub checks it's held here and fences the
+  // request by it. Keys are the node's, whatever the slot. Unset: slot 0.
+  optional uint32 slot = 5;
 }
 
 message StateStatus {
@@ -575,6 +610,9 @@ message StateStatus {
     FENCED = 4;
     // The store didn't answer; try again later.
     UNAVAILABLE = 5;
+    // SLOTS: the request's slot isn't the plugin's here (released, or
+    // never claimed); nothing was done.
+    NOT_HELD = 6;
   }
 }
 
@@ -599,4 +637,46 @@ message StateResult {
   // of its keys and values.
   uint64 usage_keys = 8;
   uint64 usage_bytes = 9;
+}
+
+// ---------------------------------------------------------------------------
+// Slots (capability SLOTS)
+// ---------------------------------------------------------------------------
+
+// Slots from `from` up to, not including, `to`.
+message SlotRange {
+  uint32 from = 1;
+  uint32 to = 2;
+}
+
+// Hub -> plugin: the plugin handles these slots here from now on, held at
+// `epoch`. Sent before any event of them; the first right after
+// InitializeResponse, again on every new connection (all slots held then).
+// Claims add up: a slot stays the plugin's until a SlotRelease names it.
+message SlotClaim {
+  // The scene's slot count (an event's slot is its key's hash modulo it).
+  uint32 slots = 1;
+  repeated SlotRange ranges = 2;
+  uint64 epoch = 3;
+  // The node's partition key (dot paths into what it emits), when it's to
+  // emit only what belongs to its slots here (a source the scene runs on
+  // every host, each reading the same input: a table, a folder). Empty: it
+  // emits everything it produces.
+  repeated string key = 4;
+  // The node's partition key as a template instead (Jinja syntax; protocol
+  // section 7.2 says how it's rendered), when its plugin declared it can
+  // filter by one (manifest filter_keys). Empty: none.
+  string key_template = 5;
+}
+
+// Hub -> plugin: stop handling these slots: save what's kept in memory for
+// them, then answer with SlotReleased. No event of them is sent after it.
+message SlotRelease {
+  uint64 request_id = 1;
+  repeated SlotRange ranges = 2;
+}
+
+// Plugin -> hub: the slots of a SlotRelease are let go.
+message SlotReleased {
+  uint64 request_id = 1;
 }

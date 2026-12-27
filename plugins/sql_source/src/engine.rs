@@ -3,13 +3,20 @@
 //! sent as events, up to `max_in_flight` waiting for the hub's answer. What
 //! the hub confirmed is noted in the state file (every second, and at the
 //! end of a run), so a restart goes on after it: each row is sent at least
-//! once. Emit new runs again at once after a run that sent rows (a query
+//! once. Emit new runs again at once after a run that read rows (a query
 //! with a LIMIT catches up in pages).
+//!
+//! On several hosts at once (the server's slot claims carry the node's key),
+//! each host emits only the rows whose key falls in its slots, and keeps its
+//! progress per slot: a slot's cursor or hashes move with the slot. The
+//! query's `:@cursor` is then the lowest of the held slots' cursors, then
+//! where the run has read to.
 
 use crate::settings::{Emit, Settings, Trigger};
 use crate::state::State;
 use flwrs_plugin::plugin::core::Unconfirmed;
 use flwrs_plugin::plugin::error::SourceError;
+use flwrs_plugin::plugin::slots::{Held, Slots};
 use flwrs_plugin::schema::payload::{FieldDefinition, PluginPayload, SchemaDefinition};
 use flwrs_plugin_kit::sql::Described;
 use flwrs_plugin_kit::sql::SqlError;
@@ -20,7 +27,8 @@ use flwrs_plugin_kit::sql::db::Database;
 use flwrs_plugin_kit::sql::params::ParamRef;
 use flwrs_types::value::{Value, coerce_payload};
 use serde_json::Value as Json;
-use std::collections::VecDeque;
+use std::cmp::Ordering as Order;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -134,11 +142,39 @@ impl Plan {
     }
 }
 
-/// What a confirmed event moves on.
+/// What a confirmed event moves on (by slot when filtering, else the
+/// node's: `None`).
 enum Mark {
     None,
-    Cursor(Json),
-    Seen(String, Vec<u8>),
+    Cursor(Option<u32>, Json),
+    Seen(Option<u32>, String, Vec<u8>),
+}
+
+/// How two cursor values compare (`None`: they don't).
+fn compare(a: &Value, b: &Value) -> Option<Order> {
+    use Value as V;
+    let int = |v: &Value| match v {
+        V::I32(n) => Some(i128::from(*n)),
+        V::I64(n) => Some(i128::from(*n)),
+        V::U32(n) => Some(i128::from(*n)),
+        V::U64(n) => Some(i128::from(*n)),
+        _ => None,
+    };
+    let float = |v: &Value| match v {
+        V::F32(n) => Some(f64::from(*n)),
+        V::F64(n) => Some(*n),
+        other => int(other).map(|n| n as f64),
+    };
+    match (a, b) {
+        (V::String(a), V::String(b)) => Some(a.cmp(b)),
+        (V::Bool(a), V::Bool(b)) => Some(a.cmp(b)),
+        (V::Bytes(a), V::Bytes(b)) => Some(a.cmp(b)),
+        (V::DateTime(a), V::DateTime(b)) => Some((a.seconds, a.nanos).cmp(&(b.seconds, b.nanos))),
+        _ => match (int(a), int(b)) {
+            (Some(a), Some(b)) => Some(a.cmp(&b)),
+            _ => float(a)?.partial_cmp(&float(b)?),
+        },
+    }
 }
 
 pub struct Engine {
@@ -148,6 +184,10 @@ pub struct Engine {
     state: State,
     plan: tokio::sync::Mutex<Option<Arc<Plan>>>,
     once_done: AtomicBool,
+    /// The node's slots, when its plugin offers `SLOTS`.
+    slots: Option<Slots>,
+    /// Filtering by slot with emit new: where this catch-up has read to.
+    scan: parking_lot::Mutex<Option<Value>>,
 }
 
 fn sql_error(e: SqlError) -> SourceError {
@@ -163,7 +203,28 @@ impl Engine {
             state,
             plan: tokio::sync::Mutex::new(None),
             once_done: AtomicBool::new(false),
+            slots: None,
+            scan: parking_lot::Mutex::new(None),
         }
+    }
+
+    /// Splits its rows by slot when the server says so (capability `SLOTS`).
+    pub fn with_slots(mut self, slots: Slots) -> Engine {
+        self.slots = Some(slots);
+        self
+    }
+
+    /// What's held now (none: not split), once there's something to go
+    /// by: with `SLOTS` on, the claims come right after the handshake.
+    async fn held(&self) -> Held {
+        let Some(slots) = &self.slots else {
+            return Held::default();
+        };
+        let mut held = slots.held();
+        while held.enabled && held.slots == 0 {
+            held = slots.changed(&held).await;
+        }
+        held
     }
 
     pub fn describe(&self) -> &str {
@@ -250,11 +311,12 @@ impl Engine {
         }
     }
 
-    /// Runs the query; emit new runs it again while it sends rows.
+    /// Runs the query; emit new runs it again while it reads rows.
     pub async fn catch_up(&self, out: &impl Output) -> Result<(), SourceError> {
+        *self.scan.lock() = None;
         loop {
-            let sent = self.pass(out).await?;
-            if sent == 0 || !matches!(self.settings.emit, Emit::New { .. }) {
+            let (_, read) = self.pass_counted(out).await?;
+            if read == 0 || !matches!(self.settings.emit, Emit::New { .. }) {
                 return Ok(());
             }
         }
@@ -262,26 +324,61 @@ impl Engine {
 
     /// One run of the query; answers how many events it sent.
     pub async fn pass(&self, out: &impl Output) -> Result<usize, SourceError> {
-        let result = self.pass_inner(out).await;
+        Ok(self.pass_counted(out).await?.0)
+    }
+
+    /// One run: the events sent, the rows read.
+    async fn pass_counted(&self, out: &impl Output) -> Result<(usize, usize), SourceError> {
+        let held = self.held().await;
+        let result = self.pass_inner(out, &held).await;
         if result.is_err() {
             // Described anew next time (the table may have changed).
             *self.plan.lock().await = None;
+            *self.scan.lock() = None;
         }
         result
     }
 
-    async fn pass_inner(&self, out: &impl Output) -> Result<usize, SourceError> {
+    /// A stored cursor as a value of the cursor column's type.
+    fn cursor_value(&self, slot: Option<u32>, def: &FieldDefinition) -> Result<Value, SourceError> {
+        let Emit::New { start, .. } = &self.settings.emit else {
+            return Ok(Value::Null);
+        };
+        let json = self
+            .state
+            .cursor(slot)
+            .map_err(SourceError::new)?
+            .unwrap_or(start.clone());
+        flwrs_types::value::from_json(&json, Some(def))
+            .map_err(|e| SourceError::new(format!("the cursor {json}: {e}")))
+    }
+
+    async fn pass_inner(
+        &self,
+        out: &impl Output,
+        held: &Held,
+    ) -> Result<(usize, usize), SourceError> {
         let plan = self.plan().await?;
+        let filtering = held.filters();
+        // Filtering: each held slot's own cursor, rows at or before it
+        // skipped.
+        let mut slot_cursors: BTreeMap<u32, Value> = BTreeMap::new();
         let cursor = match (&self.settings.emit, &plan.cursor) {
-            (Emit::New { start, .. }, Some((_, def))) => {
-                let json = self
-                    .state
-                    .cursor()
-                    .map_err(SourceError::new)?
-                    .unwrap_or(start.clone());
-                flwrs_types::value::from_json(&json, Some(def))
-                    .map_err(|e| SourceError::new(format!("the cursor {json}: {e}")))?
+            (Emit::New { .. }, Some((_, def))) if filtering => {
+                for slot in held.iter() {
+                    slot_cursors.insert(slot, self.cursor_value(Some(slot), def)?);
+                }
+                let lowest = slot_cursors
+                    .values()
+                    .min_by(|a, b| compare(a, b).unwrap_or(Order::Equal))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                match self.scan.lock().clone() {
+                    Some(scan) if compare(&scan, &lowest) == Some(Order::Greater) => scan,
+                    _ => lowest,
+                }
             }
+            (Emit::New { .. }, Some((_, def))) => self.cursor_value(None, def)?,
             _ => Value::Null,
         };
         let params =
@@ -293,19 +390,39 @@ impl Engine {
             .map_err(sql_error)?;
         let mut flight = Flight {
             state: &self.state,
+            slots: self.slots.as_ref(),
             queue: VecDeque::new(),
-            cursor: None,
+            cursors: BTreeMap::new(),
             seen: vec![],
             saved: Instant::now(),
         };
         let mut sent = 0;
+        let read = rows.len();
         for raw in rows {
+            let row = plan.rows.row(raw.clone()).map_err(SourceError::new)?;
+            let payload = coerce_payload(Value::Object(row), &self.out)
+                .and_then(Value::into_payload)
+                .map_err(SourceError::new)?;
+            let slot = held.slot_for(&payload);
+            if filtering && let Some((i, _)) = &plan.cursor {
+                *self.scan.lock() = Some(raw[*i].clone());
+            }
+            if slot.is_some_and(|s| !held.holds(s)) {
+                // Another host's.
+                continue;
+            }
             let mark = match &self.settings.emit {
                 Emit::All => Mark::None,
                 Emit::New { .. } => {
                     let (i, _) = plan.cursor.as_ref().expect("planned");
+                    if let Some(at) = slot.and_then(|s| slot_cursors.get(&s))
+                        && compare(&raw[*i], at).is_some_and(|o| o != Order::Greater)
+                    {
+                        // Already sent from this slot.
+                        continue;
+                    }
                     let json = flwrs_types::json::to_json(&raw[*i]).map_err(SourceError::new)?;
-                    Mark::Cursor(json)
+                    Mark::Cursor(slot, json)
                 }
                 Emit::Changes { .. } => {
                     let key: Vec<Json> = plan
@@ -321,19 +438,15 @@ impl Engine {
                         aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, whole.as_bytes())
                             .as_ref()
                             .to_vec();
-                    let known = self.state.hash(&key).map_err(SourceError::new)?;
+                    let known = self.state.hash(slot, &key).map_err(SourceError::new)?;
                     if known.as_deref() == Some(hash.as_slice())
-                        || flight.seen.iter().any(|(k, h)| *k == key && *h == hash)
+                        || flight.seen.iter().any(|(_, k, h)| *k == key && *h == hash)
                     {
                         continue;
                     }
-                    Mark::Seen(key, hash)
+                    Mark::Seen(slot, key, hash)
                 }
             };
-            let row = plan.rows.row(raw).map_err(SourceError::new)?;
-            let payload = coerce_payload(Value::Object(row), &self.out)
-                .and_then(Value::into_payload)
-                .map_err(SourceError::new)?;
             let ticket = out.send(payload).await?;
             sent += 1;
             flight.queue.push_back((ticket, mark));
@@ -348,16 +461,17 @@ impl Engine {
             flight.settle().await?;
         }
         flight.save()?;
-        Ok(sent)
+        Ok((sent, read))
     }
 }
 
 /// Events waiting for the hub's answer, and what their confirmations move.
 struct Flight<'a> {
     state: &'a State,
+    slots: Option<&'a Slots>,
     queue: VecDeque<(Ticket, Mark)>,
-    cursor: Option<Json>,
-    seen: Vec<(String, Vec<u8>)>,
+    cursors: BTreeMap<Option<u32>, Json>,
+    seen: Vec<(Option<u32>, String, Vec<u8>)>,
     saved: Instant,
 }
 
@@ -380,15 +494,25 @@ impl Flight<'_> {
         }
         match mark {
             Mark::None => {}
-            Mark::Cursor(c) => self.cursor = Some(c),
-            Mark::Seen(k, h) => self.seen.push((k, h)),
+            Mark::Cursor(slot, c) => {
+                self.cursors.insert(slot, c);
+            }
+            Mark::Seen(slot, k, h) => self.seen.push((slot, k, h)),
         }
         Ok(())
     }
 
     fn save(&mut self) -> Result<(), SourceError> {
+        // A slot handed over meanwhile is no longer this host's to write.
+        if let Some(slots) = self.slots {
+            let held = slots.held();
+            self.cursors
+                .retain(|slot, _| slot.is_none_or(|s| held.holds(s)));
+            self.seen
+                .retain(|(slot, _, _)| slot.is_none_or(|s| held.holds(s)));
+        }
         self.state
-            .save(self.cursor.as_ref(), &self.seen)
+            .save(&self.cursors, &self.seen)
             .map_err(|e| SourceError::new(format!("the state file: {e}")))?;
         self.seen.clear();
         self.saved = Instant::now();

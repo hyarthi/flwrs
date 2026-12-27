@@ -1,0 +1,12 @@
+{
+  "url": "${url}",
+  "subject": "${subject}.echo",
+  "request_codec": {
+    "format": "json",
+    "record_schema": { "fields": [{ "key": "id", "type": "U32" }, { "key": "name", "type": "STRING" }] }
+  },
+  "codec": {
+    "format": "json",
+    "record_schema": { "fields": [{ "key": "id", "type": "U32" }, { "key": "name", "type": "STRING" }] }
+  }
+}

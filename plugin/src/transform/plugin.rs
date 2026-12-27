@@ -1,5 +1,6 @@
 use crate::plugin::core::{InboundEvent, InitializeRequest};
 use crate::plugin::error::{InitializeError, ShutdownError, TransformError};
+use crate::plugin::slots::{Claim, SlotRange};
 use crate::schema::payload::PluginPayload;
 use crate::schema::protocol::log_level::Enum as LogLevel;
 use crate::transform::local_sink::LocalSink;
@@ -26,6 +27,23 @@ pub trait Transform {
     async fn drain(&mut self) {}
 
     fn version(&self) -> String;
+
+    /// `SLOTS` (offered with `InitializeRequest::with_slots`): the hub
+    /// claimed slots for this plugin here, before any of their events. Load
+    /// what's kept for them, if anything. The default does nothing.
+    #[allow(async_fn_in_trait)]
+    async fn claim_slots(&mut self, claim: Claim) {
+        let _ = claim;
+    }
+
+    /// `SLOTS`: the hub moves these slots elsewhere. Every event of them
+    /// received before is done; save what's kept in memory for them and let
+    /// it go. The runner answers the hub when this returns. The default does
+    /// nothing.
+    #[allow(async_fn_in_trait)]
+    async fn release_slots(&mut self, ranges: &[SlotRange]) {
+        let _ = ranges;
+    }
 
     /// Processes one event and returns its outputs: none (to filter it out),
     /// one, or several. The runner sends them to the hub tied to this input,

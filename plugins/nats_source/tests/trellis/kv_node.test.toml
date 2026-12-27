@@ -1,0 +1,44 @@
+# Each stimulus n puts config.k<n> into an empty bucket watched from its
+# history; the watch's place is the node's own (server or database).
+name = "a kv watch going on from its place kept by the server or in a database"
+# The launch args are the test's: a kv watch with `state` set.
+
+[[steps]]
+stimulus = true
+within_ms = 5000
+expect_outputs = [{ path = "key", eq = "config.k1" }]
+
+[[steps]]
+stimulus = true
+within_ms = 5000
+expect_outputs = [{ path = "key", eq = "config.k2" }]
+
+# The place is written once the hub confirmed the change (at most once a
+# second): a restart (a kill) before that would send k2 again (at least
+# once). After it, the watch goes on after k2, not from the history.
+[[steps]]
+wait_ms = 1500
+
+[[steps]]
+restart = true
+
+[[steps]]
+stimulus = true
+within_ms = 5000
+expect_outputs = [{ path = "key", eq = "config.k3" }]
+
+# Once k3's place is written, the hub hands the node over at epoch 5 (a
+# database backend raises its fence): the watch goes on.
+[[steps]]
+wait_ms = 1500
+
+[[steps]]
+fence = 5
+
+[[steps]]
+restart = true
+
+[[steps]]
+stimulus = true
+within_ms = 5000
+expect_outputs = [{ path = "key", eq = "config.k4" }]

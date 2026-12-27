@@ -1,0 +1,7 @@
+# A record encoded as JSON (tests/trellis.rs reads what was published).
+name = "encodes records as JSON"
+launch_args = "codec.json"
+
+[[steps]]
+send = "payloads/record.json"
+expect_ack = "ack"

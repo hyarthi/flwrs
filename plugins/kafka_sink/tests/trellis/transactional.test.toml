@@ -1,0 +1,17 @@
+# Events written in transactions, acknowledged once committed (tests/trellis.rs
+# reads them back with read_committed).
+name = "events in transactions"
+launch_args = "transactional.json"
+within_ms = 20000
+
+[[steps]]
+send = "payloads/t1.json"
+expect_ack = "ack"
+
+[[steps]]
+send = "payloads/t2.json"
+expect_ack = "ack"
+
+[[steps]]
+send = "payloads/t3.json"
+expect_ack = "ack"

@@ -1,0 +1,12 @@
+# A share group's records become events, each acknowledged on its own.
+name = "a share group's records"
+launch_args = "share.json"
+within_ms = 20000
+
+[[steps]]
+stimulus = true
+expect_outputs = [{ path = "value", eq = "v1" }]
+
+[[steps]]
+stimulus = true
+expect_outputs = [{ path = "value", eq = "v2" }]

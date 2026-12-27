@@ -6,6 +6,8 @@ pub(crate) mod config;
 mod engine;
 pub(crate) mod handle;
 pub(crate) mod inject;
+mod keyed;
+pub(crate) mod partition;
 pub(crate) mod preflight;
 pub(crate) mod queue;
 pub(crate) mod running;
@@ -38,32 +40,33 @@ pub(crate) fn init() -> Result<&'static DirectorHandle, String> {
     let stores = build(
         flwrs_core::store::stores(),
         &queue::store::QueueStoreSettings {
-            default_store: config.queue_store.clone(),
+            picks: config.store_picks(),
             spool_dir: config.spool_dir.clone(),
             min_free_bytes: config.spill_min_free_bytes,
             postgres_schema: config.queue_schema.clone(),
             postgres_tables: config.queue_tables,
+            ledger: queue::ledger::Ledger::of_server(),
         },
     )?;
-    // Tunnel logs: `[director] tunnel_store`, else the queues' store.
+    // Tunnel logs: `[director] tunnel_store`, else the spill queues' store.
     let tunnel_logs = tunnel_log::TunnelLogs::new(
         flwrs_core::store::stores(),
         &tunnel_log::TunnelLogSettings {
             default_store: config
                 .tunnel_store
                 .clone()
-                .unwrap_or_else(|| config.queue_store.clone()),
+                .unwrap_or_else(|| config.database_store().to_string()),
             spool_dir: config.spool_dir.clone(),
             schema: config.tunnel_schema.clone(),
         },
         crate::modules::cluster::enabled(),
     )?;
     // Plugins' state kept on the server: in `[plugins] state_store`, else
-    // the queues' store.
+    // the spill queues' store.
     crate::modules::plugin_state::init(
         flwrs_core::store::stores(),
         &crate::modules::plugin::config::PluginsConfig::read(),
-        &config.queue_store,
+        config.database_store(),
         crate::modules::cluster::enabled(),
     )?;
     let (handle, _) = DIRECTOR.get_or_init(|| {

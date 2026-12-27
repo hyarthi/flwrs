@@ -1,0 +1,4 @@
+# The schemas with both codecs: records in `data` both ways.
+name = "configured: codecs"
+launch_args = "codec.json"
+values = "expected/codec.values.json"

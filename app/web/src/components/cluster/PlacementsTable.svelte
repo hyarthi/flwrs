@@ -5,6 +5,8 @@
   import Pin from '@lucide/svelte/icons/pin';
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import LoadCell from './LoadCell.svelte';
+  import ModeMark from '../scene/ModeMark.svelte';
+  import { describeSlots, slotCount } from '../../lib/slots';
   import MoveSceneDialog from './MoveSceneDialog.svelte';
   import { describeMobility, describeTarget, instancePath, unpinScene, type InstanceScene, type Placement } from '../../lib/cluster.svelte';
 
@@ -30,7 +32,7 @@
   <tbody>
     {#each rows as a (a.scene_id)}
       <tr>
-        <td><a href={`/scenes/by-id/${encodeURIComponent(a.scene_id)}`}>{a.scene_name ?? a.scene_id}</a></td>
+        <td><span class="named"><ModeMark mode={a.mode ?? 'hot'} /><a href={`/scenes/by-id/${encodeURIComponent(a.scene_id)}`}>{a.scene_name ?? a.scene_id}</a></span></td>
         {#if onInstance}
           <td>
             {#if a.state}<span class="badge {STATES[a.state].tone}">{STATES[a.state].label}</span>{:else}<span class="muted">—</span>{/if}
@@ -39,10 +41,31 @@
         {/if}
         <td>
           {#if !a.assigned}<span class="badge warn" title="Disabled or deleted: its instance is stopping it">stopping</span>
+          {:else if a.replicas?.length}
+            <ul class="hosts">
+              {#each a.replicas as r (r.node_id)}
+                <li>
+                  <a class="mono small" href={`/scenes/by-id/${encodeURIComponent(a.scene_id)}/nodes/by-id/${encodeURIComponent(r.node_id)}`} title="The node">{r.node_id.slice(-6)}</a>:
+                  {#each r.instances as i, k (i)}{k ? ', ' : ''}{@render instance(i)}{@const p = r.partitions?.find((h) => h.instance_id === i)}{#if p}<span class="small muted" title="Its partitions"> ({describeSlots(p.slots)})</span>{/if}{/each}
+                  {#if !r.instances.length}<span class="badge danger">nowhere</span>{/if}
+                </li>
+              {/each}
+            </ul>
+            {#if a.problem}<span class="block small muted">{a.problem}</span>{/if}
+          {:else if a.hosts && (a.hosts.length > 1 || slotCount(a.hosts[0]?.slots ?? []) > 1)}
+            <ul class="hosts">
+              {#each a.hosts as h (h.instance_id)}
+                <li>{@render instance(h.instance_id)} <span class="small muted" title="Its slots">slots {describeSlots(h.slots)}</span></li>
+              {/each}
+            </ul>
           {:else if a.instance_id}{@render instance(a.instance_id)}
           {:else}<span class="badge danger">nowhere</span><span class="block small muted">{a.problem ?? 'no instance can run it'}</span>{/if}
           {#if a.pin}
-            <span class="badge" title="Kept there by an operator: it runs elsewhere only while it can’t run there"><Pin size={12} strokeWidth={2} />pinned{a.pin.instance === a.instance_id ? '' : ` to ${describeTarget(a.pin)}`}</span>
+            {#if a.pin_held}
+              <span class="badge" title="Held there by an operator: while it can’t run there, it doesn’t run at all"><Pin size={12} strokeWidth={2} />held{a.pin.instance === a.instance_id ? '' : ` on ${describeTarget(a.pin)}`}</span>
+            {:else}
+              <span class="badge" title="Kept there by an operator: it runs elsewhere only while it can’t run there"><Pin size={12} strokeWidth={2} />pinned{a.pin.instance === a.instance_id ? '' : ` to ${describeTarget(a.pin)}`}</span>
+            {/if}
           {/if}
         </td>
         <td>
@@ -95,6 +118,16 @@
 {/if}
 
 <style>
+  .named {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+  }
+  .hosts {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
   .block {
     display: block;
   }

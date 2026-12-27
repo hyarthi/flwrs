@@ -206,14 +206,17 @@ fn fenced(ours: i64, theirs: i64) -> NodeError {
     }
 }
 
-/// A node's state in the hub or in its database.
+/// A node's state in the hub or in its database. Cheap to clone: clones
+/// share it.
+#[derive(Clone)]
 pub struct NodeStore {
     inner: Inner,
 }
 
+#[derive(Clone)]
 enum Inner {
     Server(State),
-    Database(Box<Db>),
+    Database(Arc<Db>),
 }
 
 struct Db {
@@ -286,7 +289,7 @@ impl NodeStore {
             }
         };
         Ok(NodeStore {
-            inner: Inner::Database(Box::new(Db {
+            inner: Inner::Database(Arc::new(Db {
                 conn,
                 tables,
                 create_schema: config.create_schema,
@@ -304,6 +307,25 @@ impl NodeStore {
         match &self.inner {
             Inner::Server(state) => request.with_state(state.clone()),
             Inner::Database(db) => request.with_fence(db.fence.clone()),
+        }
+    }
+
+    /// Whether it keeps a partitioned scene's slots apart (the server's
+    /// store does; see [`in_slot`](Self::in_slot)).
+    pub fn keeps_slots(&self) -> bool {
+        matches!(self.inner, Inner::Server(_))
+    }
+
+    /// The same store, its requests about `slot` (a partitioned scene's
+    /// slot an event came in, `SLOTS`): fenced by that slot's fence on the
+    /// server. A database keeps no slots (a partitioned scene's nodes keep
+    /// their state on the server): itself.
+    pub fn in_slot(&self, slot: u32) -> NodeStore {
+        match &self.inner {
+            Inner::Server(state) => NodeStore {
+                inner: Inner::Server(state.in_slot(slot)),
+            },
+            Inner::Database(_) => self.clone(),
         }
     }
 
@@ -528,7 +550,8 @@ impl Db {
         now: i64,
     ) -> Result<Committed, NodeError> {
         self.ensure().await?;
-        let fence = self.fence().await?;
+        let epoch = self.fence().await?;
+        let fence = epoch.map(super::Fence::Node);
         let t = &self.tables;
         let committed = match &self.conn {
             #[cfg(feature = "node-state-postgres")]
@@ -549,7 +572,7 @@ impl Db {
             DbConn::None(never) => match *never {},
         };
         match committed {
-            Committed::Fenced { theirs } => Err(fenced(fence.unwrap_or(0), theirs)),
+            Committed::Fenced { theirs } => Err(fenced(epoch.unwrap_or(0), theirs)),
             other => Ok(other),
         }
     }

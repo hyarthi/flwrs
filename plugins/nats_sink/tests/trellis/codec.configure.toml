@@ -1,0 +1,5 @@
+# The in schema with a codec: the record (an OBJECT) in `data`, beside the
+# message's fields.
+name = "configured: codec"
+launch_args = "codec.json"
+values = "expected/codec.values.json"

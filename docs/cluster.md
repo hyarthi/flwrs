@@ -57,9 +57,12 @@ secret_file = "/run/secrets/flwrs-s3"
   [how a cluster is laid out](#how-a-cluster-is-laid-out).
 - **Every store must be shared.** The main database (`[db.main]`), the
   cluster's own database (`[db.cluster]`, in the main database's store: it
-  may name that store, never another) and node queues (`[director] queue_store`) must be on a Postgres or
-  MySQL / MariaDB store; a SQLite store is refused at start-up, and a scene
-  or node whose queues name one doesn't load (`check` says why). SQLite has
+  may name that store, never another) and node queues (`[director]
+  queue_store` and the stores per kind of queue) must be on a Postgres or
+  MySQL / MariaDB store (durable and cool scenes' shared queues may also be
+  on a NATS JetStream or Kafka store); a SQLite store is refused at
+  start-up, and a scene or node whose queues name one doesn't load (`check`
+  says why). SQLite has
   no redundancy, so an instance that goes away would take its data with it.
 - The web UI's server page shows the config but doesn't edit it in cluster
   mode, whatever `[http] config_edit` says: a cluster's configs come from
@@ -102,7 +105,7 @@ away.
 |---|---|
 | Main database (`[db.main]`) | Scenes, their graphs and drafts, the plugin registry, which files are uploaded to which node, uploaded probes. |
 | Cluster database (`[db.cluster]`, same store) | Instances, leases, assignments, the scenes' last loads, issues: rebuilt by the instances. And the pins operators set, which aren't. |
-| Queue store (`[director] queue_store`) | Spill and durable node queues. |
+| Queue stores (`[director] queue_store`; per kind: `spill_queue_store`, `durable_queue_store`, `cool_queue_store`) | Spill and durable node queues, cool scenes' shared queues. Durable and shared ones may be on a message broker (NATS JetStream, Kafka), which keeps its bookkeeping (fences, out-of-order acks, readers' places) in the queue ledger beside the cluster database. |
 | State store (`[plugins] state_store`, the queue store's unless set) | The state of plugin nodes set to keep it on the server (`state.backend` `server`). |
 | Tunnel store (`[director] tunnel_store`, the queue store unless set) | The logs of tunnels with the `log` transport, and how far each source has read. |
 | Shared store (`[cluster.files]`) | `uploads/`: files uploaded to nodes, by content hash. `packages/`: plugin packages, each file once by hash (`packages/blobs/`) and a list of files per package version (`packages/index/`). |
@@ -298,9 +301,138 @@ among themselves.
 Each enabled scene runs whole on one instance: all its local nodes as
 processes there, its queues fed and drained there. The assigner decides
 which, writes it down (the cluster database's `assignments`), and the
-instance named takes the scene's lease (`scene/<id>`) before it starts it.
-Every other instance leaves the scene alone: its status there is
-`STOPPED`, with `placement` naming the instance that runs it.
+instance named takes the scene's lease before it starts it. Every other
+instance leaves the scene alone: its status there is `STOPPED`, with
+`placement` naming the instance that runs it.
+
+Scenes are **hot** or **cool** (the scene setting `defaults.mode`,
+default `hot`): a hot scene runs whole on each instance running it, every
+node there; a cool scene's nodes are placed on their own, each as
+replicas on several instances ([Cool scenes](#cool-scenes)). The web UI
+marks hot scenes with an orange flame and cool ones with a blue snowflake
+in cluster mode (in the scenes list, the scene's header and the Cluster
+page).
+
+**Slots.** Every scene's events belong to its slots, `0` up to its slot
+count. A scene runs on its slots' hosts: the assignment's slot map
+(`hosts`: each instance with the ranges of slots it runs), and each host
+holds a lease per range, `scene/<id>/<from>-<to>`. An ordinary scene has
+one slot, so one host holding `scene/<id>/0-1`: that's what "the scene's
+lease" means below. A **partitioned** scene (`defaults.partitioning`)
+has more:
+
+```json
+"partitioning": { "slots": 256, "hosts": { "min": 1, "max": 1 } }
+```
+
+`slots` (1–4096, default 256) is how many slots its events are hashed
+into (changing it starts the slots' state over); `hosts.min` is how many
+instances it waits for (default 1), `hosts.max` how many may run it at
+once (default `min`). The assigner places the scene as any other, then
+adds the best fitting instances up to `max` (those running it already
+first) and spreads its slots over them in ranges, moving as few slots as
+it can when hosts come and go; the host of slot 0 is the one the
+`placement` names. A host taking over a range gets an epoch above every
+epoch those slots had, so a former host can't write over it; one going on
+with part of its range keeps its epoch.
+
+**Routing by slot.** A node of a partitioned scene names its events' key
+in its settings, `partition.key`: dot paths into what it produces (at
+most 8). A new trace's key is those fields' values (a string as its
+UTF-8 bytes, bytes as they are, an integer as decimal text, anything
+else as JSON; several fields each prefixed by its length, a missing one
+empty), its hash XXH3-64 of them, except that a single integer field is
+its own hash, so keys 0, 1, 2… fall into slots 0, 1, 2…. The event's
+slot is the hash modulo the scene's slots. The hub puts the key and the
+hash in the event's metadata ([protocol, section 7.2](protocol.md#72-metadata));
+a transform's outputs keep their input's hash, so a trace stays on its
+slot, and events from a node without a key stay where they were made. An
+event whose slot another instance runs is handed to it on the internal
+channel (a connection per scene and peer, in batches, a window of eight
+unanswered), which puts it into the receiving node's queue there and
+answers; the producer is acknowledged only once every copy is queued
+(committed, for a durable queue). An instance that no longer runs the
+slot says so, and the event goes to whoever runs it now.
+
+A node's `partition.constant` (a string, instead of `key`) gives every
+trace it starts the same key, so they all go to one slot (the string's
+UTF-8 bytes, hashed the same way). `partition.template` (Jinja syntax,
+the event's fields as variables; builds with `mapping-template`) makes
+the key the rendered text, e.g. `{{ site }}/{{ device.id }}`, hashed
+with XXH3-64. `partition.lua` (the body of `function(payload, meta)`;
+builds with `mapping-lua`) returns it: an integer is its own hash, as a
+single integer field's, other values their text's. A node has one of
+the four; a scene using a template or Lua key is placed only on
+instances built with that feature.
+
+Where a source runs on a spread scene is its plugin's call
+(manifest `partitioning`, [plugin specification](plugin-spec.md)) unless
+the node's `partition.run` says otherwise (`every_host` / `one_host`):
+on one host by default, the host of slot 0 (a camera, a timer, a change
+stream); on every host for sources whose input each host gets a share of
+(the HTTP and WebSocket sources behind a load balancer; the MQTT source,
+which then subscribes with a shared subscription, `$share/flwrs-<node
+id>/<filter>`, so the broker hands each message to one of them); and for
+sources reading an input every host sees (the SQL source's table, the
+file source's folder), on every host when the node has a key they can
+filter by (fields, or a template where their manifest's `filter_keys`
+says so: both of these do), each emitting only the rows or files of its
+slots, and keeping its progress (cursor, files read) per slot in its
+state on the server, so a slot's progress moves with the slot. The file
+source splits files by the key when it reads only a file's own fields
+(`path`, `name`, `size`, `modify_time`), else by the file's path: each
+file is read by one host, and its events go on to their key's slots.
+Without a key, or with a Lua key, they run on one host. Other nodes run on every host;
+tunnel sources always on one, error catches on every one. The scene's
+check warns about a source set to run on every host whose plugin
+doesn't split its input: each host may read the same events.
+
+The scene's status shows the slots its answering instance runs and
+the events it forwarded and received (`partition`), and every host's
+slots as it last reported them (`slot_hosts`: each held range with its
+epoch, and per slot the events and bytes routed there and what's queued
+for it). The web UI's Stats tab draws them as a strip of every slot,
+coloured by host and shaded by its rate, and a table per host (ranges,
+rates, share, queued). Telemetry has the same per scene and instance:
+`flwrs.scene.slots.held`, `.events`, `.bytes`, `.queued`, `.forwarded`,
+`.arrived` and `.handovers`.
+
+**Handing a slot over.** When a range of slots moves to another host
+(a host joins or leaves, an order), the instance giving it up first stops
+routing its events to itself (new ones go to the next host, which holds
+them until it has the range), then waits until its queues hold none of the
+range's events any more, then asks its plugins offering `SLOTS` to let
+those slots go ([protocol, section 24](protocol.md#24-slots-capability-slots)),
+and only then releases the range's lease: the next host takes it, so a
+key's events are handled in order across the move, and a plugin's
+in-memory state for the slots is saved first. The wait is bounded by the
+scene's `defaults.drain_timeout` (else `[cluster] drain_timeout`); past
+it the range is let go anyway, and the instance gives up a lease it still
+holds 30 s after that. The scene's status shows the ranges being handed
+over (`partition.handing_over`) and how many were (`handovers`).
+
+**Queues and state by slot.** Spill and durable queues of a scene spread
+over several hosts are each instance's own (in the shared queue store,
+named by the instance), and every event in them records its slot. A
+host taking a range over moves the durable queues' events of those slots
+into its own queues, and they're delivered there (at least once); an
+instance that's gone leaves its spill queues to the collection, and its
+durable ones once they're empty. Writes are fenced per slot (the queue
+store's `slot_fences`): a former host can't write a slot's events once
+another holds it. A node keeping state needs it on the server and a
+plugin that splits it by slots (manifest `slots`; today the script
+transform, the accumulator and its presets): its state requests name
+their slot, are fenced by it, and its timers only work on the slots their
+instance holds.
+
+A scene spread over several hosts (`hosts.max` above 1) can't yet have
+remote nodes, other state (in the node's folder, or a store of the
+plugin's own), tunnel sinks or location reservations: each is a check
+problem. Its sources without a key are a warning (their events stay on
+the instance that made them), and so is this: events in memory queues are
+lost when a host goes away. A drop at the receiving instance isn't
+reported to its error catch nodes, and rebalancing still moves a scene as
+a whole.
 
 - **What an instance must have.** The assigner picks among live, active
   instances that can run every one of the scene's local nodes:
@@ -311,18 +443,8 @@ Every other instance leaves the scene alone: its status there is
     type device), declared by the instance (`[capabilities] devices`, or
     found by a probe): a scene reading `/dev/video0` runs where that camera
     is;
-  - the labels the scene requires. A scene says where it may run with a
-    `placement` group in its settings (packing; `spread` is refused):
-
-    ```json
-    {"id": "site", "family": "placement",
-     "policy": {"strategy": "pack", "required": true, "labels": {"site": "plant-2"}}}
-    ```
-
-    An instance has the labels of `[cluster] labels` and
-    `[capabilities] labels` (and those its probes find). With `required`
-    false the labels are a preference: an instance that has them is picked
-    over one that doesn't.
+  - the labels the scene requires, the taints it tolerates, room for what
+    it requests, and the rest of its [placement rules](#placement-rules).
   - what its local nodes' settings need (`x-flwrs-requires` in the
     plugin's launch-args schema, [plugin spec](plugin-spec.md)): the vision
     source's `"device": "gpu"` runs where a probe found a GPU. A setting
@@ -359,8 +481,8 @@ Every other instance leaves the scene alone: its status there is
   lasts, or an operator [moves it](#moving-a-scene-by-hand). A new instance
   gets newly enabled scenes, those that must move, and what rebalancing
   hands it.
-- **By load.** A scene to place goes to the fitting instance that has
-  the most of its preferred labels and settings' needs, then whose load
+- **By load.** A scene to place goes to the fitting instance that suits
+  it best (its [placement rules](#placement-rules)' preferences), then whose load
   (its largest share of its capacity, see [Load and
   capacity](#load-and-capacity)) is lowest once the scene is added: the
   scene's last measured load, or for a scene never measured, its nodes
@@ -388,7 +510,7 @@ Every other instance leaves the scene alone: its status there is
   lost a scene's lease without noticing yet (stalled, or cut off from the
   cluster database but not from the queue store) can't touch the queues
   meanwhile: each scene's queues are **fenced** by its lease's epoch (the
-  queue store's `scene_fences`). The instance taking a scene over raises
+  queue store's `slot_fences`, per slot; an ordinary scene has one). The instance taking a scene over raises
   the fence to its own lease's epoch before it opens any queue, and every
   write to a queue (adding events, deleting delivered ones, dropping it)
   first checks, in its own transaction, that the fence is still the one
@@ -422,6 +544,218 @@ Every other instance leaves the scene alone: its status there is
   over at once; a killed instance's scenes wait for their leases to expire.
 - **On a single server** a scene's `placement` group checks this server's
   labels: a required label it hasn't is a problem of the scene's check.
+
+### Cool scenes
+
+A cool scene (`"defaults": {"mode": "cool"}`) isn't placed whole: each of
+its nodes runs as **replicas** (`replicas`, a node setting, else the
+scene's `defaults.replicas`, else one: `{"min": 3}` runs three), at most
+one per instance, each on an instance that meets the node's own needs (its
+plugin's targets, devices, the settings' needs, the scene's placement
+labels and taints; rules between scenes, pins and moves by hand don't
+apply). The assigner keeps replicas where they run while they fit, places
+the others where they leave the lowest load, and writes where each node's
+replicas run (the assignment's `replicas`). A node short of instances
+runs the replicas that fit; the scene's placement problem says which.
+There are no scene leases: the assignment is the ownership, and an
+instance runs (and reloads, when its replicas come and go) the nodes
+placed on it. Error catches run wherever any of the scene's replicas does.
+The scene's status, asked of any instance, covers every replica: one
+report per node, its counters every replica's added up, and `replicas`
+listing each instance's; the Cluster page lists where each node's replicas
+run (and a keyed node's partitions).
+
+#### Autoscaling
+
+A node whose `replicas` has a `max` above its `min` (`{"min": 1, "max":
+4}`) scales between them by its **backlog**: the events waiting in its
+shared queue, as the instances running it report every 2 s. Its target is
+`replicas.target_backlog` events per replica (the node's, else the scene's
+`defaults.replicas`, else `[cluster.autoscale] target_backlog`, 100). Each
+round (every `check_every`) the assigner works out how many replicas the
+backlog needs (backlog ÷ target, rounded up, between `min` and `max`):
+more than run are placed at once; fewer take one replica away only after
+the backlog has stayed that low for `[cluster.autoscale] scale_down_after`
+(5 minutes), and again before the next. A replica taken away stops on its
+instance; the events it had leased go back to the others (a keyed node's
+partitions are handed over as when a replica moves). With fewer instances
+fitting than the backlog needs, the node runs on those there are. The node
+reports `replicas_wanted` (the replicas placed) beside the replicas
+running; the scene canvas shows them as ×N (×running/placed while it
+scales), and the edge into a cool node its queue's backlog. A new assigner
+starts its waits over.
+
+Every receiving node has **one shared queue**, in the cool queues' store
+(`[director] cool_queue_store`, else `queue_store`: a Postgres, MySQL /
+MariaDB, NATS JetStream or Kafka one), whoever sends to it and wherever
+its replicas run: in a database, a table `pull_<id>` of the queue schema
+per node (`pull_queues` lists them), or `pull_events` with
+`queue_tables = "shared"`; on a broker, a stream or topic per node.
+Producers append to it, on any instance; how its replicas share it is the
+node's `delivery` (`{"type": …}`):
+
+- `shared` (the default): each replica takes the next events. No order
+  and no split by key, but a replica that's held up leaves its share to
+  the others.
+- `keyed`: each event belongs to one of the node's `partitions` (1–4096,
+  default 64) by its key, and each partition to one replica at a time, so
+  a key's events go to one replica, in the order they were queued. The
+  key is the node's own (`key`: dot paths into the event as it arrives,
+  after the edge's mapping; or `constant`, `template`, `lua`, as a
+  partition key's), else the key the event's trace got from its source
+  (`config.partition`), else its event id. The assigner spreads the
+  partitions over the node's replicas; each replica's instance holds its
+  partitions by leases (`scene/<scene>/<node>/<from>-<to>`) with epochs,
+  and the queue gives a replica only rows of partitions whose lease it
+  holds at their epoch. A partition moving to another replica is handed
+  over as a partitioned scene's slots are: the old replica stops taking
+  its events, finishes those it has (or the drain timeout passes), its
+  plugin lets the partition go, and only then is the lease released. The
+  plugin sees its partitions as slots (`SLOTS`), so a keyed node may keep
+  state on the server (manifest `state` and `slots`): kept per partition
+  and fenced by its lease, it follows the partition.
+- `broadcast`: every replica gets every event, in order: the queue is a
+  log, each replica reads it from its own place (a new replica from the
+  newest event), and events every replica has read are dropped. A
+  replica's place stays for a minute after it leaves the node's
+  replicas; the log holds what the slowest one hasn't read, and its
+  `capacity` pushes back on producers as any queue's does.
+
+On a broker:
+
+- **NATS JetStream**: a stream per node (a subject per partition); shared
+  and keyed delivery through durable consumers (one per partition for
+  keyed), their ack wait the lease; broadcast readers read the stream from
+  their places (kept in the ledger).
+- **Kafka**: a topic per node. Shared delivery uses a share group
+  (KIP-932, Kafka 4.2 and newer, found by the brokers' `share.version`):
+  each event goes to one replica at a time, under the broker's acquisition
+  lock. Older brokers have no share groups: the replicas split the topic's
+  partitions (`partitions` in the store) as a consumer group, so a replica
+  that's held up keeps its partitions' events waiting, and there are never
+  more working replicas than partitions. For true shared delivery there,
+  use another store. Keyed delivery gives each of the node's partitions a
+  topic partition; broadcast uses one partition. Outside share groups,
+  acks are kept in the ledger, the committed offset follows the oldest
+  event not acknowledged, and records behind it are deleted.
+
+A broker has one visibility for all its leases (30 s), and a returned
+event's attempt is the broker's delivery count.
+
+A replica takes up to 64 events (4 MiB) at once
+under a lease of 30 s, extended while it works on them; acked events are
+deleted, refused ones go back with their attempt counted, and the events
+of a replica that's gone are taken by the others once their lease runs
+out (at least once). A full queue (`capacity`, `max_bytes`, counted
+across the cluster every second) pushes back like any other: `block`
+waits, other policies drop the new event (`drop_oldest` acts as
+`drop_newest`). A node's shared queue stays when it leaves an instance;
+it's dropped once the node is gone from the scene (the assigner's
+housekeeping, or a single server's start).
+
+The scene check lists what a cool scene can't have: tunnel nodes, nodes
+keeping state (but keyed ones keeping it on the server split by slots),
+`defaults.partitioning` (a source's `config.partition` gives traces their
+key; its `run` is ignored), a `delivery` on a source, more than one
+replica of a source whose plugin doesn't share its input between
+instances (manifest `partitioning`: `every_host`, as the MQTT source), or
+of a node reserving a location. On a single server a cool scene runs
+whole, as a hot one (one of each node), with a warning.
+
+**Remote nodes** of a cool scene: each replica's instance expects a
+plugin, so run as many remote plugins as replicas, giving them every hub
+(or one address in front of them all). A plugin reaching an instance
+whose replica already has one, or one running none, is sent to a replica
+instance that has none (by the instances' status reports): redirected if
+it follows redirects and that instance takes them, else passed through,
+as any remote plugin is ([Remote plugins](#remote-plugins)), so an
+ingress or load balancer in front of the hubs works too. With every
+replica taken it's closed, and comes back later.
+
+### Placement rules
+
+A scene says where it may run with `placement` groups in its settings
+(the *Placement* groups of its Settings dialog), and other scenes refer
+to it by its tags (`defaults.tags`: 1–64 of lowercase letters, digits,
+`_` and `-`, starting with a letter; at most 32):
+
+```json
+{"name": "orders-db-feed",
+ "defaults": {"tags": ["db"]},
+ "groups": [
+   {"id": "site", "family": "placement",
+    "policy": {"strategy": "pack", "required": true, "labels": {"site": "plant-2"},
+               "tolerations": [{"key": "gpu"}], "apart_from": ["db"]}},
+   {"id": "near", "family": "placement",
+    "policy": {"strategy": "pack", "weight": 10, "with": ["cache"],
+               "spread": {"label": "zone", "among": "db", "max_skew": 1}}}]}
+```
+
+A group is `required` (rules that must hold, else the scene waits) or a
+preference (the default), weighed by its `weight` (1–100, default 1).
+Its rules:
+
+- `labels`: what the instance must (or should) have. An instance has the
+  labels of `[cluster] labels` and `[capabilities] labels` (and those its
+  probes find).
+- `tolerations`: the instances' taints the scene may run despite,
+  `{key, value?, effect?}`; without a `value` any value of the key, without
+  an `effect` every effect. Tolerations apply whether their group is
+  required or not.
+- `apart_from`: tags of other scenes it keeps away from. Required: never
+  on an instance running one, and the other way round (a scene tagged
+  `db` isn't placed beside a running scene that keeps away from `db`
+  either): pairs for high availability. Preferred: only a preference.
+- `with`: tags of other scenes it prefers to run beside (a preference
+  only; tunnel partners are preferred anyway).
+- `spread`: scenes tagged `among` are spread over the values of an
+  instance label (`label`, e.g. `zone`): no value runs more of them than
+  the emptiest value plus `max_skew` (default 1). Instances without the
+  label don't take part. Preferred: the emptiest value is preferred.
+
+**Taints** keep scenes off an instance unless they tolerate them, as in
+Kubernetes. `[cluster] taints` sets an instance's start value; the API
+(`PUT /api/cluster/instances/by-id/{id}/taints`, `{"taints": [...]}`, on
+any instance; *Taints…* on the Cluster page) replaces it while the
+cluster runs, kept in the cluster database across the instance's
+restarts until `DELETE …/taints` brings the config's back. Each taint is
+`{key, value?, effect}`:
+
+- `no_schedule`: only scenes tolerating it are placed there; scenes
+  already there stay.
+- `no_execute`: as `no_schedule`, and scenes running there without
+  tolerating it move off (like a drain, for them only).
+- `prefer_no_schedule`: scenes go there only when the instances without
+  it don't fit (or suit them worse).
+
+**Requests.** A node may say what it needs (`runtime.requests`: `cpu`
+cores, fractions allowed, and `memory_bytes`; a plugin's manifest may set
+them in `runtime_defaults`); a scene requests the sum of its local nodes'.
+A scene is placed only on an instance with that much left of its capacity
+([Load and capacity](#load-and-capacity)): its cores, and its memory where
+it's known, less what the scenes placed there request. Scenes without
+requests take nothing off. Requests decide only where a scene fits; load,
+as measured, still decides among the instances where it does.
+
+**The order.** For each scene to place, the assigner
+
+1. keeps the instances that can run it (plugin targets, devices, build
+   features, exclusive devices and paths), whose `no_schedule` and
+   `no_execute` taints it tolerates, with room for its requests, and that
+   meet its required labels, `apart_from` and `spread` (a scene staying
+   where it runs is held only to the first of these and to `no_execute`:
+   a new taint, a new scene beside it or a full instance doesn't move it);
+2. ranks them by: an operator's pin, fewer `prefer_no_schedule` taints it
+   doesn't tolerate, its preferences met (the summed weights of preferred
+   labels, `with`, `apart_from` and `spread` that hold, plus 1 per
+   settings' need with fallback met), its tunnel partners there, then the
+   lowest load once it's added, the fewest scenes and nodes;
+3. takes the first. None left: it's placed nowhere, and its `placement`
+   says, per instance, why not.
+
+Scenes are placed largest first; rebalancing moves a scene only to an
+instance that fits it and suits it at least as well, and operators'
+orders are refused where the scene doesn't fit (taints included).
 
 ### Load and capacity
 
@@ -512,6 +846,15 @@ moves stop as soon as the spread is within the threshold, and they never
 swing back and forth: a move is made only when it lowers the larger of
 the two loads.
 
+A scene spread over several hosts doesn't move whole: rebalancing moves
+a range of its slots from one of its hosts to another of them instead
+(a range at either end of the busy host's, which keeps at least one
+slot). A slot's load is its host's measured load times its weight there:
+the larger of its share of that host's events and its share of its bytes,
+the weights summing to one (equal while nothing flows). A moved range
+counts as one move against `max_moves`, waits out the same `cooldown`
+and `sustain`, follows the same `mode`, and is handed over as above.
+
 What rebalancing leaves alone:
 
 - a scene moved, placed or put back within `cooldown` (`30m`);
@@ -591,6 +934,11 @@ With `"pin": true` it's **pinned**, kept on the target:
   move it.
 - Draining and shutting down an instance move its pinned scenes as well.
 
+With `"hold": true` as well, the pin **holds** it: while no instance of
+the target can run it, it runs nowhere (its `placement` says why) rather
+than failing over, and starts there again as soon as one can. For a scene
+tied to one machine, such as a camera's. Placements show `pin_held`.
+
 Moving it again without a pin drops the pin, and so does
 `DELETE /api/cluster/scenes/by-id/{id}/pin`, which leaves the scene where
 it runs. A pin outlives disabling the scene, and goes with the scene when
@@ -623,6 +971,10 @@ Every list below comes a page at a time (`offset`, `limit` up to 200,
   from it, its open issues, and in the stream its event and byte rates. It's
   read from the cluster database, so an instance that's stuck or down is
   shown as it last reported (`overview.stale`).
+- `PUT` / `DELETE /api/cluster/instances/by-id/{id}/taints`: an
+  instance's taints set at run time, or dropped for its config's
+  ([Placement rules](#placement-rules)); each instance in the list shows
+  its `taints` and `taints_from` (`set` or `config`).
 - `GET /api/cluster/placements`: where each enabled scene is placed
   (`instance_id`, or none and the `problem`) and which instance runs it now
   (`running_on`: its lease's holder); a scene no longer placed whose old
@@ -681,6 +1033,9 @@ Every list below comes a page at a time (`offset`, `limit` up to 200,
     `.unfit` (the instance no longer met the scene's needs), and
     `.given_up` (rebalancing moves taken back). The assigner counts them, and
     the role moves: add them up over the instances.
+  - `flwrs.cluster.replicas.added` / `.removed`: replicas
+    [autoscaling](#autoscaling) added to cool scenes' nodes and took away
+    (counted by the assigner, as moves are).
   - `flwrs.cluster.imbalance`, on the assigner: the load of the most loaded
     instance less that of the least loaded, what `[cluster.rebalance]
     threshold` is compared with.
@@ -714,8 +1069,10 @@ running it.
   move, the previous owner until it has stopped the scene), else to the one
   it's placed on. That instance answers as if it had been asked itself
   (streams included), after the first one has checked the caller's
-  credentials; they aren't passed on. If it doesn't answer, the call gets
-  a 502 naming it. A scene placed nowhere, or running here, is answered
+  credentials; they aren't passed on. If it can't be reached within 5 s,
+  or doesn't start its answer within 60 s (or `[plugins]
+  configure_timeout_ms` + 30 s, if that's longer), the call gets a 502
+  naming it; a stream that has started isn't cut off. A scene placed nowhere, or running here, is answered
   here. The scene view's status events come from the running instance
   too.
 - **Merged:** `GET /api/status` (and the overview's live stream) shows the
@@ -856,6 +1213,10 @@ beside each placement (searchable: `lossless`, `drainable`, `lossy`,
   declares gone once drained (`lossless_drain`): a drain-move delivers
   them before the scene moves;
 - **lossy:** state nodes keep in their folders (`state.backend` `local`).
+  One exception isn't listed: the NATS source's KV and object store
+  watches on `local` lose their place on a move (they start over by their
+  `start`), but count as lossless, so rebalancing may move them. Keep their
+  place on the server or in a database where that matters.
 
 Automatic rebalancing will move a scene only when it loses nothing a drain
 can't save, or when every node that would lose its state allows it:
@@ -895,6 +1256,21 @@ Remote plugins follow a moving scene: the instance it leaves closes
 their connections without telling them to stop, and they reconnect, to
 be redirected or passed through to its next instance.
 
+**Cool scenes** have no scene to move: when an instance dies, its
+replicas stop with it, and the others go on. Once the assigner sees it
+gone (as above: `lease_ttl`, then up to `check_every`), each node's
+replicas are placed again on the instances left (as many as fit; a node
+short of instances says so in the scene's placement problem). Its events
+are in the node's shared queue, so nothing is lost: those the dead
+replicas had taken come back once their lease runs out (30 s) and go to
+the replicas left, delivered again (at least once). A keyed node's
+partitions held there wait for their leases to run out, then go to other
+replicas at a new epoch, so the dead replica's state for them can't be
+written over theirs. A broadcast replica's place is dropped a minute
+after it left the node's replicas; the others read on from theirs. An
+instance stopped gracefully hands its keyed partitions over first, and
+returns what it had taken at once.
+
 **What a move keeps and loses.** The new instance starts the scene as a
 restart would:
 
@@ -907,7 +1283,8 @@ restart would:
 - **Plugin state** moves with the node when the node keeps it on the
   server or in a database: the stateful plugins (the script transform, the
   accumulator and its presets, kv, the file source, the SQL source, the
-  MySQL change stream's position) take `state.backend` `server` or
+  MySQL change stream's position, the NATS source's KV and object store
+  watches) take `state.backend` `server` or
   `database` for that (kv: its `backend`, Redis too), and each commit is
   fenced by the scene's lease, so an instance that lost the scene can't
   write over its successor's state ([where a node keeps its
@@ -1082,5 +1459,11 @@ MariaDB 11.4).
 
 ## Not yet
 
-- **Spreading one scene:** a scene runs whole on one instance, however
-  busy it is.
+- **Cool scenes'** autoscaling goes by the backlog only (not by CPU or
+  the age of the oldest event). On a broker, events keep no order between
+  partitions, and spill queues never go to a broker.
+
+- **Spreading one scene by load:** a partitioned scene runs on as many
+  hosts as `hosts` allows, and rebalancing moves its slots between them,
+  but the assigner doesn't yet add or remove hosts as the scene gets
+  busier or quieter.

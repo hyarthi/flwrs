@@ -11,7 +11,9 @@ use std::sync::Arc;
 const MAX_SCAN: usize = 10_000;
 
 pub(super) struct NodeBackend {
-    store: Arc<NodeStore>,
+    base: Arc<NodeStore>,
+    /// `base`, or its view of the current input's slot.
+    store: NodeStore,
     rules: Rules,
 }
 
@@ -26,7 +28,8 @@ fn failed(e: NodeError) -> String {
 impl NodeBackend {
     pub(super) fn new(store: Arc<NodeStore>, settings: &StateSettings) -> Self {
         Self {
-            store,
+            store: (*store).clone(),
+            base: store,
             rules: Rules {
                 limits: Limits {
                     max_keys: settings.max_keys,
@@ -95,6 +98,13 @@ impl StateBackend for NodeBackend {
                 "{UNAVAILABLE}: the node's state is owned at epoch {theirs} now"
             ))),
         }
+    }
+
+    fn set_slot(&mut self, slot: Option<u32>) {
+        self.store = match slot {
+            Some(slot) => self.base.in_slot(slot),
+            None => (*self.base).clone(),
+        };
     }
 
     #[cfg(test)]

@@ -34,17 +34,27 @@ utoipa.workspace = true # config sections' schemas (the server page's forms)
 tokio-postgres = { workspace = true, optional = true }
 deadpool-postgres = { workspace = true, optional = true }
 tokio-postgres-rustls = { workspace = true, optional = true }
+async-nats = { workspace = true, optional = true }
+krafka = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true } # listing NATS streams (tests' clean-up)
 rustls = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true } # JSON parameters for Postgres
 mysql_async = { workspace = true, optional = true, features = ["chrono"] }
 
 [features]
 # Postgres stores (`backend = "postgres"`): the main DB and node queues on a
 # Postgres server. Without it such a store is refused when a feature opens it.
-postgres = ["dep:tokio-postgres", "dep:deadpool-postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:webpki-roots"]
+postgres = ["dep:tokio-postgres", "dep:deadpool-postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:webpki-roots", "dep:bytes"]
 # MySQL / MariaDB stores (`backend = "mysql"`): the same, on mysql_async
 # (rustls on aws-lc-rs).
 mysql = ["dep:mysql_async", "dep:rustls"]
+# NATS JetStream stores (`backend = "nats"`): node queues as streams
+# (async-nats, rustls on aws-lc-rs).
+nats = ["dep:async-nats", "dep:rustls", "dep:webpki-roots", "dep:futures-util"]
+# Kafka stores (`backend = "kafka"`): node queues as topics (krafka, rustls
+# on aws-lc-rs).
+kafka = ["dep:krafka", "dep:rustls", "dep:webpki-roots"]
 
 # syslog is a Unix facility (the crate doesn't build elsewhere).
 [target.'cfg(unix)'.dependencies]

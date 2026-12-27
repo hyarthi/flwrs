@@ -1,0 +1,8 @@
+# flwrs-trellis settings for the NATS source (its configurator writes the
+# out schema). The behaviour tests (tests/trellis/*.test.toml) need a NATS
+# server with JetStream (FLWRS_TEST_NATS) and the publishers tests/trellis.rs
+# provides, so they run with `cargo test`.
+
+[audit]
+# Without a server the audit checks the protocol; data-events needs one (skipped).
+launch_args = "tests/trellis/audit.json"

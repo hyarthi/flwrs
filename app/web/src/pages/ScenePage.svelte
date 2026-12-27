@@ -6,6 +6,7 @@
   import ArrowLeft from '@lucide/svelte/icons/arrow-left';
   import Server from '@lucide/svelte/icons/server';
   import MonitorCheck from '@lucide/svelte/icons/monitor-check';
+  import ModeMark from '../components/scene/ModeMark.svelte';
   import Page from '../components/Page.svelte';
   import SceneStats from '../components/scene/SceneStats.svelte';
   import Tabs from '../components/Tabs.svelte';
@@ -111,6 +112,7 @@
     <header>
       <div class="title">
         <a class="back btn ghost icon" href="/scenes" aria-label="All scenes" title="All scenes"><ArrowLeft size={16} strokeWidth={1.75} /></a>
+        <ModeMark mode={view.scene.defaults.mode ?? 'hot'} size={18} />
         <h1>{view.scene.name}</h1>
         {#if shownState}
           <span class="badge {shownState.tone}" title={shownState.detail}>{shownState.label}</span>

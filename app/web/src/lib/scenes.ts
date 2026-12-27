@@ -2,6 +2,7 @@
 // list page makes.
 
 import { api } from './api';
+import type { SceneMode } from './slots';
 
 /** A row of the `scenes` event (`SceneListRow` on the server). */
 export interface SceneRow {
@@ -18,6 +19,8 @@ export interface SceneRow {
   /** As last checked. */
   problems: string[];
   warnings: string[];
+  /** How it runs in a cluster (left out by older servers). */
+  mode?: SceneMode;
 }
 
 export type SceneState = 'RUNNING' | 'STOPPED' | 'WAITING' | 'FAILED';

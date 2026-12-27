@@ -1,0 +1,16 @@
+# JetStream publishes: acknowledged once stored; a redelivered event (same
+# event id) is kept once (tests/trellis.rs counts the stream's messages).
+name = "publishes to JetStream once per event"
+launch_args = "jetstream.json"
+
+[[steps]]
+send = "payloads/default.json"
+expect_ack = "ack"
+
+[[steps]]
+redeliver = 1
+expect_ack = "ack"
+
+[[steps]]
+send = "payloads/sequence.json"
+expect_ack = { nack = { retryable = false } }

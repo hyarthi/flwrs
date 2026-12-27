@@ -7,7 +7,7 @@ use super::handle::{
 };
 use super::inject::InjectError;
 use super::preflight::{WaitEnd, WaitProgress, gave_up_line, preflight_loop};
-use super::queue::store::{LiveQueues, Stored, StoredQueue};
+use super::queue::store::{LiveQueues, QueueBackend, Stored, StoredQueue};
 use super::running::{Context, NodeFailure, ReloadError, RunningScene, nodes_to_start};
 use crate::modules::configurator::{self, PreflightTarget};
 use crate::modules::scene::service::{SceneSnapshot, Service as SceneService, ServiceError};
@@ -176,7 +176,17 @@ struct Owner {
     scenes: &'static SceneService,
     /// Each scene's (revision, enabled), as last read.
     known: HashMap<String, (i64, bool)>,
+    /// The slots of the scenes it runs (partitioned scenes on several
+    /// hosts start or stop their one-host nodes as slot 0 comes and goes).
+    slots: Option<watch::Receiver<Arc<crate::modules::slots::OwnedSlots>>>,
+    slots_seen: Arc<crate::modules::slots::OwnedSlots>,
+    /// The cool scenes' nodes with a replica here: a scene whose set
+    /// changes reloads.
+    replicas: Option<watch::Receiver<Replicas>>,
+    replicas_seen: Replicas,
 }
+
+type Replicas = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
 
 impl Owner {
     async fn new(
@@ -189,7 +199,17 @@ impl Owner {
             changes: scenes.changes(),
             scenes,
             known: HashMap::new(),
+            slots: crate::modules::cluster::slots_watch(),
+            slots_seen: Default::default(),
+            replicas: crate::modules::cluster::replicas_watch(),
+            replicas_seen: Default::default(),
         };
+        if let Some(slots) = &mut owner.slots {
+            owner.slots_seen = slots.borrow_and_update().clone();
+        }
+        if let Some(replicas) = &mut owner.replicas {
+            owner.replicas_seen = replicas.borrow_and_update().clone();
+        }
         owner.known = owner.versions().await.unwrap_or_default();
         owner
     }
@@ -235,6 +255,30 @@ impl Owner {
                         return Some(ids);
                     }
                 }
+                Some(now) = watch_changed(&mut self.slots) => {
+                    let ids: Vec<String> = self
+                        .held
+                        .keys()
+                        .filter(|id| now.get(*id) != self.slots_seen.get(*id))
+                        .cloned()
+                        .collect();
+                    self.slots_seen = now;
+                    if !ids.is_empty() {
+                        return Some(ids);
+                    }
+                }
+                Some(now) = watch_changed(&mut self.replicas) => {
+                    let ids: Vec<String> = self
+                        .held
+                        .keys()
+                        .filter(|id| now.get(*id) != self.replicas_seen.get(*id))
+                        .cloned()
+                        .collect();
+                    self.replicas_seen = now;
+                    if !ids.is_empty() {
+                        return Some(ids);
+                    }
+                }
                 r = self.changes.changed() => {
                     r.ok()?;
                     let Some(now) = self.versions().await else { continue };
@@ -251,6 +295,20 @@ impl Owner {
                 }
             }
         }
+    }
+}
+
+/// A watch's next value (never without cluster mode).
+async fn watch_changed<T: Clone>(rx: &mut Option<watch::Receiver<T>>) -> Option<T> {
+    match rx {
+        Some(r) => match r.changed().await {
+            Ok(()) => Some(r.borrow_and_update().clone()),
+            Err(_) => {
+                *rx = None;
+                std::future::pending().await
+            }
+        },
+        None => std::future::pending().await,
     }
 }
 
@@ -283,6 +341,7 @@ async fn init_queue_stores(engine: &Engine) {
         }
         if let Some(live) = &live {
             store.collect_garbage(live).await;
+            collect_pull(&**store, live).await;
         }
     }
     if let Some(live) = &live {
@@ -472,12 +531,27 @@ async fn housekeeping(engine: Arc<Engine>) {
 /// Cluster mode, on the assigner: drops the stored queues of nodes and
 /// scenes that are gone, the spill queues of scenes no instance holds a
 /// lease on (nothing reads them: an owner starts its spill queues afresh),
-/// the fences of gone scenes, and the lease rows of scenes gone for a day.
+/// queues of instances that are gone (spill ones, and durable ones whose
+/// rows the slots' next hosts have taken over), the fences of gone scenes,
+/// and the lease rows of scenes gone for a day.
 /// Durable queues of existing nodes stay (they're delivered when their
 /// scene runs). What each store keeps is listed first, before the scenes
 /// and leases are read, so a queue opened meanwhile is never picked.
 async fn collect_queues(engine: &Engine) {
     let mut listed = vec![];
+    // Pull queues, listed before the scenes are read, like the others.
+    let mut pull_listed = vec![];
+    for store in engine.ctx.spill.stores.all() {
+        if let Some(pull) = store.pull() {
+            match pull.pull_queues().await {
+                Ok(queues) => pull_listed.push((store.clone(), queues)),
+                Err(err) => log::warn!(
+                    "Director: couldn't list the shared queues of store {}: {err}",
+                    store.name()
+                ),
+            }
+        }
+    }
     for store in engine.ctx.spill.stores.all() {
         match store.stored().await {
             Ok(stored) => listed.push((store, stored)),
@@ -501,8 +575,18 @@ async fn collect_queues(engine: &Engine) {
             return;
         }
     };
+    let instances = match crate::modules::cluster::live_instances().await {
+        Ok(instances) => instances,
+        Err(err) => {
+            log::warn!("Director: couldn't read the instances; queues not collected: {err}");
+            return;
+        }
+    };
+    for (store, pull) in pull_listed {
+        drop_pull(&*store, pull, &live).await;
+    }
     for (store, stored) in listed {
-        let (queues, fences) = garbage(stored, &live, &held);
+        let (queues, fences) = garbage(stored, &live, &held, instances.as_ref());
         if queues.is_empty() && fences.is_empty() {
             continue;
         }
@@ -528,6 +612,51 @@ async fn collect_queues(engine: &Engine) {
     }
 }
 
+/// Drops a store's pull queues (cool scenes' shared queues) of nodes that
+/// are gone: the director never drops one (replicas elsewhere share it).
+async fn collect_pull(store: &dyn QueueBackend, live: &LiveQueues) {
+    let Some(pull) = store.pull() else { return };
+    match pull.pull_queues().await {
+        Ok(queues) => drop_pull(store, queues, live).await,
+        Err(err) => log::warn!(
+            "Director: couldn't list the shared queues of store {}: {err}",
+            store.name()
+        ),
+    }
+}
+
+/// Drops those of `listed` whose node isn't live.
+async fn drop_pull(
+    store: &dyn QueueBackend,
+    listed: Vec<super::queue::pull::PullQueue>,
+    live: &LiveQueues,
+) {
+    let Some(pull) = store.pull() else { return };
+    let gone: Vec<_> = listed
+        .into_iter()
+        .filter(|q| {
+            !live
+                .get(&q.scene)
+                .is_some_and(|nodes| nodes.contains(&q.node))
+        })
+        .map(|q| q.place)
+        .collect();
+    if gone.is_empty() {
+        return;
+    }
+    match pull.drop_pull(&gone).await {
+        Ok(events) => log::info!(
+            "Director: store {}: dropped {} shared queue(s) of gone nodes ({events} events)",
+            store.name(),
+            gone.len()
+        ),
+        Err(err) => log::warn!(
+            "Director: couldn't drop the shared queues of store {}: {err}",
+            store.name()
+        ),
+    }
+}
+
 /// What [`collect_queues`] drops of what a store keeps: queues of gone
 /// nodes, spill queues of scenes nobody holds, fences of gone scenes.
 /// Outbound queues' scene ids start with this (`tunnel_remote`).
@@ -537,7 +666,17 @@ fn garbage(
     stored: Stored,
     live: &LiveQueues,
     held: &std::collections::HashSet<String>,
-) -> (Vec<StoredQueue>, Vec<(String, i64)>) {
+    instances: Option<&std::collections::HashSet<String>>,
+) -> (Vec<StoredQueue>, Vec<(String, i32, i64)>) {
+    // Opened by an instance that's gone: a spill queue nobody reads, or a
+    // durable one emptied (its slots' next hosts took its rows over).
+    let gone = |q: &StoredQueue| {
+        q.owner
+            .as_ref()
+            .zip(instances)
+            .is_some_and(|(owner, live)| !live.contains(owner))
+            && (!q.durable || q.empty)
+    };
     // A push sink's queues for subscribers elsewhere (cluster mode) go
     // with their sink or their subscriber, and count as their sink scene's.
     let outbound = |scene: &str, node: &str| -> Option<(bool, String)> {
@@ -563,13 +702,14 @@ fn garbage(
                     .get(&q.scene)
                     .is_some_and(|nodes| nodes.contains(&q.node))
                     || (!q.durable && !held.contains(&q.scene))
+                    || gone(q)
             }
         })
         .collect();
     let fences = stored
         .fences
         .into_iter()
-        .filter(|(scene, _)| {
+        .filter(|(scene, _, _)| {
             let scene = scene
                 .strip_prefix(OUTBOUND_PREFIX)
                 .and_then(|s| s.split_once('/'))
@@ -844,6 +984,7 @@ async fn scene_worker(
                     preflight_retry: progress.map(|p| p.retry),
                     failed_update: failed_update.clone(),
                     drain: None,
+                    partition: running.as_ref().and_then(|r| r.partition_status()),
                 };
                 let _ = reply.send(Some(status));
             }
@@ -992,6 +1133,7 @@ pub(super) async fn drain(
                             deadline_time: start_time + allowed.as_millis() as i64,
                             pending,
                         }),
+                        partition: scene.partition_status(),
                     }));
                 }
                 Some(DirectorCommand::Inject { reply, .. }) => {
@@ -1029,8 +1171,9 @@ async fn purge_stored(
             PurgeRefused::Unavailable(m) => DirectorError::Failed(m),
         })?;
     let mut purged = 0;
+    let fence = fence.map(super::queue::store::Fencing::Epoch);
     for store in engine.ctx.spill.stores.all() {
-        match store.drop_stored(scene_id, node_id, fence).await {
+        match store.drop_stored(scene_id, node_id, fence.clone()).await {
             Ok(n) => purged += n,
             Err(err @ StoreError::Fenced(_)) => {
                 return Err(DirectorError::Conflict(format!(
@@ -1253,6 +1396,21 @@ async fn gather(
                 instance_id: None,
                 sample_time: None,
                 stale: false,
+                slots: status.partition.as_ref().map(|p| p.figures.clone()),
+                connected_replicas: status
+                    .nodes
+                    .iter()
+                    .filter(|n| n.replicated && n.status.state == NodeState::Running)
+                    .map(|n| n.node_id.clone())
+                    .collect(),
+                backlogs: status
+                    .nodes
+                    .iter()
+                    .filter_map(|n| {
+                        let q = n.queue.as_ref().filter(|q| q.shared)?;
+                        Some((n.node_id.clone(), q.len as u64))
+                    })
+                    .collect(),
             };
             scenes.push(summary);
             statuses.push((scene_id, status));
@@ -1506,6 +1664,13 @@ mod garbage_tests {
             scene: scene.into(),
             node: node.into(),
             durable,
+            owner: None,
+            empty: false,
+        };
+        let of = |owner: &str, empty: bool, q: StoredQueue| StoredQueue {
+            owner: Some(owner.into()),
+            empty,
+            ..q
         };
         let stored = Stored {
             queues: vec![
@@ -1515,11 +1680,18 @@ mod garbage_tests {
                 q(4, "idle", "a", true),
                 q(5, "idle", "b", false),
                 q(6, "deleted", "a", true),
+                // A spread scene's queues of a gone instance: its spill one,
+                // and its durable one once emptied by the slots' next hosts.
+                of("gone", false, q(7, "running", "b", false)),
+                of("gone", true, q(8, "running", "a", true)),
+                of("gone", false, q(9, "running", "a", true)),
+                of("here", true, q(10, "running", "a", true)),
             ],
             fences: vec![
-                ("running".into(), 3),
-                ("idle".into(), 1),
-                ("deleted".into(), 2),
+                ("running".into(), 0, 3),
+                ("idle".into(), 0, 1),
+                ("deleted".into(), 0, 2),
+                ("deleted".into(), 1, 2),
             ],
         };
         let live: LiveQueues = HashMap::from([
@@ -1530,13 +1702,17 @@ mod garbage_tests {
             ("idle".to_string(), HashSet::from(["a".into(), "b".into()])),
         ]);
         let held = HashSet::from(["running".to_string()]);
-        let (queues, fences) = garbage(stored, &live, &held);
+        let instances = HashSet::from(["here".to_string()]);
+        let (queues, fences) = garbage(stored, &live, &held, Some(&instances));
         let ids: Vec<i64> = queues.iter().map(|q| q.id).collect();
         assert_eq!(
             ids,
-            [3, 5, 6],
-            "a gone node, an idle scene's spill queue, a gone scene"
+            [3, 5, 6, 7, 8],
+            "a gone node, an idle scene's spill queue, a gone scene, a gone instance's"
         );
-        assert_eq!(fences, [("deleted".to_string(), 2)]);
+        assert_eq!(
+            fences,
+            [("deleted".to_string(), 0, 2), ("deleted".to_string(), 1, 2)]
+        );
     }
 }

@@ -1,0 +1,45 @@
+[package]
+name = "flwrs-kafka-sink"
+description = "flwrs sink plugin that produces each event to Kafka (idempotent or transactional; keys, partitions, headers), acknowledged once the brokers have it; values encoded by the codec's formats."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+name = "flwrs_kafka_sink"
+path = "src/lib.rs"
+
+[[bin]]
+name = "flwrs-kafka-sink"
+path = "src/main.rs"
+
+# The configurator (manifest `configurator`): the settings → the in schema;
+# also the pre-flight check.
+[[bin]]
+name = "flwrs-kafka-sink-config"
+path = "src/bin/config.rs"
+
+[dependencies]
+flwrs-plugin = { workspace = true, features = ["cli", "tls"] } # bootstrap args; TLS for remote use
+flwrs-plugin-kit = { workspace = true, features = ["kafka"] }
+flwrs-codec = { workspace = true, features = ["avro", "protobuf", "registry"] } # values encoded (a schema registry's framings too)
+flwrs-types.workspace = true # payloads as value trees
+bytes.workspace = true # records' keys and values
+tokio.workspace = true
+clap.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+flwrs-plugin = { workspace = true, features = ["cli", "tls", "package"] }
+flwrs-trellis.workspace = true # tests/trellis.rs: audit and behaviour tests
+jsonschema.workspace = true # the launch-args schema against the settings
+tempfile.workspace = true
+pbjson-types.workspace = true # DATETIME values in tests

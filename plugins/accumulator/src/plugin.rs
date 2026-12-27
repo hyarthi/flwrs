@@ -1,10 +1,13 @@
 //! The SDK's `Transform` around the engine, and the timer task: it closes the
 //! windows that ended and sends their outputs, each confirmed by the hub
-//! before it leaves the queue (at-least-once).
+//! before it leaves the queue (at-least-once). Kept on the server, its state
+//! follows a partitioned scene's slots (`SLOTS`): each event's state is its
+//! slot's, and the timer task works only on the slots held here.
 
 use crate::engine::Accumulator;
 use flwrs_plugin::plugin::core::{InboundEvent, InitializeRequest};
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, TransformError};
+use flwrs_plugin::plugin::slots::Slots;
 use flwrs_plugin::schema::payload::{PluginPayload, SchemaDefinition};
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
 use flwrs_plugin::transform::local_sink::LocalSink;
@@ -31,6 +34,8 @@ pub struct AccumulatorTransform {
     timers: bool,
     /// The `server` or `database` state backend's handle.
     node: Option<Arc<NodeStore>>,
+    /// The slots held here (offered with the server's state).
+    slots: Option<Slots>,
 }
 
 impl AccumulatorTransform {
@@ -47,6 +52,10 @@ impl AccumulatorTransform {
             output,
             on_error,
             timers: false,
+            slots: node
+                .as_ref()
+                .filter(|n| n.keeps_slots())
+                .map(|_| Slots::new()),
             node,
         }
     }
@@ -61,13 +70,17 @@ impl Transform for AccumulatorTransform {
     ) -> Result<InitializeRequest, InitializeError> {
         if !self.timers {
             self.timers = true;
-            tokio::spawn(run_timers(self.engine.clone(), sink));
+            tokio::spawn(run_timers(self.engine.clone(), sink, self.slots.clone()));
         }
         let request = InitializeRequest::new()
             .with_id(plugin_id)
             .with_version(VERSION.to_string())
             .with_in_schema(self.input.clone().into())
             .with_out_schema(self.output.clone().into());
+        let request = match &self.slots {
+            Some(slots) => request.with_slots(slots.clone()),
+            None => request,
+        };
         Ok(match &self.node {
             Some(node) => node.attach(request),
             None => request,
@@ -84,7 +97,12 @@ impl Transform for AccumulatorTransform {
 
     fn process_event(&mut self, event: InboundEvent) -> Result<Vec<PluginPayload>, TransformError> {
         let result = with_engine(&self.engine, |engine| {
-            engine.process_at(&event.payload, event.metadata.as_ref(), now_ms())
+            engine.process_in(
+                &event.payload,
+                event.metadata.as_ref(),
+                now_ms(),
+                event.slot,
+            )
         });
         match result {
             Ok(outputs) => Ok(outputs),
@@ -106,38 +124,57 @@ fn with_engine<T>(engine: &Shared, f: impl FnOnce(&mut Accumulator) -> T) -> T {
     }
 }
 
-/// Closes due windows and sends queued outputs, every [`TICK`]. A send that
-/// fails (disconnected, a NACK) stays queued for the next tick.
-async fn run_timers(engine: Shared, sink: LocalSink) {
+/// What the timer task works on: each slot held here, or (no slots: the
+/// hub didn't enable `SLOTS`) everything.
+fn timer_slots(slots: Option<&Slots>) -> Vec<Option<u32>> {
+    match slots.map(Slots::held) {
+        Some(held) if held.enabled => held.iter().map(Some).collect(),
+        _ => vec![None],
+    }
+}
+
+/// Closes due windows and sends queued outputs, every [`TICK`], slot by slot.
+/// A send that fails (disconnected, a NACK) stays queued for the next tick.
+async fn run_timers(engine: Shared, sink: LocalSink, slots: Option<Slots>) {
     loop {
         tokio::time::sleep(TICK).await;
-        let batch = with_engine(&engine, |engine| {
-            if let Err(e) = engine.close_due(now_ms()) {
-                log::warn!("closing windows failed (retried): {e}");
-            }
-            engine.pending(now_ms(), SEND_BATCH)
-        });
-        let batch = match batch {
-            Ok(batch) => batch,
-            Err(e) => {
-                log::warn!("reading queued window outputs failed: {e}");
-                continue;
-            }
+        for slot in timer_slots(slots.as_ref()) {
+            tick(&engine, &sink, slot).await;
+        }
+    }
+}
+
+async fn tick(engine: &Shared, sink: &LocalSink, slot: Option<u32>) {
+    let batch = with_engine(engine, |engine| {
+        if let Err(e) = engine.close_due_in(now_ms(), slot) {
+            log::warn!("closing windows failed (retried): {e}");
+        }
+        engine.pending_in(now_ms(), SEND_BATCH, slot)
+    });
+    let batch = match batch {
+        Ok(batch) => batch,
+        Err(e) => {
+            log::warn!("reading queued window outputs failed: {e}");
+            return;
+        }
+    };
+    let mut sent = vec![];
+    for (key, payload) in batch {
+        let confirmed = match slot {
+            Some(slot) => sink.emit_confirmed_in_slot(slot, payload).await,
+            None => sink.emit_confirmed(payload).await,
         };
-        let mut sent = vec![];
-        for (key, payload) in batch {
-            match sink.emit_confirmed(payload).await {
-                Ok(()) => sent.push(key),
-                Err(e) => {
-                    log::debug!("a window output wasn't taken yet ({e}); retried");
-                    break;
-                }
+        match confirmed {
+            Ok(()) => sent.push(key),
+            Err(e) => {
+                log::debug!("a window output wasn't taken yet ({e}); retried");
+                break;
             }
         }
-        if !sent.is_empty()
-            && let Err(e) = with_engine(&engine, |engine| engine.sent(&sent))
-        {
-            log::warn!("removing sent window outputs failed (they may be sent again): {e}");
-        }
+    }
+    if !sent.is_empty()
+        && let Err(e) = with_engine(engine, |engine| engine.sent_in(&sent, slot))
+    {
+        log::warn!("removing sent window outputs failed (they may be sent again): {e}");
     }
 }

@@ -1,0 +1,9 @@
+{
+  "bootstrap": "${bootstrap}",
+  "topic": "${topic}",
+  "key_as_text": true,
+  "codec": {
+    "format": "json",
+    "record_schema": { "fields": [{ "key": "n", "type": "I64" }, { "key": "name", "type": "STRING" }] }
+  }
+}

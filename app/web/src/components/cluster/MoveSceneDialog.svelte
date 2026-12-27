@@ -29,6 +29,8 @@
   let os = $state(had?.requires?.os ?? '');
   let arch = $state(had?.requires?.arch ?? '');
   let pin = $state(!!had);
+  const wasHeld = untrack(() => scene.pin_held ?? false);
+  let hold = $state(wasHeld);
 
   const parsed = $derived.by((): { target: Target | null; problem: string | null } => {
     if (mode === 'instance') return { target: instance ? { instance } : null, problem: null };
@@ -72,7 +74,7 @@
     if (!target) return;
     busy = true;
     try {
-      await moveScene(scene.scene_id, target, pin);
+      await moveScene(scene.scene_id, target, pin, false, pin && hold);
       onclose();
     } catch (e) {
       refused = reasons(e);
@@ -122,6 +124,15 @@
         <span class="muted small block">It runs elsewhere only while it can’t run there, and goes back afterwards; rebalancing doesn’t take it away.</span>
       </span>
     </label>
+    {#if pin}
+      <label class="check indent">
+        <input type="checkbox" bind:checked={hold} />
+        <span>
+          Never elsewhere
+          <span class="muted small block">While no instance there can run it (gone, drained, tainted), it doesn’t run at all instead of failing over: for a scene tied to one machine, such as its camera.</span>
+        </span>
+      </label>
+    {/if}
     {#if had && !pin}<p class="muted small">Its pin to <span class="mono">{describeTarget(had)}</span> is dropped.</p>{/if}
 
     {#if refused}
@@ -183,6 +194,10 @@
     display: flex;
     align-items: flex-start;
     gap: var(--space-2);
+  }
+
+  .indent {
+    padding-left: var(--space-4);
   }
 
   .block {

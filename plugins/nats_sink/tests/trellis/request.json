@@ -1,0 +1,7 @@
+{
+  "url": "${url}",
+  "mode": "request",
+  "subject": "${subject}.service",
+  "allowed_subjects": ["${subject}.nobody"],
+  "request_timeout_ms": 1000
+}

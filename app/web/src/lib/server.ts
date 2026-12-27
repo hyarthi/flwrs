@@ -24,8 +24,14 @@ export interface ServerInfo {
   max_hops: number;
   /** The stores the config defines (`[stores]`, plus the built-in `sqlite`). */
   stores: { name: string; backend: string }[];
-  /** `[director] queue_store`: where spill and durable queues keep events by default. */
+  /** `[director] queue_store`: where node queues keep events unless a store for their kind is set. */
   queue_store: string;
+  /** `[director] spill_queue_store`: spill queues' store (a database or file store), if set. */
+  spill_queue_store: string | null;
+  /** `[director] durable_queue_store`: hot scenes' durable queues' store, if set. */
+  durable_queue_store: string | null;
+  /** `[director] cool_queue_store`: cool scenes' shared queues' store, if set. */
+  cool_queue_store: string | null;
   /** This instance's id in cluster mode (`[cluster]`); null otherwise. */
   instance_id: string | null;
 }

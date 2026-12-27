@@ -6,6 +6,7 @@ mod catch;
 mod drain;
 mod groups;
 mod inject;
+mod partition;
 mod preflight;
 mod reservations;
 mod stores;
@@ -177,7 +178,8 @@ impl flwrs_plugin::transform::plugin::Transform for Mapper {
     }
 }
 
-/// Appends `node text hops trace origin attempt` for each event to a file.
+/// Appends `node text hops trace origin attempt partition_hash` (`-`
+/// without one) for each event to a file.
 struct Collector {
     id: String,
     out: PathBuf,
@@ -235,13 +237,15 @@ impl flwrs_plugin::sink::plugin::Sink for Collector {
         }
         let meta = event.metadata.clone().unwrap_or_default();
         let line = format!(
-            "{} {} {} {} {} {}\n",
+            "{} {} {} {} {} {} {}\n",
             self.id,
             text_of(&event.payload),
             meta.hops,
             meta.trace_id,
             meta.origin_node_id,
-            event.attempt
+            event.attempt,
+            meta.partition_hash
+                .map_or_else(|| "-".to_string(), |h| h.to_string())
         );
         let mut file = std::fs::OpenOptions::new()
             .create(true)
@@ -573,7 +577,7 @@ impl Setup {
         scene
     }
 
-    /// Lines the sinks wrote: `node text hops trace origin`.
+    /// Lines the sinks wrote: `node text hops trace origin attempt hash`.
     fn lines(&self) -> Vec<Vec<String>> {
         std::fs::read_to_string(self.dir.path().join("out.txt"))
             .unwrap_or_default()
@@ -1332,11 +1336,15 @@ async fn a_durable_scene_keeps_its_events_across_a_restart_in_postgres() {
             super::queue::QueueStores::new(
                 &stores,
                 &super::queue::store::QueueStoreSettings {
-                    default_store: "pg".into(),
+                    picks: crate::modules::director::queue::picks::StorePicks {
+                        any: Some("pg".into()),
+                        ..Default::default()
+                    },
                     spool_dir: "spool".into(),
                     min_free_bytes: 0,
                     postgres_schema: schema,
                     postgres_tables: tables,
+                    ledger: crate::modules::director::queue::ledger::Ledger::of_server(),
                 },
             )
             .unwrap(),
@@ -1374,11 +1382,15 @@ async fn a_durable_scene_keeps_its_events_across_a_restart_in_mysql() {
                 super::queue::QueueStores::new(
                     &stores,
                     &super::queue::store::QueueStoreSettings {
-                        default_store: "my".into(),
+                        picks: crate::modules::director::queue::picks::StorePicks {
+                            any: Some("my".into()),
+                            ..Default::default()
+                        },
                         spool_dir: "spool".into(),
                         min_free_bytes: 0,
                         postgres_schema: database,
                         postgres_tables: tables,
+                        ledger: crate::modules::director::queue::ledger::Ledger::of_server(),
                     },
                 )
                 .unwrap(),

@@ -152,6 +152,7 @@ impl Service {
             hops: 1,
             origin_node_id: source.id.clone(),
             create_time: Some(crate::modules::director::running::now()),
+            ..Default::default()
         };
         // Lua has its own limits, but runs on this thread: off the runtime.
         let outcome = tokio::task::spawn_blocking(move || match compiled {

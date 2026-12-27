@@ -206,3 +206,27 @@ async fn mobility_follows_queues_state_and_allowance() {
     assert!(!mobility(allowed).await.may_rebalance);
     let _ = a;
 }
+
+#[test]
+fn spread_scenes_need_state_on_the_server_split_by_slots() {
+    let manifest = |slots: bool| -> flwrs_plugin::package::Manifest {
+        serde_json::from_value(json!({"manifest_version": 2, "id": "s", "name": "S",
+            "version": "1.0.0", "type": "SINK", "executable": "run",
+            "payload_schemas": {"in": "i.json"}, "slots": slots,
+            "state": {"setting": "/state/backend", "values": {"local": "local",
+                "server": "server", "database": "durable"}, "default": "local"}}))
+        .unwrap()
+    };
+    let server = json!({"state": {"backend": "server"}});
+    assert_eq!(spread_state_problem(&manifest(true), &server), None);
+    let not_split = spread_state_problem(&manifest(false), &server).unwrap();
+    assert!(
+        not_split.contains("doesn't split it by slots"),
+        "{not_split}"
+    );
+    for (backend, kind) in [("local", "local"), ("database", "durable")] {
+        let args = json!({"state": {"backend": backend}});
+        let problem = spread_state_problem(&manifest(true), &args).unwrap();
+        assert!(problem.contains(&format!("({kind})")), "{problem}");
+    }
+}

@@ -45,6 +45,7 @@
     },
     "default": "local"
   },
+  "slots": true,
   "ui": {
     "icon": "ui/delay.svg",
     "categories": [

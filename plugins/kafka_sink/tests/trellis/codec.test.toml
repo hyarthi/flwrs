@@ -1,0 +1,8 @@
+# A typed value encoded as JSON (tests/trellis.rs reads it back).
+name = "values encoded as JSON"
+launch_args = "codec.json"
+within_ms = 20000
+
+[[steps]]
+send = "payloads/record.json"
+expect_ack = "ack"

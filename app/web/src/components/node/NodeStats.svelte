@@ -5,6 +5,7 @@
   import { describeResource, type NodeReport, type SceneStatusEvent } from '../../lib/sceneView';
   import { formatRate } from '../../lib/scenes';
   import { formatBytes } from './uploads';
+  import { instancePath } from '../../lib/cluster.svelte';
 
   let { status, nodeId, running }: { status: SceneStatusEvent | null; nodeId: string; running: boolean } = $props();
 
@@ -83,7 +84,7 @@
     </section>
 
     <section>
-      <h3>Events</h3>
+      <h3>Events{report.replicas && report.replicas.length > 1 ? ` (${report.replicas.length} replicas)` : ''}</h3>
       <dl>
         <dt>Emitted</dt><dd>{n(report.counters.emitted)} <span class="muted">{rates ? formatRate(rates.emitted) : ''}</span></dd>
         <dt>Received</dt><dd>{n(report.counters.received)} <span class="muted">{rates ? formatRate(rates.received) : ''}</span></dd>
@@ -96,6 +97,21 @@
         {#if report.counters.injected}<dt>Injected</dt><dd>{n(report.counters.injected)}</dd>{/if}
       </dl>
     </section>
+
+    {#if report.replicas?.length}
+      <section>
+        <h3>Replicas</h3>
+        <dl>
+          {#each report.replicas as r (r.instance_id)}
+            <dt><a href={instancePath(r.instance_id)}>{r.instance_id}</a></dt>
+            <dd>
+              <span class="badge {tone(r.status.state)}">{r.status.state.toLowerCase()}</span>
+              {n(r.counters.received)} received · {n(r.counters.emitted)} emitted{r.counters.restarts ? ` · ${n(r.counters.restarts)} restarts` : ''}
+            </dd>
+          {/each}
+        </dl>
+      </section>
+    {/if}
 
     {#if report.queue}
       {@const q = report.queue}

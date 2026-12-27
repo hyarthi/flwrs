@@ -49,6 +49,8 @@ notices_into() {
   cp "$here/notices/lua/LICENSE.txt" "$1/licenses/LUA_LICENSE.txt"
   # musl, linked statically into the nix-musl builds.
   case "$flavour" in nix-musl) cp "$here/notices/musl/COPYRIGHT.txt" "$1/licenses/MUSL_COPYRIGHT.txt" ;; esac
+  # Third-party marks the core plugins' icons use (Kafka, NATS).
+  [ "$2" = no ] && cp "$here/notices/trademarks/TRADEMARKS.txt" "$1/licenses/TRADEMARKS.txt"
   if [ "$2" = yes ]; then
     cp "$here/notices/onnxruntime/LICENSE" "$1/licenses/ONNX_RUNTIME_LICENSE.txt"
     cp "$here/notices/onnxruntime/ThirdPartyNotices.txt" "$1/licenses/ONNX_RUNTIME_THIRD_PARTY.txt"

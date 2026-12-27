@@ -13,7 +13,7 @@ With flwrs you build workflows (data flows) of any complexity from **pre-compile
 > - running scenes: the director launches and supervises plugins (local, or remote over TLS with tokens or client certificates), checks each node before it starts (pre-flight), routes events through bounded queues (credit-based flow control, at-least-once delivery with acks, optionally durable on disk), applies edge mappings (dot notation and Lua), and applies edits to a running scene as a diff, restarting only what changed;
 > - **clusters** for data centres ([docs/cluster.md](docs/cluster.md)): several servers on a shared Postgres or MySQL / MariaDB database, scenes placed on the instances that have what they need (plugin builds, devices, labels, accelerators) and moved when one dies, stops or is drained, durable queues taken over safely, remote plugins reaching any instance, any instance answering the API for the whole cluster, rolling upgrades, and a container image with Kubernetes and systemd examples ([`deploy/`](deploy/));
 > - scene export / import between servers, status endpoints, and telemetry export (OpenTelemetry, or local files);
-> - thirty-two base plugins in Rust (HTTP, WebSocket and MQTT in and out, push to browsers, files in and out, locally or in object stores (S3, GCS, Azure: watched folders, files followed as they grow, records streamed, batches, resumable transfers, file operations per event), serial devices in, out and both ways by a packet schema, a ticker, Lua scripting, a key-value store (SQLite or Redis: lookups, counters, seen-before checks), SQL databases in, out and per event (PostgreSQL: queries on a schedule or on NOTIFY, new or changed rows, a change stream (logical replication), lookups, batched writes), data formats (CSV, XML, YAML, MessagePack, spreadsheets, Parquet, Avro, Protobuf, schema registries), JSON Schema validation, hashes, webhook signatures, encryption and compression, windowed aggregation, flow control presets, a debug sink with an event log) and a **vision source** (ML models on a camera, an IP camera over RTSP, a GStreamer pipeline or a video: detection, pose, hands and gestures, tracking, rules), plus minimal demo plugins in Python, Go, TypeScript and Java.
+> - thirty-seven base plugins in Rust (HTTP, WebSocket and MQTT in and out, Kafka in and out, NATS in, out and as requests (core, JetStream, KV, object store), push to browsers, files in and out, locally or in object stores (S3, GCS, Azure: watched folders, files followed as they grow, records streamed, batches, resumable transfers, file operations per event), serial devices in, out and both ways by a packet schema, a ticker, Lua scripting, a key-value store (SQLite or Redis: lookups, counters, seen-before checks), SQL databases in, out and per event (PostgreSQL: queries on a schedule or on NOTIFY, new or changed rows, a change stream (logical replication), lookups, batched writes), data formats (CSV, XML, YAML, MessagePack, spreadsheets, Parquet, Avro, Protobuf, schema registries), JSON Schema validation, hashes, webhook signatures, encryption and compression, windowed aggregation, flow control presets, a debug sink with an event log) and a **vision source** (ML models on a camera, an IP camera over RTSP, a GStreamer pipeline or a video: detection, pose, hands and gestures, tracking, rules), plus minimal demo plugins in Python, Go, TypeScript and Java.
 >
 > Ready-made demos live in [flwrs-demos](https://github.com/hyarthi/flwrs-demos) (below).
 >
@@ -23,7 +23,7 @@ With flwrs you build workflows (data flows) of any complexity from **pre-compile
 
 ## Quickstart (5 minutes)
 
-There are no release binaries yet, so this builds from source. You need Rust 1.94+, a C compiler, and Node.js 20.19+ with npm (for the web UI); see *Building* for details. The first builds take a few minutes (on an Apple M2, about 2 for the server and 3 for the two plugins, plus downloading the crates); everything after them takes seconds.
+There are no release binaries yet, so this builds from source. You need Rust 1.95+, a C compiler, and Node.js 20.19+ with npm (for the web UI); see *Building* for details. The first builds take a few minutes (on an Apple M2, about 2 for the server and 3 for the two plugins, plus downloading the crates); everything after them takes seconds.
 
 A tiny scene: a ticker sends an event every second, and an HTTP push sink serves them to anyone subscribed over Server-Sent Events.
 
@@ -329,7 +329,7 @@ Each change through the endpoints above is committed (and a running scene reload
 
 **Reservations:** a plugin can mark a setting as naming something its node uses exclusively: a device, a file or folder, or a remote location such as a bucket prefix (`x-flwrs-resource`, see `docs/plugin-spec.md`; the vision source's camera and the serial ports do). The server keeps a reservation per node: overlapping ones (the same device, a folder and a file in it, a bucket and a prefix of it), in a scene or across enabled scenes, are a `check` problem, and the server takes a scene's reservations before starting its nodes, so a clashing scene doesn't start and a clashing update doesn't apply. Plugins can also reserve while they run (the `RESERVATIONS` capability, `docs/protocol.md`). Devices are compared by the string each node names, so two names for one camera aren't recognised as the same; remote nodes reserve only remote locations.
 
-**Scene defaults** (`defaults`, all optional) apply to every node that doesn't set its own: `durable` (durable queues, below), `queue_store`, `remote_auth` (`token` or `mtls`) and `require_tls` (remote nodes, below), `preflight_retry`, and in cluster mode `allow_lossy_moves` and `drain_timeout` (how long a drain-move waits for the scene's queues to empty; [docs/cluster.md](docs/cluster.md)).
+**Scene defaults** (`defaults`, all optional) apply to every node that doesn't set its own: `durable` (durable queues, below), `queue_store`, `remote_auth` (`token` or `mtls`) and `require_tls` (remote nodes, below), `preflight_retry`, and in cluster mode `allow_lossy_moves`, `drain_timeout` (how long a drain-move waits for the scene's queues to empty) `tags` (names other scenes' placement rules refer to; [docs/cluster.md](docs/cluster.md#placement-rules)), `mode` (`hot` or `cool`), `partitioning` (`slots`, `hosts`: [docs/cluster.md](docs/cluster.md#where-scenes-run)) and a cool scene's `replicas` ([docs/cluster.md](docs/cluster.md#cool-scenes)).
 
 **Node config** (all optional):
 
@@ -346,7 +346,9 @@ Each change through the endpoints above is committed (and a running scene reload
 - **`auth`** (remote nodes): `token` (a pre-shared secret of at least 16 characters, in `token`) or `mtls` (a client certificate on the TLS listener: one that chains to `[hub.tls] client_ca` and names the `remote_id` in its SAN or CN, or the one pinned in `tls.client_cert_sha256`). Default: the scene's `remote_auth`, else `token`. **`require_tls`** (token nodes): only accept the plugin over the TLS listener; default: the scene's, else true when the hub has a TLS listener. A remote plugin built on the Rust SDK takes its TLS settings from `FLWRS_TLS_CA`, `FLWRS_TLS_SERVER_NAME`, `FLWRS_TLS_CERT` and `FLWRS_TLS_KEY`.
 - **`token`:** never returned by the API (`has_token` instead). Omitting it on update keeps the stored one.
 - **`launch_args`:** the node's settings, checked against the plugin's launch-args schema and delivery rules ([plugin spec](docs/plugin-spec.md#3-node-settings-the-launch-args-schema)); for code settings, the code's syntax too. **Secrets** (the schema's `writeOnly` properties) are never returned: responses list them in `launch_args_secrets` (`{"/api_key": true}`: set or not), an update that leaves one out keeps it, and `null` clears it. Settings that name an uploaded file need it uploaded (`…/uploads/{name}`) before the scene can be enabled. Local nodes; a remote node only carries them for its payload schemas, when its plugin takes those from its settings.
-- **`runtime`:** `is_critical_path` (a critical node that fails stops the scene; any other goes offline while the scene runs on; default: the plugin's `runtime_defaults`, else off), `allow_lossy_moves` (cluster mode: automatic rebalancing may move the scene though a move loses what this node keeps in its folder; default: the scene's `defaults.allow_lossy_moves`, else off; [docs/cluster.md](docs/cluster.md)), timeouts, restarts (`max_restarts`: failed launches to retry before the node fails, 0 = fail on the first, -1 = try forever; unset = 5 until a critical or just-updated node first runs, otherwise no limit), the event queue, redelivery (`delivery`: `max_attempts`, 5, and `retry_delay_ms`, 1 000), and `threads`: the cores a local plugin may use (1 = single-threaded; 0 = the plugin decides; default: the plugin's `runtime_defaults.threads`, else `[director] plugin_threads`), passed as its manifest's `threads` says ([plugin spec](docs/plugin-spec.md#55-the-thread-count)). Flow limits: `credit_window` and `credit_bytes` (a producer's credit, in events and, for plugins counting bytes, in event bytes; default: the plugin's `runtime_defaults`, else `[hub] credit_window` / `credit_bytes`) and `max_unacked_bytes` (event bytes a consumer may have unacknowledged; lowers what the plugin asks for); changing them reconnects the plugin, without a restart ([protocol, section 8](docs/protocol.md#8-flow-control)). Unknown keys are rejected. A node on a cycle can't use `"when_full": "block"`, because blocking can deadlock there.
+- **`partition`** (partitioned scenes, cluster mode): `key` (dot paths into the node's output: the slot its new traces go to) and `run` (`every_host`, the default, or `one_host`: only on the host of slot 0); [docs/cluster.md](docs/cluster.md#where-scenes-run).
+- **`replicas`, `delivery`** (cool scenes, cluster mode): how many replicas of the node run (`{"min": 3}`; with a `max` above it, scaled by the backlog in its queue against `target_backlog` per replica: [autoscaling](docs/cluster.md#autoscaling); default: the scene's `defaults.replicas`, else one) and how they share its queue: `{"type": "shared"}` (the default: each takes the next event), `{"type": "keyed", "partitions": 64, "key": ["device"]}` (a key's events to one replica, in order) or `{"type": "broadcast"}` (every replica gets every event); [docs/cluster.md](docs/cluster.md#cool-scenes).
+- **`runtime`:** `is_critical_path` (a critical node that fails stops the scene; any other goes offline while the scene runs on; default: the plugin's `runtime_defaults`, else off), `allow_lossy_moves` (cluster mode: automatic rebalancing may move the scene though a move loses what this node keeps in its folder; default: the scene's `defaults.allow_lossy_moves`, else off; [docs/cluster.md](docs/cluster.md)), timeouts, restarts (`max_restarts`: failed launches to retry before the node fails, 0 = fail on the first, -1 = try forever; unset = 5 until a critical or just-updated node first runs, otherwise no limit), the event queue, redelivery (`delivery`: `max_attempts`, 5, and `retry_delay_ms`, 1 000), and `threads`: the cores a local plugin may use (1 = single-threaded; 0 = the plugin decides; default: the plugin's `runtime_defaults.threads`, else `[director] plugin_threads`), passed as its manifest's `threads` says ([plugin spec](docs/plugin-spec.md#55-the-thread-count)), and `requests` (cluster mode: `cpu` cores and `memory_bytes` set aside for it on an instance; default: the plugin's `runtime_defaults`; [placement rules](docs/cluster.md#placement-rules)). Flow limits: `credit_window` and `credit_bytes` (a producer's credit, in events and, for plugins counting bytes, in event bytes; default: the plugin's `runtime_defaults`, else `[hub] credit_window` / `credit_bytes`) and `max_unacked_bytes` (event bytes a consumer may have unacknowledged; lowers what the plugin asks for); changing them reconnects the plugin, without a restart ([protocol, section 8](docs/protocol.md#8-flow-control)). Unknown keys are rejected. A node on a cycle can't use `"when_full": "block"`, because blocking can deadlock there.
 
 **Event queues.** Every node that receives events has an inbound queue. By default it holds up to 1 024 events or 64 MiB in memory; when it's full, `when_full` decides: `block` (the default: the producer waits, up to `block_timeout_ms`), `drop_newest` (the incoming event is dropped) or `drop_oldest` (as many of the oldest queued events as needed are evicted to fit it). `max_evictions` caps how many one incoming event may evict: if fitting it would take more, nothing is evicted and the incoming event is dropped instead, so one unexpectedly large event can't empty the queue (no limit by default). All queues share a hub-wide budget (`[hub] max_inflight_bytes`, 512 MiB); when it's used up, a `drop_oldest` queue evicts its own oldest events to make room (within `max_evictions`), never another queue's.
 
@@ -369,21 +371,41 @@ CREATE SEQUENCE queue_seq;
 CREATE TABLE queues (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, store TEXT NOT NULL,
     scene_id TEXT NOT NULL, node_id TEXT NOT NULL, durable BOOLEAN NOT NULL,
-    layout TEXT NOT NULL DEFAULT 'shared' CHECK (layout IN ('shared', 'per_queue')));
+    layout TEXT NOT NULL DEFAULT 'shared' CHECK (layout IN ('shared', 'per_queue')),
+    owner TEXT);
 CREATE INDEX queues__node_idx ON queues (store, scene_id, node_id);
-CREATE TABLE scene_fences (
-    store TEXT NOT NULL, scene_id TEXT NOT NULL, epoch BIGINT NOT NULL,
-    PRIMARY KEY (store, scene_id));
+CREATE TABLE slot_fences (
+    store TEXT NOT NULL, scene_id TEXT NOT NULL, slot INTEGER NOT NULL, epoch BIGINT NOT NULL,
+    PRIMARY KEY (store, scene_id, slot));
 CREATE TABLE durable_events (
     queue_id BIGINT NOT NULL REFERENCES queues (id) ON DELETE CASCADE,
     seq BIGINT NOT NULL DEFAULT nextval('queue_seq'), enqueue_time BIGINT NOT NULL,
     size BIGINT NOT NULL, header BYTEA NOT NULL, event BYTEA NOT NULL,
-    PRIMARY KEY (queue_id, seq));
+    slot INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (queue_id, seq));
 CREATE UNLOGGED TABLE spill_events (
     queue_id BIGINT NOT NULL,
     seq BIGINT NOT NULL DEFAULT nextval('queue_seq'), enqueue_time BIGINT NOT NULL,
     size BIGINT NOT NULL, header BYTEA NOT NULL, event BYTEA NOT NULL,
-    PRIMARY KEY (queue_id, seq));
+    slot INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (queue_id, seq));
+-- Cool scenes' shared queues (cluster mode).
+CREATE TABLE pull_queues (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, store TEXT NOT NULL,
+    scene_id TEXT NOT NULL, node_id TEXT NOT NULL,
+    layout TEXT NOT NULL CHECK (layout IN ('shared', 'per_queue')),
+    UNIQUE (store, scene_id, node_id));
+CREATE TABLE pull_events (
+    queue_id BIGINT NOT NULL REFERENCES pull_queues (id) ON DELETE CASCADE,
+    seq BIGINT NOT NULL DEFAULT nextval('queue_seq'), enqueue_time BIGINT NOT NULL,
+    size BIGINT NOT NULL, header BYTEA NOT NULL, event BYTEA NOT NULL,
+    attempt INTEGER NOT NULL, visible_time TIMESTAMPTZ NOT NULL DEFAULT now(),
+    lease_token TEXT, part INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (queue_id, seq));
+CREATE TABLE pull_fences (
+    queue_id BIGINT NOT NULL REFERENCES pull_queues (id) ON DELETE CASCADE,
+    part INTEGER NOT NULL, epoch BIGINT NOT NULL, PRIMARY KEY (queue_id, part));
+CREATE TABLE pull_readers (
+    queue_id BIGINT NOT NULL REFERENCES pull_queues (id) ON DELETE CASCADE,
+    reader TEXT NOT NULL, seq BIGINT NOT NULL,
+    update_time TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (queue_id, reader));
 GRANT USAGE ON SCHEMA flwrs_queues TO flwrs;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA flwrs_queues TO flwrs;
 GRANT USAGE ON SEQUENCE queue_seq TO flwrs;
@@ -400,21 +422,42 @@ CREATE TABLE queues (
     id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, store VARCHAR(255) NOT NULL,
     scene_id VARCHAR(255) NOT NULL, node_id VARCHAR(255) NOT NULL, durable BOOLEAN NOT NULL,
     layout VARCHAR(16) NOT NULL CHECK (layout IN ('shared', 'per_queue')),
+    owner VARCHAR(255) NULL,
     KEY queues__node_idx (store, scene_id, node_id)) ENGINE = InnoDB;
 CREATE TABLE queue_seq (id TINYINT NOT NULL PRIMARY KEY, next BIGINT NOT NULL) ENGINE = InnoDB;
 INSERT INTO queue_seq (id, next) VALUES (1, 0);
-CREATE TABLE scene_fences (
-    store VARCHAR(255) NOT NULL, scene_id VARCHAR(255) NOT NULL, epoch BIGINT NOT NULL,
-    PRIMARY KEY (store, scene_id)) ENGINE = InnoDB;
+CREATE TABLE slot_fences (
+    store VARCHAR(255) NOT NULL, scene_id VARCHAR(255) NOT NULL, slot INT NOT NULL,
+    epoch BIGINT NOT NULL, PRIMARY KEY (store, scene_id, slot)) ENGINE = InnoDB;
 CREATE TABLE durable_events (
     queue_id BIGINT NOT NULL, seq BIGINT NOT NULL, enqueue_time BIGINT NOT NULL,
     size BIGINT NOT NULL, header LONGBLOB NOT NULL, event LONGBLOB NOT NULL,
-    PRIMARY KEY (queue_id, seq),
+    slot INT NOT NULL DEFAULT 0, PRIMARY KEY (queue_id, seq),
     FOREIGN KEY (queue_id) REFERENCES queues (id) ON DELETE CASCADE) ENGINE = InnoDB;
 CREATE TABLE spill_events (
     queue_id BIGINT NOT NULL, seq BIGINT NOT NULL, enqueue_time BIGINT NOT NULL,
     size BIGINT NOT NULL, header LONGBLOB NOT NULL, event LONGBLOB NOT NULL,
-    PRIMARY KEY (queue_id, seq)) ENGINE = InnoDB;
+    slot INT NOT NULL DEFAULT 0, PRIMARY KEY (queue_id, seq)) ENGINE = InnoDB;
+-- Cool scenes' shared queues (cluster mode).
+CREATE TABLE pull_queues (
+    id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, store VARCHAR(255) NOT NULL,
+    scene_id VARCHAR(255) NOT NULL, node_id VARCHAR(255) NOT NULL,
+    layout VARCHAR(16) NOT NULL CHECK (layout IN ('shared', 'per_queue')),
+    UNIQUE KEY pull_queues__node_idx (store, scene_id, node_id)) ENGINE = InnoDB;
+CREATE TABLE pull_events (
+    queue_id BIGINT NOT NULL, seq BIGINT NOT NULL, enqueue_time BIGINT NOT NULL,
+    size BIGINT NOT NULL, header LONGBLOB NOT NULL, event LONGBLOB NOT NULL,
+    attempt INT NOT NULL, visible_time DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    lease_token VARCHAR(64) NULL, part INT NOT NULL DEFAULT 0, PRIMARY KEY (queue_id, seq),
+    CONSTRAINT pull_events__queue_fk FOREIGN KEY (queue_id) REFERENCES pull_queues (id)
+        ON DELETE CASCADE) ENGINE = InnoDB;
+CREATE TABLE pull_fences (
+    queue_id BIGINT NOT NULL, part INT NOT NULL, epoch BIGINT NOT NULL,
+    PRIMARY KEY (queue_id, part)) ENGINE = InnoDB;
+CREATE TABLE pull_readers (
+    queue_id BIGINT NOT NULL, reader VARCHAR(255) NOT NULL, seq BIGINT NOT NULL,
+    update_time DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (queue_id, reader)) ENGINE = InnoDB;
 GRANT SELECT, INSERT, UPDATE, DELETE ON flwrs_queues.* TO 'flwrs'@'%';
 ```
 

@@ -413,6 +413,7 @@ impl ConnWriter {
                 hops: 1,
                 origin_node_id: "trellis-source".into(),
                 create_time: None,
+                ..Default::default()
             }),
             attempt,
             ..Default::default()

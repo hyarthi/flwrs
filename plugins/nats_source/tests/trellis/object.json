@@ -1,0 +1,7 @@
+{
+  "url": "${url}",
+  "mode": "object",
+  "bucket": "${bucket}",
+  "emit": "content",
+  "as_text": true
+}

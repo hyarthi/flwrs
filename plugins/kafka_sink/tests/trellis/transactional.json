@@ -1,0 +1,7 @@
+{
+  "bootstrap": "${bootstrap}",
+  "topic": "${topic}",
+  "value_as_text": true,
+  "transactional": true,
+  "transaction_wait_ms": 50
+}

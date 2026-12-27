@@ -6,7 +6,7 @@ homepage = "https://github.com/hyarthi/flwrs"
 documentation = "https://docs.rs/flwrs-plugin"
 keywords = ["flwrs", "workflow", "plugin", "dataflow", "protobuf"]
 categories = ["network-programming", "development-tools"]
-version = "0.0.14" # published on its own; the other crates follow the workspace version
+version = "0.0.15" # published on its own; the other crates follow the workspace version
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -35,6 +35,8 @@ pbjson.workspace = true
 pbjson-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+twox-hash.workspace = true # partition keys' hash (XXH3-64), as the hub computes it
+minijinja = { workspace = true, optional = true } # partition keys written as templates
 rustls = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
 jsonschema = { workspace = true, optional = true }
@@ -55,6 +57,9 @@ package = ["dep:jsonschema", "dep:zip", "dep:tempfile", "dep:base64"]
 # The bootstrap arguments (`--id --host --port --log-level --token`) as a
 # clap struct to flatten into a plugin's own arguments.
 cli = ["dep:clap"]
+# Partition keys written as templates (MiniJinja), rendered as the hub
+# renders them: for sources filtering their input by slot.
+key-template = ["dep:minijinja"]
 
 [dev-dependencies]
 rcgen.workspace = true # test certificates

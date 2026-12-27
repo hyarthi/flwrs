@@ -39,7 +39,8 @@ use crate::stimulus::{
 use crate::target::Target;
 use flwrs_plugin::schema::payload::{PluginPayload, SchemaDefinition};
 use flwrs_plugin::schema::protocol::{
-    Ack, Credit, ErrorEvent, Event, LogEvent, Nack, Ping, Pong, msg_code::Enum as MsgCode,
+    Ack, Credit, ErrorEvent, Event, LogEvent, Nack, Ping, Pong, Shutdown,
+    msg_code::Enum as MsgCode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -379,7 +380,7 @@ impl Tester {
             Ok(mut session) => {
                 let outcome = self.drive(&mut session, file, inline, &mut result).await;
                 result.logs = std::mem::take(&mut session.logs);
-                session.fixture.stop().await;
+                session.finish().await;
                 outcome
             }
         };
@@ -836,6 +837,9 @@ struct Output {
 }
 
 /// A running test: the plugin, its connection and what it sent.
+/// How long a plugin has to exit once a test is over, before it's killed.
+const FINISH_GRACE: Duration = Duration::from_secs(5);
+
 struct Session {
     fixture: Fixture,
     conn: Conn,
@@ -858,6 +862,33 @@ struct Session {
 }
 
 impl Session {
+    /// Ends the plugin as the server does when the test is over: SHUTDOWN,
+    /// a grace to exit (so it cleans up after itself: leaves its groups,
+    /// closes its files), then a kill.
+    async fn finish(mut self) {
+        let sent = self
+            .conn
+            .writer
+            .send(&Shutdown {
+                reason: "trellis: the test is over".into(),
+                ..Default::default()
+            })
+            .await;
+        if sent.is_ok() {
+            let (conn, fixture) = (&mut self.conn, &mut self.fixture);
+            // Its last frames are read, so it never waits on a full socket.
+            let drain = async {
+                while let Ok(Some(_)) = conn.reader.read_next().await {}
+                std::future::pending::<()>().await
+            };
+            tokio::select! {
+                _ = fixture.exits(FINISH_GRACE) => {}
+                _ = drain => {}
+            }
+        }
+        self.fixture.stop().await;
+    }
+
     async fn open(target: &Target, file: &TestFile, port: u16) -> Result<Self, String> {
         let fixture = Fixture::start(target).await?;
         let (conn, _, negotiated) = fixture.accepted().await?;

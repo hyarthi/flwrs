@@ -99,7 +99,14 @@ struct State {
     disk_blocked: bool,
     /// What's stored for the node couldn't be adopted: a purge drops it.
     unopened: bool,
+    /// Slots to take the rows of over (`adopt_slots`), with who's waiting.
+    adopt: Vec<AdoptRequest>,
 }
+
+type AdoptRequest = (
+    Vec<(i32, i64)>,
+    tokio::sync::oneshot::Sender<Result<u64, String>>,
+);
 
 pub(super) struct DurableCore {
     settings: DurableSettings,
@@ -127,6 +134,10 @@ pub(super) enum Push {
 }
 
 impl DurableCore {
+    pub(super) fn backend(&self) -> Arc<dyn super::store::QueueBackend> {
+        self.settings.store.clone()
+    }
+
     pub(super) fn store_name(&self) -> &str {
         self.settings.store.name()
     }
@@ -406,6 +417,21 @@ impl DurableCore {
         rx.await.unwrap_or(0)
     }
 
+    /// Takes over the rows of `slots` the node's other queues hold (see
+    /// `NodeQueue::adopt_slots`), in the task, between its other work.
+    pub(super) async fn adopt_slots(&self, slots: Vec<(i32, i64)>) -> Result<u64, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut state = self.state.lock();
+            if state.closed {
+                return Err("the queue is closed".into());
+            }
+            state.adopt.push((slots, tx));
+        }
+        self.work.notify_one();
+        rx.await.unwrap_or_else(|_| Err("the queue closed".into()))
+    }
+
     /// Stops the task; with `delete`, the file goes too (the node was
     /// removed). Otherwise it's kept for the next start.
     pub(super) async fn finish(&self, delete: bool) {
@@ -482,12 +508,19 @@ async fn run(core: Arc<DurableCore>) {
             store = purge(&core, store.take(), done).await;
             continue;
         }
+        let requests = std::mem::take(&mut core.state.lock().adopt);
         let Some(store) = store.as_ref() else {
+            for (_, done) in requests {
+                let _ = done.send(Err("the queue has no store".into()));
+            }
             // No file: refuse every write until a purge starts a fresh one.
             refuse_pending(&core);
             core.work.notified().await;
             continue;
         };
+        for (slots, done) in requests {
+            let _ = done.send(adopt(&core, store, &slots).await);
+        }
         let mut progressed = false;
         progressed |= delete(&core, store).await;
         progressed |= list(&core, store).await;
@@ -511,6 +544,9 @@ async fn run(core: Arc<DurableCore>) {
             core.work.notified().await;
         }
     }
+    for (_, done) in std::mem::take(&mut core.state.lock().adopt) {
+        let _ = done.send(Err("the queue closed".into()));
+    }
     // Acks that came in until the end still count.
     if let Some(store) = &store {
         delete(&core, store).await;
@@ -533,6 +569,43 @@ async fn run(core: Arc<DurableCore>) {
     if let Some(store) = store {
         store.close(delete_file).await;
     }
+}
+
+/// Takes over the rows of `slots` from the node's other queues: they come
+/// after every row here, counted as unlisted (a refill lists them), may
+/// have been delivered by their previous host (replayed: attempt + 1) and
+/// count for their slots.
+async fn adopt(core: &DurableCore, store: &Store, slots: &[(i32, i64)]) -> Result<u64, String> {
+    let s = &core.settings;
+    let adopted = store.adopt_slots(slots).await.map_err(|err| {
+        log::log!(
+            super::store::failure_level(&err),
+            "Spool {}: couldn't take over slots' events: {err}",
+            store.describe()
+        );
+        err.to_string()
+    })?;
+    if adopted.rows == 0 {
+        return Ok(0);
+    }
+    {
+        let mut state = core.state.lock();
+        state.rows += adopted.rows;
+        state.rows_bytes += adopted.bytes;
+        state.index.adopted(adopted.rows, adopted.bytes);
+        state.replay_until = state.replay_until.max(adopted.max_seq);
+    }
+    s.shared.disk.add(adopted.bytes);
+    for (slot, n) in &adopted.by_slot {
+        core.counters.tally.add_stored(*slot, *n);
+    }
+    log::info!(
+        "Spool {}: took over {} events of slots handed over to this instance",
+        store.describe(),
+        adopted.rows
+    );
+    core.work.notify_one();
+    Ok(adopted.rows)
 }
 
 /// Without a file: every event waiting to be written is refused (its
@@ -654,6 +727,7 @@ fn push_memory(core: &DurableCore, state: &mut State, event: DataEvent, size: us
     state.bytes += size;
     let epoch = state.epoch;
     state.items.push_back(Queued {
+        _mark: core.counters.tally.mark(&event),
         event,
         size,
         row: Some(row),
@@ -863,7 +937,7 @@ async fn purge(
     if unopened
         && let Err(err) = s
             .store
-            .drop_stored(&s.queue.scene, Some(&s.queue.node), s.queue.fence)
+            .drop_stored(&s.queue.scene, Some(&s.queue.node), s.queue.fence.clone())
             .await
     {
         log::log!(
@@ -944,6 +1018,8 @@ mod tests {
                     scene: "scene".into(),
                     node: "node".into(),
                     fence: None,
+                    owner: None,
+                    spread: false,
                 },
                 shared: shared.clone(),
                 adopt,
@@ -1185,6 +1261,8 @@ mod tests {
                     scene: "scene".into(),
                     node: "node".into(),
                     fence: None,
+                    owner: None,
+                    spread: false,
                 },
                 shared: shared.clone(),
                 adopt: true,
@@ -1285,6 +1363,8 @@ mod tests {
                     scene: "scene".into(),
                     node: "node".into(),
                     fence: None,
+                    owner: None,
+                    spread: false,
                 },
                 shared: shared.clone(),
                 adopt,
@@ -1513,6 +1593,8 @@ mod tests {
                     scene: "scene".into(),
                     node: "node".into(),
                     fence: None,
+                    owner: None,
+                    spread: false,
                 },
                 shared: shared.clone(),
                 adopt: false,

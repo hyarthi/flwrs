@@ -1,0 +1,8 @@
+{
+  "bootstrap": "${bootstrap}",
+  "mode": "share",
+  "topics": ["${topic}"],
+  "group_id": "${topic}",
+  "start": "earliest",
+  "value_as_text": true
+}

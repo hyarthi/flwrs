@@ -106,6 +106,12 @@ impl StateStore for MysqlState {
         format!("MySQL state in databases {}_*", self.prefix)
     }
 
+    async fn claim_slots(&self, node: &NodeKey, slots: &[(u32, i64)]) -> Result<(), StoreError> {
+        let (t, mut c) = self.node(node).await?;
+        let now = ops::claim_slots(&mut c, &t, slots).await?;
+        super::slots_claimed(&node.scene_id, slots, &now)
+    }
+
     async fn claim(&self, node: &NodeKey, epoch: i64) -> Result<(), StoreError> {
         let (t, mut c) = self.node(node).await?;
         let now = ops::claim(&mut c, &t, epoch).await?;
@@ -151,7 +157,7 @@ impl StateStore for MysqlState {
     async fn commit(
         &self,
         node: &NodeKey,
-        fence: Option<i64>,
+        fence: Option<super::Fence>,
         commit: &Commit,
         rules: &Rules,
         now: i64,

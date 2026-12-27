@@ -1,0 +1,964 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "ack_wait_ms": {
+      "default": 30000,
+      "description": "jetstream: how long the server waits for an acknowledgement before it delivers a message again.",
+      "minimum": 1,
+      "title": "Ack wait (ms)",
+      "type": "integer",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "JetStream",
+      "x-flwrs-order": 18
+    },
+    "api_timeout_ms": {
+      "default": 10000,
+      "description": "How long JetStream calls and publish acknowledgements may take.",
+      "minimum": 1,
+      "title": "JetStream timeout (ms)",
+      "type": "integer",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-order": 211
+    },
+    "as_text": {
+      "default": false,
+      "description": "Without a codec: data is a STRING (invalid UTF-8 replaced) instead of BYTES.",
+      "title": "Data as text",
+      "type": "boolean",
+      "x-flwrs-order": 40
+    },
+    "bind": {
+      "default": false,
+      "description": "jetstream: use the named consumer as it is on the server (made by someone else) instead of making or updating it; the settings below don't apply.",
+      "title": "Use an existing consumer",
+      "type": "boolean",
+      "x-flwrs-group": "JetStream",
+      "x-flwrs-order": 13
+    },
+    "bucket": {
+      "description": "kv, object: the KV bucket or object store watched.",
+      "minLength": 1,
+      "title": "Bucket",
+      "type": "string",
+      "x-flwrs-group": "KV and object store",
+      "x-flwrs-order": 30
+    },
+    "codec": {
+      "additionalProperties": false,
+      "description": "Data decoded by a format into a typed record (the codec plugin's settings; records split makes an event per record). Left out: data as it comes.",
+      "properties": {
+        "as_text": {
+          "default": false,
+          "description": "The document is a STRING field instead of BYTES (not for the binary formats: MessagePack, spreadsheets, Parquet, Avro, Protobuf).",
+          "title": "Document as text",
+          "type": "boolean"
+        },
+        "avro": {
+          "additionalProperties": false,
+          "properties": {
+            "compression": {
+              "default": "snappy",
+              "description": "Writing container files.",
+              "enum": [
+                "null",
+                "deflate",
+                "snappy",
+                "zstandard"
+              ]
+            },
+            "framing": {
+              "default": "container",
+              "description": "container: an object container file (its rows; its schema inside); datum: one bare datum; single_object: one datum after C3 01 and the schema's fingerprint; confluent: one datum after a 0 byte and the registry's schema id (needs registry).",
+              "enum": [
+                "container",
+                "datum",
+                "single_object",
+                "confluent"
+              ]
+            },
+            "schema": {
+              "description": "The Avro schema (JSON, or its text). Needed for the datum and single_object framings; with container and confluent, what values are read as (schema resolution: defaults, promotions). Types the node's payloads when the record_schema is left out.",
+              "type": [
+                "object",
+                "array",
+                "string",
+                "null"
+              ]
+            }
+          },
+          "title": "Avro options",
+          "type": "object"
+        },
+        "csv": {
+          "additionalProperties": false,
+          "properties": {
+            "columns": {
+              "description": "Column names: instead of the header's (decode), the columns written in order (encode).",
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "comment": {
+              "description": "Lines starting with this character are skipped.",
+              "maxLength": 1,
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "delimiter": {
+              "default": ",",
+              "description": "One ASCII character, e.g. , ; | or a tab.",
+              "maxLength": 1,
+              "minLength": 1,
+              "type": "string"
+            },
+            "empty_is_null": {
+              "default": true,
+              "description": "An empty cell is null (else empty text).",
+              "type": "boolean"
+            },
+            "header": {
+              "default": true,
+              "description": "The first row names the columns (decode); a header row is written (encode).",
+              "type": "boolean"
+            },
+            "quote": {
+              "default": "\"",
+              "maxLength": 1,
+              "minLength": 1,
+              "type": "string"
+            },
+            "trim": {
+              "default": false,
+              "description": "Spaces around cells are removed.",
+              "type": "boolean"
+            }
+          },
+          "title": "CSV options",
+          "type": "object"
+        },
+        "error_field": {
+          "default": "error",
+          "description": "on_error emit: the output field holding the message.",
+          "minLength": 1,
+          "title": "Error field",
+          "type": "string"
+        },
+        "format": {
+          "description": "avro: Apache Avro (datums, single-object, container files, or through a schema registry). protobuf: Protocol Buffers messages (schema from .proto files, or a schema registry).",
+          "enum": [
+            "json",
+            "yaml",
+            "msgpack",
+            "csv",
+            "xml",
+            "avro",
+            "protobuf"
+          ],
+          "title": "Format"
+        },
+        "max_records": {
+          "default": 100000,
+          "minimum": 1,
+          "title": "Most records per event",
+          "type": "integer"
+        },
+        "on_error": {
+          "default": "nack",
+          "description": "A document that doesn't parse, a record that doesn't fit the schema or fails validate. nack: reject the event; drop: leave that record (or event) out; emit: an output with the message in error_field (and the kept fields).",
+          "enum": [
+            "nack",
+            "drop",
+            "emit"
+          ],
+          "title": "When a record fails"
+        },
+        "protobuf": {
+          "additionalProperties": false,
+          "properties": {
+            "framing": {
+              "default": "plain",
+              "description": "plain: one message; delimited: messages each after its varint length; confluent: one message after a 0 byte, the registry's schema id and the message indexes (needs registry).",
+              "enum": [
+                "plain",
+                "delimited",
+                "confluent"
+              ]
+            },
+            "message": {
+              "description": "The message's full name (package.Message). Default: the first message of the main file (proto, else the first of proto_files; with a registry, its schema's first).",
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "proto": {
+              "description": "A .proto file's text (it may import the uploaded proto_files and Google's well-known types).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "title": "Protobuf options",
+          "type": "object"
+        },
+        "record_schema": {
+          "additionalProperties": false,
+          "description": "The fields of one record (a CSV row, an XML or JSON document, …). Left out: inferred from the sample, else from the validate JSON Schema.",
+          "properties": {
+            "fields": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "fields"
+          ],
+          "title": "Record schema",
+          "type": "object"
+        },
+        "records": {
+          "default": "one",
+          "description": "one: one output per event; split: one output per record (a CSV document's, sheet's, Parquet or Avro container file's rows, delimited Protobuf messages, a YAML or MessagePack stream's documents, a top-level array's items, the list at records_path). Decoding only.",
+          "enum": [
+            "one",
+            "split"
+          ],
+          "title": "Records"
+        },
+        "records_path": {
+          "description": "Decoding: a dot path inside the document to the record, or with split to the list of records (e.g. items.item for XML).",
+          "title": "Records path",
+          "type": "string"
+        },
+        "registry": {
+          "additionalProperties": false,
+          "description": "A registry with the Confluent REST API (Confluent Schema Registry, Redpanda, Karapace, Apicurio's ccompat API), for the confluent framings.",
+          "properties": {
+            "auth": {
+              "default": "none",
+              "description": "basic: username and registry_secret as its password; bearer: registry_secret as the token.",
+              "enum": [
+                "none",
+                "basic",
+                "bearer"
+              ]
+            },
+            "auto_register": {
+              "default": false,
+              "description": "Encoding: register the node's schema under the subject when it isn't.",
+              "type": "boolean"
+            },
+            "subject": {
+              "description": "The subject written under, e.g. orders-value; without a schema of the node's own, its schema types the node.",
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "timeout_ms": {
+              "default": 10000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "url": {
+              "description": "The registry's base URL, e.g. https://registry:8081.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "username": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "version": {
+              "default": "latest",
+              "description": "The subject's version used without a schema of the node's own: latest, or a number.",
+              "type": [
+                "string",
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "url"
+          ],
+          "title": "Schema registry",
+          "type": "object"
+        },
+        "validate": {
+          "description": "A JSON Schema each record (each row of a list of rows; encoding: the value) must pass; failures go by on_error.",
+          "title": "Validate",
+          "type": "object"
+        },
+        "xml": {
+          "additionalProperties": false,
+          "properties": {
+            "attribute_prefix": {
+              "default": "@",
+              "description": "Attributes' keys: this prefix + the name.",
+              "type": "string"
+            },
+            "declaration": {
+              "default": true,
+              "description": "Encoding: an XML declaration is written first.",
+              "type": "boolean"
+            },
+            "keep_namespaces": {
+              "default": false,
+              "description": "Namespace prefixes stay in names (g:price) and xmlns attributes are kept.",
+              "type": "boolean"
+            },
+            "root": {
+              "description": "Encoding: the root element's name (default root).",
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text_key": {
+              "default": "#text",
+              "description": "The key of an element's text when it also has attributes or children.",
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "title": "XML options",
+          "type": "object"
+        }
+      },
+      "required": [
+        "format"
+      ],
+      "title": "Decode data",
+      "type": "object",
+      "x-flwrs-group": "Codec",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 300
+    },
+    "codec_proto_files": {
+      "description": "Uploaded .proto files and descriptor sets (codec format protobuf).",
+      "items": {
+        "type": "string"
+      },
+      "title": "Proto files",
+      "type": "array",
+      "uniqueItems": true,
+      "x-flwrs-group": "Codec",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 311
+    },
+    "codec_registry_ca": {
+      "description": "Uploaded PEM file: the schema registry's CA(s).",
+      "title": "Registry CA",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Codec",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 313
+    },
+    "codec_registry_secret": {
+      "description": "The schema registry's password or token.",
+      "title": "Registry password",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Codec",
+      "x-flwrs-launch": {
+        "alias": "CODEC_REGISTRY_SECRET",
+        "via": "env"
+      },
+      "x-flwrs-order": 312
+    },
+    "codec_sample": {
+      "description": "An uploaded sample document: the decoded record's fields are inferred from it when the codec's record_schema is left out.",
+      "title": "Sample",
+      "type": "string",
+      "x-flwrs-group": "Codec",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 310
+    },
+    "connect_timeout_ms": {
+      "default": 10000,
+      "minimum": 1,
+      "title": "Connect timeout (ms)",
+      "type": "integer",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-order": 210
+    },
+    "consumer": {
+      "description": "jetstream: the durable consumer's name (default flwrs-<node id>); it keeps the node's place on the server across restarts, and instances running the node share it.",
+      "minLength": 1,
+      "title": "Consumer",
+      "type": "string",
+      "x-flwrs-group": "JetStream",
+      "x-flwrs-order": 11
+    },
+    "credentials": {
+      "description": "Uploaded .creds file: a user JWT and its nkey seed (decentralized auth with accounts).",
+      "title": "Credentials file",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 205
+    },
+    "deliver": {
+      "default": "all",
+      "description": "jetstream, for a new consumer: all (the stream's first message), last, new (from now on), by_start_sequence, by_start_time or last_per_subject.",
+      "enum": [
+        "all",
+        "last",
+        "new",
+        "by_start_sequence",
+        "by_start_time",
+        "last_per_subject"
+      ],
+      "title": "Start at",
+      "x-flwrs-group": "JetStream",
+      "x-flwrs-order": 15
+    },
+    "emit": {
+      "default": "metadata",
+      "description": "object: metadata (name, size, digest, …) or content (also the object's bytes as data).",
+      "enum": [
+        "metadata",
+        "content"
+      ],
+      "title": "Objects as",
+      "x-flwrs-group": "KV and object store",
+      "x-flwrs-order": 34
+    },
+    "ephemeral": {
+      "default": false,
+      "description": "jetstream: a consumer named by the server, removed once idle for five minutes (not on several instances).",
+      "title": "Ephemeral consumer",
+      "type": "boolean",
+      "x-flwrs-group": "JetStream",
+      "x-flwrs-order": 12
+    },
+    "filter_subjects": {
+      "description": "jetstream: only the stream's messages on these subjects (wildcards allowed). Empty: all.",
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": "Filter subjects",
+      "type": "array",
+      "x-flwrs-group": "JetStream",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 14
+    },
+    "ignore_deletes": {
+      "default": false,
+      "description": "kv, object: no events for deletes and purges.",
+      "title": "Leave deletes out",
+      "type": "boolean",
+      "x-flwrs-group": "KV and object store",
+      "x-flwrs-order": 33
+    },
+    "keys": {
+      "description": "kv: the keys watched (wildcards allowed, as subjects). Empty: all.",
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": "Keys",
+      "type": "array",
+      "x-flwrs-group": "KV and object store",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 31
+    },
+    "max_ack_pending": {
+      "default": 1000,
+      "description": "jetstream: messages delivered to the consumer and not acknowledged yet, at most.",
+      "minimum": 1,
+      "title": "Unacknowledged at most",
+      "type": "integer",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "JetStream",
+      "x-flwrs-order": 20
+    },
+    "max_deliver": {
+      "description": "jetstream: how often a message is delivered at most. Left out: no limit.",
+      "minimum": 1,
+      "title": "Deliveries at most",
+      "type": "integer",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "JetStream",
+      "x-flwrs-order": 19
+    },
+    "max_in_flight": {
+      "default": 256,
+      "description": "Events sent to the hub and not confirmed yet, at most.",
+      "minimum": 1,
+      "title": "Events in flight",
+      "type": "integer",
+      "x-flwrs-advanced": true,
+      "x-flwrs-order": 41
+    },
+    "max_object_bytes": {
+      "default": 16777216,
+      "description": "object, content: larger objects come without their data.",
+      "minimum": 1,
+      "title": "Largest object (bytes)",
+      "type": "integer",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "KV and object store",
+      "x-flwrs-order": 35
+    },
+    "mode": {
+      "default": "core",
+      "description": "core: subscriptions (at most once); jetstream: a stream's consumer (at least once: acknowledged once the hub has the events); kv: a KV bucket's changes; object: an object store's objects.",
+      "enum": [
+        "core",
+        "jetstream",
+        "kv",
+        "object"
+      ],
+      "title": "Mode",
+      "x-flwrs-order": 1
+    },
+    "nak_delay_ms": {
+      "default": 1000,
+      "description": "jetstream: the wait before a message whose events the hub refused for now comes again.",
+      "minimum": 0,
+      "title": "Redelivery delay (ms)",
+      "type": "integer",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "JetStream",
+      "x-flwrs-order": 21
+    },
+    "nkey_seed": {
+      "description": "An nkey seed (SU…): the client signs the server's challenge with it.",
+      "title": "Nkey seed",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-launch": {
+        "alias": "NATS_NKEY_SEED",
+        "via": "env"
+      },
+      "x-flwrs-order": 204
+    },
+    "out_schema": {
+      "description": "Set by the configurator: the events' fields.",
+      "title": "Out schema",
+      "type": "object",
+      "x-flwrs-advanced": true,
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 900
+    },
+    "password": {
+      "description": "The user's password.",
+      "title": "Password",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-launch": {
+        "alias": "NATS_PASSWORD",
+        "via": "env"
+      },
+      "x-flwrs-order": 202
+    },
+    "queue_group": {
+      "description": "core: subscribers in the same queue group share the messages (each goes to one of them). On several instances the node joins flwrs-<node id> unless one is set.",
+      "minLength": 1,
+      "title": "Queue group",
+      "type": "string",
+      "x-flwrs-group": "Core",
+      "x-flwrs-order": 3
+    },
+    "start": {
+      "default": "current",
+      "description": "kv, object, the first time: current (the latest value of each key or object, then changes), history (everything the bucket keeps) or new (changes from now on). After that the node goes on from the last change the hub confirmed.",
+      "enum": [
+        "current",
+        "history",
+        "new"
+      ],
+      "title": "Start with",
+      "x-flwrs-group": "KV and object store",
+      "x-flwrs-order": 32
+    },
+    "start_sequence": {
+      "description": "jetstream, deliver by_start_sequence: the first stream sequence.",
+      "minimum": 1,
+      "title": "Start sequence",
+      "type": "integer",
+      "x-flwrs-group": "JetStream",
+      "x-flwrs-order": 16
+    },
+    "start_time": {
+      "description": "jetstream, deliver by_start_time: the first time, RFC 3339 (2026-01-02T03:04:05Z).",
+      "minLength": 1,
+      "title": "Start time",
+      "type": "string",
+      "x-flwrs-group": "JetStream",
+      "x-flwrs-order": 17
+    },
+    "state": {
+      "additionalProperties": false,
+      "description": "kv, object: where the watch's place (the last change the hub confirmed) is kept, so a restart goes on from there. Core keeps no place, and a JetStream consumer's is on the NATS server.",
+      "properties": {
+        "backend": {
+          "default": "local",
+          "description": "Where the node's state lives. local: a file in the node's folder (fast; when the scene moves to another server, the node starts over). server: kept by the server, so it moves with the scene (each access is a round trip through the hub). database: tables of the node's own in a PostgreSQL or MySQL / MariaDB database (Database).",
+          "enum": [
+            "local",
+            "server",
+            "database"
+          ],
+          "title": "Backend"
+        },
+        "database": {
+          "additionalProperties": false,
+          "description": "Backend database: where the node's tables are. Each node has tables of its own (named by a hash of its id, or name), so nodes don't slow each other down.",
+          "properties": {
+            "connection": {
+              "description": "The database: a PostgreSQL, MySQL or MariaDB server (its password is the Password setting, a secret, never part of the URL) or a SQLite file.",
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "application_name": {
+                      "default": "flwrs",
+                      "description": "Shown in the server's pg_stat_activity.",
+                      "title": "Application name",
+                      "type": "string",
+                      "x-flwrs-advanced": true
+                    },
+                    "connect_timeout_ms": {
+                      "default": 10000,
+                      "minimum": 1,
+                      "title": "Connect timeout (ms)",
+                      "type": "integer",
+                      "x-flwrs-advanced": true
+                    },
+                    "max_connections": {
+                      "default": 4,
+                      "description": "Connections kept open at most.",
+                      "maximum": 256,
+                      "minimum": 1,
+                      "title": "Connections",
+                      "type": "integer",
+                      "x-flwrs-advanced": true
+                    },
+                    "statement_timeout_ms": {
+                      "default": 30000,
+                      "description": "The longest a statement may run (0: no limit). A statement that runs longer is cancelled by the server and tried again.",
+                      "minimum": 0,
+                      "title": "Statement timeout (ms)",
+                      "type": "integer",
+                      "x-flwrs-advanced": true
+                    },
+                    "tls": {
+                      "default": "verify_full",
+                      "description": "verify_full: TLS, the server's certificate checked against the CA upload (else the public roots) and its name. disable: plain TCP, for a server on this machine or a private network.",
+                      "enum": [
+                        "verify_full",
+                        "disable"
+                      ],
+                      "title": "TLS"
+                    },
+                    "type": {
+                      "const": "postgres"
+                    },
+                    "url": {
+                      "description": "postgres://user@host:5432/database (or libpq's key=value form). Several hosts are tried in order (host1,host2); target_session_attrs=read-write picks the primary.",
+                      "minLength": 1,
+                      "title": "URL",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "url"
+                  ],
+                  "title": "PostgreSQL",
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "connect_timeout_ms": {
+                      "default": 10000,
+                      "minimum": 1,
+                      "title": "Connect timeout (ms)",
+                      "type": "integer",
+                      "x-flwrs-advanced": true
+                    },
+                    "max_connections": {
+                      "default": 4,
+                      "description": "Connections kept open at most.",
+                      "maximum": 256,
+                      "minimum": 1,
+                      "title": "Connections",
+                      "type": "integer",
+                      "x-flwrs-advanced": true
+                    },
+                    "statement_timeout_ms": {
+                      "default": 30000,
+                      "description": "The longest a statement may run (0: no limit): MariaDB's max_statement_time (every statement), MySQL's max_execution_time (SELECTs only). A statement stopped for it is tried again.",
+                      "minimum": 0,
+                      "title": "Statement timeout (ms)",
+                      "type": "integer",
+                      "x-flwrs-advanced": true
+                    },
+                    "tls": {
+                      "default": "verify_full",
+                      "description": "verify_full: TLS, the server's certificate checked against the CA upload (else the public roots) and its name. disable: plain TCP, for a server on this machine or a private network.",
+                      "enum": [
+                        "verify_full",
+                        "disable"
+                      ],
+                      "title": "TLS"
+                    },
+                    "type": {
+                      "const": "mysql"
+                    },
+                    "url": {
+                      "description": "mysql://user@host:3306/database. Connections work in UTC (time_zone '+00:00'): TIMESTAMP columns read and write as UTC, and DATETIMEs are taken as UTC.",
+                      "minLength": 1,
+                      "pattern": "^mysql://",
+                      "title": "URL",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "url"
+                  ],
+                  "title": "MySQL / MariaDB",
+                  "type": "object"
+                }
+              ],
+              "title": "Database",
+              "type": "object"
+            },
+            "create_schema": {
+              "default": true,
+              "description": "Make the schema when it's missing. Off: a missing schema is a pre-flight problem.",
+              "title": "Create the schema",
+              "type": "boolean"
+            },
+            "name": {
+              "description": "Default: n_ and a hash of the node id. Set it for remote nodes sharing a remote id.",
+              "pattern": "^[a-z_][a-z0-9_]{0,39}$",
+              "title": "Table name prefix",
+              "type": "string"
+            },
+            "schema": {
+              "description": "The schema (MySQL / MariaDB: the database) holding the node's tables.",
+              "maxLength": 63,
+              "minLength": 1,
+              "title": "Schema",
+              "type": "string"
+            }
+          },
+          "required": [
+            "connection",
+            "schema"
+          ],
+          "title": "Database",
+          "type": "object"
+        }
+      },
+      "title": "State",
+      "type": "object",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "State"
+    },
+    "state_password": {
+      "description": "The state database user's password (backend database).",
+      "title": "State database password",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "State",
+      "x-flwrs-launch": {
+        "alias": "STATE_PASSWORD",
+        "via": "env"
+      },
+      "x-flwrs-order": 101
+    },
+    "state_tls_ca": {
+      "description": "An uploaded PEM file: the CA(s) the state database's certificate is checked with (else the public roots).",
+      "title": "State database CA certificate",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "State",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 102
+    },
+    "state_tls_cert": {
+      "description": "An uploaded PEM file: a client certificate, for a state database that asks for one.",
+      "title": "State database client certificate",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "State",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 103
+    },
+    "state_tls_key": {
+      "description": "An uploaded PEM file: the client certificate's key.",
+      "title": "State database client key",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "State",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 104
+    },
+    "stream": {
+      "description": "jetstream: the stream read.",
+      "minLength": 1,
+      "title": "Stream",
+      "type": "string",
+      "x-flwrs-group": "JetStream",
+      "x-flwrs-order": 10
+    },
+    "subjects": {
+      "description": "core: the subjects subscribed to; * stands for one token, > (last) for the rest.",
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": "Subjects",
+      "type": "array",
+      "x-flwrs-group": "Core",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 2
+    },
+    "tls": {
+      "default": "auto",
+      "description": "auto: as the URLs (tls://) and the server say; required: refuse a plain connection; first: the TLS handshake before the server's greeting (servers with handshake_first).",
+      "enum": [
+        "auto",
+        "required",
+        "first"
+      ],
+      "title": "TLS",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-order": 206
+    },
+    "tls_ca": {
+      "description": "Uploaded PEM file: the CA(s) the server's certificate is checked with (default: the public roots).",
+      "title": "CA certificate",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 207
+    },
+    "tls_cert": {
+      "description": "Uploaded PEM file: a client certificate (mTLS), with its key.",
+      "title": "Client certificate",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 208
+    },
+    "tls_key": {
+      "description": "Uploaded PEM file: the client certificate's private key.",
+      "title": "TLS key",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 209
+    },
+    "token": {
+      "description": "An authentication token.",
+      "title": "Token",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-launch": {
+        "alias": "NATS_TOKEN",
+        "via": "env"
+      },
+      "x-flwrs-order": 203
+    },
+    "url": {
+      "default": "nats://127.0.0.1:4222",
+      "description": "nats:// (tls:// for TLS) URLs; several servers comma-separated. The client follows the cluster's other servers as the server announces them.",
+      "minLength": 1,
+      "title": "Server URL",
+      "type": "string",
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-order": 200
+    },
+    "user": {
+      "description": "User name (with a password). One way of signing in at most: a user, a token, an nkey seed or a credentials file.",
+      "minLength": 1,
+      "title": "User",
+      "type": "string",
+      "x-flwrs-group": "NATS connection",
+      "x-flwrs-order": 201
+    }
+  },
+  "required": [
+    "url"
+  ],
+  "title": "NATS source settings",
+  "type": "object"
+}

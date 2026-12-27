@@ -43,6 +43,11 @@
   --glow-warn: light-dark(#d4b10666, #f2d54a59);
   --glow-bad: light-dark(#d6454566, #f07a7a66);
 
+  /* How a scene runs in a cluster: hot (whole on its hosts), cool (nodes
+     placed on their own) */
+  --scene-hot: light-dark(#e8590c, #ff8a3d);
+  --scene-cool: light-dark(#1c7ed6, #5ab0ff);
+
   /* Chart series (categorical, in this order; validated for CVD and contrast
      against --surface in both modes; light slot 3 is under 3:1, so charts
      carry direct labels and a table view). Never for status. */

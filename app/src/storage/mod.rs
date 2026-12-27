@@ -313,6 +313,38 @@ fn mysql_form(
     (out, values)
 }
 
+/// A raw statement's text parameter: text, or JSON for a `jsonb` column.
+#[cfg(all(test, feature = "postgres"))]
+#[derive(Debug)]
+struct RawText(String);
+
+#[cfg(all(test, feature = "postgres"))]
+impl flwrs_core::postgres::tokio_postgres::types::ToSql for RawText {
+    fn to_sql(
+        &self,
+        ty: &flwrs_core::postgres::tokio_postgres::types::Type,
+        out: &mut bytes::BytesMut,
+    ) -> Result<
+        flwrs_core::postgres::tokio_postgres::types::IsNull,
+        Box<dyn std::error::Error + Sync + Send>,
+    > {
+        use flwrs_core::postgres::JsonParam;
+        use flwrs_core::postgres::tokio_postgres::types::Type;
+        if *ty == Type::JSONB || *ty == Type::JSON {
+            JsonParam(&self.0).to_sql(ty, out)
+        } else {
+            self.0.to_sql(ty, out)
+        }
+    }
+
+    fn accepts(ty: &flwrs_core::postgres::tokio_postgres::types::Type) -> bool {
+        <String as flwrs_core::postgres::tokio_postgres::types::ToSql>::accepts(ty)
+            || <flwrs_core::postgres::JsonParam<'_> as flwrs_core::postgres::tokio_postgres::types::ToSql>::accepts(ty)
+    }
+
+    flwrs_core::postgres::tokio_postgres::types::to_sql_checked!();
+}
+
 /// `?N` → `$N` (a null as `NULL` in place, since Postgres types parameters
 /// by their place), and the values as Postgres parameters.
 #[cfg(all(test, feature = "postgres"))]
@@ -356,7 +388,7 @@ fn postgres_form(
                 match &params[n - 1] {
                     Value::Integer(i) => Box::new(*i),
                     Value::Real(f) => Box::new(*f),
-                    Value::Text(t) => Box::new(t.clone()),
+                    Value::Text(t) => Box::new(RawText(t.clone())),
                     Value::Blob(b) => Box::new(b.clone()),
                     Value::Null => unreachable!(),
                 }
@@ -930,6 +962,8 @@ pub(crate) struct SceneNameRow {
     pub name: String,
     /// JSON (`scene::mobility::SceneMobility`); none outside cluster mode.
     pub mobility: Option<String>,
+    /// The scene's `defaults` (JSON).
+    pub defaults: String,
 }
 
 /// A scene's check to store.

@@ -9,7 +9,10 @@
 
 use super::api_instance::InstanceView;
 use super::assign::{Candidate, Move, Rebalance, RebalanceState, plan};
-use super::backbone::{Assignment, Backbone, Holder, IssueRow, MemberRow, MoveOrder};
+use super::backbone::lease_slots;
+use super::backbone::{
+    Assignment, Backbone, Holder, IssueRow, MemberRow, MoveOrder, Pinning, TaintRow,
+};
 use super::balance::{InstanceLoad, Load, instance_load, shares};
 use super::capacity::Capacity;
 use super::orders::{Orders, Target};
@@ -23,8 +26,9 @@ use crate::storage::PageQuery;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use flwrs_types::groups::Taint;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -151,6 +155,11 @@ pub(crate) struct Instance {
     /// last measured them) against the capacity it advertises; `None`
     /// while it advertises none (an older version).
     pub load: Option<InstanceLoad>,
+    /// Its taints in effect: set at run time, else its config's.
+    #[schema(value_type = Vec<Object>)]
+    pub taints: Vec<Taint>,
+    /// `set` (through the API) or `config`.
+    pub taints_from: String,
 }
 
 /// A page of the instances, and the cluster as this instance sees it.
@@ -188,6 +197,8 @@ pub(crate) struct Placement {
     pub running_on: Option<String>,
     /// Where an operator pinned it: it's kept there while it can run there.
     pub pin: Option<Target>,
+    /// The pin holds it: while its target can't run it, it runs nowhere.
+    pub pin_held: bool,
     /// What it costs, as the assigner last measured it, and that as shares of
     /// the capacity of the instance running it (else of the one it's placed
     /// on; none without either). Absent until it's measured.
@@ -195,6 +206,14 @@ pub(crate) struct Placement {
     /// What moving it would lose, and whether automatic rebalancing may,
     /// as its last check found (absent until it's checked).
     pub mobility: Option<SceneMobility>,
+    /// How it runs (`hot`; absent when the scene service doesn't know it).
+    pub mode: Option<crate::modules::slots::SceneMode>,
+    /// The slot map: the instances running it and their slots.
+    pub hosts: Vec<crate::modules::slots::HostSlots>,
+    /// A cool scene: where each node's replicas run (and a keyed node's
+    /// partitions).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replicas: Vec<crate::modules::cool::NodeReplicas>,
 }
 
 /// A page of the placements.
@@ -282,25 +301,50 @@ pub(super) struct Snapshot {
     pub leases: HashMap<String, Holder>,
     /// Scene id → its last known load.
     pub loads: HashMap<String, Load>,
+    /// (scene id, instance id) → its part of a partitioned scene's load
+    /// there, as measured.
+    pub host_loads: HashMap<(String, String), Load>,
     /// Scene id → where it's pinned.
     pub pins: HashMap<String, Target>,
+    /// Pinned scenes the pin holds (no failover).
+    pub held: std::collections::HashSet<String>,
+    /// Taints set at run time, by instance.
+    pub taints: Vec<TaintRow>,
 }
 
 pub(super) async fn snapshot(state: &ClusterState) -> Result<Snapshot, ApiError> {
     let b = state.backbone()?;
-    let (version, members, assigner, issues, assignments, leases, loads, pins) = tokio::try_join!(
-        b.version(),
-        b.members(state.lease_ttl),
-        b.holder(ASSIGNER),
-        b.issues(true, OPEN_ISSUES),
-        b.assignments(),
-        b.holders(SCENE_PREFIX),
-        b.scene_loads(),
-        b.pins(),
-    )
-    .map_err(unavailable)?;
+    let (version, members, assigner, issues, assignments, leases, loads, pins, taints) =
+        tokio::try_join!(
+            b.version(),
+            b.members(state.lease_ttl),
+            b.holder(ASSIGNER),
+            b.issues(true, OPEN_ISSUES),
+            b.assignments(),
+            b.holders(SCENE_PREFIX),
+            b.scene_loads(),
+            b.pins(),
+            b.taints(),
+        )
+        .map_err(unavailable)?;
     let this = (state.status)()
         .ok_or_else(|| api_error(StatusCode::CONFLICT, "cluster mode is off", vec![]))?;
+    let figures: Vec<(String, super::balance::Figures)> = loads
+        .into_iter()
+        .filter_map(|row| {
+            let f: super::balance::Figures = serde_json::from_value(row.figures).ok()?;
+            f.load.sane().then_some((row.scene_id, f))
+        })
+        .collect();
+    let host_loads = figures
+        .iter()
+        .flat_map(|(scene, f)| {
+            f.hosts
+                .iter()
+                .filter(|(_, h)| h.load.sane())
+                .map(move |(host, h)| ((scene.clone(), host.clone()), h.load))
+        })
+        .collect();
     Ok(Snapshot {
         this,
         version,
@@ -310,21 +354,20 @@ pub(super) async fn snapshot(state: &ClusterState) -> Result<Snapshot, ApiError>
         assignments,
         leases: leases
             .into_iter()
-            .filter_map(|(resource, holder)| {
-                Some((resource.strip_prefix(SCENE_PREFIX)?.to_string(), holder))
-            })
+            .filter_map(|(resource, holder)| Some((lease_slots(&resource)?.0.to_string(), holder)))
             .collect(),
-        loads: loads
-            .into_iter()
-            .filter_map(|row| {
-                let load: Load = serde_json::from_value(row.figures).ok()?;
-                load.sane().then_some((row.scene_id, load))
-            })
+        loads: figures.into_iter().map(|(id, f)| (id, f.load)).collect(),
+        host_loads,
+        held: pins
+            .iter()
+            .filter(|p| p.hold)
+            .map(|p| p.scene_id.clone())
             .collect(),
         pins: Orders::read(&[], &pins, state.sustain)
             .pins
             .into_iter()
             .collect(),
+        taints,
     })
 }
 
@@ -359,10 +402,42 @@ pub(super) fn instances_page(snap: &Snapshot, query: &PageQuery, alive_only: boo
         *running.entry(h.owner.as_str()).or_default() += 1;
         runs.entry(h.owner.as_str()).or_default().push(scene);
     }
+    // A scene on several hosts: each runs its share of the slots, and
+    // carries its part of the load as measured there (else that share).
+    let mut shares_of: HashMap<(&str, &str), f64> = HashMap::new();
+    for a in &snap.assignments {
+        let map = a.slot_map();
+        if map.len() < 2 {
+            continue;
+        }
+        let total: u32 = map
+            .iter()
+            .map(|h| crate::modules::slots::count(&h.slots))
+            .sum();
+        for h in &a.hosts {
+            let share = f64::from(crate::modules::slots::count(&h.slots)) / f64::from(total.max(1));
+            shares_of.insert((h.instance_id.as_str(), a.scene_id.as_str()), share);
+            let list = runs.entry(h.instance_id.as_str()).or_default();
+            if !list.contains(&a.scene_id.as_str()) {
+                list.push(a.scene_id.as_str());
+            }
+        }
+    }
     let load_of = |member: &MemberRow| {
         let capacity = capacity_of(member)?;
         let scenes = runs.get(member.id.as_str()).into_iter().flatten();
-        Some(instance_load(scenes.map(|s| snap.loads.get(*s)), &capacity))
+        let loads: Vec<Option<Load>> = scenes
+            .map(|s| {
+                let load = snap.loads.get(*s)?;
+                let measured = snap.host_loads.get(&(s.to_string(), member.id.clone()));
+                Some(match (measured, shares_of.get(&(member.id.as_str(), *s))) {
+                    (Some(here), Some(_)) => *here,
+                    (_, Some(share)) => load.scaled(*share),
+                    _ => *load,
+                })
+            })
+            .collect();
+        Some(instance_load(loads.iter().map(Option::as_ref), &capacity))
     };
     let mut rows: Vec<Instance> = snap
         .members
@@ -382,6 +457,13 @@ pub(super) fn instances_page(snap: &Snapshot, query: &PageQuery, alive_only: boo
             scenes_assigned: assigned.get(member.id.as_str()).copied().unwrap_or(0),
             scenes_running: running.get(member.id.as_str()).copied().unwrap_or(0),
             load: if member.alive { load_of(member) } else { None },
+            taints: super::taints_of(&member.id, &member.capabilities, &snap.taints),
+            taints_from: if snap.taints.iter().any(|t| t.instance_id == member.id) {
+                "set"
+            } else {
+                "config"
+            }
+            .into(),
             member: member.clone(),
         })
         .filter(|i| {
@@ -452,9 +534,13 @@ pub(super) async fn placements_page(
             problem: a.problem.clone(),
             assign_time: a.assign_time.clone(),
             pin: snap.pins.get(&a.scene_id).cloned(),
+            pin_held: snap.held.contains(&a.scene_id),
             running_on: snap.leases.get(&a.scene_id).map(|h| h.owner.clone()),
             load: None,
             mobility: None,
+            mode: None,
+            hosts: if a.is_cool() { vec![] } else { a.slot_map() },
+            replicas: a.replicas.clone(),
         })
         .collect();
     let assigned: std::collections::HashSet<&str> = snap
@@ -472,9 +558,13 @@ pub(super) async fn placements_page(
                 problem: None,
                 assign_time: None,
                 pin: snap.pins.get(scene).cloned(),
+                pin_held: snap.held.contains(scene),
                 running_on: Some(holder.owner.clone()),
                 load: None,
                 mobility: None,
+                mode: None,
+                hosts: vec![],
+                replicas: vec![],
             });
         }
     }
@@ -488,6 +578,7 @@ pub(super) async fn placements_page(
             if let Some(label) = names.get(&r.scene_id) {
                 r.scene_name = Some(label.name.clone());
                 r.mobility = label.mobility.clone();
+                r.mode = Some(label.mode);
             }
         }
     };
@@ -891,6 +982,119 @@ async fn close_issue(
     }
 }
 
+/// An instance's taints, set or cleared.
+#[derive(Serialize, utoipa::ToSchema)]
+pub(crate) struct Tainted {
+    pub instance_id: String,
+    /// Its taints in effect now.
+    #[schema(value_type = Vec<Object>)]
+    pub taints: Vec<Taint>,
+    /// `set` or `config`.
+    pub taints_from: String,
+}
+
+/// Taints to set on an instance.
+#[derive(Deserialize, utoipa::ToSchema, Debug)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TaintsRequest {
+    /// `[{key, value?, effect}]`; effect `no_schedule`, `prefer_no_schedule`
+    /// or `no_execute`. Empty: none (its config's don't apply either).
+    #[schema(value_type = Vec<Object>)]
+    pub taints: Vec<Taint>,
+}
+
+async fn change_taints(
+    state: ClusterState,
+    id: String,
+    taints: Option<Vec<Taint>>,
+) -> Result<Json<Tainted>, ApiError> {
+    let b = state.backbone()?;
+    if let Some(t) = &taints {
+        let problems = super::config::taint_problems(t, "taints");
+        if !problems.is_empty() {
+            return Err(api_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "the taints aren't valid",
+                problems,
+            ));
+        }
+    }
+    let members = b.members(state.lease_ttl).await.map_err(unavailable)?;
+    let Some(member) = members.iter().find(|m| m.id == id) else {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            format!("no instance \"{id}\""),
+            vec![],
+        ));
+    };
+    let json = taints
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|e| crate::modules::api_error::internal("the taints didn't serialize", e))?;
+    b.set_taints(&id, json.as_ref())
+        .await
+        .map_err(unavailable)?;
+    (state.changed)();
+    let set: Vec<TaintRow> = json
+        .map(|taints| TaintRow {
+            instance_id: id.clone(),
+            taints,
+        })
+        .into_iter()
+        .collect();
+    Ok(Json(Tainted {
+        taints: super::taints_of(&id, &member.capabilities, &set),
+        taints_from: if set.is_empty() { "config" } else { "set" }.into(),
+        instance_id: id,
+    }))
+}
+
+#[utoipa::path(
+    put,
+    path = "/instances/by-id/{id}/taints",
+    operation_id = "cluster-set-taints",
+    summary = "Set an instance's taints",
+    description = "Replaces the instance's taints, from any instance, until they're cleared (its config's `[cluster] taints` then apply again); kept across its restarts. A scene is placed on it only if its `placement` groups tolerate each `no_schedule` and `no_execute` taint; one running there without tolerating a `no_execute` taint moves off; `prefer_no_schedule` puts it last.",
+    params(("id" = String, Path, description = "The instance's id")),
+    request_body = TaintsRequest,
+    responses(
+        (status = 200, description = "Its taints now", body = Tainted),
+        (status = 404, description = "No instance has that id", body = ErrorBody),
+        (status = 409, description = "Cluster mode is off", body = ErrorBody),
+        (status = 422, description = "The taints aren't valid", body = ErrorBody),
+        (status = 503, description = "The cluster database doesn't answer", body = ErrorBody),
+    )
+)]
+async fn set_taints(
+    State(state): State<ClusterState>,
+    Path(id): Path<String>,
+    Json(request): Json<TaintsRequest>,
+) -> Result<Json<Tainted>, ApiError> {
+    change_taints(state, id, Some(request.taints)).await
+}
+
+#[utoipa::path(
+    delete,
+    path = "/instances/by-id/{id}/taints",
+    operation_id = "cluster-clear-taints",
+    summary = "Clear an instance's set taints",
+    description = "Drops the taints set through the API: the instance's config's `[cluster] taints` apply again.",
+    params(("id" = String, Path, description = "The instance's id")),
+    responses(
+        (status = 200, description = "Its taints now", body = Tainted),
+        (status = 404, description = "No instance has that id", body = ErrorBody),
+        (status = 409, description = "Cluster mode is off", body = ErrorBody),
+        (status = 503, description = "The cluster database doesn't answer", body = ErrorBody),
+    )
+)]
+async fn clear_taints(
+    State(state): State<ClusterState>,
+    Path(id): Path<String>,
+) -> Result<Json<Tainted>, ApiError> {
+    change_taints(state, id, None).await
+}
+
 /// An instance drained or undrained.
 #[derive(Serialize, utoipa::ToSchema)]
 pub(crate) struct Drained {
@@ -923,7 +1127,9 @@ async fn set_draining(
         .map_err(unavailable)?
         .iter()
         .filter(|(_, h)| h.owner == id)
-        .count();
+        .filter_map(|(r, _)| lease_slots(r).map(|(scene, _)| scene))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
     Ok(Json(Drained {
         instance_id: id,
         state: if draining { "draining" } else { "active" }.into(),
@@ -987,36 +1193,39 @@ struct Planning {
 impl Planning {
     async fn read(state: &ClusterState) -> Result<Self, ApiError> {
         let b = state.backbone()?;
-        let (current, members, loads, moves, pins) = tokio::try_join!(
+        let (current, members, loads, moves, pins, taints) = tokio::try_join!(
             b.assignments(),
             b.members(state.lease_ttl),
             b.scene_loads(),
             b.move_orders(),
             b.pins(),
+            b.taints(),
         )
         .map_err(unavailable)?;
-        let needs = (state.needs)().await.map_err(|e| {
+        let mut needs = (state.needs)().await.map_err(|e| {
             api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "the enabled scenes couldn't be read",
                 vec![e],
             )
         })?;
+        let figures = loads
+            .into_iter()
+            .filter_map(|row| {
+                let f: super::balance::Figures = serde_json::from_value(row.figures).ok()?;
+                f.load.sane().then_some((row.scene_id, f))
+            })
+            .collect();
+        let loads = super::balance::with_hosts(figures, &mut needs);
         Ok(Self {
             current,
             members: members
                 .iter()
                 .filter(|m| m.alive && m.state == "active")
-                .filter_map(|m| super::candidate(&m.id, &m.capabilities))
+                .filter_map(|m| super::candidate(&m.id, &m.capabilities, &taints))
                 .collect(),
             needs,
-            loads: loads
-                .into_iter()
-                .filter_map(|row| {
-                    let load: Load = serde_json::from_value(row.figures).ok()?;
-                    load.sane().then_some((row.scene_id, load))
-                })
-                .collect(),
+            loads,
             orders: Orders::read(&moves, &pins, state.sustain),
         })
     }
@@ -1044,6 +1253,10 @@ pub(crate) struct MoveRequest {
     /// is dropped.
     #[serde(default)]
     pub pin: bool,
+    /// Pin it and hold it there: while no instance of the target can run
+    /// it, it runs nowhere (a scene tied to one machine). Implies `pin`.
+    #[serde(default)]
+    pub hold: bool,
     /// Only say where it would go and what it would lose.
     #[serde(default)]
     pub dry_run: bool,
@@ -1058,6 +1271,8 @@ pub(crate) struct Ordered {
     /// Where it goes, as things are now (the same: it's there already).
     pub to: String,
     pub pinned: bool,
+    /// Pinned and held: it doesn't fail over.
+    pub held: bool,
     /// Its queues are emptied before it stops.
     pub drains: bool,
     /// What the move loses, or may lose.
@@ -1127,11 +1342,22 @@ async fn move_scene(
         .moves
         .insert(id.clone(), request.target.clone());
     planning.orders.pins.remove(&id);
-    if request.pin {
+    planning.orders.held.remove(&id);
+    let pinning = if request.hold {
+        Pinning::Held
+    } else if request.pin {
+        Pinning::Pinned
+    } else {
+        Pinning::None
+    };
+    if pinning != Pinning::None {
         planning
             .orders
             .pins
             .insert(id.clone(), request.target.clone());
+    }
+    if pinning == Pinning::Held {
+        planning.orders.held.insert(id.clone());
     }
     let decision = planning.plan(&Rebalance::OFF);
     if let Some((_, why)) = decision.refused.iter().find(|(s, _)| *s == id) {
@@ -1166,9 +1392,7 @@ async fn move_scene(
             scene_id: id.clone(),
             target,
         };
-        b.order_move(&order, request.pin)
-            .await
-            .map_err(unavailable)?;
+        b.order_move(&order, pinning).await.map_err(unavailable)?;
         (state.changed)();
     }
     let moves = from.as_ref() != Some(&to) && from.is_some();
@@ -1178,7 +1402,8 @@ async fn move_scene(
         scene_id: id,
         from,
         to,
-        pinned: request.pin,
+        pinned: pinning != Pinning::None,
+        held: pinning == Pinning::Held,
         dry_run: request.dry_run,
     }))
 }
@@ -1294,6 +1519,8 @@ async fn rebalance_now(
         close_issue,
         drain,
         undrain,
+        set_taints,
+        clear_taints,
         move_scene,
         unpin_scene,
         rebalance_now
@@ -1307,6 +1534,8 @@ async fn rebalance_now(
         Holder,
         Status,
         Drained,
+        Tainted,
+        TaintsRequest,
         ErrorBody,
         Placements,
         Placement,
@@ -1351,6 +1580,10 @@ pub(crate) fn router(state: ClusterState) -> Router {
         .route("/cluster/rebalance", get(rebalance).post(rebalance_now))
         .route("/cluster/scenes/by-id/{id}/move", post(move_scene))
         .route("/cluster/scenes/by-id/{id}/pin", delete(unpin_scene))
+        .route(
+            "/cluster/instances/by-id/{id}/taints",
+            put(set_taints).delete(clear_taints),
+        )
         .route(
             "/cluster/instances/by-id/{id}/drain",
             post(drain).delete(undrain),
@@ -1399,7 +1632,7 @@ mod tests {
     async fn instances_are_drained_and_undrained() {
         for (label, b) in backbones().await {
             b.join(&member("a", "a1"), TTL * 50).await.unwrap();
-            b.acquire(&format!("{SCENE_PREFIX}s1"), "a", "a1", TTL * 50)
+            b.acquire(&format!("{SCENE_PREFIX}s1/0-1"), "a", "a1", TTL * 50)
                 .await
                 .unwrap()
                 .unwrap();
@@ -1628,7 +1861,7 @@ mod tests {
                 "events_per_second": 1000.0, "bytes_per_second": 1.0e6, "max_scenes": 4}});
             b.set_capabilities("a", "a1", &capacity).await.unwrap();
             for scene in ["s1", "s2"] {
-                b.acquire(&format!("{SCENE_PREFIX}{scene}"), "a", "a1", TTL * 50)
+                b.acquire(&format!("{SCENE_PREFIX}{scene}/0-1"), "a", "a1", TTL * 50)
                     .await
                     .unwrap()
                     .unwrap();
@@ -1699,6 +1932,7 @@ mod tests {
                         let label = SceneLabel {
                             name: format!("Scene {id}"),
                             mobility,
+                            mode: Default::default(),
                         };
                         (id, label)
                     })
@@ -1731,7 +1965,7 @@ mod tests {
             .unwrap()
             .unwrap();
             for scene in ["s1", "s4"] {
-                b.acquire(&format!("{SCENE_PREFIX}{scene}"), "a", "a1", TTL * 50)
+                b.acquire(&format!("{SCENE_PREFIX}{scene}/0-1"), "a", "a1", TTL * 50)
                     .await
                     .unwrap()
                     .unwrap();
@@ -1845,6 +2079,7 @@ mod tests {
                         let label = SceneLabel {
                             name: id.clone(),
                             mobility: None,
+                            mode: Default::default(),
                         };
                         (id, label)
                     })

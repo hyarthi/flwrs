@@ -1,5 +1,6 @@
 use crate::plugin::core::InitializeRequest;
 use crate::plugin::error::{InitializeError, ShutdownError, SourceError};
+use crate::plugin::slots::{Claim, SlotRange};
 use crate::schema::protocol::log_level::Enum as LogLevel;
 use crate::source::local_sink::LocalSink;
 
@@ -26,6 +27,23 @@ pub trait Source {
     async fn drain(&mut self) {}
 
     fn version(&self) -> String;
+
+    /// `SLOTS` (offered with `InitializeRequest::with_slots`): the hub
+    /// claimed slots for this plugin here, before any of their events. Load
+    /// what's kept for them, if anything. The default does nothing.
+    #[allow(async_fn_in_trait)]
+    async fn claim_slots(&self, claim: Claim) {
+        let _ = claim;
+    }
+
+    /// `SLOTS`: the hub moves these slots elsewhere. Every event of them
+    /// received before is done; save what's kept in memory for them and let
+    /// it go. The runner answers the hub when this returns. The default does
+    /// nothing.
+    #[allow(async_fn_in_trait)]
+    async fn release_slots(&self, ranges: &[SlotRange]) {
+        let _ = ranges;
+    }
 
     /// Produces events. The future is dropped when the hub asks for shutdown.
     /// Return `Ok` when the source is exhausted; an `Err` is reported to the

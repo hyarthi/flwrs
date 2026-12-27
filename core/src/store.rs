@@ -26,6 +26,12 @@ pub enum StoreConfig {
     Postgres(PostgresStore),
     /// A MySQL or MariaDB server (builds with the `mysql` feature).
     Mysql(MysqlStore),
+    /// A NATS server with JetStream (builds with the `nats` feature): node
+    /// queues only (durable and cool scenes' shared ones), never spill.
+    Nats(NatsStore),
+    /// A Kafka cluster (builds with the `kafka` feature): node queues only,
+    /// as for NATS.
+    Kafka(KafkaStore),
 }
 
 impl StoreConfig {
@@ -35,7 +41,16 @@ impl StoreConfig {
             StoreConfig::Sqlite(_) => "sqlite",
             StoreConfig::Postgres(_) => "postgres",
             StoreConfig::Mysql(_) => "mysql",
+            StoreConfig::Nats(_) => "nats",
+            StoreConfig::Kafka(_) => "kafka",
         }
+    }
+
+    /// A message broker (NATS, Kafka): it holds node queues' events only;
+    /// what goes with them (fences, acks past the committed offset,
+    /// readers' places) is kept in a database (the ledger).
+    pub fn is_broker(&self) -> bool {
+        matches!(self, StoreConfig::Nats(_) | StoreConfig::Kafka(_))
     }
 }
 
@@ -184,6 +199,243 @@ impl MysqlStore {
     }
 }
 
+/// `backend = "nats"`: a NATS server (2.10 or newer) with JetStream. Each
+/// node queue is a stream of its own (`<stream_prefix>_<hash>`), made on
+/// first use and dropped with its node.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NatsStore {
+    /// Where to connect: `nats://host:4222` (`tls://` for TLS from the
+    /// start), several separated by commas.
+    pub url: String,
+    /// A credentials file (`.creds`: a user JWT and its NKey seed).
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub credentials_file: Option<PathBuf>,
+    /// A token (or `token_file`).
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub token_file: Option<PathBuf>,
+    /// A user name and its password (or `password_file`).
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub password_file: Option<PathBuf>,
+    /// `verify_full` (the default): TLS required, the server's certificate
+    /// checked against `ca` (or the public roots) and its name; `disable`:
+    /// plain TCP.
+    #[serde(default)]
+    pub tls: PostgresTls,
+    /// CA certificates (PEM) the server's certificate must chain to.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub ca: Option<PathBuf>,
+    /// A client certificate (PEM chain) and its key, for servers that ask.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub client_cert: Option<PathBuf>,
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub client_key: Option<PathBuf>,
+    /// The start of every stream's name this store makes.
+    #[serde(default = "NatsStore::default_prefix")]
+    pub stream_prefix: String,
+    /// Copies of each stream kept by the JetStream cluster (1, 3 or 5).
+    #[serde(default = "NatsStore::default_replicas")]
+    pub replicas: usize,
+    /// How long to wait for the connection to open.
+    #[serde(default = "PostgresStore::default_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+}
+
+impl NatsStore {
+    fn default_prefix() -> String {
+        "flwrs".to_string()
+    }
+
+    fn default_replicas() -> usize {
+        1
+    }
+
+    /// A store at `url` with the defaults (tests and tools).
+    pub fn at(url: &str) -> Self {
+        Self {
+            url: url.to_string(),
+            credentials_file: None,
+            token: None,
+            token_file: None,
+            user: None,
+            password: None,
+            password_file: None,
+            tls: PostgresTls::default(),
+            ca: None,
+            client_cert: None,
+            client_key: None,
+            stream_prefix: Self::default_prefix(),
+            replicas: Self::default_replicas(),
+            connect_timeout_ms: PostgresStore::default_connect_timeout_ms(),
+        }
+    }
+
+    /// What's wrong with the settings themselves (no connection).
+    pub fn problems(&self) -> Vec<String> {
+        let mut problems = vec![];
+        if self.url.trim().is_empty() {
+            problems.push("url is empty".to_string());
+        }
+        if !matches!(self.replicas, 1 | 3 | 5) {
+            problems.push("replicas must be 1, 3 or 5".to_string());
+        }
+        if !valid_prefix(&self.stream_prefix) {
+            problems.push("stream_prefix is 1-32 letters, digits, '_' and '-'".to_string());
+        }
+        if self.token.is_some() && self.token_file.is_some() {
+            problems.push("token and token_file exclude each other".to_string());
+        }
+        if self.password.is_some() && self.password_file.is_some() {
+            problems.push("password and password_file exclude each other".to_string());
+        }
+        let ways = [
+            self.credentials_file.is_some(),
+            self.token.is_some() || self.token_file.is_some(),
+            self.user.is_some(),
+        ];
+        if ways.iter().filter(|w| **w).count() > 1 {
+            problems.push("one way to log in: credentials_file, a token or a user".to_string());
+        }
+        if (self.password.is_some() || self.password_file.is_some()) && self.user.is_none() {
+            problems.push("a password needs a user".to_string());
+        }
+        if self.client_cert.is_some() != self.client_key.is_some() {
+            problems.push("client_cert and client_key go together".to_string());
+        }
+        problems
+    }
+}
+
+/// `backend = "kafka"`: a Kafka cluster (3.9 or newer; share groups for
+/// shared delivery from 4.2). Each node queue is a topic of its own
+/// (`<topic_prefix>.<hash>`), made on first use and dropped with its node.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KafkaStore {
+    /// Brokers to start from (`host:9092`).
+    pub bootstrap: Vec<String>,
+    /// `verify_full` (the default): TLS, the brokers' certificates checked
+    /// against `ca` (or the public roots) and their names; `disable`:
+    /// plain TCP.
+    #[serde(default)]
+    pub tls: PostgresTls,
+    /// CA certificates (PEM) the brokers' certificates must chain to.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub ca: Option<PathBuf>,
+    /// A client certificate (PEM chain) and its key, for brokers that ask.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub client_cert: Option<PathBuf>,
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub client_key: Option<PathBuf>,
+    /// SASL, if the brokers want it.
+    #[serde(default)]
+    pub sasl: Option<KafkaSasl>,
+    /// The start of every topic's name this store makes.
+    #[serde(default = "NatsStore::default_prefix")]
+    pub topic_prefix: String,
+    /// Partitions of a cool node's topic for shared delivery (on brokers
+    /// without share groups, the most replicas that take part; keyed
+    /// delivery uses the node's `partitions`).
+    #[serde(default = "KafkaStore::default_partitions")]
+    pub partitions: u32,
+    /// Copies of each partition; none = the brokers' default.
+    #[serde(default)]
+    pub replication_factor: Option<i16>,
+    /// How long to wait for a connection to open.
+    #[serde(default = "PostgresStore::default_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+}
+
+impl KafkaStore {
+    fn default_partitions() -> u32 {
+        16
+    }
+
+    /// A store on `bootstrap` (comma-separated) with the defaults (tests
+    /// and tools).
+    pub fn at(bootstrap: &str) -> Self {
+        Self {
+            bootstrap: bootstrap.split(',').map(|b| b.trim().to_string()).collect(),
+            tls: PostgresTls::default(),
+            ca: None,
+            client_cert: None,
+            client_key: None,
+            sasl: None,
+            topic_prefix: NatsStore::default_prefix(),
+            partitions: Self::default_partitions(),
+            replication_factor: None,
+            connect_timeout_ms: PostgresStore::default_connect_timeout_ms(),
+        }
+    }
+
+    /// What's wrong with the settings themselves (no connection).
+    pub fn problems(&self) -> Vec<String> {
+        let mut problems = vec![];
+        if self.bootstrap.iter().all(|b| b.trim().is_empty()) {
+            problems.push("bootstrap names no broker".to_string());
+        }
+        if !(1..=4096).contains(&self.partitions) {
+            problems.push("partitions is 1-4096".to_string());
+        }
+        if self.replication_factor.is_some_and(|r| r < 1) {
+            problems.push("replication_factor is at least 1".to_string());
+        }
+        if !valid_prefix(&self.topic_prefix) {
+            problems.push("topic_prefix is 1-32 letters, digits, '_' and '-'".to_string());
+        }
+        if self.client_cert.is_some() != self.client_key.is_some() {
+            problems.push("client_cert and client_key go together".to_string());
+        }
+        if let Some(sasl) = &self.sasl
+            && sasl.password.is_some() == sasl.password_file.is_some()
+        {
+            problems.push("sasl needs one of password and password_file".to_string());
+        }
+        problems
+    }
+}
+
+/// A Kafka store's SASL login.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KafkaSasl {
+    pub mechanism: SaslMechanism,
+    pub username: String,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub password_file: Option<PathBuf>,
+}
+
+/// A SASL mechanism Kafka stores speak.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SaslMechanism {
+    Plain,
+    ScramSha256,
+    ScramSha512,
+}
+
+fn valid_prefix(prefix: &str) -> bool {
+    (1..=32).contains(&prefix.len()) && valid_name(prefix)
+}
+
 /// A Postgres or MySQL store's TLS.
 #[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -287,7 +539,8 @@ impl From<tokio_postgres::Error> for StoreError {
             | SqlState::INVALID_AUTHORIZATION_SPECIFICATION => {
                 StoreError::Unavailable(e.to_string())
             }
-            _ => StoreError::Other(Box::new(e)),
+            // The server's own words: the error's `Display` is only "db error".
+            _ => StoreError::other(format!("{message} (SQLSTATE {})", db.code().code())),
         }
     }
 }
@@ -383,6 +636,12 @@ impl Stores {
             }
             match value.clone().try_into::<StoreConfig>() {
                 Ok(store) => {
+                    let own = match &store {
+                        StoreConfig::Nats(nats) => nats.problems(),
+                        StoreConfig::Kafka(kafka) => kafka.problems(),
+                        _ => vec![],
+                    };
+                    problems.extend(own.into_iter().map(|p| format!("[stores.{name}]: {p}")));
                     entries.insert(name.clone(), store);
                 }
                 Err(e) => problems.push(format!("[stores.{name}]: {e}")),

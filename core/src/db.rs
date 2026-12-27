@@ -34,6 +34,14 @@ pub enum DbError {
         store: String,
         backend: &'static str,
     },
+    #[error(
+        "store \"{store}\" is a {backend} broker: it holds node queues only, a database needs \
+         a SQLite, Postgres or MySQL / MariaDB store"
+    )]
+    Broker {
+        store: String,
+        backend: &'static str,
+    },
     #[error("no migrations for the {backend} backend (store \"{store}\")")]
     NoMigrations {
         store: String,
@@ -189,6 +197,12 @@ pub async fn build_db_or(
         .clone()
         .unwrap_or_else(|| default_store.to_string());
     let store = stores().get(&store_name)?;
+    if store.is_broker() {
+        return Err(DbError::Broker {
+            store: store_name,
+            backend: store.backend(),
+        });
+    }
     let (up, down) = migrations.take(&store_name, store.backend())?;
     let known = latest(&up);
     match store {
@@ -224,6 +238,7 @@ pub async fn build_db_or(
             store: store_name,
             backend: "mysql",
         }),
+        StoreConfig::Nats(_) | StoreConfig::Kafka(_) => unreachable!("brokers are refused above"),
     }
 }
 

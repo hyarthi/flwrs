@@ -144,7 +144,7 @@ async fn refill(queue: &NodeQueue, spill: &SpillSettings, store: &mut Option<Sto
             forget_missing(spill, &mut state, seq - 1);
             state.disk_index.pop_front();
             if let Some(event) = event {
-                push_memory(spill, &mut state, event, size);
+                push_memory(queue, spill, &mut state, event, size);
                 queue.counters.refilled.fetch_add(1, Ordering::Relaxed);
             }
             state.disk_len -= 1;
@@ -198,7 +198,7 @@ fn move_pending(
         let Pending { event, size } = state.pending.pop_front().expect("peeked");
         state.pending_bytes -= size;
         spill.shared.disk.sub(size as u64);
-        push_memory(spill, state, event, size);
+        push_memory(queue, spill, state, event, size);
         moved += 1;
         moved_bytes += size;
     }
@@ -214,11 +214,18 @@ fn move_pending(
 
 /// Into memory, counted against the hub-wide soft limit (which a refill may
 /// exceed: it's soft).
-fn push_memory(spill: &SpillSettings, state: &mut super::State, event: DataEvent, size: usize) {
+fn push_memory(
+    queue: &NodeQueue,
+    spill: &SpillSettings,
+    state: &mut super::State,
+    event: DataEvent,
+    size: usize,
+) {
     spill.shared.memory.add(size as u64);
     state.bytes += size;
     let epoch = state.epoch;
     state.items.push_back(Queued {
+        _mark: queue.counters.tally.mark(&event),
         event,
         size,
         row: None,
@@ -520,6 +527,8 @@ pub(super) mod tests {
                     scene: "scene".into(),
                     node: node.into(),
                     fence: None,
+                    owner: None,
+                    spread: false,
                 },
                 shared: shared.clone(),
             }),

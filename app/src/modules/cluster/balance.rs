@@ -44,6 +44,17 @@ impl Load {
         self.memory_bytes += other.memory_bytes;
     }
 
+    /// This load times `factor` (a host's share of a scene's slots).
+    pub(crate) fn scaled(&self, factor: f64) -> Load {
+        Load {
+            nodes: self.nodes * factor,
+            events_per_second: self.events_per_second * factor,
+            bytes_per_second: self.bytes_per_second * factor,
+            cpu_cores: self.cpu_cores * factor,
+            memory_bytes: self.memory_bytes * factor,
+        }
+    }
+
     /// Takes `other` off (never below zero).
     pub(crate) fn sub(&mut self, other: &Load) {
         self.nodes = (self.nodes - other.nodes).max(0.0);
@@ -51,16 +62,6 @@ impl Load {
         self.bytes_per_second = (self.bytes_per_second - other.bytes_per_second).max(0.0);
         self.cpu_cores = (self.cpu_cores - other.cpu_cores).max(0.0);
         self.memory_bytes = (self.memory_bytes - other.memory_bytes).max(0.0);
-    }
-
-    fn scaled(&self, by: f64) -> Load {
-        Load {
-            nodes: self.nodes * by,
-            events_per_second: self.events_per_second * by,
-            bytes_per_second: self.bytes_per_second * by,
-            cpu_cores: self.cpu_cores * by,
-            memory_bytes: self.memory_bytes * by,
-        }
     }
 
     /// Finite and not negative in every figure (what's read from the
@@ -76,6 +77,88 @@ impl Load {
         .iter()
         .all(|v| v.is_finite() && *v >= 0.0)
     }
+}
+
+/// A slot's smoothed rates on its host.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(default)]
+pub(crate) struct SlotRate {
+    pub events_per_second: f64,
+    pub bytes_per_second: f64,
+}
+
+/// One host's part of a partitioned scene, as measured there: what the
+/// scene's nodes cost on it, and the rates of the slots it holds.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(default)]
+pub(crate) struct HostFigures {
+    pub load: Load,
+    pub slots: BTreeMap<u32, SlotRate>,
+}
+
+impl HostFigures {
+    /// Each held slot's share of the host's load: the larger of its share
+    /// of the host's events and of its bytes, scaled so the shares add up
+    /// to 1. Slots alike (by count) while nothing went through.
+    pub(crate) fn weights(&self) -> BTreeMap<u32, f64> {
+        let events: f64 = self.slots.values().map(|r| r.events_per_second).sum();
+        let bytes: f64 = self.slots.values().map(|r| r.bytes_per_second).sum();
+        let share = |v: f64, of: f64| if of > 0.0 { v / of } else { 0.0 };
+        let dominant: BTreeMap<u32, f64> = self
+            .slots
+            .iter()
+            .map(|(slot, r)| {
+                let d = share(r.events_per_second, events).max(share(r.bytes_per_second, bytes));
+                (*slot, if d.is_finite() { d } else { 0.0 })
+            })
+            .collect();
+        let sum: f64 = dominant.values().sum();
+        if sum <= 0.0 {
+            let n = self.slots.len().max(1) as f64;
+            return self.slots.keys().map(|s| (*s, 1.0 / n)).collect();
+        }
+        dominant.into_iter().map(|(s, d)| (s, d / sum)).collect()
+    }
+
+    /// Each held slot's load: the host's load of the scene by its weight.
+    pub(crate) fn slot_loads(&self) -> BTreeMap<u32, Load> {
+        self.weights()
+            .into_iter()
+            .map(|(s, w)| (s, self.load.scaled(w)))
+            .collect()
+    }
+}
+
+/// What the cluster database keeps of a scene: its load and, for a
+/// partitioned one, each host's part.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Figures {
+    #[serde(flatten)]
+    pub load: Load,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hosts: BTreeMap<String, HostFigures>,
+}
+
+/// The scenes' loads from their kept figures, each partitioned scene's
+/// hosts' parts given to its [`Needs`](crate::modules::scene::placement::Needs).
+pub(crate) fn with_hosts(
+    figures: BTreeMap<String, Figures>,
+    needs: &mut [crate::modules::scene::placement::Needs],
+) -> BTreeMap<String, Load> {
+    let mut loads = BTreeMap::new();
+    let mut hosts: BTreeMap<String, BTreeMap<String, HostFigures>> = BTreeMap::new();
+    for (id, f) in figures {
+        loads.insert(id.clone(), f.load);
+        if !f.hosts.is_empty() {
+            hosts.insert(id, f.hosts);
+        }
+    }
+    for n in needs {
+        if let Some(h) = hosts.remove(&n.scene_id) {
+            n.hosts = h;
+        }
+    }
+    loads
 }
 
 /// Scenes never measured: as many nodes as they have, each costing what
@@ -227,6 +310,22 @@ pub(crate) struct Sample {
     pub emitted_bytes: u64,
     pub cpu_cores: f64,
     pub memory_bytes: u64,
+    /// A partitioned scene: each host's own figures (one for a scene on
+    /// one host), and the slots it holds.
+    pub hosts: Vec<HostSample>,
+}
+
+/// One host's part of a [`Sample`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct HostSample {
+    pub instance_id: String,
+    pub time_ms: i64,
+    pub emitted: u64,
+    pub emitted_bytes: u64,
+    pub cpu_cores: f64,
+    pub memory_bytes: u64,
+    /// Each held slot's counters: (slot, events, bytes).
+    pub slots: Vec<(u32, u64, u64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -237,6 +336,109 @@ struct Track {
     /// The last sample's instance, time and counters: rates come from the
     /// next one's differences.
     last: Option<(String, i64, u64, u64)>,
+    /// A partitioned scene's hosts.
+    hosts: BTreeMap<String, HostTrack>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct HostTrack {
+    figures: HostFigures,
+    measured: bool,
+    /// The last sample's time and counters, and each slot's.
+    last: Option<(i64, u64, u64)>,
+    slots_last: BTreeMap<u32, (u64, u64)>,
+    /// Slots with a rate measured yet (else the first one is taken whole).
+    rated: std::collections::BTreeSet<u32>,
+}
+
+fn alpha(dt: f64) -> f64 {
+    1.0 - (-dt / TAU.as_secs_f64()).exp()
+}
+
+fn mix(old: f64, new: f64, a: f64) -> f64 {
+    old + a * (new - old)
+}
+
+impl HostTrack {
+    /// Takes one host's sample in, as [`Tracker::observe`] does a scene's;
+    /// a slot's rate needs two samples in which this host held it.
+    fn observe(&mut self, s: &HostSample, nodes: f64) {
+        let dt = match self.last {
+            Some((time, ..)) if s.time_ms <= time => return,
+            Some((time, ..)) => Some((s.time_ms - time) as f64 / 1000.0),
+            None => None,
+        };
+        let a = |dt: Option<f64>, measured: bool| {
+            if measured { dt.map_or(0.0, alpha) } else { 1.0 }
+        };
+        let load = &mut self.figures.load;
+        load.nodes = nodes;
+        let ua = a(dt, self.measured);
+        load.cpu_cores = mix(load.cpu_cores, s.cpu_cores.max(0.0), ua);
+        load.memory_bytes = mix(load.memory_bytes, s.memory_bytes as f64, ua);
+        if let (Some(dt), Some((_, emitted, bytes))) = (dt, self.last)
+            && s.emitted >= emitted
+            && s.emitted_bytes >= bytes
+        {
+            let ra = a(Some(dt), self.measured);
+            load.events_per_second = mix(
+                load.events_per_second,
+                (s.emitted - emitted) as f64 / dt,
+                ra,
+            );
+            load.bytes_per_second = mix(
+                load.bytes_per_second,
+                (s.emitted_bytes - bytes) as f64 / dt,
+                ra,
+            );
+            self.measured = true;
+        }
+        let mut slots = BTreeMap::new();
+        for &(slot, events, bytes) in &s.slots {
+            let old = self
+                .rated
+                .contains(&slot)
+                .then(|| self.figures.slots.get(&slot).copied())
+                .flatten();
+            let rate = match (dt, self.slots_last.get(&slot), old) {
+                (Some(dt), Some(&(e0, b0)), old) if events >= e0 && bytes >= b0 => {
+                    let er = (events - e0) as f64 / dt;
+                    let br = (bytes - b0) as f64 / dt;
+                    Some(match old {
+                        Some(o) => SlotRate {
+                            events_per_second: mix(o.events_per_second, er, alpha(dt)),
+                            bytes_per_second: mix(o.bytes_per_second, br, alpha(dt)),
+                        },
+                        None => SlotRate {
+                            events_per_second: er,
+                            bytes_per_second: br,
+                        },
+                    })
+                }
+                // A slot newly here, or counted over: its rate starts over.
+                _ => None,
+            };
+            match rate {
+                Some(rate) => {
+                    self.rated.insert(slot);
+                    slots.insert(slot, rate);
+                }
+                // The first sample after a seed keeps the seeded rate.
+                None if dt.is_none() && self.rated.contains(&slot) => {
+                    let kept = self.figures.slots.get(&slot).copied().unwrap_or_default();
+                    slots.insert(slot, kept);
+                }
+                None => {
+                    self.rated.remove(&slot);
+                    slots.insert(slot, SlotRate::default());
+                }
+            }
+        }
+        self.rated.retain(|s| slots.contains_key(s));
+        self.figures.slots = slots;
+        self.slots_last = s.slots.iter().map(|&(s, e, b)| (s, (e, b))).collect();
+        self.last = Some((s.time_ms, s.emitted, s.emitted_bytes));
+    }
 }
 
 /// The scenes' smoothed loads, from successive samples.
@@ -256,7 +458,34 @@ impl Tracker {
             load,
             measured: true,
             last: None,
+            hosts: BTreeMap::new(),
         });
+    }
+
+    /// [`Self::seed`] with each host's figures too.
+    pub(crate) fn seed_figures(&mut self, scene_id: &str, figures: Figures) {
+        if !figures.load.sane() {
+            return;
+        }
+        self.seed(scene_id, figures.load);
+        if let Some(track) = self.scenes.get_mut(scene_id)
+            && track.hosts.is_empty()
+        {
+            track.hosts = figures
+                .hosts
+                .into_iter()
+                .filter(|(_, h)| h.load.sane())
+                .map(|(id, figures)| {
+                    let track = HostTrack {
+                        rated: figures.slots.keys().copied().collect(),
+                        figures,
+                        measured: true,
+                        ..HostTrack::default()
+                    };
+                    (id, track)
+                })
+                .collect();
+        }
     }
 
     /// Takes a sample in. A rate needs two samples from the same instance
@@ -267,7 +496,24 @@ impl Tracker {
             load: Load::default(),
             measured: false,
             last: None,
+            hosts: BTreeMap::new(),
         });
+        // Each host on its own (a partitioned scene's slots). Hosts gone
+        // from the sample are forgotten.
+        if s.hosts.iter().any(|h| !h.slots.is_empty()) {
+            track
+                .hosts
+                .retain(|id, _| s.hosts.iter().any(|h| &h.instance_id == id));
+            for h in &s.hosts {
+                track
+                    .hosts
+                    .entry(h.instance_id.clone())
+                    .or_default()
+                    .observe(h, s.nodes as f64);
+            }
+        } else {
+            track.hosts.clear();
+        }
         let dt = match &track.last {
             Some((instance, time, ..)) if *instance == s.instance_id => {
                 if s.time_ms <= *time {
@@ -277,8 +523,6 @@ impl Tracker {
             }
             _ => None,
         };
-        let alpha = |dt: f64| 1.0 - (-dt / TAU.as_secs_f64()).exp();
-        let mix = |old: f64, new: f64, a: f64| old + a * (new - old);
         track.load.nodes = s.nodes as f64;
         let usage_alpha = if track.measured {
             dt.map_or(0.0, alpha)
@@ -303,10 +547,29 @@ impl Tracker {
     }
 
     /// Each tracked scene's load.
+    #[cfg(test)]
     pub(crate) fn loads(&self) -> BTreeMap<String, Load> {
         self.scenes
             .iter()
             .map(|(id, t)| (id.clone(), t.load))
+            .collect()
+    }
+
+    /// Each tracked scene's figures: its load and its hosts' parts.
+    pub(crate) fn figures(&self) -> BTreeMap<String, Figures> {
+        self.scenes
+            .iter()
+            .map(|(id, t)| {
+                let figures = Figures {
+                    load: t.load,
+                    hosts: t
+                        .hosts
+                        .iter()
+                        .map(|(h, track)| (h.clone(), track.figures.clone()))
+                        .collect(),
+                };
+                (id.clone(), figures)
+            })
             .collect()
     }
 
@@ -316,17 +579,17 @@ impl Tracker {
     }
 }
 
-/// The running scenes in the instances' status reports (`reports`:
-/// instance id, how long ago it reported, its overview as JSON), as
-/// samples on the database's clock (`now_ms` minus the report's age). A
-/// scene assigned to an instance counts only in that instance's report
-/// (while it moves, the one it leaves may still report it).
+/// The running scenes in the instances' status reports, as samples: each
+/// from the instances its slot map names (`assigned`: scene → its hosts,
+/// the host of slot 0 first). A scene on several hosts is one sample, its
+/// figures summed over them, only when every host reported it (else a
+/// missing one would look like a restart).
 pub(crate) fn samples(
     reports: &[(String, i64, serde_json::Value)],
-    assigned: &BTreeMap<String, String>,
+    assigned: &BTreeMap<String, Vec<String>>,
     now_ms: i64,
 ) -> Vec<Sample> {
-    let mut out = vec![];
+    let mut by_scene: BTreeMap<String, Vec<Sample>> = BTreeMap::new();
     for (instance, age_ms, report) in reports {
         let Some(scenes) = report.get("scenes").and_then(|s| s.as_array()) else {
             continue;
@@ -337,25 +600,85 @@ pub(crate) fn samples(
             let (Some(id), Some("RUNNING")) = (text("scene_id"), text("state")) else {
                 continue;
             };
-            if assigned.get(id).is_some_and(|on| on != instance) {
+            if assigned
+                .get(id)
+                .is_some_and(|hosts| !hosts.iter().any(|h| h == instance))
+            {
                 continue;
             }
-            out.push(Sample {
+            let cpu_cores = scene
+                .get("cpu_cores")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let time_ms = now_ms - age_ms;
+            let host = HostSample {
+                instance_id: instance.clone(),
+                time_ms,
+                emitted: num("emitted"),
+                emitted_bytes: num("emitted_bytes"),
+                cpu_cores,
+                memory_bytes: num("memory_bytes"),
+                slots: scene.get("slots").map(slot_counters).unwrap_or_default(),
+            };
+            by_scene.entry(id.to_string()).or_default().push(Sample {
                 scene_id: id.to_string(),
                 instance_id: instance.clone(),
-                time_ms: now_ms - age_ms,
+                time_ms,
                 nodes: num("nodes"),
                 emitted: num("emitted"),
                 emitted_bytes: num("emitted_bytes"),
-                cpu_cores: scene
-                    .get("cpu_cores")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0),
+                cpu_cores,
                 memory_bytes: num("memory_bytes"),
+                hosts: vec![host],
             });
         }
     }
+    let mut out = vec![];
+    for (id, mut got) in by_scene {
+        let hosts = assigned.get(&id);
+        if got.len() == 1 && hosts.is_none_or(|h| h.len() <= 1) {
+            out.extend(got);
+            continue;
+        }
+        let Some(hosts) = hosts else { continue };
+        if !hosts
+            .iter()
+            .all(|h| got.iter().any(|s| &s.instance_id == h))
+        {
+            continue;
+        }
+        let mut sum = got.remove(0);
+        for s in got {
+            sum.hosts.extend(s.hosts);
+            sum.time_ms = sum.time_ms.max(s.time_ms);
+            sum.nodes = sum.nodes.max(s.nodes);
+            sum.emitted += s.emitted;
+            sum.emitted_bytes += s.emitted_bytes;
+            sum.cpu_cores += s.cpu_cores;
+            sum.memory_bytes += s.memory_bytes;
+        }
+        sum.instance_id = hosts[0].clone();
+        out.push(sum);
+    }
     out
+}
+
+/// A report's `slots` (`SlotFigures`) as (slot, events, bytes) per held
+/// slot; nothing when it doesn't read.
+fn slot_counters(figures: &serde_json::Value) -> Vec<(u32, u64, u64)> {
+    let Ok(f) =
+        serde_json::from_value::<crate::modules::director::handle::SlotFigures>(figures.clone())
+    else {
+        return vec![];
+    };
+    let slots = f
+        .held
+        .iter()
+        .flat_map(|h| h.range.from..h.range.to.min(f.slots));
+    slots
+        .zip(f.events.iter().zip(&f.bytes))
+        .map(|(slot, (e, b))| (slot, *e, *b))
+        .collect()
 }
 
 #[cfg(test)]
@@ -384,7 +707,98 @@ mod tests {
             emitted_bytes: emitted * 100,
             cpu_cores: 0.5,
             memory_bytes: 1_000,
+            hosts: vec![],
         }
+    }
+
+    fn host(on: &str, t: i64, slots: &[(u32, u64, u64)]) -> HostSample {
+        HostSample {
+            instance_id: on.into(),
+            time_ms: t,
+            emitted: slots.iter().map(|s| s.1).sum(),
+            emitted_bytes: slots.iter().map(|s| s.2).sum(),
+            cpu_cores: 1.0,
+            memory_bytes: 100,
+            slots: slots.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_slots_weight_is_its_dominant_share() {
+        let f = HostFigures {
+            load: Load {
+                cpu_cores: 2.0,
+                ..Load::default()
+            },
+            slots: BTreeMap::from([
+                // 3/4 of the events, 1/10 of the bytes: 0.75.
+                (
+                    0,
+                    SlotRate {
+                        events_per_second: 30.0,
+                        bytes_per_second: 10.0,
+                    },
+                ),
+                // 1/4 of the events, 9/10 of the bytes: 0.9.
+                (
+                    1,
+                    SlotRate {
+                        events_per_second: 10.0,
+                        bytes_per_second: 90.0,
+                    },
+                ),
+            ]),
+        };
+        let w = f.weights();
+        assert!((w[&0] - 0.75 / 1.65).abs() < 1e-9, "{w:?}");
+        assert!((w[&1] - 0.9 / 1.65).abs() < 1e-9, "{w:?}");
+        let loads = f.slot_loads();
+        assert!((loads[&0].cpu_cores + loads[&1].cpu_cores - 2.0).abs() < 1e-9);
+        // Nothing went through: alike.
+        let idle = HostFigures {
+            slots: BTreeMap::from([(0, SlotRate::default()), (5, SlotRate::default())]),
+            ..HostFigures::default()
+        };
+        assert_eq!(idle.weights(), BTreeMap::from([(0, 0.5), (5, 0.5)]));
+    }
+
+    #[test]
+    fn hosts_and_their_slots_are_tracked_apart() {
+        let mut t = Tracker::default();
+        let both = |time: i64, a: &[(u32, u64, u64)], b: &[(u32, u64, u64)]| Sample {
+            hosts: vec![host("a", time, a), host("b", time, b)],
+            ..sample("s", "a", time, 0)
+        };
+        t.observe(&both(0, &[(0, 0, 0), (1, 0, 0)], &[(2, 0, 0)]));
+        t.observe(&both(
+            1_000,
+            &[(0, 100, 1_000), (1, 10, 100)],
+            &[(2, 50, 500)],
+        ));
+        let f = &t.figures()["s"];
+        let a = &f.hosts["a"];
+        assert_eq!(a.slots[&0].events_per_second, 100.0);
+        assert_eq!(a.slots[&1].events_per_second, 10.0);
+        assert_eq!(f.hosts["b"].slots[&2].bytes_per_second, 500.0);
+        assert_eq!(a.load.events_per_second, 110.0);
+        // Slot 1 moves to b: its rate there starts over; a forgets it.
+        t.observe(&both(
+            2_000,
+            &[(0, 200, 2_000)],
+            &[(1, 0, 0), (2, 100, 1_000)],
+        ));
+        let f = &t.figures()["s"];
+        assert_eq!(f.hosts["a"].slots.keys().copied().collect::<Vec<_>>(), [0]);
+        assert_eq!(f.hosts["b"].slots[&1], SlotRate::default());
+        // Kept and seeded back.
+        let json = serde_json::to_value(f).unwrap();
+        let back: Figures = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(&back, f);
+        let load: Load = serde_json::from_value(json).unwrap();
+        assert_eq!(load, f.load);
+        let mut seeded = Tracker::default();
+        seeded.seed_figures("s", back);
+        assert_eq!(seeded.figures()["s"].hosts["a"], f.hosts["a"]);
     }
 
     #[test]
@@ -571,7 +985,7 @@ mod tests {
             ),
             ("c".to_string(), 0, serde_json::json!({"no": "scenes"})),
         ];
-        let assigned = BTreeMap::from([("s3".to_string(), "b".to_string())]);
+        let assigned = BTreeMap::from([("s3".to_string(), vec!["b".to_string()])]);
         let got = samples(&reports, &assigned, 10_000);
         assert_eq!(got.len(), 2, "{got:?}");
         assert_eq!(
@@ -585,11 +999,31 @@ mod tests {
                 emitted_bytes: 99,
                 cpu_cores: 0.25,
                 memory_bytes: 7,
+                hosts: got[0].hosts.clone(),
             }
         );
+        assert_eq!(got[0].hosts.len(), 1);
         assert_eq!(
             (got[1].scene_id.as_str(), got[1].instance_id.as_str()),
             ("s3", "b")
+        );
+
+        // On several hosts: summed, once every host has reported it.
+        let both = BTreeMap::from([("s3".to_string(), vec!["b".to_string(), "a".to_string()])]);
+        let got = samples(&reports, &both, 10_000);
+        let s3 = got.iter().find(|s| s.scene_id == "s3").unwrap();
+        assert_eq!(
+            (s3.instance_id.as_str(), s3.emitted, s3.time_ms),
+            ("b", 6, 10_000)
+        );
+        let three = BTreeMap::from([(
+            "s3".to_string(),
+            vec!["b".to_string(), "a".to_string(), "c".to_string()],
+        )]);
+        let got = samples(&reports, &three, 10_000);
+        assert!(
+            !got.iter().any(|s| s.scene_id == "s3"),
+            "c hasn't reported it"
         );
     }
 }

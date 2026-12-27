@@ -12,21 +12,56 @@
 //! queue goes back to memory-only when the disk is empty. A single background
 //! task does all disk I/O (writes and refills), so they can't race. See
 //! [`spill`].
+//!
+//! **Shared** (a cool scene's node in a cluster): the node's one queue in the
+//! shared queue store, appended to by every instance and pulled from by each
+//! replica ([`pull`]).
 
+#[cfg(any(feature = "nats", feature = "kafka"))]
+mod broker;
 pub(crate) mod codec;
 mod durable;
 mod index;
+pub(crate) mod picks;
+// The ledger is the brokers' bookkeeping: without a broker store in the build,
+// it's set up but never written.
+#[cfg_attr(not(any(feature = "nats", feature = "kafka")), allow(dead_code))]
+pub(crate) mod ledger;
+#[cfg(feature = "mysql")]
+#[cfg_attr(not(any(feature = "nats", feature = "kafka")), allow(dead_code))]
+mod ledger_mysql;
+#[cfg(feature = "postgres")]
+#[cfg_attr(not(any(feature = "nats", feature = "kafka")), allow(dead_code))]
+mod ledger_postgres;
+#[cfg_attr(not(any(feature = "nats", feature = "kafka")), allow(dead_code))]
+mod ledger_sqlite;
+pub(crate) mod pull;
+#[cfg(feature = "kafka")]
+mod pull_kafka;
+#[cfg(feature = "mysql")]
+mod pull_mysql;
+#[cfg(feature = "nats")]
+mod pull_nats;
+#[cfg(feature = "postgres")]
+mod pull_postgres;
 mod spill;
 pub(crate) mod store;
+#[cfg(feature = "kafka")]
+mod store_kafka;
 #[cfg(feature = "mysql")]
 mod store_mysql;
+#[cfg(feature = "nats")]
+mod store_nats;
 #[cfg(feature = "postgres")]
 mod store_postgres;
 mod store_sqlite;
+pub(crate) mod tally;
 
 pub(crate) use durable::DurableSettings;
 use durable::{DurableCore, Push};
 use index::DiskIndex;
+use pull::PullCore;
+pub(crate) use pull::{PullMode, PullSettings};
 pub(crate) use store::{QueueBackend, QueueId, QueueStores};
 
 use crate::modules::hub::wire::DataEvent;
@@ -274,6 +309,8 @@ pub(crate) struct Queued {
     /// rest (a requeue drops it, an ack changes nothing).
     epoch: u64,
     _hold: Hold,
+    /// Its share of its slot's count (`tally`): uncounted when dropped.
+    _mark: Option<tally::Mark>,
 }
 
 /// An event waiting to be written to the spool file.
@@ -301,6 +338,10 @@ pub(crate) struct QueueStats {
     pub spill: bool,
     /// Durable: every event is on disk until the plugin acks it.
     pub durable: bool,
+    /// Shared (a cool scene's node): its queue is in the shared store, every
+    /// replica's; `disk_len` / `disk_bytes` are the whole queue, `len` what
+    /// this replica holds leased.
+    pub shared: bool,
     /// Events are going to disk (until the disk is empty again).
     pub spilling: bool,
     /// Events on disk (including those about to be written).
@@ -330,6 +371,8 @@ pub(crate) struct QueueStats {
 /// as `NodeQueue`, so every counter lives here.
 #[derive(Default)]
 pub(super) struct Counters {
+    /// Events here by slot (a partitioned scene's), for handovers.
+    pub(super) tally: Arc<tally::SlotTally>,
     /// Accepted by `push` (all kinds).
     pub(super) queued: AtomicU64,
     /// Handed to the plugin and finished with (all kinds).
@@ -484,6 +527,8 @@ pub(crate) struct NodeQueue {
     task: Mutex<Option<JoinHandle<()>>>,
     /// Durable queues: the file-backed core every operation goes to.
     durable: Option<Arc<DurableCore>>,
+    /// Shared queues: the store-backed core every operation goes to.
+    pull: Option<Arc<PullCore>>,
 }
 
 /// Where a queue keeps its events.
@@ -494,6 +539,9 @@ pub(crate) enum QueueKind {
     Spill,
     /// Disk, until acked; memory is a cache.
     Durable,
+    /// The node's one queue in the shared queue store, pulled by its
+    /// replicas (a cool scene's node in a cluster).
+    Shared,
 }
 
 impl NodeQueue {
@@ -518,10 +566,53 @@ impl NodeQueue {
             counters,
             task: Mutex::new(None),
             durable: Some(core),
+            pull: None,
         })
     }
 
+    /// A shared queue (see [`pull`]); starts its task, which opens the
+    /// node's queue in the store.
+    pub(crate) fn new_shared(
+        settings: QueueSettings,
+        budget: Budget,
+        pull: PullSettings,
+    ) -> Arc<Self> {
+        let counters = Arc::new(Counters::default());
+        let core = PullCore::new(pull, counters.clone());
+        core.start();
+        Arc::new(Self {
+            settings: Mutex::new(settings),
+            budget,
+            spill: None,
+            state: Mutex::default(),
+            pushed: Notify::new(),
+            popped: Notify::new(),
+            work: Notify::new(),
+            counters,
+            task: Mutex::new(None),
+            durable: None,
+            pull: Some(core),
+        })
+    }
+
+    /// A keyed node's shared queue: the partitions its replica here holds
+    /// (ranges with their leases' epochs). Nothing for other queues.
+    pub(crate) fn set_parts(&self, ranges: &[(crate::modules::slots::SlotRange, i64)]) {
+        if let Some(core) = &self.pull {
+            core.set_parts(ranges);
+        }
+    }
+
+    /// Whether a keyed node's shared queue still holds rows of `range`
+    /// here (handed out, or not given back yet).
+    pub(crate) fn holds_parts(&self, range: crate::modules::slots::SlotRange) -> bool {
+        self.pull.as_ref().is_some_and(|c| c.holds_parts(range))
+    }
+
     pub(crate) fn kind(&self) -> QueueKind {
+        if self.pull.is_some() {
+            return QueueKind::Shared;
+        }
         match (&self.durable, &self.spill) {
             (Some(_), _) => QueueKind::Durable,
             (None, Some(_)) => QueueKind::Spill,
@@ -529,8 +620,11 @@ impl NodeQueue {
         }
     }
 
-    /// The store a spill or durable queue keeps its events in.
+    /// The store a spill, durable or shared queue keeps its events in.
     pub(crate) fn store_name(&self) -> Option<&str> {
+        if let Some(core) = &self.pull {
+            return Some(core.store_name());
+        }
         match (&self.durable, &self.spill) {
             (Some(core), _) => Some(core.store_name()),
             (None, Some(spill)) => Some(spill.store.name()),
@@ -557,6 +651,7 @@ impl NodeQueue {
             counters: Arc::default(),
             task: Mutex::new(None),
             durable: None,
+            pull: None,
         });
         if spilling {
             let task = tokio::spawn(spill::run(queue.clone()));
@@ -570,6 +665,46 @@ impl NodeQueue {
     }
 
     /// New limits and policy, from now on (events already queued stay).
+    /// Counts its events by slot from now on, for a scene of `slots`
+    /// slots spread over hosts (0: stops counting).
+    pub(crate) fn track_slots(&self, slots: u32) {
+        self.counters.tally.track(slots);
+    }
+
+    /// Raises the store's fences of `slots` (each to the epoch it's held
+    /// under) for `scene`'s queues, before this instance writes them: a
+    /// queue kept in a store (spill and durable queues), nothing otherwise.
+    pub(crate) async fn claim_slots(
+        &self,
+        scene: &str,
+        slots: &[(i32, i64)],
+    ) -> Result<(), String> {
+        let store = match (&self.durable, &self.spill) {
+            (Some(core), _) => core.backend(),
+            (None, Some(spill)) => spill.store.clone(),
+            (None, None) => return Ok(()),
+        };
+        store
+            .claim_slots(scene, slots)
+            .await
+            .map_err(|err| format!("queue store {}: {err}", store.name()))
+    }
+
+    /// Takes over the stored rows of `slots` (each at the epoch it's held
+    /// under) that the node's other queues in its store hold: a durable
+    /// queue only (others start empty on every host). How many came.
+    pub(crate) async fn adopt_slots(&self, slots: &[(i32, i64)]) -> Result<u64, String> {
+        match &self.durable {
+            Some(core) if !slots.is_empty() => core.adopt_slots(slots.to_vec()).await,
+            _ => Ok(0),
+        }
+    }
+
+    /// Its events per slot, for handovers.
+    pub(crate) fn tally(&self) -> &Arc<tally::SlotTally> {
+        &self.counters.tally
+    }
+
     pub(crate) fn reconfigure(&self, settings: QueueSettings) {
         *self.settings.lock() = settings;
         // Waiting producers re-check against the new limits.
@@ -609,7 +744,31 @@ impl NodeQueue {
         let settings = self.settings();
         let when_full = settings.when_full;
         let mut ticket = None;
+        // Counted first: it may be delivered before the push returns.
+        let counted = self.counters.tally.count(&event);
         let result = match (&self.durable, &self.spill) {
+            _ if self.pull.is_some() => {
+                let core = self.pull.as_ref().expect("checked");
+                match core
+                    .push(
+                        event,
+                        size,
+                        settings.capacity,
+                        settings.max_bytes,
+                        when_full,
+                        settings.block_timeout,
+                    )
+                    .await
+                {
+                    Push::Queued(t) => {
+                        ticket = Some(t);
+                        Pushed::Queued
+                    }
+                    Push::Full => Pushed::Dropped(DropReason::Full),
+                    Push::Timeout => Pushed::Dropped(DropReason::Timeout),
+                    Push::Closed => Pushed::Dropped(DropReason::Closed),
+                }
+            }
             (Some(core), _) => {
                 if size > self.budget.total {
                     Pushed::Dropped(DropReason::Oversized)
@@ -643,6 +802,11 @@ impl NodeQueue {
                 .blocked_us
                 .fetch_add(waited, Ordering::Relaxed);
         }
+        if result != Pushed::Queued
+            && let Some(slot) = counted
+        {
+            self.counters.tally.uncount(slot);
+        }
         let counter = match result {
             Pushed::Queued => &self.counters.queued,
             Pushed::Dropped(DropReason::Oversized) => &self.counters.dropped_oversized,
@@ -658,6 +822,9 @@ impl NodeQueue {
     /// Waits until a durable push's event is committed to disk. `false` if
     /// writing it failed (or the queue closed first).
     pub(crate) async fn committed(&self, ticket: u64) -> bool {
+        if let Some(core) = &self.pull {
+            return core.committed(ticket).await;
+        }
         match &self.durable {
             Some(core) => core.committed(ticket).await,
             None => true,
@@ -691,6 +858,7 @@ impl NodeQueue {
                 }
             };
             let mut item = Some(Queued {
+                _mark: self.counters.tally.mark(&event),
                 event,
                 size,
                 row: None,
@@ -792,6 +960,7 @@ impl NodeQueue {
             state.bytes += size;
             let epoch = state.epoch;
             state.items.push_back(Queued {
+                _mark: self.counters.tally.mark(&event),
                 event,
                 size,
                 row: None,
@@ -841,8 +1010,10 @@ impl NodeQueue {
                         });
                         state.bytes += size;
                         let epoch = state.epoch;
+                        let event = event.take().expect("pushed once");
                         state.items.push_back(Queued {
-                            event: event.take().expect("pushed once"),
+                            _mark: self.counters.tally.mark(&event),
+                            event,
                             size,
                             row: None,
                             epoch,
@@ -975,6 +1146,9 @@ impl NodeQueue {
 
     /// The oldest event; waits while the queue is empty. `None` once closed.
     pub(crate) async fn pop(&self) -> Option<Queued> {
+        if let Some(core) = &self.pull {
+            return core.pop().await;
+        }
         if let Some(core) = &self.durable {
             return core.pop().await;
         }
@@ -1025,6 +1199,9 @@ impl NodeQueue {
     /// Puts an event back at the front (it couldn't be delivered), ignoring
     /// the limits: it was already counted against them.
     pub(crate) fn requeue(&self, item: Queued) {
+        if let Some(core) = &self.pull {
+            return core.requeue(item);
+        }
         if let Some(core) = &self.durable {
             return core.requeue(item);
         }
@@ -1044,7 +1221,9 @@ impl NodeQueue {
     /// without ACKS). Dropping `item` releases what it holds.
     pub(crate) fn delivered(&self, item: Queued) {
         let item_size = item.size;
-        if let Some(core) = &self.durable {
+        if let Some(core) = &self.pull {
+            core.remove(item);
+        } else if let Some(core) = &self.durable {
             core.remove(item);
         }
         self.counters.delivered.fetch_add(1, Ordering::Relaxed);
@@ -1067,7 +1246,9 @@ impl NodeQueue {
     }
 
     pub(crate) fn dead_letter(&self, item: Queued) {
-        if let Some(core) = &self.durable {
+        if let Some(core) = &self.pull {
+            core.remove(item);
+        } else if let Some(core) = &self.durable {
             core.remove(item);
         }
         self.counters.dead_lettered.fetch_add(1, Ordering::Relaxed);
@@ -1078,6 +1259,10 @@ impl NodeQueue {
     /// events in flight with the plugin, which won't come back (see
     /// [`Queued`]). Returns how many went.
     pub(crate) async fn purge(&self) -> u64 {
+        self.counters.tally.reset();
+        if let Some(core) = &self.pull {
+            return core.purge().await;
+        }
         if let Some(core) = &self.durable {
             return core.purge().await;
         }
@@ -1136,6 +1321,13 @@ impl NodeQueue {
     /// file. A durable queue keeps its file (for the next start) unless
     /// `remove` (its node is gone).
     pub(crate) async fn finish(&self, remove: bool) {
+        if let Some(core) = &self.pull {
+            // Never dropped here: other instances' replicas share it, and a
+            // node leaving this instance's plan may only have moved.
+            // Collection drops the queues of nodes that are gone.
+            let _ = remove;
+            return core.finish(false).await;
+        }
         if let Some(core) = &self.durable {
             return core.finish(remove).await;
         }
@@ -1175,6 +1367,7 @@ impl NodeQueue {
             nacked: c.nacked.load(Ordering::Relaxed),
             dead_lettered: c.dead_lettered.load(Ordering::Relaxed),
             durable: false,
+            shared: false,
         };
         if let Some(core) = &self.durable {
             // Its state is the core's; the counters are already shared.
@@ -1185,6 +1378,14 @@ impl NodeQueue {
             stats.disk_len = d.disk_len;
             stats.disk_bytes = d.disk_bytes;
             stats.disk_blocked = d.disk_blocked;
+        }
+        if let Some(core) = &self.pull {
+            let p = core.stats();
+            stats.shared = true;
+            stats.len = p.held;
+            stats.bytes = 0;
+            stats.disk_len = p.len;
+            stats.disk_bytes = p.bytes;
         }
         stats
     }
@@ -1201,6 +1402,10 @@ enum Wake {
 }
 
 /// What `pop` does once it has looked at the state.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "made and matched at once, never stored: a box would allocate per event"
+)]
 enum Next {
     Closed,
     Item(Queued),

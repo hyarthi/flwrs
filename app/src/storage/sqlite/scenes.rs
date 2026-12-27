@@ -233,7 +233,7 @@ pub(super) fn scene_names(c: &Connection, ids: &[String]) -> Result<Vec<SceneNam
     for chunk in ids.chunks(500) {
         let marks: Vec<String> = (1..=chunk.len()).map(|i| format!("?{i}")).collect();
         let sql = format!(
-            "SELECT s.id, s.\"name\", k.mobility FROM scenes s \
+            "SELECT s.id, s.\"name\", k.mobility, s.defaults FROM scenes s \
              LEFT JOIN scene_checks k ON k.scene_id = s.id WHERE s.id IN ({})",
             marks.join(", ")
         );
@@ -242,6 +242,7 @@ pub(super) fn scene_names(c: &Connection, ids: &[String]) -> Result<Vec<SceneNam
                 id: r.get(0)?,
                 name: r.get(1)?,
                 mobility: r.get(2)?,
+                defaults: r.get(3)?,
             })
         })?);
     }

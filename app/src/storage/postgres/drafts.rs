@@ -8,6 +8,7 @@ use crate::storage::{DraftRow, RowKind, RowMeta, Store};
 use super::rows;
 use super::{Client, DraftTable, Result, TableNames, all, exec, json_text, one, opt};
 use chrono::Local;
+use flwrs_core::postgres::JsonParam;
 use flwrs_types::groups::Group;
 
 /// Resets a submit's mark (in an `UPDATE scene_drafts SET …`).
@@ -46,7 +47,7 @@ pub(super) async fn set_wait_problems(
     exec(
         c,
         "UPDATE scene_drafts SET submit_problems = $1 WHERE scene_id = $2 AND submit_id = $3",
-        &[&problems, &scene_id, &id],
+        &[&JsonParam(problems), &scene_id, &id],
     )
     .await?;
     Ok(())
@@ -64,7 +65,7 @@ pub(super) async fn mark_failed(
         c,
         "UPDATE scene_drafts SET submit_state = 'FAILED', submit_problems = $1, submit_message = $2, \
              submit_time = $3, submit_id = NULL WHERE scene_id = $4 AND submit_id = $5",
-        &[&problems, &message, &Local::now(), &scene_id, &id],
+        &[&JsonParam(problems), &message, &Local::now(), &scene_id, &id],
     )
     .await?;
     Ok(())
@@ -281,13 +282,13 @@ pub(super) async fn put_node(c: &impl Client, row: &NodeRow, meta: &RowMeta) -> 
             &row.node_type,
             &row.plugin_id,
             &row.plugin_version,
-            &row.config,
+            &JsonParam(&row.config),
             &row.create_time,
             &row.update_time,
             &meta.base_hash,
             &meta.removed,
             &meta.conflict,
-            &row.ui,
+            &row.ui.as_deref().map(JsonParam),
         ],
     )
     .await?;
@@ -312,13 +313,13 @@ pub(super) async fn put_edge(c: &impl Client, row: &EdgeRow, meta: &RowMeta) -> 
             &row.scene_id,
             &row.source_node_id,
             &row.target_node_id,
-            &row.mapping,
+            &row.mapping.as_deref().map(JsonParam),
             &row.create_time,
             &row.update_time,
             &meta.base_hash,
             &meta.removed,
             &meta.conflict,
-            &row.ui,
+            &row.ui.as_deref().map(JsonParam),
         ],
     )
     .await?;

@@ -108,10 +108,13 @@ async fn run(args: Args) -> ExitCode {
     if let Some(node) = &node {
         log::info!("progress kept in {}", node.describe());
     }
+    // On several hosts at once, each reads its slots' share of the files.
+    let slots = flwrs_plugin::plugin::slots::Slots::new();
     let source = FileSource {
-        engine,
+        engine: engine.with_slots(slots.clone()),
         sink: OnceLock::new(),
         node,
+        slots,
     };
     let mut runner = match SourceRunner::initialize(source, config).await {
         Ok(runner) => runner,

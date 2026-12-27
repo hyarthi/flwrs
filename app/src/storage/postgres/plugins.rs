@@ -1,6 +1,7 @@
 use crate::modules::plugin::service::{NewPlugin, Plugin};
 use crate::storage::PageQuery;
 use chrono::Local;
+use flwrs_core::postgres::JsonParam;
 use flwrs_core::postgres::tokio_postgres::types::ToSql;
 
 use super::rows;
@@ -59,10 +60,10 @@ pub(super) async fn insert(c: &impl Client, p: &NewPlugin) -> Result<Plugin> {
             &p.version,
             &p.plugin_type,
             &p.description,
-            &p.manifest,
-            &p.launch_args_schema,
-            &p.in_schema,
-            &p.out_schema,
+            &JsonParam(&p.manifest),
+            &p.launch_args_schema.as_deref().map(JsonParam),
+            &p.in_schema.as_deref().map(JsonParam),
+            &p.out_schema.as_deref().map(JsonParam),
             &p.install_path,
             &p.archive_sha256,
         ],
@@ -84,10 +85,10 @@ pub(super) async fn update_package(c: &impl Client, p: &NewPlugin) -> Result<Plu
             &p.name,
             &p.version,
             &p.description,
-            &p.manifest,
-            &p.launch_args_schema,
-            &p.in_schema,
-            &p.out_schema,
+            &JsonParam(&p.manifest),
+            &p.launch_args_schema.as_deref().map(JsonParam),
+            &p.in_schema.as_deref().map(JsonParam),
+            &p.out_schema.as_deref().map(JsonParam),
             &p.archive_sha256,
             &Local::now(),
             &p.id,
@@ -108,7 +109,7 @@ pub(super) async fn nodes_using(c: &impl Client, plugin_id: &str) -> Result<Vec<
         c,
         "SELECT id, config FROM scene_nodes WHERE plugin_id = $1 ORDER BY id",
         &[&plugin_id],
-        |r| Ok((r.try_get(0)?, r.try_get(1)?)),
+        |r| Ok((r.try_get(0)?, rows::json_str(r, "config")?)),
     )
     .await
 }
@@ -134,7 +135,7 @@ pub(super) async fn set_node_config(c: &impl Client, node_id: &str, config: &str
     exec(
         c,
         "UPDATE scene_nodes SET config = $1 WHERE id = $2",
-        &[&config, &node_id],
+        &[&JsonParam(config), &node_id],
     )
     .await?;
     Ok(())

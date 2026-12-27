@@ -5,6 +5,6 @@
 CREATE TABLE scene_loads
 (
     scene_id    TEXT        PRIMARY KEY,
-    figures     TEXT        NOT NULL CHECK (json_typeof(figures::json) = 'object'),
+    figures     JSONB       NOT NULL CHECK (jsonb_typeof(figures) = 'object'),
     update_time TIMESTAMPTZ NOT NULL DEFAULT now()
 );

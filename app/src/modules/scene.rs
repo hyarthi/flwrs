@@ -41,6 +41,7 @@ pub(crate) async fn init(director: DirectorHandle) -> &'static Service {
     let service = SERVICE
         .get_or_init(|| async {
             let paths = DirectorConfig::read();
+            let queue_stores = paths.store_picks();
             let preflight_retry = paths.preflight_retry.clone();
             let limits = config::ScenesConfig::read();
             let files = service::NodeFiles {
@@ -53,7 +54,7 @@ pub(crate) async fn init(director: DirectorHandle) -> &'static Service {
             plugin::service().set_node_server_defaults(
                 paths.spill_default,
                 paths.plugin_threads,
-                paths.queue_store.clone(),
+                queue_stores,
             );
             plugin::service().set_configure_env(crate::modules::configurator::Env {
                 files_dir: files.files_dir.clone(),

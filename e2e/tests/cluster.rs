@@ -8,7 +8,7 @@
 //! The refusals and the single-server probes always run. The backbone tests
 //! run when `FLWRS_TEST_POSTGRES`, `FLWRS_TEST_MYSQL` or `FLWRS_TEST_MARIADB`
 //! names a server (as the other database tests; MySQL / MariaDB: a user that
-//! may create databases); their `cl_…` schemas / databases are dropped when
+//! may create databases); their `test_<ulid>` schemas / databases are dropped when
 //! each test ends (also when it fails).
 
 mod common;
@@ -96,7 +96,12 @@ fn dropped_after(backbone: &Backbone, prefix: &str) -> flwrs_core::testing::Clea
         "cluster",
         "queues",
         "tunnels",
+        // The plugin state store's own (its pool works there), then a
+        // schema per plugin type.
+        "state",
         "state_script-transform",
+        "state_sql-source",
+        "rows",
     ]
     .map(|n| format!("{prefix}_{n}"));
     let mut all = flwrs_core::testing::Cleanup::none();
@@ -275,7 +280,7 @@ fn live(body: &Value) -> (Vec<String>, Vec<String>) {
 /// cluster's own life: see [`cluster_life`].
 async fn three_instances_share(backbone: Backbone) {
     let binary = server_binary();
-    let prefix = unique_name("cl");
+    let prefix = flwrs_core::testing::test_name();
     let _dropped = dropped_after(&backbone, &prefix);
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let mut servers = vec![];
@@ -1047,6 +1052,19 @@ async fn inject_texts(
     }
 }
 
+/// Waits until `sending`'s push tunnel sink holds a subscriber on another
+/// instance: it drops what it publishes while it knows none, and learns of
+/// those elsewhere every 2 s.
+async fn until_subscribed(client: &reqwest::Client, server: &Server, sending: &str) {
+    until_status_answers(client, server, sending, "subscribed", |b| {
+        b["nodes"].as_array().into_iter().flatten().any(|n| {
+            n["plugin_id"] == "flwrs.tunnel-sink"
+                && n["tunnel"]["held"].as_array().is_some_and(|h| !h.is_empty())
+        })
+    })
+    .await;
+}
+
 /// A tunnel's ends on two instances: the sink's events reach the source
 /// on the other one (the scenes pinned apart by required labels).
 async fn tunnels_cross_instances(client: &reqwest::Client, servers: &[Server]) {
@@ -1075,6 +1093,7 @@ async fn tunnels_cross_instances(client: &reqwest::Client, servers: &[Server]) {
         })
         .await;
     }
+    until_subscribed(client, &servers[2], &sending).await;
     inject_texts(
         client,
         &servers[2],
@@ -1275,7 +1294,7 @@ async fn remote_plugins_follow_their_scene(backbone: Backbone, redirect: bool) {
         let out = work.path().to_path_buf();
         move || package("ticker", &out)
     });
-    let prefix = unique_name("cl");
+    let prefix = flwrs_core::testing::test_name();
     let _dropped = dropped_after(&backbone, &prefix);
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let mut servers = vec![];
@@ -1527,7 +1546,7 @@ impl SinkScene {
             let out = work.path().to_path_buf();
             move || package("debug_sink", &out)
         });
-        let prefix = unique_name("cl");
+        let prefix = flwrs_core::testing::test_name();
         let dropped = dropped_after(&backbone, &prefix);
         let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
         let mut servers = vec![];
@@ -1925,7 +1944,7 @@ async fn until_status_answers(
 #[cfg(unix)]
 async fn tunnels_across_a_move(backbone: Backbone) {
     let binary = server_binary();
-    let prefix = unique_name("cl");
+    let prefix = flwrs_core::testing::test_name();
     let _dropped = dropped_after(&backbone, &prefix);
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let mut servers = vec![];
@@ -1971,6 +1990,7 @@ async fn tunnels_across_a_move(backbone: Backbone) {
         b["state"] == "RUNNING" && b["answered_by"] == json!("node-1")
     })
     .await;
+    until_subscribed(&client, &servers[2], &sending).await;
     let texts = |from: usize, n: usize| (from..from + n).map(|i| format!("p{i}"));
     inject_texts(&client, &servers[2], &sending, &feed, texts(0, 3)).await;
     until_status_answers(&client, &servers[2], &receiving, "delivered", |b| {
@@ -2068,7 +2088,7 @@ async fn tunnels_across_a_move_on_postgres() {
 /// moves; in `off`, nothing is even planned.
 async fn rebalancing_evens_out_a_new_instance(backbone: Backbone, mode: &str) {
     let binary = server_binary();
-    let prefix = unique_name("cl");
+    let prefix = flwrs_core::testing::test_name();
     let _dropped = dropped_after(&backbone, &prefix);
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let client = reqwest::Client::new();
@@ -2214,7 +2234,7 @@ async fn rebalancing_moves_scenes_to_a_new_instance_on_postgres() {
 /// rebalancing off.
 async fn orders_are_carried_out(backbone: Backbone) {
     let binary = server_binary();
-    let prefix = unique_name("cl");
+    let prefix = flwrs_core::testing::test_name();
     let _dropped = dropped_after(&backbone, &prefix);
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let client = reqwest::Client::new();
@@ -2406,6 +2426,209 @@ async fn orders_are_carried_out_on_postgres() {
     }
 }
 
+/// Placement rules on three instances: node-2 tainted in its config takes
+/// only the scene tolerating it; scenes kept apart go to different
+/// instances, and one with nowhere left waits, saying why; a `no_execute`
+/// taint set at run time moves scenes off, and clearing it brings them back;
+/// requests fill an instance's cores.
+async fn placement_rules(backbone: Backbone) {
+    let binary = server_binary();
+    let prefix = flwrs_core::testing::test_name();
+    let _dropped = dropped_after(&backbone, &prefix);
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let client = reqwest::Client::new();
+    let mut servers = vec![];
+    let mut ports = vec![];
+    for (i, dir) in dirs.iter().enumerate() {
+        let port = free_port();
+        let mut config = cluster_config(port, &backbone, &prefix, Some(&format!("node-{i}")));
+        if i == 2 {
+            config = config.replace(
+                "check_every = \"1s\"\n",
+                "check_every = \"1s\"\ntaints = [{ key = \"gpu\", effect = \"no_schedule\" }]\n",
+            );
+        }
+        config.push_str("\n[cluster.capacity]\ncores = 2\n\n[cluster.rebalance]\nmode = \"off\"\n");
+        ports.push(port);
+        servers.push(spawn(dir.path(), &binary, &config, port, &[]));
+    }
+    for (port, server) in ports.iter().zip(&servers) {
+        wait_for_port(*port, "an instance");
+        wait_ready(&client, server).await;
+    }
+    let scene = |defaults: Value, groups: Value, cpu: Option<f64>| {
+        let client = client.clone();
+        let base = servers[0].base.clone();
+        async move {
+            let (status, scene) = call(
+                &client,
+                Method::POST,
+                &format!("{base}/scenes"),
+                Some(json!({"name": unique_name("rules"), "defaults": defaults, "groups": groups})),
+            )
+            .await;
+            assert!(status < 300, "{status} {scene}");
+            let id = scene["id"].as_str().unwrap().to_string();
+            if let Some(cpu) = cpu {
+                let (status, node) = call(
+                    &client,
+                    Method::POST,
+                    &format!("{base}/scenes/by-id/{id}/nodes"),
+                    Some(
+                        json!({"plugin_id": "flwrs.error-catch", "config": {"launch": "local",
+                        "launch_args": {}, "runtime": {"requests": {"cpu": cpu}}}}),
+                    ),
+                )
+                .await;
+                assert!(status < 300, "{status} {node}");
+            }
+            id
+        }
+    };
+    let placement =
+        |policy: Value| json!([{"id": "where", "family": "placement", "policy": policy}]);
+    let ha = || {
+        scene(
+            json!({"tags": ["ha"]}),
+            placement(json!({"strategy": "pack", "required": true, "apart_from": ["ha"]})),
+            None,
+        )
+    };
+    // The tolerating one prefers node-2; the others can't go there.
+    let gpu = scene(
+        json!({}),
+        placement(
+            json!({"strategy": "pack", "labels": {"api": ports[2].to_string()},
+            "tolerations": [{"key": "gpu"}]}),
+        ),
+        None,
+    )
+    .await;
+    let ha1 = ha().await;
+    let ha2 = ha().await;
+    let all = [gpu.clone(), ha1.clone(), ha2.clone()];
+    for id in &all {
+        set_enabled(&client, &servers[0], id, true).await;
+    }
+    let body = until_instances(&client, &servers[0], "the scenes placed", |b| {
+        placed(b, &all).is_some()
+    })
+    .await;
+    let on = placed(&body, &all).unwrap();
+    assert_eq!(on[&gpu], "node-2", "{on:?}");
+    let mut apart = [on[&ha1].clone(), on[&ha2].clone()];
+    apart.sort();
+    assert_eq!(
+        apart,
+        ["node-0", "node-1"],
+        "kept apart, off the taint: {on:?}"
+    );
+
+    // A third has nowhere to go.
+    let ha3 = ha().await;
+    set_enabled(&client, &servers[0], &ha3, true).await;
+    let problem_of = |b: &Value, id: &str| {
+        b["placements"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|p| p["scene_id"] == json!(id)))
+            .and_then(|p| p["problem"].as_str())
+            .map(str::to_string)
+    };
+    let body = until_instances(&client, &servers[0], "the third waiting", |b| {
+        problem_of(b, &ha3).is_some()
+    })
+    .await;
+    let problem = problem_of(&body, &ha3).unwrap();
+    assert!(
+        problem.contains("node-2: taint gpu:no_schedule not tolerated")
+            && problem.contains("tagged ha runs there"),
+        "{problem}"
+    );
+
+    // no_execute on node-0, set through node-1: its scene leaves (and, kept
+    // apart, can't go anywhere either); cleared, it comes back.
+    let taints = format!("{}/cluster/instances/by-id/node-0/taints", servers[1].base);
+    let (status, body) = call(
+        &client,
+        Method::PUT,
+        &taints,
+        Some(json!({"taints": [{"key": "maintenance", "effect": "no_execute"}]})),
+    )
+    .await;
+    assert_eq!(
+        (status, &body["taints_from"]),
+        (200, &json!("set")),
+        "{body}"
+    );
+    let first_on_0 = if on[&ha1] == "node-0" { &ha1 } else { &ha2 };
+    let body = until_instances(&client, &servers[0], "node-0's scene off it", |b| {
+        problem_of(b, first_on_0).is_some()
+    })
+    .await;
+    assert!(
+        problem_of(&body, first_on_0)
+            .unwrap()
+            .contains("node-0: taint maintenance:no_execute not tolerated"),
+        "{body:#}"
+    );
+    let (_, list) = get(&client, &servers[2], "/cluster/instances?q=node-0").await;
+    assert_eq!(
+        list["instances"][0]["taints"][0]["key"], "maintenance",
+        "{list:#}"
+    );
+    let (status, body) = call(&client, Method::DELETE, &taints, None).await;
+    assert_eq!(
+        (status, &body["taints_from"]),
+        (200, &json!("config")),
+        "{body}"
+    );
+    until_instances(&client, &servers[0], "a ha scene back on node-0", |b| {
+        let rows = b["placements"].as_array().cloned().unwrap_or_default();
+        rows.iter().any(|p| {
+            p["running_on"] == "node-0"
+                && [&ha1, &ha2, &ha3]
+                    .iter()
+                    .any(|id| p["scene_id"] == json!(id))
+        })
+    })
+    .await;
+    for id in [&gpu, &ha1, &ha2, &ha3] {
+        set_enabled(&client, &servers[0], id, false).await;
+    }
+
+    // Requests: 1.5 cores of 2 each; node-2 tolerated. Three fit, the fourth
+    // waits.
+    let tolerant = placement(json!({"strategy": "pack", "tolerations": [{"key": "gpu"}]}));
+    let mut heavy = vec![];
+    for _ in 0..4 {
+        heavy.push(scene(json!({}), tolerant.clone(), Some(1.5)).await);
+    }
+    for id in &heavy {
+        set_enabled(&client, &servers[0], id, true).await;
+    }
+    let body = until_instances(&client, &servers[0], "three heavy scenes placed", |b| {
+        placed(b, &heavy[..3]).is_some() && problem_of(b, &heavy[3]).is_some()
+    })
+    .await;
+    let on: std::collections::BTreeSet<String> =
+        placed(&body, &heavy[..3]).unwrap().into_values().collect();
+    assert_eq!(on.len(), 3, "one each: {body:#}");
+    assert!(
+        problem_of(&body, &heavy[3])
+            .unwrap()
+            .contains("it requests 1.5 cores, 0.5 left"),
+        "{body:#}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn placement_rules_on_postgres() {
+    match postgres() {
+        Some(backbone) => placement_rules(backbone).await,
+        None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rebalancing_only_suggests_on_postgres() {
     match postgres() {
@@ -2464,7 +2687,7 @@ async fn counts_survive_a_move(backbone: Backbone, state: &str) {
         let out = work.path().to_path_buf();
         move || ["debug_sink", "script_transform"].map(|p| package(p, &out))
     });
-    let prefix = unique_name("cl");
+    let prefix = flwrs_core::testing::test_name();
     let _dropped = dropped_after(&backbone, &prefix);
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let client = reqwest::Client::new();
@@ -2715,7 +2938,7 @@ impl WriteLock {
 #[cfg(unix)]
 async fn a_frozen_transaction_is_ended(backbone: Backbone) {
     let binary = server_binary();
-    let prefix = unique_name("cl");
+    let prefix = flwrs_core::testing::test_name();
     let _dropped = dropped_after(&backbone, &prefix);
     let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
     let client = reqwest::Client::new();
@@ -2817,3 +3040,2300 @@ async fn a_frozen_transaction_is_ended_on_mariadb() {
         None => eprintln!("skipped: FLWRS_TEST_MARIADB isn't set"),
     }
 }
+
+/// Each instance's report of `scene`: what its nodes received (from the
+/// cluster database's status reports, which every instance writes).
+async fn received_by_instance(
+    backbone: &Backbone,
+    prefix: &str,
+    scene: &str,
+) -> std::collections::BTreeMap<String, u64> {
+    use flwrs_core::postgres::tokio_postgres;
+    let (client, connection) = tokio_postgres::connect(&backbone.url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let rows = client
+        .query(
+            &format!("SELECT instance_id, report::text FROM \"{prefix}_cluster\".status_reports"),
+            &[],
+        )
+        .await
+        .unwrap();
+    let mut out = std::collections::BTreeMap::new();
+    for row in rows {
+        let (id, report): (String, String) = (row.get(0), row.get(1));
+        let report: Value = serde_json::from_str(&report).unwrap();
+        let got = report["scenes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|s| s["scene_id"] == json!(scene) && s["state"] == json!("RUNNING"))
+            .and_then(|s| s["received"].as_u64());
+        if let Some(got) = got {
+            out.insert(id, got);
+        }
+    }
+    out
+}
+
+/// A partitioned scene on three instances at once: its slots spread over
+/// them; a source on one of them (a tunnel source runs on the host of slot
+/// 0) keys each event, and the event is handed to the instance running its
+/// slot, whose sink receives it: every event once, each on its slot's host.
+async fn slots_are_spread_over_hosts(backbone: Backbone) {
+    let binary = server_binary();
+    let work = tempfile::tempdir().unwrap();
+    let zip = tokio::task::spawn_blocking({
+        let out = work.path().to_path_buf();
+        move || package("debug_sink", &out)
+    });
+    let prefix = flwrs_core::testing::test_name();
+    let _dropped = dropped_after(&backbone, &prefix);
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let client = reqwest::Client::new();
+    let mut servers = vec![];
+    for (i, dir) in dirs.iter().enumerate() {
+        let port = free_port();
+        let config = cluster_config(port, &backbone, &prefix, Some(&format!("node-{i}")));
+        servers.push((port, spawn(dir.path(), &binary, &config, port, &[])));
+    }
+    for (port, server) in &servers {
+        wait_for_port(*port, "an instance");
+        wait_ready(&client, server).await;
+    }
+    let entry = &servers[0].1;
+    install(&client, &entry.base, &zip.await.unwrap()).await;
+
+    // The feed: a tunnel sink in a scene of its own (a tunnel sink can't be
+    // in a scene several instances run yet).
+    let feed = unique_name("feed");
+    let schema = json!({"fields": [{"key": "n", "type": "U64"}]});
+    let make = |name: &str, defaults: Value| {
+        let (client, base, name) = (client.clone(), entry.base.clone(), unique_name(name));
+        async move {
+            let (status, scene) = call(
+                &client,
+                Method::POST,
+                &format!("{base}/scenes"),
+                Some(json!({"name": name, "defaults": defaults})),
+            )
+            .await;
+            assert!(status < 300, "{status} {scene}");
+            scene["id"].as_str().unwrap().to_string()
+        }
+    };
+    let node = |scene: &str, body: Value| {
+        let (client, url) = (
+            client.clone(),
+            format!("{}/scenes/by-id/{scene}/nodes", entry.base),
+        );
+        async move {
+            let (status, node) = call(&client, Method::POST, &url, Some(body)).await;
+            assert!(status < 300, "{status} {node}");
+            node["id"].as_str().unwrap().to_string()
+        }
+    };
+    let feeding = make("feeding", json!({})).await;
+    node(
+        &feeding,
+        json!({"plugin_id": "flwrs.tunnel-sink", "config": {"launch": "local",
+            "launch_args": {"broadcast_id": feed, "schema": schema}}}),
+    )
+    .await;
+    set_enabled(&client, entry, &feeding, true).await;
+
+    const SLOTS: u64 = 6;
+    let scene = make(
+        "spread",
+        json!({"partitioning": {"slots": SLOTS, "hosts": {"min": 3, "max": 3}}}),
+    )
+    .await;
+    let source = node(
+        &scene,
+        json!({"plugin_id": "flwrs.tunnel-source", "config": {"launch": "local",
+            "launch_args": {"broadcast_id": feed}, "partition": {"key": ["n"]}}}),
+    )
+    .await;
+    let sink = node(
+        &scene,
+        json!({"plugin_id": "debug-sink", "config": {"launch": "local"}}),
+    )
+    .await;
+    let (status, edge) = call(
+        &client,
+        Method::POST,
+        &format!("{}/scenes/by-id/{scene}/edges", entry.base),
+        Some(json!({"source_node_id": source, "target_node_id": sink})),
+    )
+    .await;
+    assert!(status < 300, "{status} {edge}");
+    set_enabled(&client, entry, &scene, true).await;
+
+    // Its slot map: three hosts, two slots each.
+    let deadline = Instant::now() + FAILOVER;
+    let hosts: Vec<(String, Vec<(u64, u64)>)> = loop {
+        let (_, placements) = get(&client, entry, "/cluster/placements?limit=200").await;
+        let hosts = placements["placements"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p["scene_id"] == json!(scene))
+            .and_then(|p| p["hosts"].as_array().cloned())
+            .unwrap_or_default();
+        if hosts.len() == 3 {
+            break hosts
+                .iter()
+                .map(|h| {
+                    let ranges = h["slots"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|r| (r[0].as_u64().unwrap(), r[1].as_u64().unwrap()))
+                        .collect();
+                    (h["instance_id"].as_str().unwrap().to_string(), ranges)
+                })
+                .collect();
+        }
+        assert!(Instant::now() < deadline, "never on 3 hosts: {placements}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    for (_, ranges) in &hosts {
+        let count: u64 = ranges.iter().map(|(a, b)| b - a).sum();
+        assert_eq!(count, SLOTS / 3, "{hosts:?}");
+    }
+    let host_of = |n: u64| {
+        let slot = n % SLOTS;
+        hosts
+            .iter()
+            .find(|(_, r)| r.iter().any(|(a, b)| (*a..*b).contains(&slot)))
+            .unwrap()
+            .0
+            .clone()
+    };
+    // Running on every host (each reports it).
+    let deadline = Instant::now() + FAILOVER;
+    while received_by_instance(&backbone, &prefix, &scene).await.len() < 3 {
+        assert!(Instant::now() < deadline, "not running on every host");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // An integer key is its own hash: event n belongs to slot n mod 6.
+    const EVENTS: u64 = 60;
+    for n in 0..EVENTS {
+        let (status, report) = call(
+            &client,
+            Method::POST,
+            &format!(
+                "{}/scenes/by-id/{scene}/nodes/by-id/{source}/inject",
+                entry.base
+            ),
+            Some(json!({"payload": {"n": n}})),
+        )
+        .await;
+        assert_eq!(status, 200, "{report}");
+    }
+    let mut expected = std::collections::BTreeMap::new();
+    for n in 0..EVENTS {
+        *expected.entry(host_of(n)).or_insert(0u64) += 1;
+    }
+    let deadline = Instant::now() + FAILOVER;
+    loop {
+        let got = received_by_instance(&backbone, &prefix, &scene).await;
+        if got == expected {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "received by instance {got:?}, expected {expected:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    // The slot-0 host's status counts what it forwarded.
+    let status = scene_status(&client, entry, &scene).await;
+    let forwarded = status["partition"]["forwarded"].as_u64().unwrap_or(0);
+    assert_eq!(
+        forwarded,
+        EVENTS - expected[&host_of(0)],
+        "the source's host forwarded the rest: {status}"
+    );
+    drop(servers);
+}
+
+#[tokio::test]
+async fn slots_are_spread_over_hosts_on_postgres() {
+    let Some(backbone) = postgres() else {
+        return;
+    };
+    slots_are_spread_over_hosts(backbone).await;
+}
+
+/// Where `scene`'s slots run now: each host with its ranges, as the
+/// Cluster page's placements list them.
+/// An instance and the slot ranges it holds.
+type SlotHosts = (String, Vec<(u64, u64)>);
+
+async fn slot_hosts(client: &reqwest::Client, entry: &Server, scene: &str) -> Vec<SlotHosts> {
+    let (_, placements) = get(client, entry, "/cluster/placements?limit=200").await;
+    placements["placements"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["scene_id"] == json!(scene))
+        .and_then(|p| p["hosts"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .map(|h| {
+            let ranges = h["slots"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|r| (r[0].as_u64().unwrap(), r[1].as_u64().unwrap()))
+                .collect();
+            (h["instance_id"].as_str().unwrap_or("?").to_string(), ranges)
+        })
+        .collect()
+}
+
+/// How many events the server's state store has outbox records of in
+/// `schema` (one per event a stateful node handled, wherever it ran).
+async fn handled(backbone: &Backbone, schema: &str) -> i64 {
+    use flwrs_core::postgres::tokio_postgres;
+    let (client, connection) = tokio_postgres::connect(&backbone.url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let tables = client
+        .query(
+            "SELECT table_name::text FROM information_schema.tables \
+             WHERE table_schema = $1 AND table_name LIKE '%\\_outbox'",
+            &[&schema],
+        )
+        .await
+        .unwrap_or_default();
+    let mut n = 0;
+    for row in tables {
+        let table: String = row.get(0);
+        n += client
+            .query_one(
+                &format!("SELECT count(*) FROM \"{schema}\".\"{table}\""),
+                &[],
+            )
+            .await
+            .map(|r| r.get::<_, i64>(0))
+            .unwrap_or(0);
+    }
+    n
+}
+
+/// A partitioned scene on three instances, a script transform counting
+/// per device with its state on the server: one host stops (its slots
+/// handed over), then another stalls past its leases (its slots taken over);
+/// each device's count goes on where its slot runs next, in order, every
+/// event counted once.
+#[cfg(unix)]
+async fn counts_follow_their_slots(backbone: Backbone) {
+    let binary = server_binary();
+    let work = tempfile::tempdir().unwrap();
+    let zips = tokio::task::spawn_blocking({
+        let out = work.path().to_path_buf();
+        move || ["debug_sink", "script_transform"].map(|p| package(p, &out))
+    });
+    let prefix = flwrs_core::testing::test_name();
+    let _dropped = dropped_after(&backbone, &prefix);
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let client = reqwest::Client::new();
+    let mut servers = vec![];
+    for (i, dir) in dirs.iter().enumerate() {
+        let port = free_port();
+        let config = cluster_config(port, &backbone, &prefix, Some(&format!("node-{i}"))).replace(
+            "[plugins]\n",
+            &format!("[plugins]\nstate_schema_prefix = \"{prefix}_state\"\n"),
+        );
+        servers.push((port, spawn(dir.path(), &binary, &config, port, &[])));
+    }
+    for (port, server) in &servers {
+        wait_for_port(*port, "an instance");
+        wait_ready(&client, server).await;
+    }
+    let mut servers: Vec<Server> = servers.into_iter().map(|(_, s)| s).collect();
+    for zip in zips.await.unwrap() {
+        install(&client, &servers[0].base, &zip).await;
+    }
+    let state_schema = format!("{prefix}_state_script-transform");
+
+    let device = json!({"fields": [{"key": "device", "type": "STRING"}]});
+    let make = |name: &str, defaults: Value| {
+        let (client, base, name) = (client.clone(), servers[0].base.clone(), unique_name(name));
+        async move {
+            let (status, scene) = call(
+                &client,
+                Method::POST,
+                &format!("{base}/scenes"),
+                Some(json!({"name": name, "defaults": defaults})),
+            )
+            .await;
+            assert!(status < 300, "{status} {scene}");
+            scene["id"].as_str().unwrap().to_string()
+        }
+    };
+    let node = |scene: &str, body: Value| {
+        let (client, url) = (
+            client.clone(),
+            format!("{}/scenes/by-id/{scene}/nodes", servers[0].base),
+        );
+        async move {
+            let (status, node) = call(&client, Method::POST, &url, Some(body)).await;
+            assert!(status < 300, "{status} {node}");
+            node["id"].as_str().unwrap().to_string()
+        }
+    };
+    let edge = |scene: &str, from: &str, to: &str| {
+        let (client, url, body) = (
+            client.clone(),
+            format!("{}/scenes/by-id/{scene}/edges", servers[0].base),
+            json!({"source_node_id": from, "target_node_id": to}),
+        );
+        async move {
+            let (status, edge) = call(&client, Method::POST, &url, Some(body)).await;
+            assert!(status < 300, "{status} {edge}");
+        }
+    };
+    // The feed: a tunnel sink in a scene of its own.
+    let feed = unique_name("feed");
+    let feeding = make("feeding", json!({})).await;
+    node(
+        &feeding,
+        json!({"plugin_id": "flwrs.tunnel-sink", "config": {"launch": "local",
+            "launch_args": {"broadcast_id": feed, "schema": device}}}),
+    )
+    .await;
+    set_enabled(&client, &servers[0], &feeding, true).await;
+
+    const SLOTS: u64 = 8;
+    let scene = make(
+        "counting",
+        json!({"partitioning": {"slots": SLOTS, "hosts": {"min": 1, "max": 3}}}),
+    )
+    .await;
+    let source = node(
+        &scene,
+        json!({"plugin_id": "flwrs.tunnel-source", "config": {"launch": "local",
+            "launch_args": {"broadcast_id": feed}, "partition": {"key": ["device"]}}}),
+    )
+    .await;
+    let counter = node(
+        &scene,
+        json!({"plugin_id": "script-transform", "config": {"launch": "local", "launch_args": {
+            "schemas": {"in": device, "out": {"fields": [{"key": "device", "type": "STRING"},
+                {"key": "n", "type": "U64"}]}},
+            "script": "local n = (load(payload.device) or 0) + 1\nstore(payload.device, n)\nreturn { device = payload.device, n = n }",
+            "state": {"backend": "server"}}}}),
+    )
+    .await;
+    let sink = node(
+        &scene,
+        json!({"plugin_id": "debug-sink", "config": {"launch": "local"}}),
+    )
+    .await;
+    edge(&scene, &source, &counter).await;
+    edge(&scene, &counter, &sink).await;
+    set_enabled(&client, &servers[0], &scene, true).await;
+
+    const DEVICES: usize = 8;
+    let devices: Vec<String> = (0..DEVICES).map(|d| format!("d{d}")).collect();
+    // Sent through `via`; while the source's instance is starting the
+    // scene (or the source moves) the inject waits for it.
+    let send_round = async |via: &Server, phase: &str| {
+        for d in &devices {
+            let deadline = Instant::now() + FAILOVER;
+            let mut waited = 0;
+            loop {
+                let (status, report) = call(
+                    &client,
+                    Method::POST,
+                    &format!(
+                        "{}/scenes/by-id/{scene}/nodes/by-id/{source}/inject",
+                        via.base
+                    ),
+                    Some(json!({"payload": {"device": d}})),
+                )
+                .await;
+                if status == 200 {
+                    break;
+                }
+                assert!(
+                    status == 409 && Instant::now() < deadline,
+                    "{phase}: {status} {report}"
+                );
+                waited += 1;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            if waited > 0 {
+                eprintln!("{phase}: {d} waited {waited} times");
+            }
+        }
+    };
+    let until_hosts = async |via: &Server, what: &str, ok: &dyn Fn(&[SlotHosts]) -> bool| {
+        let deadline = Instant::now() + FAILOVER;
+        loop {
+            let hosts = slot_hosts(&client, via, &scene).await;
+            if ok(&hosts) {
+                return hosts;
+            }
+            assert!(Instant::now() < deadline, "{what}: {hosts:?}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let until_handled = async |n: i64| {
+        let deadline = Instant::now() + FAILOVER;
+        loop {
+            let got = handled(&backbone, &state_schema).await;
+            if got == n {
+                return;
+            }
+            assert!(got < n, "{got} events counted, {n} sent: some twice");
+            assert!(Instant::now() < deadline, "{got} of {n} events counted");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+
+    // Three hosts; three rounds.
+    until_hosts(&servers[0], "never on 3 hosts", &|h| h.len() == 3).await;
+    for round in 0..3 {
+        send_round(&servers[0], &format!("round {round}")).await;
+    }
+    until_handled(3 * DEVICES as i64).await;
+
+    // One host stops: its slots are handed over, and the counts go on.
+    common::stop_gracefully(&mut servers[2]);
+    until_hosts(&servers[0], "still on node-2", &|h| {
+        h.len() == 2 && h.iter().all(|(id, _)| id != "node-2")
+    })
+    .await;
+    send_round(&servers[0], "after the stop").await;
+    until_handled(4 * DEVICES as i64).await;
+
+    // Another stalls past its leases: the last one takes its slots over.
+    common::pause(&servers[1], true);
+    until_hosts(&servers[0], "never all on node-0", &|h| {
+        h.len() == 1 && h[0].0 == "node-0" && h[0].1 == [(0, SLOTS)]
+    })
+    .await;
+    send_round(&servers[0], "after the stall").await;
+    until_handled(5 * DEVICES as i64).await;
+
+    // What node-0's sink logged: per device, counts rising, the last 5.
+    let path = format!("/scenes/by-id/{scene}/nodes/by-id/{sink}/events?limit=1000&order=oldest");
+    let deadline = Instant::now() + FAILOVER;
+    loop {
+        let (_, page) = get(&client, &servers[0], &path).await;
+        let mut seen: std::collections::BTreeMap<String, Vec<u64>> = Default::default();
+        for e in page["entries"].as_array().into_iter().flatten() {
+            let p = &e["payload"];
+            if let (Some(d), Some(n)) = (p["device"].as_str(), p["n"].as_u64()) {
+                seen.entry(d.to_string()).or_default().push(n);
+            }
+        }
+        for counts in seen.values() {
+            assert!(
+                counts.windows(2).all(|w| w[0] < w[1]),
+                "a device's counts out of order: {seen:?}"
+            );
+        }
+        if devices
+            .iter()
+            .all(|d| seen.get(d).and_then(|c| c.last()) == Some(&5))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "last counts not 5: {seen:?}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    common::pause(&servers[1], false);
+    for server in servers.iter_mut().take(2) {
+        common::stop_gracefully(server);
+    }
+}
+
+/// A SQL source on three hosts reading one table: each emits the rows of
+/// its slots (the key `id`; one integer: slot `id % 8`), so each row is
+/// written once by the SQL sink; after a host stops, its slots' cursors
+/// (kept on the server per slot) go on where it left off.
+async fn rows_are_split_over_hosts(backbone: Backbone) {
+    use flwrs_core::postgres::tokio_postgres;
+    let binary = server_binary();
+    let work = tempfile::tempdir().unwrap();
+    let zips = tokio::task::spawn_blocking({
+        let out = work.path().to_path_buf();
+        move || ["sql_source", "sql_sink"].map(|p| package(p, &out))
+    });
+    let prefix = flwrs_core::testing::test_name();
+    let _dropped = dropped_after(&backbone, &prefix);
+    let rows = format!("{prefix}_rows");
+    let (db, connection) = tokio_postgres::connect(&backbone.url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    db.batch_execute(&format!(
+        "CREATE SCHEMA {rows}; CREATE TABLE {rows}.t (id int8 PRIMARY KEY); \
+         CREATE TABLE {rows}.t_out (id int8 NOT NULL)"
+    ))
+    .await
+    .unwrap();
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let client = reqwest::Client::new();
+    let mut servers = vec![];
+    for (i, dir) in dirs.iter().enumerate() {
+        let port = free_port();
+        let config = cluster_config(port, &backbone, &prefix, Some(&format!("node-{i}"))).replace(
+            "[plugins]\n",
+            &format!("[plugins]\nstate_schema_prefix = \"{prefix}_state\"\n"),
+        );
+        servers.push((port, spawn(dir.path(), &binary, &config, port, &[])));
+    }
+    for (port, server) in &servers {
+        wait_for_port(*port, "an instance");
+        wait_ready(&client, server).await;
+    }
+    let mut servers: Vec<Server> = servers.into_iter().map(|(_, s)| s).collect();
+    for zip in zips.await.unwrap() {
+        install(&client, &servers[0].base, &zip).await;
+    }
+    let base = servers[0].base.clone();
+    let post = async |path: String, body: Value| {
+        let (status, answer) =
+            call(&client, Method::POST, &format!("{base}{path}"), Some(body)).await;
+        assert!(status < 300, "{path}: {status} {answer}");
+        answer["id"].as_str().unwrap_or_default().to_string()
+    };
+    const SLOTS: u64 = 8;
+    let scene = post(
+        "/scenes".into(),
+        json!({"name": unique_name("rows"),
+            "defaults": {"partitioning": {"slots": SLOTS, "hosts": {"min": 1, "max": 3}}}}),
+    )
+    .await;
+    let pg = json!({"type": "postgres", "url": backbone.url, "tls": "disable"});
+    let source = post(
+        format!("/scenes/by-id/{scene}/nodes"),
+        json!({"plugin_id": "sql-source", "config": {"launch": "local",
+            "partition": {"key": ["id"]},
+            "launch_args": {"connection": pg,
+                "query": format!("SELECT id FROM {rows}.t WHERE id > :@cursor ORDER BY id LIMIT 7"),
+                "trigger": "interval", "interval": "300ms",
+                "emit": "new", "cursor": "id", "cursor_start": 0,
+                "state": {"backend": "server"}}}}),
+    )
+    .await;
+    let sink = post(
+        format!("/scenes/by-id/{scene}/nodes"),
+        json!({"plugin_id": "sql-sink", "config": {"launch": "local", "launch_args": {
+            "connection": pg, "table": format!("{rows}.t_out"), "op": "insert",
+            "in_schema": {"fields": [{"key": "id", "type": "I64"}]}}}}),
+    )
+    .await;
+    post(
+        format!("/scenes/by-id/{scene}/edges"),
+        json!({"source_node_id": source, "target_node_id": sink}),
+    )
+    .await;
+    set_enabled(&client, &servers[0], &scene, true).await;
+    let deadline = Instant::now() + FAILOVER;
+    while slot_hosts(&client, &servers[0], &scene).await.len() < 3 {
+        assert!(Instant::now() < deadline, "never on 3 hosts");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let insert = async |from: i64, to: i64| {
+        db.execute(
+            &format!("INSERT INTO {rows}.t SELECT generate_series($1::int8, $2::int8)"),
+            &[&from, &to],
+        )
+        .await
+        .unwrap();
+    };
+    // (rows written, distinct ids written)
+    let written = async || {
+        let row = db
+            .query_one(
+                &format!("SELECT count(*), count(DISTINCT id) FROM {rows}.t_out"),
+                &[],
+            )
+            .await
+            .unwrap();
+        (row.get::<_, i64>(0), row.get::<_, i64>(1))
+    };
+    let until_written = async |n: i64, what: &str| {
+        let deadline = Instant::now() + FAILOVER * 2;
+        loop {
+            let (all, distinct) = written().await;
+            if distinct == n {
+                return all;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{what}: {distinct} of {n} rows written"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+
+    insert(1, 40).await;
+    let all = until_written(40, "three hosts").await;
+    // Give a host reading everything time to show up.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        written().await,
+        (40, 40),
+        "a row written twice ({all} at first)"
+    );
+
+    // A host stops: the others take its slots and their cursors over.
+    common::stop_gracefully(&mut servers[2]);
+    let deadline = Instant::now() + FAILOVER;
+    loop {
+        let hosts = slot_hosts(&client, &servers[0], &scene).await;
+        if hosts.len() == 2 && hosts.iter().all(|(id, _)| id != "node-2") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "still on node-2: {hosts:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    insert(41, 60).await;
+    until_written(60, "after the stop").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (all, distinct) = written().await;
+    assert_eq!(distinct, 60);
+    // At least once: a row its stopped host sent but hadn't noted yet may
+    // come again.
+    eprintln!("after the stop: {} rows written again", all - distinct);
+    assert!(all - distinct <= 7, "{all} rows written for {distinct}");
+
+    for server in servers.iter_mut().take(2) {
+        common::stop_gracefully(server);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_are_split_over_hosts_on_postgres() {
+    match postgres() {
+        Some(backbone) => rows_are_split_over_hosts(backbone).await,
+        None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_follow_their_slots_on_postgres() {
+    match postgres() {
+        Some(backbone) => counts_follow_their_slots(backbone).await,
+        None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
+    }
+}
+
+/// A few instances on one backbone, with the API calls the spread-scene
+/// tests make.
+struct Spread {
+    client: reqwest::Client,
+    servers: Vec<Server>,
+    prefix: String,
+    backbone: Backbone,
+    _dirs: Vec<tempfile::TempDir>,
+    _dropped: flwrs_core::testing::Cleanup,
+}
+
+impl Spread {
+    /// `n` instances (`node-0` …), `extra` appended to each config, with
+    /// `plugins` (folders under `plugins/`) installed.
+    async fn start(backbone: Backbone, n: usize, extra: &str, plugins: &[&'static str]) -> Self {
+        let binary = server_binary();
+        let work = tempfile::tempdir().unwrap();
+        let zips = tokio::task::spawn_blocking({
+            let out = work.path().to_path_buf();
+            let plugins = plugins.to_vec();
+            move || {
+                plugins
+                    .into_iter()
+                    .map(|p| package(p, &out))
+                    .collect::<Vec<_>>()
+            }
+        });
+        let prefix = flwrs_core::testing::test_name();
+        let dropped = dropped_after(&backbone, &prefix);
+        let dirs: Vec<_> = (0..n).map(|_| tempfile::tempdir().unwrap()).collect();
+        let client = reqwest::Client::new();
+        let mut started = vec![];
+        for (i, dir) in dirs.iter().enumerate() {
+            let port = free_port();
+            let mut config = cluster_config(port, &backbone, &prefix, Some(&format!("node-{i}")));
+            config.push_str(extra);
+            started.push((port, spawn(dir.path(), &binary, &config, port, &[])));
+        }
+        for (port, server) in &started {
+            wait_for_port(*port, "an instance");
+            wait_ready(&client, server).await;
+        }
+        let servers: Vec<Server> = started.into_iter().map(|(_, s)| s).collect();
+        for zip in zips.await.unwrap() {
+            install(&client, &servers[0].base, &zip).await;
+        }
+        drop(work);
+        Self {
+            client,
+            servers,
+            prefix,
+            backbone,
+            _dirs: dirs,
+            _dropped: dropped,
+        }
+    }
+
+    fn entry(&self) -> &Server {
+        &self.servers[0]
+    }
+
+    async fn scene(&self, name: &str, defaults: Value) -> String {
+        let (status, scene) = call(
+            &self.client,
+            Method::POST,
+            &format!("{}/scenes", self.entry().base),
+            Some(json!({"name": unique_name(name), "defaults": defaults})),
+        )
+        .await;
+        assert!(status < 300, "{status} {scene}");
+        scene["id"].as_str().unwrap().to_string()
+    }
+
+    async fn node(&self, scene: &str, body: Value) -> String {
+        let url = format!("{}/scenes/by-id/{scene}/nodes", self.entry().base);
+        let (status, node) = call(&self.client, Method::POST, &url, Some(body)).await;
+        assert!(status < 300, "{status} {node}");
+        node["id"].as_str().unwrap().to_string()
+    }
+
+    async fn edge(&self, scene: &str, from: &str, to: &str) {
+        let url = format!("{}/scenes/by-id/{scene}/edges", self.entry().base);
+        let body = json!({"source_node_id": from, "target_node_id": to});
+        let (status, edge) = call(&self.client, Method::POST, &url, Some(body)).await;
+        assert!(status < 300, "{status} {edge}");
+    }
+
+    async fn enable(&self, scene: &str) {
+        set_enabled(&self.client, self.entry(), scene, true).await;
+    }
+
+    /// Waits until `scene`'s slot map satisfies `ok`; the map.
+    async fn until_hosts(
+        &self,
+        scene: &str,
+        what: &str,
+        ok: impl Fn(&[SlotHosts]) -> bool,
+    ) -> Vec<SlotHosts> {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let hosts = slot_hosts(&self.client, self.entry(), scene).await;
+            if ok(&hosts) {
+                return hosts;
+            }
+            assert!(Instant::now() < deadline, "{what}: {hosts:?}");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+
+    /// Events each live instance's nodes of `scene` received, as reported.
+    async fn received(&self, scene: &str) -> std::collections::BTreeMap<String, u64> {
+        received_by_instance(&self.backbone, &self.prefix, scene).await
+    }
+}
+
+/// The instance holding `slot` in a slot map.
+fn host_of_slot(hosts: &[SlotHosts], slot: u64) -> Option<String> {
+    hosts
+        .iter()
+        .find(|(_, r)| r.iter().any(|(a, b)| (*a..*b).contains(&slot)))
+        .map(|(id, _)| id.clone())
+}
+
+/// Rebalancing a spread scene moves slots, not the scene: a ticker keyed
+/// by a Lua script (`seq % 2`: slots 0 and 1, both on the first host's
+/// range) loads one host; rebalancing moves one of the two to the other
+/// host (an end of the busy host's range), and events reach both.
+async fn slots_move_by_load(backbone: Backbone) {
+    let spread = Spread::start(
+        backbone,
+        2,
+        "\n[cluster.capacity]\nevents_per_second = 50\n\n[cluster.rebalance]\nmode = \"auto\"\nthreshold = 0.05\nsustain = \"1s\"\ncooldown = \"1s\"\n",
+        &["ticker", "debug_sink"],
+    )
+    .await;
+    let scene = spread
+        .scene(
+            "busy",
+            json!({"partitioning": {"slots": 4, "hosts": {"min": 2, "max": 2}}}),
+        )
+        .await;
+    let ticker = spread
+        .node(
+            &scene,
+            json!({"plugin_id": "ticker", "config": {"launch": "local",
+                "launch_args": {"interval": "50ms"},
+                "partition": {"lua": "return payload.seq % 2"}}}),
+        )
+        .await;
+    let sink = spread
+        .node(
+            &scene,
+            json!({"plugin_id": "debug-sink", "config": {"launch": "local"}}),
+        )
+        .await;
+    spread.edge(&scene, &ticker, &sink).await;
+    spread.enable(&scene).await;
+
+    let first = spread
+        .until_hosts(&scene, "never on two hosts", |h| h.len() == 2)
+        .await;
+    let busy = host_of_slot(&first, 0).unwrap();
+    assert_eq!(
+        host_of_slot(&first, 1).as_deref(),
+        Some(busy.as_str()),
+        "{first:?}"
+    );
+    // Slot 1 moves away from the busy host; slot 0 (and the ticker) stay.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let moved = loop {
+        let hosts = slot_hosts(&spread.client, spread.entry(), &scene).await;
+        if host_of_slot(&hosts, 0) != host_of_slot(&hosts, 1) && hosts.len() == 2 {
+            break hosts;
+        }
+        if Instant::now() > deadline {
+            let (_, rebalance) = get(&spread.client, spread.entry(), "/cluster/rebalance").await;
+            let (_, instances) = get(&spread.client, spread.entry(), "/cluster/instances").await;
+            panic!("slots 0 and 1 never split: {hosts:?}\n{rebalance:#}\n{instances:#}");
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+    let ids: Vec<String> = moved.iter().map(|(id, _)| id.clone()).collect();
+    let (status, rebalance) = get(&spread.client, spread.entry(), "/cluster/rebalance").await;
+    assert_eq!(status, 200, "{rebalance}");
+    assert!(
+        rebalance["state"]["recent"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|m| m["scenes"] == json!([scene])
+                && m["slots"].as_array().is_some_and(|s| !s.is_empty())),
+        "a slot move: {rebalance:#}"
+    );
+    // Both hosts' sinks get their slot's events from then on, and neither
+    // started over (a host keeping part of its slots runs on: its counters
+    // never go down).
+    let before = spread.received(&scene).await;
+    let mut last = before.clone();
+    let deadline = Instant::now() + FAILOVER;
+    loop {
+        let got = spread.received(&scene).await;
+        for (id, n) in &got {
+            let seen = last.entry(id.clone()).or_insert(*n);
+            assert!(*n >= *seen, "{id} started over: {last:?} → {got:?}");
+            *seen = *n;
+        }
+        let grew = |id: &String| {
+            got.get(id).copied().unwrap_or(0) > before.get(id).copied().unwrap_or(0) + 10
+        };
+        if ids.iter().all(grew) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "not both receiving: {before:?} → {got:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slots_move_by_load_on_postgres() {
+    match postgres() {
+        Some(backbone) => slots_move_by_load(backbone).await,
+        None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
+    }
+}
+
+/// A host of a spread scene killed outright: once its leases run out, its
+/// slots go to the others, and the events keyed to them reach their new
+/// hosts.
+#[cfg(unix)]
+async fn a_killed_hosts_slots_go_on(backbone: Backbone) {
+    let mut spread = Spread::start(backbone, 3, "", &["debug_sink"]).await;
+    let schema = json!({"fields": [{"key": "n", "type": "U64"}]});
+    let feed = unique_name("feed");
+    let feeding = spread.scene("feeding", json!({})).await;
+    spread
+        .node(
+            &feeding,
+            json!({"plugin_id": "flwrs.tunnel-sink", "config": {"launch": "local",
+                "launch_args": {"broadcast_id": feed, "schema": schema}}}),
+        )
+        .await;
+    spread.enable(&feeding).await;
+    const SLOTS: u64 = 6;
+    let scene = spread
+        .scene(
+            "spread",
+            json!({"partitioning": {"slots": SLOTS, "hosts": {"min": 1, "max": 3}}}),
+        )
+        .await;
+    let source = spread
+        .node(
+            &scene,
+            json!({"plugin_id": "flwrs.tunnel-source", "config": {"launch": "local",
+                "launch_args": {"broadcast_id": feed}, "partition": {"key": ["n"]}}}),
+        )
+        .await;
+    let sink = spread
+        .node(
+            &scene,
+            json!({"plugin_id": "debug-sink", "config": {"launch": "local"}}),
+        )
+        .await;
+    spread.edge(&scene, &source, &sink).await;
+    spread.enable(&scene).await;
+    let hosts = spread
+        .until_hosts(&scene, "never on three hosts", |h| h.len() == 3)
+        .await;
+
+    // Kill a host that isn't slot 0's (the source's).
+    let first = host_of_slot(&hosts, 0).unwrap();
+    let victim = hosts
+        .iter()
+        .map(|(id, _)| id.clone())
+        .find(|id| *id != first)
+        .unwrap();
+    let index: usize = victim.trim_start_matches("node-").parse().unwrap();
+    spread.servers[index].child.kill().unwrap();
+    let _ = spread.servers[index].child.wait();
+    let hosts = spread
+        .until_hosts(&scene, "its slots never moved on", |h| {
+            h.len() == 2
+                && h.iter().all(|(id, _)| *id != victim)
+                && h.iter()
+                    .map(|(_, r)| r.iter().map(|(a, b)| b - a).sum::<u64>())
+                    .sum::<u64>()
+                    == SLOTS
+        })
+        .await;
+    // Running on both again.
+    let live: Vec<String> = hosts.iter().map(|(id, _)| id.clone()).collect();
+    let deadline = Instant::now() + FAILOVER;
+    let before = loop {
+        let got = spread.received(&scene).await;
+        if live.iter().all(|id| got.contains_key(id)) {
+            break got;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "not running on {live:?}: {got:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+    let entry = spread
+        .servers
+        .iter()
+        .find(|s| s.base != spread.servers[index].base)
+        .unwrap();
+    const EVENTS: u64 = 30;
+    for n in 0..EVENTS {
+        // Until the scene answers again (its slots taken over).
+        let deadline = Instant::now() + FAILOVER;
+        loop {
+            let (status, report) = call(
+                &spread.client,
+                Method::POST,
+                &format!(
+                    "{}/scenes/by-id/{scene}/nodes/by-id/{source}/inject",
+                    entry.base
+                ),
+                Some(json!({"payload": {"n": n}})),
+            )
+            .await;
+            if status == 200 {
+                break;
+            }
+            assert!(
+                status == 409 && Instant::now() < deadline,
+                "{status} {report}"
+            );
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+    let mut expected = std::collections::BTreeMap::new();
+    for n in 0..EVENTS {
+        *expected
+            .entry(host_of_slot(&hosts, n % SLOTS).unwrap())
+            .or_insert(0u64) += 1;
+    }
+    let deadline = Instant::now() + FAILOVER;
+    loop {
+        let got = spread.received(&scene).await;
+        let delta: std::collections::BTreeMap<String, u64> = live
+            .iter()
+            .map(|id| {
+                (
+                    id.clone(),
+                    got.get(id).copied().unwrap_or(0) - before.get(id).copied().unwrap_or(0),
+                )
+            })
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        if delta == expected {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "received since the kill {delta:?}, expected {expected:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_killed_hosts_slots_go_on_on_postgres() {
+    match postgres() {
+        Some(backbone) => a_killed_hosts_slots_go_on(backbone).await,
+        None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
+    }
+}
+
+/// An embedded MQTT broker; its port and a link to publish through.
+fn broker_with_link() -> (u16, rumqttd::local::LinkTx) {
+    let port = free_port();
+    let config: rumqttd::Config = serde_json::from_value(json!({
+        "id": 0,
+        "router": { "max_connections": 100, "max_outgoing_packet_count": 200,
+                    "max_segment_size": 1048576, "max_segment_count": 10 },
+        "v5": { "1": { "name": "v5", "listen": format!("127.0.0.1:{port}"), "next_connection_delay_ms": 1,
+                       "connections": { "connection_timeout_ms": 60000, "max_payload_size": 1048576,
+                                        "max_inflight_count": 100, "dynamic_filters": true } } },
+    }))
+    .unwrap();
+    let mut broker = rumqttd::Broker::new(config);
+    let (link, _rx) = broker.link("e2e-publisher").unwrap();
+    std::thread::spawn(move || broker.start().unwrap());
+    wait_for_port(port, "the broker");
+    (port, link)
+}
+
+/// An MQTT source on every host of a spread scene subscribes with a
+/// shared subscription: the broker hands each message to one of them.
+async fn mqtt_messages_are_shared_between_hosts(backbone: Backbone) {
+    let (broker, mut link) = broker_with_link();
+    let spread = Spread::start(backbone, 2, "", &["mqtt_source", "debug_sink"]).await;
+    let scene = spread
+        .scene(
+            "shared",
+            json!({"partitioning": {"slots": 2, "hosts": {"min": 2, "max": 2}}}),
+        )
+        .await;
+    let source = spread
+        .node(
+            &scene,
+            json!({"plugin_id": "mqtt-source", "config": {"launch": "local", "launch_args": {
+                "broker_url": format!("mqtt://127.0.0.1:{broker}"),
+                "subscriptions": [{"filter": "e2e/shared/#", "qos": 1}]}}}),
+        )
+        .await;
+    let sink = spread
+        .node(
+            &scene,
+            json!({"plugin_id": "debug-sink", "config": {"launch": "local"}}),
+        )
+        .await;
+    spread.edge(&scene, &source, &sink).await;
+    spread.enable(&scene).await;
+    let hosts = spread
+        .until_hosts(&scene, "never on two hosts", |h| h.len() == 2)
+        .await;
+    let ids: Vec<String> = hosts.iter().map(|(id, _)| id.clone()).collect();
+    // Both sources connected: each instance reports its nodes running.
+    let deadline = Instant::now() + FAILOVER;
+    while running_everywhere(&spread, &scene, &ids, 2).await.is_none() {
+        assert!(Instant::now() < deadline, "not running everywhere");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    const MESSAGES: u64 = 40;
+    for n in 0..MESSAGES {
+        link.publish(format!("e2e/shared/{n}"), format!("{n}"))
+            .unwrap();
+    }
+    let deadline = Instant::now() + FAILOVER;
+    loop {
+        let got = spread.received(&scene).await;
+        let total: u64 = ids.iter().map(|id| got.get(id).copied().unwrap_or(0)).sum();
+        // The sinks received them: each message once, the sources' halves.
+        if total == MESSAGES && ids.iter().all(|id| got.get(id).is_some_and(|n| *n > 0)) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "received {got:?} of {MESSAGES}");
+        assert!(total <= MESSAGES, "a message twice: {got:?}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// `Some` when each of `ids` reports `scene` running with `nodes` nodes up.
+async fn running_everywhere(
+    spread: &Spread,
+    scene: &str,
+    ids: &[String],
+    nodes: u64,
+) -> Option<()> {
+    use flwrs_core::postgres::tokio_postgres;
+    let (client, connection) = tokio_postgres::connect(&spread.backbone.url, tokio_postgres::NoTls)
+        .await
+        .ok()?;
+    tokio::spawn(connection);
+    let rows = client
+        .query(
+            &format!(
+                "SELECT instance_id, report::text FROM \"{}_cluster\".status_reports",
+                spread.prefix
+            ),
+            &[],
+        )
+        .await
+        .ok()?;
+    let mut up = 0;
+    for row in rows {
+        let (id, report): (String, String) = (row.get(0), row.get(1));
+        if !ids.contains(&id) {
+            continue;
+        }
+        let report: Value = serde_json::from_str(&report).ok()?;
+        let running =
+            report["scenes"].as_array().into_iter().flatten().any(|s| {
+                s["scene_id"] == json!(scene) && s["running_nodes"].as_u64() == Some(nodes)
+            });
+        up += usize::from(running);
+    }
+    (up == ids.len()).then_some(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mqtt_messages_are_shared_between_hosts_on_postgres() {
+    match postgres() {
+        Some(backbone) => mqtt_messages_are_shared_between_hosts(backbone).await,
+        None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
+    }
+}
+
+/// Three instances on `backbone` with `packages` installed, and a cool
+/// scene of a ticker (injected into) followed by `chain` (plugin and
+/// config, each fed by the one before), running; every instance runs a
+/// replica of the node at `everywhere` (an index into `chain`; none: every
+/// node runs somewhere). `broker`: where the shared queues go (else the
+/// backbone). `extra`: more of each instance's config, `hub`: lines of its
+/// `[hub]` section. The servers, the
+/// scene's id, the ticker's and the chain's node ids.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments, reason = "a test helper's knobs")]
+async fn cool_chain(
+    backbone: &Backbone,
+    broker: Option<&Broker>,
+    prefix: &str,
+    dirs: &[tempfile::TempDir],
+    client: &reqwest::Client,
+    packages: &'static [&'static str],
+    chain: Vec<(&str, Value)>,
+    everywhere: Option<usize>,
+    extra: &str,
+    hub: &str,
+) -> (Vec<Server>, String, String, Vec<String>) {
+    let binary = server_binary();
+    let work = tempfile::tempdir().unwrap();
+    let zips = tokio::task::spawn_blocking({
+        let out = work.path().to_path_buf();
+        move || {
+            packages
+                .iter()
+                .map(|p| package(p, &out))
+                .collect::<Vec<_>>()
+        }
+    });
+    let mut servers = vec![];
+    let mut ports = vec![];
+    for (i, dir) in dirs.iter().enumerate() {
+        let port = free_port();
+        let mut config =
+            cluster_config(port, backbone, prefix, Some(&format!("node-{i}"))).replace(
+                "[plugins]\n",
+                &format!("[plugins]\nstate_schema_prefix = \"{prefix}_state\"\n"),
+            )
+            .replace("[hub]\n", &format!("[hub]\n{hub}"))
+                + extra;
+        if let Some(broker) = broker {
+            config = config.replace(
+                "[director]\n",
+                "[director]\ncool_queue_store = \"broker\"\n",
+            ) + &broker.section;
+        }
+        ports.push(port);
+        servers.push(spawn(dir.path(), &binary, &config, port, &[]));
+    }
+    for (port, server) in ports.iter().zip(&servers) {
+        wait_for_port(*port, "an instance");
+        wait_ready(client, server).await;
+    }
+    for zip in zips.await.unwrap() {
+        install(client, &servers[0].base, &zip).await;
+    }
+
+    let (status, scene) = call(
+        client,
+        Method::POST,
+        &format!("{}/scenes", servers[0].base),
+        Some(json!({"name": unique_name("cool")})),
+    )
+    .await;
+    assert!(status < 300, "{status} {scene}");
+    let scene_id = scene["id"].as_str().unwrap().to_string();
+    let base = format!("{}/scenes/by-id/{scene_id}", servers[0].base);
+    let (status, body) = call(
+        client,
+        Method::PUT,
+        &base,
+        Some(json!({"name": scene["name"], "defaults": {"mode": "cool"}})),
+    )
+    .await;
+    assert!(status < 300, "{status} {body}");
+    let node = async |plugin: &str, config: Value| {
+        let (status, node) = call(
+            client,
+            Method::POST,
+            &format!("{base}/nodes"),
+            Some(json!({"plugin_id": plugin, "config": config})),
+        )
+        .await;
+        assert!(status < 300, "{status} {node}");
+        node["id"].as_str().unwrap().to_string()
+    };
+    let ticker = node(
+        "ticker",
+        json!({"launch": "local", "launch_args": {"interval": "1h"}}),
+    )
+    .await;
+    let mut ids = vec![];
+    let mut from = ticker.clone();
+    for (plugin, config) in chain {
+        let id = node(plugin, config).await;
+        let (status, edge) = call(
+            client,
+            Method::POST,
+            &format!("{base}/edges"),
+            Some(json!({"source_node_id": from, "target_node_id": id})),
+        )
+        .await;
+        assert!(status < 300, "{status} {edge}");
+        from = id.clone();
+        ids.push(id);
+    }
+    set_enabled(client, &servers[0], &scene_id, true).await;
+
+    let Some(everywhere) = everywhere else {
+        let all = ids.clone();
+        until_status(client, &servers[0], &scene_id, "every node running", |b| {
+            all.iter()
+                .all(|id| node_report(b, id)["status"]["state"] == "RUNNING")
+        })
+        .await;
+        return (servers, scene_id, ticker, ids);
+    };
+    // Each instance runs a replica of that node: its status there says so.
+    let wanted = ids[everywhere].clone();
+    let runs = |b: &Value| {
+        b["nodes"].as_array().is_some_and(|nodes| {
+            nodes
+                .iter()
+                .any(|n| n["node_id"] == json!(wanted) && n["status"]["state"] == "RUNNING")
+        })
+    };
+    for server in &servers {
+        until_status(client, server, &scene_id, "a replica running", runs).await;
+    }
+    (servers, scene_id, ticker, ids)
+}
+
+/// [`cool_chain`] with a debug sink configured by `sink` (three replicas).
+#[cfg(unix)]
+async fn cool_sink_scene(
+    backbone: &Backbone,
+    broker: Option<&Broker>,
+    prefix: &str,
+    dirs: &[tempfile::TempDir],
+    client: &reqwest::Client,
+    sink: Value,
+    hub: &str,
+) -> (Vec<Server>, String, String, String) {
+    let (servers, scene, ticker, ids) = cool_chain(
+        backbone,
+        broker,
+        prefix,
+        dirs,
+        client,
+        &["ticker", "debug_sink"],
+        vec![("debug-sink", sink)],
+        Some(0),
+        "",
+        hub,
+    )
+    .await;
+    (servers, scene, ticker, ids[0].clone())
+}
+
+/// Injects `payloads` as the ticker's, through `server`.
+#[cfg(unix)]
+async fn inject_ticks(
+    client: &reqwest::Client,
+    server: &Server,
+    scene: &str,
+    ticker: &str,
+    payloads: impl IntoIterator<Item = Value>,
+) {
+    for payload in payloads {
+        let (status, report) = call(
+            client,
+            Method::POST,
+            &format!(
+                "{}/scenes/by-id/{scene}/nodes/by-id/{ticker}/inject",
+                server.base
+            ),
+            Some(json!({"payload": payload})),
+        )
+        .await;
+        assert_eq!(status, 200, "{report}");
+    }
+}
+
+/// The labels each instance's sink replica logged, oldest first.
+#[cfg(unix)]
+async fn logged_labels(
+    client: &reqwest::Client,
+    servers: &[Server],
+    scene: &str,
+    sink: &str,
+) -> Vec<Vec<String>> {
+    let path = format!("/scenes/by-id/{scene}/nodes/by-id/{sink}/events?limit=1000&order=oldest");
+    let mut out = vec![];
+    for server in servers {
+        let (_, page) = get(client, server, &path).await;
+        out.push(
+            page["entries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e["payload"]["label"].as_str().map(str::to_string))
+                .collect(),
+        );
+    }
+    out
+}
+
+/// Waits until `done` holds for the labels the replicas logged.
+#[cfg(unix)]
+async fn until_logged(
+    client: &reqwest::Client,
+    servers: &[Server],
+    scene: &str,
+    sink: &str,
+    what: &str,
+    done: impl Fn(&[Vec<String>]) -> bool,
+) -> Vec<Vec<String>> {
+    // Long enough for leased events to come back (the shared queue's
+    // visibility timeout, 30 s).
+    let deadline = Instant::now() + 2 * FAILOVER;
+    loop {
+        let logged = logged_labels(client, servers, scene, sink).await;
+        if done(&logged) {
+            return logged;
+        }
+        assert!(Instant::now() < deadline, "never {what}: {logged:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// A cool scene: a ticker (injected into) and a debug sink with three
+/// replicas, one on each instance, sharing the sink's queue. Every event is
+/// logged once, by whichever replica took it; each instance answers about
+/// its own replica.
+#[cfg(unix)]
+async fn cool_nodes_run_as_replicas(backbone: Backbone, broker: Option<Broker>) {
+    let prefix = flwrs_core::testing::test_name();
+    let _dropped = dropped_after(&backbone, &prefix);
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let client = reqwest::Client::new();
+    let (mut servers, scene_id, ticker, sink) = cool_sink_scene(
+        &backbone,
+        broker.as_ref(),
+        &prefix,
+        &dirs,
+        &client,
+        json!({"launch": "local", "replicas": {"min": 3}}),
+        "",
+    )
+    .await;
+    inject_ticks(
+        &client,
+        &servers[1],
+        &scene_id,
+        &ticker,
+        [json!({"label": "probe"})],
+    )
+    .await;
+    let labels: Vec<String> = (0..40).map(|i| format!("e{i}")).collect();
+    inject_ticks(
+        &client,
+        &servers[2],
+        &scene_id,
+        &ticker,
+        labels.iter().map(|l| json!({"label": l})),
+    )
+    .await;
+    // Every event logged once, over the three replicas' logs.
+    let logged = until_logged(&client, &servers, &scene_id, &sink, "all logged", |l| {
+        l.iter().map(Vec::len).sum::<usize>() > labels.len()
+    })
+    .await;
+    let mut all: Vec<&String> = logged.iter().flatten().collect();
+    all.sort();
+    let n = all.len();
+    all.dedup();
+    assert_eq!(all.len(), n, "an event logged twice: {logged:?}");
+    assert_eq!(n, labels.len() + 1, "{logged:?}");
+    // Any instance's status covers every replica: one report for the sink,
+    // its counters theirs added up.
+    let merged = until_status(
+        &client,
+        &servers[0],
+        &scene_id,
+        "every replica counted",
+        |b| {
+            let report = node_report(b, &sink);
+            report["replicas"].as_array().is_some_and(|r| r.len() == 3)
+                && report["counters"]["received"].as_u64() == Some((labels.len() + 1) as u64)
+        },
+    )
+    .await;
+    assert_eq!(
+        merged["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| n["node_id"] == json!(sink))
+            .count(),
+        1,
+        "{merged}"
+    );
+    for server in &mut servers {
+        common::stop_gracefully(server);
+    }
+}
+
+/// A keyed sink (`seq` its key, 8 partitions over three replicas): each
+/// key's events are logged by one replica, in the order they were sent;
+/// every event once.
+#[cfg(unix)]
+async fn keyed_nodes_split_by_key(backbone: Backbone, broker: Option<Broker>) {
+    let prefix = flwrs_core::testing::test_name();
+    let _dropped = dropped_after(&backbone, &prefix);
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let client = reqwest::Client::new();
+    let (mut servers, scene_id, ticker, sink) = cool_sink_scene(
+        &backbone,
+        broker.as_ref(),
+        &prefix,
+        &dirs,
+        &client,
+        json!({"launch": "local", "replicas": {"min": 3},
+            "delivery": {"type": "keyed", "partitions": 8, "key": ["seq"]}}),
+            "",
+    )
+    .await;
+    // Six keys, five events each, sent key after key in rounds.
+    let sent: Vec<(u64, String)> = (0..5)
+        .flat_map(|round| (0..6u64).map(move |key| (key, format!("k{key}-{round}"))))
+        .collect();
+    inject_ticks(
+        &client,
+        &servers[0],
+        &scene_id,
+        &ticker,
+        sent.iter()
+            .map(|(key, label)| json!({"seq": key, "label": label})),
+    )
+    .await;
+    let logged = until_logged(&client, &servers, &scene_id, &sink, "all logged", |l| {
+        l.iter().map(Vec::len).sum::<usize>() >= sent.len()
+    })
+    .await;
+    assert_eq!(
+        logged.iter().map(Vec::len).sum::<usize>(),
+        sent.len(),
+        "{logged:?}"
+    );
+    for key in 0..6u64 {
+        let prefix = format!("k{key}-");
+        let holders: Vec<&Vec<String>> = logged
+            .iter()
+            .filter(|l| l.iter().any(|x| x.starts_with(&prefix)))
+            .collect();
+        assert_eq!(holders.len(), 1, "key {key} on one replica: {logged:?}");
+        let order: Vec<&String> = holders[0]
+            .iter()
+            .filter(|x| x.starts_with(&prefix))
+            .collect();
+        let expected: Vec<String> = (0..5).map(|round| format!("{prefix}{round}")).collect();
+        assert_eq!(
+            order,
+            expected.iter().collect::<Vec<_>>(),
+            "key {key} in order"
+        );
+    }
+    // Spread: more than one replica got keys.
+    assert!(
+        logged.iter().filter(|l| !l.is_empty()).count() > 1,
+        "{logged:?}"
+    );
+    for server in &mut servers {
+        common::stop_gracefully(server);
+    }
+}
+
+/// A keyed transform keeping state on the server (three replicas, `seq`
+/// its key): each key's count goes 1, 2, … in order, whichever replica
+/// holds its partition, because the state is kept per partition and fenced
+/// by the partition's lease.
+#[cfg(unix)]
+async fn keyed_state_is_kept_per_partition(backbone: Backbone, broker: Option<Broker>) {
+    let prefix = flwrs_core::testing::test_name();
+    let _dropped = dropped_after(&backbone, &prefix);
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let client = reqwest::Client::new();
+    let counter = json!({"launch": "local", "replicas": {"min": 3},
+    "delivery": {"type": "keyed", "partitions": 8, "key": ["seq"]},
+    "launch_args": {
+        "schemas": {
+            "in": {"fields": [{"key": "seq", "type": "U64"}, {"key": "label", "type": "STRING"}]},
+            "out": {"fields": [{"key": "label", "type": "STRING"}, {"key": "n", "type": "U64"}]},
+        },
+        "script": "local k = tostring(payload.seq)\nlocal n = (load(k) or 0) + 1\nstore(k, n)\nreturn { label = payload.label .. '#' .. n }",
+        "state": {"backend": "server"},
+    }});
+    let (mut servers, scene_id, ticker, ids) = cool_chain(
+        &backbone,
+        broker.as_ref(),
+        &prefix,
+        &dirs,
+        &client,
+        &["ticker", "script_transform", "debug_sink"],
+        vec![
+            ("script-transform", counter),
+            ("debug-sink", json!({"launch": "local"})),
+        ],
+        Some(0),
+        "",
+        "",
+    )
+    .await;
+    let sent: Vec<(u64, String)> = (0..5)
+        .flat_map(|round| (0..6u64).map(move |key| (key, format!("k{key}-{round}"))))
+        .collect();
+    inject_ticks(
+        &client,
+        &servers[1],
+        &scene_id,
+        &ticker,
+        sent.iter()
+            .map(|(key, label)| json!({"seq": key, "label": label})),
+    )
+    .await;
+    // The sink runs once: any instance answers with its log.
+    let logged = until_logged(
+        &client,
+        &servers[..1],
+        &scene_id,
+        &ids[1],
+        "all logged",
+        |l| l.iter().map(Vec::len).sum::<usize>() >= sent.len(),
+    )
+    .await;
+    let mut all: Vec<&String> = logged.iter().flatten().collect();
+    all.sort();
+    let expected: Vec<String> = {
+        let mut e: Vec<String> = sent
+            .iter()
+            .map(|(_, label)| {
+                let round: u64 = label.rsplit('-').next().unwrap().parse().unwrap();
+                format!("{label}#{}", round + 1)
+            })
+            .collect();
+        e.sort();
+        e
+    };
+    assert_eq!(all, expected.iter().collect::<Vec<_>>(), "{logged:?}");
+    for server in &mut servers {
+        common::stop_gracefully(server);
+    }
+}
+
+/// `node_id`'s report in a scene status.
+#[cfg(unix)]
+fn node_report<'a>(status: &'a Value, node_id: &str) -> &'a Value {
+    status["nodes"]
+        .as_array()
+        .and_then(|nodes| nodes.iter().find(|n| n["node_id"] == json!(node_id)))
+        .unwrap_or(&Value::Null)
+}
+
+/// A sink that scales (replicas 1 to 3, 5 events waiting per replica):
+/// its one replica's plugin frozen while 30 events go in, it grows to three
+/// at once; once everything is through it shrinks back, one at a time.
+#[cfg(unix)]
+async fn replicas_follow_the_backlog(backbone: Backbone, broker: Option<Broker>) {
+    let prefix = flwrs_core::testing::test_name();
+    let _dropped = dropped_after(&backbone, &prefix);
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let client = reqwest::Client::new();
+    let (mut servers, scene_id, ticker, ids) = cool_chain(
+        &backbone,
+        broker.as_ref(),
+        &prefix,
+        &dirs,
+        &client,
+        &["ticker", "debug_sink"],
+        vec![(
+            "debug-sink",
+            json!({"launch": "local", "replicas": {"min": 1, "max": 3, "target_backlog": 5}}),
+        )],
+        None,
+        "\n[cluster.autoscale]\nscale_down_after = \"2s\"\n",
+        "",
+    )
+    .await;
+    let sink = ids[0].clone();
+    let status_path = format!("/scenes/by-id/{scene_id}/status");
+    let (_, status) = get(&client, &servers[0], &status_path).await;
+    let report = node_report(&status, &sink);
+    assert_eq!(report["replicas_wanted"], 1, "{status}");
+    let pid = report["replicas"][0]["status"]["pid"]
+        .as_u64()
+        .or_else(|| report["status"]["pid"].as_u64())
+        .unwrap() as u32;
+    common::pause_process(pid, true);
+    let labels: Vec<String> = (0..30).map(|i| format!("a{i}")).collect();
+    inject_ticks(
+        &client,
+        &servers[1],
+        &scene_id,
+        &ticker,
+        labels.iter().map(|l| json!({"label": l})),
+    )
+    .await;
+    let replicas = |b: &Value, wanted: u64| {
+        let r = node_report(b, &sink);
+        r["replicas_wanted"] == json!(wanted)
+            && r["replicas"].as_array().is_some_and(|r| {
+                r.iter()
+                    .filter(|x| x["status"]["state"] == "RUNNING")
+                    .count() as u64
+                    == wanted
+            })
+    };
+    until_status(&client, &servers[0], &scene_id, "three replicas", |b| {
+        replicas(b, 3)
+    })
+    .await;
+    common::pause_process(pid, false);
+    until_logged(
+        &client,
+        &servers,
+        &scene_id,
+        &sink,
+        "all logged",
+        |logged| {
+            labels
+                .iter()
+                .all(|x| logged.iter().flatten().any(|y| y == x))
+        },
+    )
+    .await;
+    // Down one at a time: two, then one.
+    until_status(&client, &servers[0], &scene_id, "two replicas", |b| {
+        replicas(b, 2)
+    })
+    .await;
+    until_status(&client, &servers[0], &scene_id, "one replica", |b| {
+        replicas(b, 1)
+    })
+    .await;
+    for server in &mut servers {
+        common::stop_gracefully(server);
+    }
+}
+
+/// A replica's instance stops answering while it holds events it leased:
+/// once their leases run out (the queue's visibility timeout), the other
+/// replicas take them, so every event is logged at least once.
+#[cfg(unix)]
+async fn leased_events_of_a_stalled_replica_go_to_others(
+    backbone: Backbone,
+    broker: Option<Broker>,
+) {
+    let prefix = flwrs_core::testing::test_name();
+    let _dropped = dropped_after(&backbone, &prefix);
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let client = reqwest::Client::new();
+    let (mut servers, scene_id, ticker, sink) = cool_sink_scene(
+        &backbone,
+        broker.as_ref(),
+        &prefix,
+        &dirs,
+        &client,
+        json!({"launch": "local", "replicas": {"min": 3}}),
+        "",
+    )
+    .await;
+    // Every replica's plugin frozen while the events go in, so each
+    // instance leases some and keeps them.
+    // Each instance's own replica (`here`: a cool scene's status merges the
+    // replicas, a node's report standing for the first running one).
+    let mut pids = vec![];
+    for server in &servers {
+        let (_, status) = get(
+            &client,
+            server,
+            &format!("/scenes/by-id/{scene_id}/status?here=true"),
+        )
+        .await;
+        pids.push(
+            node_report(&status, &sink)["status"]["pid"]
+                .as_u64()
+                .unwrap() as u32,
+        );
+    }
+    for pid in &pids {
+        common::pause_process(*pid, true);
+    }
+    let labels: Vec<String> = (0..30).map(|i| format!("s{i}")).collect();
+    inject_ticks(
+        &client,
+        &servers[0],
+        &scene_id,
+        &ticker,
+        labels.iter().map(|l| json!({"label": l})),
+    )
+    .await;
+    // An instance holding leased events (each takes up to a batch at
+    // once, so possibly all of them): it stops answering, so nobody
+    // extends their leases.
+    let deadline = Instant::now() + FAILOVER;
+    let stalled = loop {
+        let mut found = None;
+        for (i, server) in servers.iter().enumerate() {
+            let (_, status) = get(
+                &client,
+                server,
+                &format!("/scenes/by-id/{scene_id}/status?here=true"),
+            )
+            .await;
+            let queue = &node_report(&status, &sink)["queue"];
+            if queue["in_flight"].as_u64().is_some_and(|n| n > 0) {
+                found = Some(i);
+                break;
+            }
+        }
+        if let Some(i) = found {
+            break i;
+        }
+        assert!(Instant::now() < deadline, "no replica leased anything");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    common::pause(&servers[stalled], true);
+    let others: Vec<usize> = (0..3).filter(|i| *i != stalled).collect();
+    for i in &others {
+        common::pause_process(pids[*i], false);
+    }
+    let mut logged: Vec<Vec<String>> = vec![];
+    let deadline = Instant::now() + 2 * FAILOVER;
+    while !labels
+        .iter()
+        .all(|x| logged.iter().flatten().any(|y| y == x))
+    {
+        assert!(Instant::now() < deadline, "never all logged: {logged:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        logged = vec![];
+        for i in &others {
+            logged.extend(
+                logged_labels(
+                    &client,
+                    std::slice::from_ref(&servers[*i]),
+                    &scene_id,
+                    &sink,
+                )
+                .await,
+            );
+        }
+    }
+    assert!(
+        logged.iter().flatten().all(|y| labels.contains(y)),
+        "{logged:?}"
+    );
+    common::pause(&servers[stalled], false);
+    common::pause_process(pids[stalled], false);
+    for server in &mut servers {
+        common::stop_gracefully(server);
+    }
+}
+
+/// A broadcast sink: every replica logs every event, once.
+#[cfg(unix)]
+async fn broadcast_nodes_get_everything(backbone: Backbone, broker: Option<Broker>) {
+    let prefix = flwrs_core::testing::test_name();
+    let _dropped = dropped_after(&backbone, &prefix);
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let client = reqwest::Client::new();
+    let (mut servers, scene_id, ticker, sink) = cool_sink_scene(
+        &backbone,
+        broker.as_ref(),
+        &prefix,
+        &dirs,
+        &client,
+        json!({"launch": "local", "replicas": {"min": 3}, "delivery": {"type": "broadcast"}}),
+        "",
+    )
+    .await;
+    // Each replica reads from its place on: once all three have one (a
+    // probe each has logged), what's sent next reaches all of them.
+    let deadline = Instant::now() + FAILOVER;
+    loop {
+        inject_ticks(
+            &client,
+            &servers[0],
+            &scene_id,
+            &ticker,
+            [json!({"label": "probe"})],
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let logged = logged_labels(&client, &servers, &scene_id, &sink).await;
+        if logged.iter().all(|x| !x.is_empty()) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "never a probe everywhere: {logged:?}"
+        );
+    }
+    let labels: Vec<String> = (0..20).map(|i| format!("b{i}")).collect();
+    inject_ticks(
+        &client,
+        &servers[1],
+        &scene_id,
+        &ticker,
+        labels.iter().map(|l| json!({"label": l})),
+    )
+    .await;
+    let logged = until_logged(
+        &client,
+        &servers,
+        &scene_id,
+        &sink,
+        "all logged everywhere",
+        |l| {
+            l.iter()
+                .all(|x| x.iter().filter(|y| y.starts_with('b')).count() >= labels.len())
+        },
+    )
+    .await;
+    for replica in &logged {
+        let got: Vec<&String> = replica.iter().filter(|y| y.starts_with('b')).collect();
+        assert_eq!(got, labels.iter().collect::<Vec<_>>(), "{logged:?}");
+    }
+    for server in &mut servers {
+        common::stop_gracefully(server);
+    }
+}
+
+/// A cool pipeline: a ticker, a transform (hashing each label) and a sink,
+/// the transform and the sink with three replicas each, one on every
+/// instance, each sharing its own queue. Every event goes through both,
+/// once.
+#[cfg(unix)]
+async fn cool_pipelines_run_on_every_instance(backbone: Backbone, broker: Option<Broker>) {
+    let prefix = flwrs_core::testing::test_name();
+    let _dropped = dropped_after(&backbone, &prefix);
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let client = reqwest::Client::new();
+    let hash = json!({"launch": "local", "replicas": {"min": 3}, "launch_args": {
+        "in_schema": {"fields": [{"key": "label", "type": "STRING"}]},
+        "steps": [{"op": "hash", "input": "label", "output": "digest", "encoding": "hex"}],
+    }});
+    let (mut servers, scene_id, ticker, ids) = cool_chain(
+        &backbone,
+        broker.as_ref(),
+        &prefix,
+        &dirs,
+        &client,
+        &["ticker", "crypto", "debug_sink"],
+        vec![
+            ("crypto", hash),
+            (
+                "debug-sink",
+                json!({"launch": "local", "replicas": {"min": 3}}),
+            ),
+        ],
+        Some(1),
+        "",
+        "",
+    )
+    .await;
+    let (transform, sink) = (&ids[0], &ids[1]);
+    // The transform runs everywhere too.
+    for server in &servers {
+        until_status(&client, server, &scene_id, "a transform replica", |b| {
+            node_report(b, transform)["status"]["state"] == "RUNNING"
+        })
+        .await;
+    }
+    let labels: Vec<String> = (0..40).map(|i| format!("p{i}")).collect();
+    let sent = Instant::now();
+    for (i, chunk) in labels.chunks(10).enumerate() {
+        inject_ticks(
+            &client,
+            &servers[i % servers.len()],
+            &scene_id,
+            &ticker,
+            chunk.iter().map(|l| json!({"label": l})),
+        )
+        .await;
+    }
+    let logged = until_logged(&client, &servers, &scene_id, sink, "all logged", |l| {
+        l.iter().map(Vec::len).sum::<usize>() >= labels.len()
+    })
+    .await;
+    eprintln!("all {} logged {:?} after the first was sent", labels.len(), sent.elapsed());
+    let mut all: Vec<&String> = logged.iter().flatten().collect();
+    all.sort();
+    let mut expected: Vec<&String> = labels.iter().collect();
+    expected.sort();
+    assert_eq!(all, expected, "every event once: {logged:?}");
+    // Hashed on the way: every logged event carries its label's digest.
+    let path = format!("/scenes/by-id/{scene_id}/nodes/by-id/{sink}/events?limit=1000");
+    for server in &servers {
+        let (_, page) = get(&client, server, &path).await;
+        for entry in page["entries"].as_array().into_iter().flatten() {
+            let digest = entry["payload"]["digest"].as_str().unwrap_or_default();
+            assert_eq!(digest.len(), 64, "a SHA-256 in hex: {entry}");
+        }
+    }
+    // Both shared nodes' replicas counted: every event received once.
+    until_status(
+        &client,
+        &servers[0],
+        &scene_id,
+        "every replica counted",
+        |b| {
+            [transform, sink].iter().all(|id| {
+                let report = node_report(b, id);
+                report["replicas"].as_array().is_some_and(|r| r.len() == 3)
+                    && report["counters"]["received"].as_u64() == Some(labels.len() as u64)
+            })
+        },
+    )
+    .await;
+    for server in &mut servers {
+        common::stop_gracefully(server);
+    }
+}
+
+/// A replica's instance is killed while it holds events it leased: once
+/// their leases run out (the queue's visibility timeout), the replicas left
+/// take them, so every event is logged; the sink's replicas are placed
+/// again on the instances still alive.
+#[cfg(unix)]
+async fn leased_events_of_a_killed_replica_go_to_others(
+    backbone: Backbone,
+    broker: Option<Broker>,
+) {
+    let prefix = flwrs_core::testing::test_name();
+    let _dropped = dropped_after(&backbone, &prefix);
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let client = reqwest::Client::new();
+    let (mut servers, scene_id, ticker, sink) = cool_sink_scene(
+        &backbone,
+        broker.as_ref(),
+        &prefix,
+        &dirs,
+        &client,
+        json!({"launch": "local", "replicas": {"min": 3}}),
+        // The sinks are frozen until an instance is killed: a hub drops a
+        // plugin silent for three heartbeats (relaunching it, its events
+        // requeued), which a slow run could reach with the default 10 s.
+        "heartbeat_interval_ms = 60000\n",
+    )
+    .await;
+    // Each instance's own replica (`here`: a cool scene's status merges the
+    // replicas, a node's report standing for the first running one).
+    let mut pids = vec![];
+    for server in &servers {
+        let (_, status) = get(
+            &client,
+            server,
+            &format!("/scenes/by-id/{scene_id}/status?here=true"),
+        )
+        .await;
+        pids.push(
+            node_report(&status, &sink)["status"]["pid"]
+                .as_u64()
+                .unwrap() as u32,
+        );
+    }
+    for pid in &pids {
+        common::pause_process(*pid, true);
+    }
+    let labels: Vec<String> = (0..30).map(|i| format!("x{i}")).collect();
+    inject_ticks(
+        &client,
+        &servers[0],
+        &scene_id,
+        &ticker,
+        labels.iter().map(|l| json!({"label": l})),
+    )
+    .await;
+    // An instance holding leased events, but not the assigner's (the
+    // replicas are placed again sooner when the assigner lives on).
+    let deadline = Instant::now() + FAILOVER;
+    let killed = loop {
+        let mut found = None;
+        for (i, server) in servers.iter().enumerate() {
+            let (_, status) = get(
+                &client,
+                server,
+                &format!("/scenes/by-id/{scene_id}/status?here=true"),
+            )
+            .await;
+            let queue = &node_report(&status, &sink)["queue"];
+            if queue["in_flight"].as_u64().is_some_and(|n| n > 0) {
+                found = Some(i);
+                break;
+            }
+        }
+        if let Some(i) = found {
+            break i;
+        }
+        assert!(Instant::now() < deadline, "no replica leased anything");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    servers[killed].child.kill().unwrap();
+    let _ = servers[killed].child.wait();
+    // Its plugin goes too, if it outlived the server (a killed server can't
+    // stop it); SIGKILL takes a stopped process as well.
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &pids[killed].to_string()])
+        .status();
+    let others: Vec<usize> = (0..3).filter(|i| *i != killed).collect();
+    for i in &others {
+        common::pause_process(pids[*i], false);
+    }
+    let alive: Vec<&Server> = others.iter().map(|i| &servers[*i]).collect();
+    let mut logged: Vec<Vec<String>> = vec![];
+    let deadline = Instant::now() + 2 * FAILOVER;
+    while !labels
+        .iter()
+        .all(|x| logged.iter().flatten().any(|y| y == x))
+    {
+        assert!(Instant::now() < deadline, "never all logged: {logged:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        logged = vec![];
+        for server in &alive {
+            logged.extend(
+                logged_labels(&client, std::slice::from_ref(*server), &scene_id, &sink).await,
+            );
+        }
+    }
+    assert!(
+        logged.iter().flatten().all(|y| labels.contains(y)),
+        "{logged:?}"
+    );
+    // Placed again: the two instances left run a replica each, and nothing
+    // runs on the dead one.
+    until_status(&client, alive[0], &scene_id, "two replicas", |b| {
+        node_report(b, &sink)["replicas"]
+            .as_array()
+            .is_some_and(|r| r.len() == 2 && r.iter().all(|x| x["status"]["state"] == "RUNNING"))
+    })
+    .await;
+    for i in others {
+        common::stop_gracefully(&mut servers[i]);
+    }
+}
+
+/// A message broker for cool scenes' shared queues (`[director]
+/// cool_queue_store`): its store's section, and the clean-up of the streams
+/// or topics the test made there (dropped after the servers).
+struct Broker {
+    section: String,
+    _dropped: flwrs_core::testing::Cleanup,
+}
+
+/// NATS JetStream at `FLWRS_TEST_NATS`, if set.
+fn nats() -> Option<Broker> {
+    let store = flwrs_core::nats::test_store()?;
+    let prefix = flwrs_core::testing::test_name();
+    Some(Broker {
+        section: format!(
+            "\n[stores.broker]\nbackend = \"nats\"\nurl = \"{}\"\ntls = \"disable\"\nstream_prefix = \"{prefix}\"\n",
+            store.url
+        ),
+        _dropped: flwrs_core::nats::drop_streams_later(&store, &prefix),
+    })
+}
+
+/// Kafka at `FLWRS_TEST_KAFKA`, if set.
+fn kafka() -> Option<Broker> {
+    let store = flwrs_core::kafka::test_store()?;
+    let prefix = flwrs_core::testing::test_name();
+    Some(Broker {
+        section: format!(
+            "\n[stores.broker]\nbackend = \"kafka\"\nbootstrap = [\"{}\"]\ntls = \"disable\"\ntopic_prefix = \"{prefix}\"\nreplication_factor = 1\n",
+            store.bootstrap.join("\", \"")
+        ),
+        _dropped: flwrs_core::kafka::drop_topics_later(&store, &prefix),
+    })
+}
+
+/// Runs a cool scene's test on `backbone` (main and cluster databases, and
+/// the shared queues unless a broker is named), skipped, saying so, when a
+/// test variable isn't set: `broker` is `None` for none, `Some(None)` for
+/// one whose variable isn't set.
+#[cfg(unix)]
+async fn cool_on<F, Fut>(
+    backbone: Option<Backbone>,
+    var: &str,
+    broker: Option<Option<Broker>>,
+    test: F,
+) where
+    F: FnOnce(Backbone, Option<Broker>) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let Some(backbone) = backbone else {
+        eprintln!("skipped: {var} isn't set");
+        return;
+    };
+    let broker = match broker {
+        None => None,
+        Some(Some(broker)) => Some(broker),
+        Some(None) => {
+            eprintln!(
+                "skipped: the broker's test variable (FLWRS_TEST_NATS / FLWRS_TEST_KAFKA) isn't set"
+            );
+            return;
+        }
+    };
+    test(backbone, broker).await;
+}
+
+/// A cool scene's test on each database backbone: Postgres, MySQL, MariaDB.
+macro_rules! cool_on_databases {
+    ($test:ident: $postgres:ident, $mysql:ident, $mariadb:ident) => {
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn $postgres() {
+            cool_on(postgres(), "FLWRS_TEST_POSTGRES", None, $test).await;
+        }
+
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn $mysql() {
+            cool_on(mysql("FLWRS_TEST_MYSQL"), "FLWRS_TEST_MYSQL", None, $test).await;
+        }
+
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn $mariadb() {
+            cool_on(
+                mysql("FLWRS_TEST_MARIADB"),
+                "FLWRS_TEST_MARIADB",
+                None,
+                $test,
+            )
+            .await;
+        }
+    };
+}
+
+/// A cool scene's test with its shared queues on each broker (NATS
+/// JetStream, Kafka), the rest on Postgres.
+macro_rules! cool_on_brokers {
+    ($test:ident: $nats:ident, $kafka:ident) => {
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn $nats() {
+            cool_on(postgres(), "FLWRS_TEST_POSTGRES", Some(nats()), $test).await;
+        }
+
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn $kafka() {
+            cool_on(postgres(), "FLWRS_TEST_POSTGRES", Some(kafka()), $test).await;
+        }
+    };
+}
+
+cool_on_databases!(cool_nodes_run_as_replicas:
+    cool_nodes_run_as_replicas_on_postgres,
+    cool_nodes_run_as_replicas_on_mysql,
+    cool_nodes_run_as_replicas_on_mariadb);
+cool_on_databases!(cool_pipelines_run_on_every_instance:
+    cool_pipelines_run_on_every_instance_on_postgres,
+    cool_pipelines_run_on_every_instance_on_mysql,
+    cool_pipelines_run_on_every_instance_on_mariadb);
+cool_on_databases!(keyed_nodes_split_by_key:
+    keyed_nodes_split_by_key_on_postgres,
+    keyed_nodes_split_by_key_on_mysql,
+    keyed_nodes_split_by_key_on_mariadb);
+cool_on_databases!(keyed_state_is_kept_per_partition:
+    keyed_state_is_kept_per_partition_on_postgres,
+    keyed_state_is_kept_per_partition_on_mysql,
+    keyed_state_is_kept_per_partition_on_mariadb);
+cool_on_databases!(broadcast_nodes_get_everything:
+    broadcast_nodes_get_everything_on_postgres,
+    broadcast_nodes_get_everything_on_mysql,
+    broadcast_nodes_get_everything_on_mariadb);
+cool_on_databases!(replicas_follow_the_backlog:
+    replicas_follow_the_backlog_on_postgres,
+    replicas_follow_the_backlog_on_mysql,
+    replicas_follow_the_backlog_on_mariadb);
+cool_on_databases!(leased_events_of_a_stalled_replica_go_to_others:
+    leased_events_of_a_stalled_replica_go_to_others_on_postgres,
+    leased_events_of_a_stalled_replica_go_to_others_on_mysql,
+    leased_events_of_a_stalled_replica_go_to_others_on_mariadb);
+cool_on_databases!(leased_events_of_a_killed_replica_go_to_others:
+    leased_events_of_a_killed_replica_go_to_others_on_postgres,
+    leased_events_of_a_killed_replica_go_to_others_on_mysql,
+    leased_events_of_a_killed_replica_go_to_others_on_mariadb);
+
+cool_on_brokers!(cool_pipelines_run_on_every_instance:
+    cool_pipelines_run_on_every_instance_on_nats,
+    cool_pipelines_run_on_every_instance_on_kafka);
+cool_on_brokers!(keyed_nodes_split_by_key:
+    keyed_nodes_split_by_key_on_nats,
+    keyed_nodes_split_by_key_on_kafka);
+cool_on_brokers!(broadcast_nodes_get_everything:
+    broadcast_nodes_get_everything_on_nats,
+    broadcast_nodes_get_everything_on_kafka);
+cool_on_brokers!(leased_events_of_a_killed_replica_go_to_others:
+    leased_events_of_a_killed_replica_go_to_others_on_nats,
+    leased_events_of_a_killed_replica_go_to_others_on_kafka);

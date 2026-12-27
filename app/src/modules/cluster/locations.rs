@@ -210,7 +210,7 @@ mod tests {
             for (id, inc, scene) in [("a", "a1", "s1"), ("b", "b1", "s2")] {
                 b.join(&member(id, inc), long).await.unwrap();
                 let g = b
-                    .acquire(&format!("scene/{scene}"), id, inc, long)
+                    .acquire(&format!("scene/{scene}/0-1"), id, inc, long)
                     .await
                     .unwrap()
                     .unwrap();

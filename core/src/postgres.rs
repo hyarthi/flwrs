@@ -10,12 +10,96 @@
 
 use crate::store::{PostgresStore, PostgresTls, StoreError};
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::time::Duration;
 
 pub use deadpool_postgres;
 pub use tokio_postgres;
+
+/// A JSON column (`jsonb`, `json`, or text) read as its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonText(pub String);
+
+impl JsonText {
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl<'a> tokio_postgres::types::FromSql<'a> for JsonText {
+    fn from_sql(
+        ty: &tokio_postgres::types::Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        use tokio_postgres::types::Type;
+        let text = if *ty == Type::JSONB {
+            // The binary format: a version byte (1), then the text.
+            match raw.split_first() {
+                Some((1, rest)) => rest,
+                _ => return Err("unsupported jsonb format".into()),
+            }
+        } else {
+            raw
+        };
+        Ok(Self(std::str::from_utf8(text)?.to_string()))
+    }
+
+    fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+        use tokio_postgres::types::Type;
+        [Type::JSONB, Type::JSON, Type::TEXT, Type::VARCHAR].contains(ty)
+    }
+}
+
+/// JSON text written to a `jsonb` (or `json`, or text) column. Postgres'
+/// JSON types can't hold the character U+0000, so its escapes become
+/// U+FFFD (the replacement character) on the way.
+#[derive(Debug, Clone, Copy)]
+pub struct JsonParam<'a>(pub &'a str);
+
+impl tokio_postgres::types::ToSql for JsonParam<'_> {
+    fn to_sql(
+        &self,
+        ty: &tokio_postgres::types::Type,
+        out: &mut bytes::BytesMut,
+    ) -> Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        use bytes::BufMut;
+        if *ty == tokio_postgres::types::Type::JSONB {
+            out.put_u8(1);
+        }
+        out.put_slice(without_nul(self.0).as_bytes());
+        Ok(tokio_postgres::types::IsNull::No)
+    }
+
+    fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+        <JsonText as tokio_postgres::types::FromSql>::accepts(ty)
+    }
+
+    tokio_postgres::types::to_sql_checked!();
+}
+
+/// `json` with every `\u0000` escape replaced by `\uFFFD` (other escapes,
+/// such as an escaped backslash before `u0000`, kept).
+pub fn without_nul(json: &str) -> std::borrow::Cow<'_, str> {
+    if !json.contains("\\u0000") {
+        return std::borrow::Cow::Borrowed(json);
+    }
+    let mut out = String::with_capacity(json.len());
+    let mut rest = json;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let escape = &rest[at..];
+        if let Some(after) = escape.strip_prefix("\\u0000") {
+            out.push_str("\\uFFFD");
+            rest = after;
+        } else {
+            // A backslash and the character it escapes.
+            let len = 1 + escape[1..].chars().next().map_or(0, char::len_utf8);
+            out.push_str(&escape[..len]);
+            rest = &escape[len..];
+        }
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
 
 /// Takes the schema's write lock until the transaction ends (run first
 /// thing in a write transaction).
@@ -136,42 +220,14 @@ fn password(store: &PostgresStore) -> Result<Option<String>, StoreError> {
 /// The client's TLS: the store's CA (else the public roots) and its client
 /// certificate, if any.
 fn tls_config(store: &PostgresStore) -> Result<rustls::ClientConfig, StoreError> {
-    let bad = |what: &str, path: &std::path::Path, e: &dyn std::fmt::Display| {
-        StoreError::other(format!("{what} {}: {e}", path.display()))
-    };
-    let mut roots = rustls::RootCertStore::empty();
-    match &store.ca {
-        Some(ca) => {
-            for cert in CertificateDer::pem_file_iter(ca).map_err(|e| bad("ca", ca, &e))? {
-                roots
-                    .add(cert.map_err(|e| bad("ca", ca, &e))?)
-                    .map_err(|e| bad("ca", ca, &e))?;
-            }
-        }
-        None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
-    }
-    let builder = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::aws_lc_rs::default_provider().into(),
+    crate::tls::client_config(
+        store.ca.as_deref(),
+        store
+            .client_cert
+            .as_deref()
+            .zip(store.client_key.as_deref()),
+        store.client_cert.is_some() != store.client_key.is_some(),
     )
-    .with_safe_default_protocol_versions()
-    .map_err(|e| StoreError::other(e.to_string()))?
-    .with_root_certificates(roots);
-    match (&store.client_cert, &store.client_key) {
-        (Some(cert), Some(key)) => {
-            let chain = CertificateDer::pem_file_iter(cert)
-                .map_err(|e| bad("client_cert", cert, &e))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| bad("client_cert", cert, &e))?;
-            let key = PrivateKeyDer::from_pem_file(key).map_err(|e| bad("client_key", key, &e))?;
-            builder
-                .with_client_auth_cert(chain, key)
-                .map_err(|e| StoreError::other(format!("client certificate: {e}")))
-        }
-        (None, None) => Ok(builder.with_no_client_auth()),
-        _ => Err(StoreError::other(
-            "client_cert and client_key go together".to_string(),
-        )),
-    }
 }
 
 /// Checks that the server answers (a trivial query on a pooled connection).
@@ -339,5 +395,22 @@ mod tests {
             open(&gone, "x").await.unwrap_err(),
             StoreError::Unavailable(_)
         ));
+    }
+}
+
+#[cfg(test)]
+mod json_tests {
+    use super::without_nul;
+
+    #[test]
+    fn nul_escapes_are_replaced() {
+        assert_eq!(without_nul(r#"{"a":"x"}"#), r#"{"a":"x"}"#);
+        assert_eq!(without_nul(r#"{"a":"x\u0000y"}"#), r#"{"a":"x\uFFFDy"}"#);
+        // An escaped backslash followed by the text `u0000` stays.
+        assert_eq!(without_nul(r#"{"a":"\\u0000"}"#), r#"{"a":"\\u0000"}"#);
+        assert_eq!(
+            without_nul(r#"["\\\u0000é\u0000"]"#),
+            r#"["\\\uFFFDé\uFFFD"]"#
+        );
     }
 }

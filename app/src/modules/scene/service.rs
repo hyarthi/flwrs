@@ -35,7 +35,7 @@ use crate::modules::plugin::service::{
 use crate::modules::reservations::{self, Declared, ResourceType, Scope};
 use crate::modules::scene::graph;
 use crate::modules::scene::groups::{self as scene_groups, Member, NodeDevice, NodeThreads, Split};
-use crate::modules::scene::placement::{Needs, Selector, nowhere};
+use crate::modules::scene::placement::{self, Needs, Selector, nowhere};
 pub(crate) use crate::storage::Store;
 use crate::storage::{EdgeValues, MainStore, NodeValues, Ops, StoreError, Topic};
 use chrono::Local;
@@ -239,6 +239,9 @@ pub(crate) enum QueueKindView {
     Spill,
     /// On disk until delivered; survives a restart.
     Durable,
+    /// A cool scene's node in a cluster: one queue in the shared queue
+    /// store, every replica's.
+    Shared,
 }
 
 /// A scene node: one plugin instance.
@@ -448,6 +451,136 @@ pub(crate) struct Service {
 }
 
 type Conn = Box<dyn Ops>;
+
+/// A node in a scene that several instances run at once: its state (if
+/// any) must be on the server, split by slots (manifest `slots`), so each
+/// instance keeps its slots' share and a slot's share moves with it.
+/// A node's problems and warnings as a cool scene runs it (its replicas on
+/// several instances, sharing its queue), or settings only a cool scene
+/// uses.
+fn cool_notes(
+    node: &Node,
+    plugin: &Plugin,
+    rules: &NodeRules,
+    defaults: &SceneDefaults,
+) -> (Vec<String>, Vec<String>) {
+    let (mut problems, mut warnings) = (vec![], vec![]);
+    if !defaults.is_cool() {
+        if node.config.replicas.is_some() || node.config.delivery.is_some() {
+            warnings.push(
+                "config.replicas and config.delivery are a cool scene's (defaults.mode: cool): \
+                 ignored"
+                    .into(),
+            );
+        }
+        return (problems, warnings);
+    }
+    let replicas =
+        crate::modules::cool::Replicas::of(node.config.replicas, defaults.replicas).count();
+    if node.plugin_id == crate::modules::catch::CATCH {
+        if node.config.replicas.is_some() {
+            warnings.push(
+                "config.replicas: an error catch runs on every instance running a replica of \
+                 the scene: ignored"
+                    .into(),
+            );
+        }
+        return (problems, warnings);
+    }
+    if crate::modules::tunnel::is_tunnel(&node.plugin_id) {
+        problems.push("a tunnel node can't be in a cool scene yet".into());
+    }
+    if node
+        .config
+        .partition
+        .as_ref()
+        .is_some_and(|p| p.run.is_some())
+    {
+        warnings.push(
+            "config.partition.run: a cool scene's nodes run as their replicas: ignored".into(),
+        );
+    }
+    let delivery = node.config.delivery.clone().unwrap_or_default();
+    if node.node_type == "SOURCE" && node.config.delivery.is_some() {
+        problems.push("config.delivery: a source has no input to share".into());
+    }
+    let manifest = plugin.parsed_manifest();
+    if let Some(manifest) = &manifest
+        && let Some(kind) = manifest
+            .state
+            .as_ref()
+            .map(|s| s.kind_for(&node.config.launch_args))
+    {
+        match &delivery {
+            crate::modules::cool::Delivery::Keyed(_) => {
+                if let Some(p) = spread_state_problem(manifest, &node.config.launch_args) {
+                    problems.push(p);
+                }
+            }
+            other => problems.push(format!(
+                "it keeps state ({}): its replicas share its input ({}), so they must be \
+                 stateless; a keyed node (config.delivery.type: keyed) keeps state per partition",
+                kind.as_str(),
+                other.name()
+            )),
+        }
+    }
+    let shares = manifest.as_ref().and_then(|m| m.partitioning)
+        == Some(flwrs_plugin::package::Partitioning::EveryHost);
+    if node.node_type == "SOURCE" && replicas > 1 && !shares {
+        problems.push(format!(
+            "config.replicas: {replicas}, but its plugin doesn't share its input between \
+             instances (manifest `partitioning`: every_host), so each replica would read the \
+             same events"
+        ));
+    }
+    if replicas > 1 {
+        let (declared, _) = crate::modules::reservations::declared(
+            &rules.spec,
+            &node.config.launch_args,
+            &crate::modules::reservations::Scope::Remote,
+        );
+        if declared.iter().any(|d| {
+            d.resource.resource_type == crate::modules::reservations::ResourceType::Location
+        }) {
+            problems.push(format!(
+                "config.replicas: {replicas}, but it reserves a location, which only one \
+                 replica can hold"
+            ));
+        }
+    }
+    if node.node_type != "SOURCE" {
+        let when_full = node.config.runtime.queue.as_ref().and_then(|q| q.when_full);
+        if when_full == Some(crate::modules::node_config::WhenFull::DropOldest) {
+            warnings.push(
+                "config.runtime.queue.when_full: drop_oldest acts as drop_newest on a cool \
+                 node's shared queue"
+                    .into(),
+            );
+        }
+    }
+    (problems, warnings)
+}
+
+pub(crate) fn spread_state_problem(
+    manifest: &flwrs_plugin::package::Manifest,
+    launch_args: &Value,
+) -> Option<String> {
+    use flwrs_plugin::package::StateKind;
+    match manifest.state.as_ref()?.kind_for(launch_args) {
+        StateKind::Server if manifest.slots => None,
+        StateKind::Server => Some(
+            "it keeps state on the server, but its plugin doesn't split it by slots (manifest \
+             `slots`), which a scene that several instances run at once needs"
+                .into(),
+        ),
+        kind => Some(format!(
+            "it keeps state ({}), which in a scene that several instances run at once must be \
+             on the server (each instance has its slots' share)",
+            kind.as_str()
+        )),
+    }
+}
 
 impl Service {
     pub(crate) fn new(
@@ -668,6 +801,10 @@ impl Service {
                     name: row.name,
                     // One a newer build wrote that doesn't read: left out.
                     mobility: row.mobility.and_then(|m| serde_json::from_str(&m).ok()),
+                    mode: SceneDefaults::parse(&row.defaults)
+                        .ok()
+                        .and_then(|d| d.mode)
+                        .unwrap_or_default(),
                 };
                 (row.id, label)
             })
@@ -993,13 +1130,32 @@ impl Service {
                 .or_default()
                 .push(declared);
         }
-        let needs = self.needs_in(conn, store, scene_id, groups).await?;
         let placement = crate::modules::cluster::placement().filter(|p| !p.members.is_empty());
-        check.problems.extend(placement_problem(
-            &needs,
-            &self.plugins.host_capabilities(),
-            placement,
-        ));
+        let scene = conn.get_scene(scene_id).await?;
+        if scene.defaults.is_cool() && placement.is_some() {
+            // Each node on its own.
+            for n in self
+                .cool_needs_in(conn, store, scene_id, groups, &scene.defaults)
+                .await?
+            {
+                check.problems.extend(
+                    placement_problem(
+                        &n.needs,
+                        &self.plugins.host_capabilities(),
+                        placement.as_ref(),
+                    )
+                    .into_iter()
+                    .map(|p| format!("node {}: {p}", n.node_id)),
+                );
+            }
+        } else {
+            let needs = self.needs_in(conn, store, scene_id, groups, None).await?;
+            check.problems.extend(placement_problem(
+                &needs,
+                &self.plugins.host_capabilities(),
+                placement.as_ref(),
+            ));
+        }
         Ok(())
     }
 
@@ -1011,24 +1167,57 @@ impl Service {
         store: Store,
         scene_id: &str,
         groups: &[Group],
+        only: Option<&str>,
     ) -> Result<Needs, ServiceError> {
         let mut needs = Needs {
             scene_id: scene_id.to_string(),
             ..Needs::default()
         };
         for g in groups {
-            if let groups::Policy::Placement(p) = &g.policy
-                && !p.labels.is_empty()
-            {
+            let groups::Policy::Placement(p) = &g.policy else {
+                continue;
+            };
+            let weight = p.weight.unwrap_or(1);
+            if !p.labels.is_empty() {
                 needs.selectors.push(Selector {
                     group: g.id.clone(),
                     labels: p.labels.clone(),
                     required: p.required,
+                    weight,
+                });
+            }
+            needs.tolerations.extend(p.tolerations.iter().cloned());
+            if !p.apart_from.is_empty() {
+                needs.apart.push(placement::Apart {
+                    group: g.id.clone(),
+                    tags: p.apart_from.iter().cloned().collect(),
+                    required: p.required,
+                    weight,
+                });
+            }
+            if !p.with.is_empty() {
+                needs.with.push(placement::With {
+                    group: g.id.clone(),
+                    tags: p.with.iter().cloned().collect(),
+                    weight,
+                });
+            }
+            if let Some(spread) = &p.spread {
+                needs.spread.push(placement::SpreadRule {
+                    group: g.id.clone(),
+                    label: spread.label.clone(),
+                    among: spread.among.clone(),
+                    max_skew: spread.max_skew.unwrap_or(1),
+                    required: p.required,
+                    weight,
                 });
             }
         }
         let (declared, _) = self.declared_resources(conn, store, scene_id).await?;
-        for (_, _, d) in declared {
+        for (_, node_id, d) in declared {
+            if only.is_some_and(|o| o != node_id) {
+                continue;
+            }
             if d.resource.resource_type == ResourceType::Device {
                 needs.devices.insert((
                     d.resource.class.clone().unwrap_or_default(),
@@ -1040,6 +1229,10 @@ impl Service {
             }
         }
         for edge in conn.list_edges(store, scene_id).await? {
+            // A mapping runs on its producer's side.
+            if only.is_some_and(|o| o != edge.source_node_id) {
+                continue;
+            }
             let spec = edge
                 .mapping
                 .as_deref()
@@ -1053,9 +1246,22 @@ impl Service {
         }
         for row in conn.list_nodes(store, scene_id).await? {
             let node = Node::try_from(row)?;
+            if only.is_some_and(|o| o != node.id) {
+                continue;
+            }
             needs.nodes += 1;
             if node.config.inject.iter().any(|p| p.lua.is_some()) {
                 needs.features.insert("mapping-lua".into());
+            }
+            if let Some(p) = &node.config.partition {
+                needs
+                    .features
+                    .extend(p.features().into_iter().map(String::from));
+            }
+            if let Some(d) = &node.config.delivery {
+                needs
+                    .features
+                    .extend(d.features().into_iter().map(String::from));
             }
             if node.config.launch == crate::modules::node_config::LaunchMode::Remote {
                 needs.features.insert("remote".into());
@@ -1072,6 +1278,18 @@ impl Service {
             let Ok(plugin) = self.plugins.get(&node.plugin_id).await else {
                 continue;
             };
+            let requests = node.config.runtime.requests.or_else(|| {
+                plugin
+                    .parsed_manifest()
+                    .and_then(|m| crate::modules::supervisor::runtime_defaults(&m).ok())
+                    .and_then(|d| d.requests)
+            });
+            if let Some(r) = requests {
+                needs.requests.add(&placement::Requested {
+                    cpu: r.cpu.unwrap_or(0.0),
+                    memory_bytes: r.memory_bytes.unwrap_or(0),
+                });
+            }
             if let Ok(rules) = NodeRules::of(&plugin) {
                 for need in rules.needed(&node.config.launch_args) {
                     needs.settings.push((format!("node {}", node.id), need));
@@ -1086,6 +1304,44 @@ impl Service {
             }
         }
         Ok(needs)
+    }
+
+    /// A cool scene's nodes' needs, each on its own, with their replica
+    /// counts. Error catches aren't placed: they run wherever any replica
+    /// of the scene does.
+    pub(crate) async fn cool_needs_in(
+        &self,
+        conn: &mut (impl Ops + ?Sized),
+        store: Store,
+        scene_id: &str,
+        groups: &[Group],
+        defaults: &SceneDefaults,
+    ) -> Result<Vec<placement::NodeNeeds>, ServiceError> {
+        let mut out = vec![];
+        for row in conn.list_nodes(store, scene_id).await? {
+            let node = Node::try_from(row)?;
+            if node.plugin_id == crate::modules::catch::CATCH {
+                continue;
+            }
+            let needs = self
+                .needs_in(conn, store, scene_id, groups, Some(&node.id))
+                .await?;
+            let replicas =
+                crate::modules::cool::Replicas::of(node.config.replicas, defaults.replicas);
+            out.push(placement::NodeNeeds {
+                node_id: node.id.clone(),
+                replicas: replicas.count(),
+                max_replicas: replicas.most(),
+                target_backlog: replicas.target_backlog,
+                partitions: if node.node_type == "SOURCE" {
+                    None
+                } else {
+                    node.config.delivery.as_ref().and_then(|d| d.partitions())
+                },
+                needs,
+            });
+        }
+        Ok(out)
     }
 
     /// What moving a scene to another instance would lose
@@ -1137,7 +1393,7 @@ impl Service {
                 {
                     QueueKind::Memory => Queue::Memory,
                     QueueKind::Spill => Queue::Spill,
-                    QueueKind::Durable => Queue::Durable,
+                    QueueKind::Durable | QueueKind::Shared => Queue::Durable,
                 }
             });
             // A remote plugin keeps its state wherever it runs.
@@ -1189,7 +1445,17 @@ impl Service {
             let Ok(scene) = conn.get_scene(&id).await else {
                 continue; // deleted meanwhile
             };
-            let mut needs = self.needs_in(conn, Store::Live, &id, &scene.groups).await?;
+            let mut needs = self
+                .needs_in(conn, Store::Live, &id, &scene.groups, None)
+                .await?;
+            if scene.defaults.is_cool() {
+                needs.cool = Some(
+                    self.cool_needs_in(conn, Store::Live, &id, &scene.groups, &scene.defaults)
+                        .await?,
+                );
+            }
+            needs.tags = scene.defaults.tags.iter().cloned().collect();
+            needs.layout = crate::modules::slots::Layout::of(scene.defaults.partitioning.as_ref());
             needs.mobility = self
                 .mobility_in(conn, Store::Live, &id, &scene.defaults)
                 .await?;
@@ -1238,6 +1504,24 @@ impl Service {
         others: &mut Enabled,
     ) -> Result<SceneCheck, ServiceError> {
         let mut check = SceneCheck::default();
+        let layout = crate::modules::slots::Layout::of(defaults.partitioning.as_ref());
+        // Several hosts run it at once (cluster mode).
+        let spread = crate::modules::cluster::enabled() && layout.max_hosts > 1;
+        if spread {
+            check.warnings.push(format!(
+                "defaults.partitioning: up to {} instances run the scene at once, each its \
+                 share of its {} slots; when a slot moves to another instance, the events \
+                 queued for it in memory are lost",
+                layout.max_hosts, layout.slots
+            ));
+        }
+        if defaults.is_cool() && !crate::modules::cluster::enabled() {
+            check.warnings.push(
+                "defaults.mode: cool takes effect in a cluster; this server runs the scene whole, \
+                 as a hot scene (one of each node)"
+                    .into(),
+            );
+        }
         let mut tunnel_world = None;
         let rows = conn.list_nodes(store, scene_id).await?;
         let node_ids: BTreeSet<String> = rows.iter().map(|r| r.id.clone()).collect();
@@ -1338,6 +1622,21 @@ impl Service {
                 check.problems.push(format!("{label}: {problem}"));
             }
             let rules = NodeRules::of(&plugin).map_err(ServiceError::Unknown)?;
+            let (problems, warnings) =
+                self.partition_notes(&node, &plugin, &rules, defaults, spread);
+            check
+                .problems
+                .extend(problems.into_iter().map(|p| format!("{label}: {p}")));
+            check
+                .warnings
+                .extend(warnings.into_iter().map(|w| format!("{label}: {w}")));
+            let (problems, warnings) = cool_notes(&node, &plugin, &rules, defaults);
+            check
+                .problems
+                .extend(problems.into_iter().map(|p| format!("{label}: {p}")));
+            check
+                .warnings
+                .extend(warnings.into_iter().map(|w| format!("{label}: {w}")));
             let (problems, warnings) = inject_notes(&node.node_type, &node.config, &rules);
             check
                 .problems
@@ -1654,6 +1953,7 @@ impl Service {
                 preflight_retry: None,
                 failed_update: None,
                 drain: None,
+                partition: None,
             });
         Ok((scene, status))
     }
@@ -2113,9 +2413,11 @@ impl Service {
         &self,
         nodes: &[Node],
         edges: &[(String, String)],
-        scene_durable: Option<bool>,
+        scene: &SceneDefaults,
         spill_default: bool,
     ) -> BTreeMap<String, NodeQueueView> {
+        // A cool scene in a cluster: its nodes' queues are shared.
+        let cool = scene.is_cool() && crate::modules::cluster::enabled();
         use crate::modules::director::queue::QueueKind;
         let ids: Vec<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
         let pairs: Vec<(&str, &str)> = edges
@@ -2136,10 +2438,17 @@ impl Service {
                 crate::modules::supervisor::QueueSpec::resolve(&node.config.runtime, &defaults);
             let (kind, when_full) = crate::modules::director::running::effective_queue(
                 &spec,
-                scene_durable,
+                scene.durable,
                 spill_default,
                 cyclic.contains(node.id.as_str()),
             );
+            let subscription = node.plugin_id == crate::modules::catch::CATCH
+                || crate::modules::tunnel::is_tunnel(&node.plugin_id);
+            let kind = if cool && !subscription {
+                QueueKind::Shared
+            } else {
+                kind
+            };
             out.insert(
                 node.id.clone(),
                 NodeQueueView {
@@ -2147,12 +2456,135 @@ impl Service {
                         QueueKind::Memory => QueueKindView::Memory,
                         QueueKind::Spill => QueueKindView::Spill,
                         QueueKind::Durable => QueueKindView::Durable,
+                        QueueKind::Shared => QueueKindView::Shared,
                     },
                     when_full,
                 },
             );
         }
         out
+    }
+
+    /// A node of a partitioned scene: its key, and (`spread`: several
+    /// instances run the scene at once) what can't run that way yet.
+    fn partition_notes(
+        &self,
+        node: &Node,
+        plugin: &Plugin,
+        rules: &NodeRules,
+        defaults: &SceneDefaults,
+        spread: bool,
+    ) -> (Vec<String>, Vec<String>) {
+        use crate::modules::plugin::node_rules::Side;
+        let (mut problems, mut warnings) = (vec![], vec![]);
+        let partition = node.config.partition.clone().unwrap_or_default();
+        let keyed = !partition.key.is_empty();
+        if node.config.partition.is_some() && defaults.partitioning.is_none() {
+            warnings.push(
+                "config.partition: the scene isn't partitioned (defaults.partitioning), so it's \
+                 ignored"
+                    .into(),
+            );
+        }
+        let any_key = keyed
+            || partition.constant.is_some()
+            || partition.template.is_some()
+            || partition.lua.is_some();
+        if any_key && node.node_type == "SINK" {
+            problems.push("config.partition: a sink produces no events to key".into());
+        }
+        if keyed
+            && defaults.partitioning.is_some()
+            && let Ok(Some(schema)) = rules.node_schema(Side::Out, &node.config.launch_args)
+        {
+            for (i, path) in partition.paths().iter().enumerate() {
+                if let Err(e) = path.resolve(&schema) {
+                    problems.push(format!(
+                        "config.partition.key[{i}]: not in its output's schema: {e}"
+                    ));
+                }
+            }
+        }
+        if !spread {
+            return (problems, warnings);
+        }
+        if node.config.launch == crate::modules::node_config::LaunchMode::Remote {
+            problems.push(
+                "a remote node can't be in a scene that several instances run at once (it \
+                 connects to one of them)"
+                    .into(),
+            );
+        }
+        if let Some(problem) = plugin
+            .parsed_manifest()
+            .and_then(|m| spread_state_problem(&m, &node.config.launch_args))
+        {
+            problems.push(problem);
+        }
+        if node.plugin_id == crate::modules::tunnel::SINK {
+            problems.push(
+                "a tunnel sink can't be in a scene that several instances run at once yet".into(),
+            );
+        }
+        let (declared, _) = crate::modules::reservations::declared(
+            &rules.spec,
+            &node.config.launch_args,
+            &crate::modules::reservations::Scope::Remote,
+        );
+        if declared.iter().any(|d| {
+            d.resource.resource_type == crate::modules::reservations::ResourceType::Location
+        }) {
+            problems.push(
+                "it reserves a location, which only one instance can hold: not in a scene that \
+                 several instances run at once"
+                    .into(),
+            );
+        }
+        let manifest = plugin.parsed_manifest();
+        let declared = manifest.as_ref().and_then(|m| m.partitioning);
+        let filter_keys = manifest
+            .as_ref()
+            .map(|m| m.filter_keys())
+            .unwrap_or_default();
+        let run = crate::modules::slots::run_of(
+            &partition,
+            &node.node_type,
+            &node.plugin_id,
+            declared,
+            &filter_keys,
+        );
+        if declared == Some(flwrs_plugin::package::Partitioning::Filtered)
+            && partition.run != Some(crate::modules::slots::RunOn::OneHost)
+            && run.one_host
+            && (partition.template.is_some() || partition.lua.is_some())
+        {
+            warnings.push(format!(
+                "config.partition.{}: its plugin can't filter its input by this kind of key                  (manifest `filter_keys`), so it runs on one instance",
+                if partition.lua.is_some() { "lua" } else { "template" }
+            ));
+        }
+        let has_key = any_key;
+        if node.node_type == "SOURCE" && !has_key && node.plugin_id != crate::modules::catch::CATCH
+        {
+            warnings.push(if run.one_host {
+                "config.partition.key: none, so its events (it runs on one instance) all stay \
+                 there"
+                    .to_string()
+            } else {
+                "config.partition.key: none, so each instance's share of its events stays where \
+                 it was produced"
+                    .to_string()
+            });
+        }
+        if crate::modules::slots::may_read_twice(&node.node_type, &node.plugin_id, run, declared) {
+            warnings.push(
+                "config.partition.run: every host, but its plugin doesn't say each instance gets \
+                 its own share of the input (manifest `partitioning`): every instance may read \
+                 the same events"
+                    .into(),
+            );
+        }
+        (problems, warnings)
     }
 
     /// A spill or durable queue naming a store this server doesn't have
@@ -2179,19 +2611,23 @@ impl Service {
             &manifest_defaults,
         );
         let (kind, _) = effective_queue(&spec, defaults.durable, spill.default_enabled, false);
-        if kind == QueueKind::Memory {
-            return None;
+        // A cool scene's nodes share one queue each (in a cluster; a single
+        // server runs it as a hot one).
+        let kind = if defaults.is_cool() && crate::modules::cluster::enabled() {
+            QueueKind::Shared
+        } else {
+            kind
+        };
+        let store = effective_store(kind, &spec, defaults, &spill.stores)?;
+        match spill.stores.get(&store) {
+            Err(e) => Some(format!("queue store: {e}")),
+            Ok(backend) if kind == QueueKind::Spill && backend.is_broker() => Some(format!(
+                "queue store: store \"{store}\" is a message broker, and a spill queue needs \
+                 a database or file store (runtime.queue.spill_store, the scene's \
+                 defaults.spill_queue_store or [director] spill_queue_store)"
+            )),
+            Ok(_) => None,
         }
-        let store = effective_store(
-            &spec,
-            defaults.queue_store.as_deref(),
-            spill.stores.default_store(),
-        );
-        spill
-            .stores
-            .get(&store)
-            .err()
-            .map(|e| format!("queue store: {e}"))
     }
 
     /// A tunnel node whose transport is a log in a store the director
@@ -3102,6 +3538,8 @@ pub(crate) struct SceneRow {
 pub(crate) struct SceneLabel {
     pub name: String,
     pub mobility: Option<super::mobility::SceneMobility>,
+    /// How it runs in a cluster (`defaults.mode`).
+    pub mode: crate::modules::slots::SceneMode,
 }
 
 /// What [`Service::check`] found.
@@ -3274,7 +3712,7 @@ pub(super) async fn unchanged_since(
 fn placement_problem(
     needs: &Needs,
     here: &flwrs_plugin::package::Capabilities,
-    placement: Option<crate::modules::cluster::Placement>,
+    placement: Option<&crate::modules::cluster::Placement>,
 ) -> Option<String> {
     match placement.filter(|p| !p.members.is_empty()) {
         Some(placement) => nowhere(needs, &placement.members, Some(&placement.features)),
@@ -4094,6 +4532,189 @@ pub(crate) mod tests {
         assert!(!listen_clash("127.0.0.1:8080", "127.0.0.1:8081"));
         assert!(!listen_clash("127.0.0.1:0", "127.0.0.1:0"));
         assert!(listen_clash("host:1", "host:1") && !listen_clash("host:1", "other:1"));
+    }
+
+    #[tokio::test]
+    async fn partition_keys_are_checked() {
+        let f = fixture().await;
+        let scene = f.scene().await;
+        let keyed = |key: &[&str]| {
+            json!({
+                "launch": "local",
+                "partition": {"key": key},
+                "launch_args": {"schemas": {"in": {"fields": [{"key": "text", "type": "STRING"}]}}},
+            })
+        };
+        f.node(&scene.id, "test-script", keyed(&["text"])).await;
+        let check = f.service.check(&scene.id).await.unwrap();
+        assert!(
+            check
+                .warnings
+                .iter()
+                .any(|w| w.contains("the scene isn't partitioned")),
+            "{check:?}"
+        );
+        // A malformed path is refused when saved.
+        let refused = f
+            .service
+            .create_node(&scene.id, node_input("test-script", keyed(&["a..b"])))
+            .await;
+        assert!(
+            matches!(&refused, Err(ServiceError::Invalid(d)) if d.iter().any(|d| d.contains("partition.key[0]"))),
+            "{refused:?}"
+        );
+        let input = SceneInput {
+            name: scene.name.clone(),
+            defaults: crate::modules::node_config::SceneDefaults {
+                partitioning: Some(serde_json::from_value(json!({"slots": 8})).unwrap()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        f.service.update_scene(&scene.id, &input).await.unwrap();
+        f.node(&scene.id, "test-script", keyed(&["nope"])).await;
+        f.node(
+            &scene.id,
+            "test-sink",
+            json!({"launch": "local", "partition": {"key": ["text"]}}),
+        )
+        .await;
+        let check = f.service.check(&scene.id).await.unwrap();
+        let about_keys: Vec<&String> = check
+            .problems
+            .iter()
+            .filter(|p| p.contains("config.partition"))
+            .collect();
+        assert_eq!(about_keys.len(), 2, "{check:?}");
+        assert!(
+            about_keys
+                .iter()
+                .any(|p| p.contains("not in its output's schema"))
+        );
+        assert!(
+            about_keys
+                .iter()
+                .any(|p| p.contains("a sink produces no events"))
+        );
+        assert!(
+            !check
+                .warnings
+                .iter()
+                .any(|w| w.contains("isn't partitioned"))
+        );
+    }
+
+    #[tokio::test]
+    async fn cool_scenes_are_checked() {
+        let f = fixture().await;
+        let scene = f.scene().await;
+        f.node(
+            &scene.id,
+            "test-sink",
+            json!({"launch": "local", "replicas": {"min": 2}}),
+        )
+        .await;
+        // Hot: replicas mean nothing.
+        let check = f.service.check(&scene.id).await.unwrap();
+        assert!(
+            check
+                .warnings
+                .iter()
+                .any(|w| w.contains("config.replicas and config.delivery")),
+            "{check:?}"
+        );
+        let input = SceneInput {
+            name: scene.name.clone(),
+            defaults: crate::modules::node_config::SceneDefaults {
+                mode: Some(crate::modules::slots::SceneMode::Cool),
+                replicas: Some(crate::modules::cool::Replicas {
+                    min: 3,
+                    max: None,
+                    target_backlog: None,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        f.service.update_scene(&scene.id, &input).await.unwrap();
+        f.node(&scene.id, "test-source", json!({"launch": "local"}))
+            .await;
+        f.node(
+            &scene.id,
+            "test-sink",
+            json!({"launch": "local", "partition": {"run": "every_host"}}),
+        )
+        .await;
+        let check = f.service.check(&scene.id).await.unwrap();
+        // A single server runs it whole.
+        assert!(
+            check
+                .warnings
+                .iter()
+                .any(|w| w.contains("defaults.mode: cool takes effect")),
+            "{check:?}"
+        );
+        // Three replicas of a source that can't share its input (the
+        // scene's default), and a partition setting.
+        assert!(
+            check
+                .problems
+                .iter()
+                .any(|p| p.contains("config.replicas: 3") && p.contains("same events")),
+            "{check:?}"
+        );
+        assert!(
+            !check
+                .problems
+                .iter()
+                .any(|p| p.contains("config.partition")),
+            "a key is allowed: {check:?}"
+        );
+        assert!(
+            check
+                .warnings
+                .iter()
+                .any(|w| w.contains("config.partition.run: a cool scene's nodes")),
+            "{check:?}"
+        );
+        // Partitioning a cool scene is refused.
+        let refused = f
+            .service
+            .update_scene(
+                &scene.id,
+                &SceneInput {
+                    defaults: crate::modules::node_config::SceneDefaults {
+                        partitioning: Some(serde_json::from_value(json!({"slots": 8})).unwrap()),
+                        ..input.defaults.clone()
+                    },
+                    ..input.clone()
+                },
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(ServiceError::Invalid(_))),
+            "{refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_and_a_constant_are_refused_together() {
+        let f = fixture().await;
+        let scene = f.scene().await;
+        let refused = f
+            .service
+            .create_node(
+                &scene.id,
+                node_input(
+                    "test-source",
+                    json!({"launch": "local", "partition": {"key": ["x"], "constant": "c"}}),
+                ),
+            )
+            .await;
+        assert!(
+            matches!(&refused, Err(ServiceError::Invalid(d)) if d.iter().any(|d| d.contains("not several"))),
+            "{refused:?}"
+        );
     }
 
     #[tokio::test]

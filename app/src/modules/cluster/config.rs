@@ -48,6 +48,14 @@ pub(crate) struct ClusterConfig {
     /// digits, `.`, `_`, `-` and `/`, values of letters, digits, `.`, `_`
     /// and `-`, at most 63 characters each.
     pub labels: BTreeMap<String, String>,
+    /// What this instance takes only from scenes that tolerate it (their
+    /// `placement` groups' `tolerations`): `[{key, value, effect}]`, effect
+    /// `no_schedule` (nothing new placed here), `prefer_no_schedule` (only
+    /// when nowhere else fits) or `no_execute` (also moves untolerating
+    /// scenes off). The start value: the API and the Cluster page change
+    /// them at run time.
+    #[schema(value_type = Vec<Object>)]
+    pub taints: Vec<flwrs_types::groups::Taint>,
     /// How long a lease lasts without a renewal (on the database's clock):
     /// roughly how long an instance's work waits to be taken over after it
     /// dies. At least `3s`.
@@ -84,6 +92,68 @@ pub(crate) struct ClusterConfig {
     /// `[cluster.rebalance]`: moving running scenes to even the load out.
     /// Read by the assigner (set it alike on every instance).
     pub rebalance: RebalanceConfig,
+    /// `[cluster.autoscale]`: cool scenes' replica counts following their
+    /// nodes' backlogs. Read by the assigner (set it alike on every instance).
+    pub autoscale: AutoscaleConfig,
+}
+
+/// `[cluster.autoscale]`: how cool scenes' nodes with a `replicas.max` above
+/// their `min` scale. A node's backlog (the events waiting in its shared
+/// queue) over its target per replica adds replicas at once (up to `max`);
+/// one below it for `scale_down_after` removes one (down to `min`).
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, utoipa::ToSchema)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct AutoscaleConfig {
+    /// Events waiting per replica that a node aims at, for nodes (and
+    /// scenes) that don't set `replicas.target_backlog`. At least 1.
+    pub target_backlog: u64,
+    /// How long a node's backlog must stay below what one replica fewer
+    /// would handle before it loses one (and again before the next).
+    pub scale_down_after: String,
+}
+
+impl Default for AutoscaleConfig {
+    fn default() -> Self {
+        Self {
+            target_backlog: 100,
+            scale_down_after: "5m".into(),
+        }
+    }
+}
+
+/// `[cluster.autoscale]`, checked.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AutoscaleSettings {
+    pub target_backlog: u64,
+    pub scale_down_after: Duration,
+}
+
+impl AutoscaleConfig {
+    /// Checked, every problem reported.
+    pub(crate) fn resolve(&self, problems: &mut Vec<String>) -> Option<AutoscaleSettings> {
+        let before = problems.len();
+        if self.target_backlog == 0 {
+            problems.push("[cluster.autoscale] target_backlog: at least 1".into());
+        }
+        let down = match parse_duration(&self.scale_down_after) {
+            Ok(d) if d >= Duration::from_secs(1) => Some(d),
+            Ok(_) => {
+                problems.push("[cluster.autoscale] scale_down_after: at least 1s".into());
+                None
+            }
+            Err(e) => {
+                problems.push(format!("[cluster.autoscale] scale_down_after: {e}"));
+                None
+            }
+        };
+        if problems.len() > before {
+            return None;
+        }
+        Some(AutoscaleSettings {
+            target_backlog: self.target_backlog,
+            scale_down_after: down?,
+        })
+    }
 }
 
 /// `[cluster.rebalance] mode`.
@@ -273,6 +343,7 @@ impl Default for ClusterConfig {
             secret: None,
             secret_file: None,
             labels: BTreeMap::new(),
+            taints: vec![],
             lease_ttl: "15s".into(),
             lease_renew_every: "5s".into(),
             check_every: "5s".into(),
@@ -282,6 +353,7 @@ impl Default for ClusterConfig {
             remote_plugins: RemotePluginsConfig::default(),
             capacity: CapacityConfig::default(),
             rebalance: RebalanceConfig::default(),
+            autoscale: AutoscaleConfig::default(),
         }
     }
 }
@@ -350,6 +422,7 @@ pub(crate) struct ClusterSettings {
     pub instance_id: String,
     pub secret: Vec<u8>,
     pub labels: BTreeMap<String, String>,
+    pub taints: Vec<flwrs_types::groups::Taint>,
     pub lease_ttl: Duration,
     pub renew_every: Duration,
     pub check_every: Duration,
@@ -368,6 +441,8 @@ pub(crate) struct ClusterSettings {
     pub capacity: CapacityConfig,
     /// `[cluster.rebalance]`, checked.
     pub rebalance: RebalanceSettings,
+    /// `[cluster.autoscale]`, checked.
+    pub autoscale: AutoscaleSettings,
 }
 
 /// `[cluster.files]`, checked: the location's own settings (checked, read
@@ -579,6 +654,7 @@ impl ClusterConfig {
         }
         problems.extend(self.capacity.problems());
         let rebalance = self.rebalance.resolve(&mut problems);
+        let autoscale = self.autoscale.resolve(&mut problems);
         let id = env.instance_id.map(|v| (INSTANCE_ID_ENV, v)).or_else(|| {
             self.instance_id
                 .clone()
@@ -607,6 +683,7 @@ impl ClusterConfig {
                 ));
             }
         }
+        problems.extend(taint_problems(&self.taints, "[cluster] taints"));
         let mut duration = |key: &str, text: &str| match parse_duration(text) {
             Ok(d) => Some(d),
             Err(e) => {
@@ -669,6 +746,10 @@ impl ClusterConfig {
                     "{} \"{}\" is a SQLite store: cluster mode needs stores every instance shares (Postgres, MySQL / MariaDB)",
                     used.setting, used.store
                 )),
+                Ok("nats" | "kafka") if used.setting.starts_with("[db.") => problems.push(format!(
+                    "{} \"{}\" is a message broker: a database needs Postgres or MySQL / MariaDB",
+                    used.setting, used.store
+                )),
                 Ok(_) => {}
                 Err(e) => problems.push(format!("{}: {e}", used.setting)),
             }
@@ -710,6 +791,7 @@ impl ClusterConfig {
             Some(advertise),
             Some(files),
             Some(rebalance),
+            Some(autoscale),
         ) = (
             instance_id,
             secret,
@@ -721,6 +803,7 @@ impl ClusterConfig {
             advertise,
             files,
             rebalance,
+            autoscale,
         )
         else {
             unreachable!("a part that didn't resolve reported a problem");
@@ -729,6 +812,7 @@ impl ClusterConfig {
             instance_id,
             secret,
             labels: self.labels,
+            taints: self.taints,
             lease_ttl,
             renew_every,
             check_every,
@@ -739,6 +823,7 @@ impl ClusterConfig {
             remote_plugins,
             capacity: self.capacity,
             rebalance,
+            autoscale,
         }))
     }
 
@@ -784,6 +869,35 @@ fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// What's wrong with a list of taints (the config's, or set through the
+/// API): keys as label names, values as label values, one taint per key and
+/// effect, at most 32.
+pub(crate) fn taint_problems(taints: &[flwrs_types::groups::Taint], from: &str) -> Vec<String> {
+    let mut problems = vec![];
+    let mut seen = std::collections::BTreeSet::new();
+    for t in taints {
+        if t.key.is_empty()
+            || !valid_label(&t.key, true)
+            || t.value.as_ref().is_some_and(|v| !valid_label(v, false))
+        {
+            problems.push(format!(
+                "{from}: {}: keys are 1–63 letters, digits, '.', '_', '-' and '/'; values up to 63 letters, digits, '.', '_' and '-'",
+                t.describe()
+            ));
+        }
+        if !seen.insert((t.key.as_str(), t.effect)) {
+            problems.push(format!(
+                "{from}: {} is there twice (one taint per key and effect)",
+                t.describe()
+            ));
+        }
+    }
+    if taints.len() > 32 {
+        problems.push(format!("{from}: at most 32"));
+    }
+    problems
 }
 
 fn valid_label(text: &str, name: bool) -> bool {
@@ -965,6 +1079,8 @@ mod tests {
                 store: "nope".into(),
                 backend: Err("unknown store \"nope\" (not in [stores])".into()),
             },
+            used("[director] spill_queue_store", "files", "sqlite"),
+            used("[director] durable_queue_store", "kafka", "kafka"),
         ];
         let mut config = on(None);
         config.secret = None;
@@ -984,9 +1100,36 @@ mod tests {
             "[db.main] store \"sqlite\" is a SQLite store",
             "[db.cluster] store \"pg\" isn't [db.main]'s",
             "unknown store",
+            "[director] spill_queue_store \"files\" is a SQLite store",
         ] {
             assert!(all.contains(expected), "{expected:?} in {problems:#?}");
         }
+        assert!(
+            !all.contains("durable_queue_store"),
+            "a broker holds durable queues"
+        );
+    }
+
+    #[test]
+    fn a_database_is_never_a_broker() {
+        let stores = [
+            used("[db.main] store", "nats", "nats"),
+            used("[db.cluster] store", "nats", "nats"),
+            used("[director] cool_queue_store", "nats", "nats"),
+        ];
+        let problems = on(Some("a"))
+            .resolve(Env::default(), &stores, true)
+            .unwrap_err();
+        let all = problems.join("\n");
+        assert!(
+            all.contains("[db.main] store \"nats\" is a message broker"),
+            "{all}"
+        );
+        assert!(
+            all.contains("[db.cluster] store \"nats\" is a message broker"),
+            "{all}"
+        );
+        assert!(!all.contains("cool_queue_store"), "{all}");
     }
 
     #[test]
@@ -1013,6 +1156,24 @@ mod tests {
             toml::from_str("[capacity]\nbasis = \"limit\"\ncores = 1.5\n").unwrap();
         assert_eq!(config.capacity.basis, CapacityBasis::Limit);
         assert_eq!(config.capacity.cores, Some(1.5));
+    }
+
+    #[test]
+    fn autoscale_values_are_checked() {
+        let mut problems = vec![];
+        let settings = AutoscaleConfig::default().resolve(&mut problems).unwrap();
+        assert_eq!(settings.target_backlog, 100);
+        assert_eq!(settings.scale_down_after, Duration::from_secs(300));
+        let bad = AutoscaleConfig {
+            target_backlog: 0,
+            scale_down_after: "0s".into(),
+        };
+        assert!(bad.resolve(&mut problems).is_none());
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        let config: ClusterConfig =
+            toml::from_str("[autoscale]\ntarget_backlog = 20\nscale_down_after = \"1m\"\n")
+                .unwrap();
+        assert_eq!(config.autoscale.target_backlog, 20);
     }
 
     #[test]

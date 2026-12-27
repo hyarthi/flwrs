@@ -20,6 +20,7 @@ Complete configs for common set-ups, in [`config-examples/`](config-examples/). 
 | [`postgres.toml`](config-examples/postgres.toml) | The main database and node queues on Postgres. |
 | [`mysql.toml`](config-examples/mysql.toml) | The same on MySQL or MariaDB. |
 | [`mixed-stores.toml`](config-examples/mixed-stores.toml) | The main database on Postgres, queue files on a fast local disk. |
+| [`brokers.toml`](config-examples/brokers.toml) | Durable queues on Kafka (or NATS JetStream), the rest on Postgres. |
 | [`remote-plugins.toml`](config-examples/remote-plugins.toml) | Plugins on other machines connecting over TLS (tokens or client certificates), and remote configurator endpoints. |
 | [`telemetry.toml`](config-examples/telemetry.toml) | Stats exported to an OpenTelemetry collector and kept in local files. |
 | [`cluster.toml`](config-examples/cluster.toml) | One instance of a cluster: every store on a shared Postgres server, the instance id and address from the environment, the cluster secret from a file. |
@@ -92,7 +93,7 @@ Plugins' logs (their `LogEvent`s, stdout and stderr) go to this log too, tagged 
 
 ## Stores
 
-Where data lives is set per feature through named stores. A store called `sqlite` (SQLite files, in the working directory) always exists; `[stores.<name>]` defines more, or replaces it. The features that use stores name one: the main database (`[db.main] store`) and node queues (`[director] queue_store`, a scene's `defaults.queue_store`, a node's `runtime.queue.store`). Several features can share a store: each keeps its own tables (in Postgres, its own schema; in MySQL / MariaDB, its own database).
+Where data lives is set per feature through named stores. A store called `sqlite` (SQLite files, in the working directory) always exists; `[stores.<name>]` defines more, or replaces it. The features that use stores name one: the main database (`[db.main] store`) and node queues (`[director] queue_store` and the stores per kind of queue, `spill_queue_store`, `durable_queue_store`, `cool_queue_store`, which scenes' `defaults` and nodes' `runtime.queue` can set too: see [`[director]`](#director)). Several features can share a store: each keeps its own tables (in Postgres, its own schema; in MySQL / MariaDB, its own database).
 
 `backend = "sqlite"`:
 
@@ -126,6 +127,37 @@ Where data lives is set per feature through named stores. A store called `sqlite
 | `max_connections` | `10` | Connections per feature using the store (the main DB, the queues). |
 | `connect_timeout_ms` | `10000` | How long to wait for a connection to open. |
 
+`backend = "nats"` (builds with the `nats` feature, part of the `single` build and up): a NATS server with JetStream (2.10 or newer). It holds durable queues and cool scenes' shared queues, never spill queues or a database:
+
+| Key | Default | What it does |
+|---|---|---|
+| `url` | required | Where to connect: `nats://host:4222` (`tls://` for TLS from the start); several separated by commas. |
+| `credentials_file` | none | A credentials file (`.creds`: a user JWT and its NKey seed). |
+| `token`, `token_file` | none | A token, or a file holding it. A secret. |
+| `user`, `password`, `password_file` | none | A user name and its password. A secret. |
+| `tls` | `"verify_full"` | `verify_full`: TLS required, the server's certificate checked against `ca` (or the public roots) and its name. `disable`: plain TCP. |
+| `ca`, `client_cert`, `client_key` | none | As for Postgres. |
+| `stream_prefix` | `"flwrs"` | The start of every stream's name the store makes (a stream per node queue, dropped with it). |
+| `replicas` | `1` | Copies of each stream the JetStream cluster keeps (1, 3 or 5). |
+| `connect_timeout_ms` | `10000` | How long to wait for the connection to open. |
+
+`backend = "kafka"` (builds with the `kafka` feature, part of the `single` build and up): Kafka 3.0 or newer (KRaft or ZooKeeper; cool scenes' shared delivery uses share groups on 4.2 and newer). Like NATS, durable and shared queues only:
+
+| Key | Default | What it does |
+|---|---|---|
+| `bootstrap` | required | Brokers to start from (`["kafka-0:9092", …]`). |
+| `tls` | `"verify_full"` | `verify_full`: TLS, the brokers' certificates checked against `ca` (or the public roots) and their names. `disable`: plain TCP. |
+| `ca`, `client_cert`, `client_key` | none | As for Postgres. |
+| `sasl` | none | `{ mechanism = "plain" \| "scram_sha256" \| "scram_sha512", username, password \| password_file }`. The password is a secret. |
+| `topic_prefix` | `"flwrs"` | The start of every topic's name the store makes (a topic per node queue, dropped with it). |
+| `partitions` | `16` | Partitions of a cool node's topic with shared delivery. On brokers without share groups the replicas split them, so it's also the most replicas that take part. |
+| `replication_factor` | the brokers' default | Copies of each partition. |
+| `connect_timeout_ms` | `10000` | How long to wait for a connection to open. |
+
+The user needs the right to create and delete topics, write to them transactionally (a durable queue's transactional id is its topic's name: a new owner fences out the old one), delete records, and, for share groups, alter a group's configuration (each topic's group, `flwrs-<topic>`, starts from its earliest record).
+
+A broker store keeps its bookkeeping in the **queue ledger**, a few tables beside the cluster database in cluster mode, else beside the main database: the queues it made, scenes' fences (so a former owner's writes are refused, as in a database store), acknowledgements that came out of order (Kafka: a queue's committed offset follows its oldest event not acknowledged, and what's behind it is deleted), and broadcast readers' places.
+
 A MySQL database plays the part of a Postgres schema: each feature keeps its tables in a database of its own (`[db.main] schema`, `[director] queue_schema`), created when missing (`utf8mb4`, binary collation), so the user needs the right to create databases, or one made for it. MySQL's DDL isn't transactional: a main DB migration that fails halfway can leave part of its changes behind (each script is undone by its `down` script where it can be).
 
 Writers take turns per schema in every backend (SQLite's single writer; a transaction-scoped advisory lock in Postgres; a locked row in MySQL), so servers can share a Postgres or MySQL server as long as each has its own schemas or databases.
@@ -146,11 +178,12 @@ Cluster mode: several servers sharing a Postgres or MySQL / MariaDB server (the 
 
 | Key | Default | What it does |
 |---|---|---|
-| `enabled` | `false` | Cluster mode. Every store the server uses must then be one every instance shares: the start is refused while `[db.main]`, `[db.cluster]` or `[director] queue_store` names a SQLite store, and SQLite stores can't hold node queues. |
+| `enabled` | `false` | Cluster mode. Every store the server uses must then be one every instance shares: the start is refused while `[db.main]`, `[db.cluster]` or a `[director]` queue store setting (`queue_store`, `spill_queue_store`, `durable_queue_store`, `cool_queue_store`) names a SQLite store, or a database names a message broker; SQLite stores can't hold node queues. |
 | `instance_id` | none | This instance's id, unique in the cluster: letters, digits, `.`, `_` and `-`, at most 128 characters. `FLWRS_INSTANCE_ID` overrides it (e.g. set from a pod's name). Required in cluster mode; there's no default, since host names aren't reliably unique in containers. An instance whose id another live instance holds waits (not ready) until that one stops, and says so in its log and the cluster's issues. |
 | `secret` | none | The secret instances sign their messages to each other with: 16 bytes or more, the same on every instance. Prefer `secret_file` or `FLWRS_CLUSTER_SECRET`. Required in cluster mode. |
 | `secret_file` | none | A file holding the secret (surrounding whitespace ignored). |
-| `labels` | `{}` | This instance's labels, `name = "value"` (names: letters, digits, `.`, `_`, `-`, `/`; values: letters, digits, `.`, `_`, `-`; at most 63 characters each). Listed with the instance; placement will use them. |
+| `labels` | `{}` | This instance's labels, `name = "value"` (names: letters, digits, `.`, `_`, `-`, `/`; values: letters, digits, `.`, `_`, `-`; at most 63 characters each). Listed with the instance; scenes' `placement` groups require or prefer them ([placement rules](cluster.md#placement-rules)). |
+| `taints` | `[]` | What this instance takes only from scenes that tolerate it: `[{ key = "gpu", value = "a100", effect = "no_schedule" }]` (`value` optional; `effect` `no_schedule`: only tolerating scenes are placed here, those already here stay; `no_execute`: also moves scenes off that don't tolerate it; `prefer_no_schedule`: taken last). Keys and values as labels'; one taint per key and effect, at most 32. The start value: taints set through the API (`PUT /api/cluster/instances/by-id/{id}/taints`) replace it until dropped ([placement rules](cluster.md#placement-rules)). |
 | `lease_ttl` | `"15s"` | How long a lease lasts without a renewal, on the database's clock (at least `3s`): roughly how long a dead instance's work waits to be taken over. Each instance takes its leases as gone a little earlier (a fifth of this, at most 2 s), so it stops before another can start. Also how long one of the server's database sessions may sit idle inside a transaction before the database ends it. |
 | `lease_renew_every` | `"5s"` | How often leases are renewed and the heartbeat written; at most a third of `lease_ttl`. |
 | `check_every` | `"5s"` | How often the cluster's change counter is read, as a backup for change notices that got lost. |
@@ -210,6 +243,15 @@ Moving scenes between instances as their loads drift apart ([rebalancing](cluste
 | `sustain` | `"2m"` | How long the gap must last before a move is made. |
 | `cooldown` | `"30m"` | A scene placed, moved or put back this recently isn't moved. |
 | `max_moves` | `1` | Moves at most per round (1–100). |
+
+### `[cluster.autoscale]`
+
+How cool scenes' nodes whose `replicas.max` is above their `min` scale ([autoscaling](cluster.md#autoscaling)). The assigner reads it from its own config, so set it the same on every instance. Every key is optional.
+
+| Key | Default | What it does |
+|---|---|---|
+| `target_backlog` | `100` | Events waiting in a node's shared queue per replica that it aims at, for nodes and scenes that don't set `replicas.target_backlog`; at least 1. |
+| `scale_down_after` | `"5m"` | How long a node's backlog must stay low enough for one replica fewer before it loses one, and again before each next one; at least `1s`. |
 
 ### `[cluster.files]`
 
@@ -285,11 +327,14 @@ Runs the enabled scenes: their nodes, queues and routing.
 | Key | Default | What it does |
 |---|---|---|
 | `max_hops` | `32` | An event is dropped once it has been handed over this many times, which stops runaway loops in scenes with cycles. Scenes can set their own (`max_hops`, 1–10 000). |
-| `queue_store` | `"sqlite"` | The store spill and durable queues keep their events in, for nodes and scenes that don't name one. |
+| `queue_store` | `"sqlite"` | The store node queues keep their events in (spill, durable and cool scenes' shared queues), unless a store for their kind is set (below). |
+| `spill_queue_store` | none | The store of spill queues: a database or file store, never a message broker. Also where tunnel logs and plugins' state go unless they name a store. |
+| `durable_queue_store` | none | The store of hot scenes' durable queues (and a single server's): a database, file or message broker store. |
+| `cool_queue_store` | none | Cluster mode: the store of cool scenes' shared queues: a database or message broker store. |
 | `spool_dir` | `"./scenes"` | File stores: where queue files go, `<spool_dir>/<scene-id>/<node-id>.<ulid>.db` (relative to the store's `dir`). Orphans (of deleted scenes and nodes) are removed when the director starts; durable queues' files stay until their node replays them. |
 | `queue_schema` | `"flwrs_queues"` | Postgres stores: the schema holding the queues' tables; MySQL / MariaDB stores: the database (created if missing; lowercase letters, digits and `_`). |
-| `queue_tables` | `"per_queue"` | Postgres and MySQL / MariaDB stores: `per_queue` gives each queue a table of its own, created and dropped with it (needs the right to create tables); `shared` keeps every queue's events in two shared tables, `durable_events` and `spill_events`, for a role without that right (an administrator can make them beforehand). |
-| `tunnel_store` | `[director] queue_store`'s | The store tunnel logs go in (tunnel sinks with `transport.type = "log"`) unless the sink names one (`transport.store`). In cluster mode, not a SQLite store. |
+| `queue_tables` | `"per_queue"` | Postgres and MySQL / MariaDB stores: `per_queue` gives each queue a table of its own, created and dropped with it (needs the right to create tables); `shared` keeps every queue's events in shared tables, `durable_events` and `spill_events` (and cool scenes' shared queues in `pull_events`), for a role without that right (an administrator can make them beforehand). In `per_queue`, a cool scene's node's shared queue is a table `pull_<id>`, listed in `pull_queues`. |
+| `tunnel_store` | `[director] spill_queue_store`'s, else `queue_store`'s | The store tunnel logs go in (tunnel sinks with `transport.type = "log"`) unless the sink names one (`transport.store`). In cluster mode, not a SQLite store. |
 | `tunnel_schema` | `"flwrs_tunnels"` | Postgres stores: the schema holding tunnel logs (a registry `tunnels`, and two tables per tunnel: its events and its readers' places); MySQL / MariaDB stores: the database. SQLite stores keep a file per tunnel under `<spool_dir>/tunnels/`. |
 | `spill_default` | `false` | Spill to disk for nodes that don't say (`runtime.queue.spill.enabled`): a queue past its memory share goes on in its store instead of blocking or dropping. |
 | `memory_soft_inflight_bytes` | `134217728` (128 MiB) | The memory soft limit across all spilling queues: past it, their new events go to their stores. |
@@ -301,6 +346,8 @@ Runs the enabled scenes: their nodes, queues and routing.
 | `preflight_retry` | see below | How a scene waits out retryable pre-flight problems (state `WAITING`) before it starts or fails, whichever limit comes first: `max_attempts` (`10`), `max_wait` (`"5m"`), `initial_delay` (`"1s"`), `max_delay` (`"30s"`). Scenes can override each key in their `defaults`. |
 
 Memory and spill queues lose their events when the server stops; durable queues (`runtime.queue.durable`, or a scene's `defaults.durable`) replay theirs.
+
+A queue's store is picked by its kind: the setting for its kind at the node (`runtime.queue.spill_store`, `durable_store`, `cool_store`), the scene (`defaults.spill_queue_store`, `durable_queue_store`, `cool_queue_store`) and here, in that order; where none is set, the umbrella `queue_store` at the node (`runtime.queue.store`), the scene (`defaults.queue_store`) and here.
 
 ## `[scenes]`
 
@@ -328,7 +375,7 @@ The plugin registry. Installing a plugin installs code this server runs, so chan
 | `configure_max_response_bytes` | `1048576` (1 MiB) | The most a configurator's answer may hold. |
 | `remote_configurator_urls` | `[]` | URL prefixes that remote nodes' configurator endpoints, and the files they return, may be at. A prefix matches itself and what follows it after a `/` or `?`. Empty: remote configurators are off. |
 | `install_dir` | none | A folder of packages (ZIPs) installed at start-up: a plugin not installed yet is installed, one installed in an older version is upgraded, the rest are left alone. For bundles that ship the server with its plugins. |
-| `state_store` | `[director] queue_store`'s | The store that keeps the state of nodes set to keep it on the server ([plugin specification](plugin-spec.md#23-state)). In cluster mode, a Postgres or MySQL / MariaDB store (every instance shares it). |
+| `state_store` | `[director] spill_queue_store`'s, else `queue_store`'s | The store that keeps the state of nodes set to keep it on the server ([plugin specification](plugin-spec.md#23-state)). In cluster mode, a Postgres or MySQL / MariaDB store (every instance shares it). |
 | `state_dir` | `"./state"` | SQLite stores: the folder for the state files, one per node (`<state_dir>/<plugin id>/<node>.db`; relative to the store's `dir`). |
 | `state_schema_prefix` | `"flwrs_state"` | Postgres and MySQL / MariaDB stores: each plugin type's nodes are in a schema (database) `<prefix>_<plugin id>` (names over 63 bytes shortened with a hash), each node in tables of its own (`n_<hash>_state`, `_outbox`, `_meta`, listed in its `nodes` table), so one node's load doesn't slow another's. |
 | `state_max_keys` | `1000000` | The most keys a node may keep there. A commit that would go past it is refused; one that removes keys always goes through. |

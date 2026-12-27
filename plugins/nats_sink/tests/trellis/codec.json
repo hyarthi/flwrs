@@ -1,0 +1,13 @@
+{
+  "url": "${url}",
+  "subject": "${subject}.json",
+  "codec": {
+    "format": "json",
+    "record_schema": {
+      "fields": [
+        { "key": "id", "type": "U32" },
+        { "key": "name", "type": "STRING" }
+      ]
+    }
+  }
+}

@@ -71,6 +71,9 @@ pub(super) fn expected(node_id: &str, plugin_type: PluginType) -> ExpectedNode {
             node_dir: std::env::temp_dir().join("flwrs-hub-tests").join(node_id),
         },
         state: None,
+        slots: None,
+        filter_key: Default::default(),
+        replicated: false,
     }
 }
 
@@ -391,6 +394,24 @@ impl super::service::Redirector for FakeRedirector {
         }
     }
 
+    /// A replica of `sink` elsewhere: on the other hub.
+    async fn locate_replica(
+        &self,
+        _: &crate::modules::hub::wire::InitInfo,
+        _: &super::service::Transport,
+        _: &str,
+        _: &str,
+    ) -> super::service::Located {
+        match &self.to {
+            Some(_) => super::service::Located::Proxy(super::service::Proxy {
+                instance_id: "b".into(),
+                address: ("127.0.0.1".into(), 1),
+                reason: "a replica on b".into(),
+            }),
+            None => super::service::Located::Later("none".into()),
+        }
+    }
+
     /// Straight to the other hub, as cluster mode's proxy does over its
     /// channel.
     async fn proxy(
@@ -453,6 +474,40 @@ async fn plugins_are_passed_through_to_the_hub_that_runs_their_node() {
     stranger.send(&sink_init("sink", "wrong")).await;
     let shutdown: Shutdown = stranger.recv_msg().await;
     assert_eq!(shutdown.reason, "unknown instance id or wrong credentials");
+}
+
+#[tokio::test]
+async fn a_replicated_nodes_second_plugin_goes_to_another_replica() {
+    let b = start_hub(config()).await;
+    let a = start_hub(config()).await;
+    a.hub.set_redirector(std::sync::Arc::new(FakeRedirector {
+        to: Some(b.hub.clone()),
+    }));
+    b.hub.set_redirector(std::sync::Arc::new(FakeRedirector {
+        to: Some(a.hub.clone()),
+    }));
+    let replica = || ExpectedNode {
+        replicated: true,
+        ..expected("sink", PluginType::Sink)
+    };
+    let mut on_a = a.hub.expect(replica());
+    let mut on_b = b.hub.expect(replica());
+    // The first takes A's replica.
+    let (mut first, _) = connected_sink(&a.hub, &mut on_a).await;
+    // The second reaches A too (a load balancer), and is passed through to
+    // B's replica rather than replacing the first.
+    let (mut second, _) = connected_sink(&a.hub, &mut on_b).await;
+    assert!(on_a.is_connected() && on_b.is_connected());
+    on_a.sender().send_event(&data("to-a", None)).await.unwrap();
+    assert_eq!(first.recv().await.unwrap().code(), MsgCode::Event);
+    on_b.sender().send_event(&data("to-b", None)).await.unwrap();
+    assert_eq!(second.recv().await.unwrap().code(), MsgCode::Event);
+    // A third: B's replica is taken too, and it's never passed on twice:
+    // closed without a word, so it comes back later.
+    let mut third = FakePlugin::connect(&a.hub).await;
+    third.send(&sink_init("sink", TOKEN)).await;
+    assert!(third.recv().await.is_none(), "closed without Shutdown");
+    assert!(on_a.is_connected() && on_b.is_connected());
 }
 
 #[tokio::test]
@@ -748,6 +803,7 @@ async fn source_events_reach_the_link_and_oversized_ones_are_nacked() {
             seq,
             event,
             size,
+            ..
         } => {
             assert_eq!((id, seq, size), (conn_id, 2, body_len));
             assert_eq!(event.payload().unwrap(), text_payload("small"));
@@ -1502,6 +1558,8 @@ async fn sdk_plugin_round_trip_reconnect_and_shutdown() {
         hops: 3,
         origin_node_id: "src".into(),
         create_time: None,
+        partition_key: b"k".to_vec(),
+        partition_hash: Some(7),
     };
     let sender = link.sender();
     sender
@@ -2224,6 +2282,7 @@ mod state {
             }],
             outbox_id: outbox.into(),
             outbox_data: format!("out:{value}").into_bytes(),
+            slot: None,
         }
     }
 
@@ -2255,6 +2314,7 @@ mod state {
             .send(&StateGet {
                 request_id: 3,
                 keys: vec!["count".into(), "missing".into()],
+                slot: None,
             })
             .await;
         let result: StateResult = plugin.recv_msg().await;
@@ -2268,6 +2328,56 @@ mod state {
     }
 
     #[tokio::test]
+    async fn requests_naming_a_slot_are_fenced_by_it() {
+        use crate::modules::hub::slots::SceneSlots;
+        use flwrs_plugin::schema::protocol::SlotClaim;
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::modules::plugin_state::sqlite_at(dir.path().to_path_buf());
+        let hub = start_hub(config()).await;
+        let scene = SceneSlots::new();
+        scene.claim(4, 0, 2, 7);
+        let mut link = hub.hub.expect(ExpectedNode {
+            // Cluster mode: the node's fence set (its slots fence each).
+            state: Some(node_state(store.clone(), Some(7))),
+            slots: Some(scene.clone()),
+            filter_key: Default::default(),
+            ..expected("sink", PluginType::Sink)
+        });
+        let (mut plugin, _, _) = connected(
+            &hub.hub,
+            &mut link,
+            with_caps(
+                sink_init("sink", TOKEN),
+                &[Capability::State, Capability::Slots],
+            ),
+        )
+        .await;
+        let _: SlotClaim = plugin.recv_msg().await;
+        let in_slot = |id, slot| StateCommit {
+            slot: Some(slot),
+            ..commit(id, &format!("k{slot}"), "1", "")
+        };
+        plugin.send(&in_slot(1, 1)).await;
+        let result: StateResult = plugin.recv_msg().await;
+        assert_eq!(result.status, Status::Ok as i32, "{}", result.message);
+        // A slot not held here: refused before the store sees it.
+        plugin.send(&in_slot(2, 3)).await;
+        let result: StateResult = plugin.recv_msg().await;
+        assert_eq!(result.status, Status::NotHeld as i32);
+        // Slot 1's fence raised elsewhere: this instance's commits in it are
+        // fenced (and the plugin stopped).
+        let key = NodeKey {
+            plugin_id: "counter".into(),
+            scene_id: "scene".into(),
+            node_id: "sink".into(),
+        };
+        store.claim_slots(&key, &[(1, 9)]).await.unwrap();
+        plugin.send(&in_slot(3, 1)).await;
+        let result: StateResult = plugin.recv_msg().await;
+        assert_eq!(result.status, Status::Fenced as i32, "{}", result.message);
+    }
+
+    #[tokio::test]
     async fn state_is_off_for_a_node_that_keeps_none_on_the_server() {
         let hub = start_hub(config()).await;
         let mut link = hub.hub.expect(expected("sink", PluginType::Sink));
@@ -2278,6 +2388,7 @@ mod state {
             .send(&StateGet {
                 request_id: 1,
                 keys: vec!["k".into()],
+                slot: None,
             })
             .await;
         assert!(plugin.recv().await.is_none());
@@ -2313,4 +2424,114 @@ mod state {
         let shutdown: Shutdown = plugin.recv_msg().await;
         assert!(shutdown.reason.contains("epoch 2"), "{}", shutdown.reason);
     }
+}
+
+// --- slots ---
+
+#[tokio::test]
+async fn slots_are_claimed_stamped_and_released() {
+    use crate::modules::hub::slots::SceneSlots;
+    use flwrs_plugin::schema::protocol::{SlotClaim, SlotRange, SlotRelease, SlotReleased};
+    let hub = start_hub(config()).await;
+    let scene = SceneSlots::new();
+    scene.claim(4, 0, 2, 5);
+    let mut expected = expected("t", PluginType::Transform);
+    expected.slots = Some(scene.clone());
+    let mut link = hub.hub.expect(expected);
+    let (mut plugin, _, response) = connected(
+        &hub.hub,
+        &mut link,
+        with_caps(
+            init(PbPluginType::Transform, "t", TOKEN),
+            &[Capability::Acks, Capability::Slots],
+        ),
+    )
+    .await;
+    assert!(response.capabilities.contains(&(Capability::Slots as i32)));
+    // What it holds comes with the acceptance, before any event.
+    let claim: SlotClaim = plugin.recv_msg().await;
+    assert_eq!(
+        (claim.slots, claim.epoch, claim.ranges),
+        (4, 5, vec![SlotRange { from: 0, to: 2 }])
+    );
+    let keyed = |hash: u64| {
+        data(
+            "x",
+            Some(EventMetadata {
+                trace_id: "t".into(),
+                partition_hash: Some(hash),
+                ..Default::default()
+            }),
+        )
+    };
+    let sender = link.sender();
+    sender.send_event(&keyed(5)).await.unwrap();
+    let frame = plugin.recv().await.unwrap();
+    assert_eq!((frame.header.slot, frame.header.slot_epoch), (Some(1), 5));
+    // A new slot: claimed before its first event.
+    scene.claim(4, 2, 3, 6);
+    sender.send_event(&keyed(2)).await.unwrap();
+    let claim: SlotClaim = plugin.recv_msg().await;
+    assert_eq!(
+        (claim.epoch, claim.ranges),
+        (6, vec![SlotRange { from: 2, to: 3 }])
+    );
+    let frame = plugin.recv().await.unwrap();
+    assert_eq!((frame.header.slot, frame.header.slot_epoch), (Some(2), 6));
+    // New traces in a slot it names: refused unless held here.
+    let named = |seq: u64, slot: u32| FrameHeader {
+        code: MsgCode::Event as i32,
+        seq,
+        slot: Some(slot),
+        ..Default::default()
+    };
+    let body = Event {
+        payload: Some(text_payload("timer")),
+    }
+    .encode_to_vec();
+    plugin.send_raw(&named(1, 3), &body).await;
+    let nack: Nack = plugin.recv_msg().await;
+    assert_eq!((nack.seq, nack.retry), (1, false));
+    plugin.send_raw(&named(2, 1), &body).await;
+    match next(&mut link).await {
+        HubEvent::Event { event, .. } => {
+            assert_eq!(event.metadata.and_then(|m| m.partition_hash), Some(1));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    // A handover: released once the plugin says so.
+    scene.start_release(0, 2);
+    let releasing = tokio::spawn({
+        let sender = sender.clone();
+        async move { sender.slots_released(0, 2).await }
+    });
+    let release: SlotRelease = plugin.recv_msg().await;
+    assert_eq!(release.ranges, vec![SlotRange { from: 0, to: 2 }]);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!releasing.is_finished(), "waits for the plugin");
+    plugin
+        .send(&SlotReleased {
+            request_id: release.request_id,
+        })
+        .await;
+    tokio::time::timeout(WAIT, releasing)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn slots_are_offered_only_to_nodes_of_scenes_holding_them() {
+    let hub = start_hub(config()).await;
+    let mut link = hub.hub.expect(expected("t", PluginType::Transform));
+    let (_plugin, _, response) = connected(
+        &hub.hub,
+        &mut link,
+        with_caps(
+            init(PbPluginType::Transform, "t", TOKEN),
+            &[Capability::Slots],
+        ),
+    )
+    .await;
+    assert!(!response.capabilities.contains(&(Capability::Slots as i32)));
 }

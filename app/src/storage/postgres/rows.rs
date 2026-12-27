@@ -4,15 +4,26 @@
 use crate::modules::plugin::service::Plugin;
 use crate::modules::scene::service::{EdgeRow, NodeRow, NodeUpload, PluginUse, Scene};
 use crate::storage::{DraftRow, RowMeta, TunnelNodeRow};
+use flwrs_core::postgres::JsonText;
 use flwrs_core::postgres::tokio_postgres::Row;
 use flwrs_core::store::StoreError;
 use serde::de::DeserializeOwned;
 
 type Result<T> = std::result::Result<T, StoreError>;
 
-/// A JSON column (text), parsed.
+/// A JSON column (`jsonb`) as its text.
+pub(super) fn json_str(r: &Row, column: &str) -> Result<String> {
+    Ok(r.try_get::<_, JsonText>(column)?.0)
+}
+
+/// A nullable JSON column (`jsonb`) as its text.
+pub(super) fn json_opt(r: &Row, column: &str) -> Result<Option<String>> {
+    Ok(r.try_get::<_, Option<JsonText>>(column)?.map(|j| j.0))
+}
+
+/// A JSON column (`jsonb`), parsed.
 fn json<T: DeserializeOwned>(r: &Row, column: &str) -> Result<T> {
-    let text: String = r.try_get(column)?;
+    let text = json_str(r, column)?;
     serde_json::from_str(&text).map_err(|e| StoreError::other(format!("{column}: {e}")))
 }
 
@@ -45,8 +56,8 @@ pub(super) fn node(r: &Row) -> Result<NodeRow> {
         node_type: r.try_get("type")?,
         plugin_id: r.try_get("plugin_id")?,
         plugin_version: r.try_get("plugin_version")?,
-        config: r.try_get("config")?,
-        ui: r.try_get("ui")?,
+        config: json_str(r, "config")?,
+        ui: json_opt(r, "ui")?,
         create_time: r.try_get("create_time")?,
         update_time: r.try_get("update_time")?,
     })
@@ -59,8 +70,8 @@ pub(super) fn edge(r: &Row) -> Result<EdgeRow> {
         scene_id: r.try_get("scene_id")?,
         source_node_id: r.try_get("source_node_id")?,
         target_node_id: r.try_get("target_node_id")?,
-        mapping: r.try_get("mapping")?,
-        ui: r.try_get("ui")?,
+        mapping: json_opt(r, "mapping")?,
+        ui: json_opt(r, "ui")?,
         create_time: r.try_get("create_time")?,
         update_time: r.try_get("update_time")?,
     })
@@ -98,7 +109,7 @@ pub(super) fn draft(r: &Row) -> Result<DraftRow> {
         create_time: r.try_get("create_time")?,
         update_time: r.try_get("update_time")?,
         submit_state: r.try_get("submit_state")?,
-        submit_problems: r.try_get("submit_problems")?,
+        submit_problems: json_opt(r, "submit_problems")?,
         submit_message: r.try_get("submit_message")?,
         submit_time: r.try_get("submit_time")?,
         submit_id: r.try_get("submit_id")?,
@@ -112,10 +123,10 @@ pub(super) fn plugin(r: &Row) -> Result<Plugin> {
         version: r.try_get("version")?,
         plugin_type: r.try_get("type")?,
         description: r.try_get("description")?,
-        manifest: r.try_get("manifest")?,
-        launch_args_schema: r.try_get("launch_args_schema")?,
-        in_schema: r.try_get("in_schema")?,
-        out_schema: r.try_get("out_schema")?,
+        manifest: json_str(r, "manifest")?,
+        launch_args_schema: json_opt(r, "launch_args_schema")?,
+        in_schema: json_opt(r, "in_schema")?,
+        out_schema: json_opt(r, "out_schema")?,
         install_path: r.try_get("install_path")?,
         archive_sha256: r.try_get("archive_sha256")?,
         create_time: r.try_get("create_time")?,
@@ -142,6 +153,6 @@ pub(super) fn tunnel_node(r: &Row) -> Result<TunnelNodeRow> {
         node_id: r.try_get("node_id")?,
         node_name: r.try_get("node_name")?,
         plugin_id: r.try_get("plugin_id")?,
-        config: r.try_get("config")?,
+        config: json_str(r, "config")?,
     })
 }

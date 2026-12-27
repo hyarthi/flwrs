@@ -75,6 +75,9 @@ impl<T: Source> SourceRunner<T> {
         if let Some(fence) = request.fence() {
             self.client.attach_fence(fence);
         }
+        if let Some(slots) = request.slots() {
+            self.client.attach_slots(slots);
+        }
         let mut init = request.into_initialize(PluginType::Source);
         init.token = self.connection.resolved_token();
 
@@ -121,15 +124,31 @@ async fn await_accept(session: &mut Session, backoff: &mut Backoff) -> Option<Se
                     reason: shutdown.reason,
                 });
             }
-            // The reader refuses events to a source as a protocol violation.
-            Incoming::Event(_) => {}
+            // The reader refuses events to a source as a protocol violation;
+            // slot messages come after the acceptance.
+            Incoming::Event(_) | Incoming::SlotClaim(_) | Incoming::SlotRelease { .. } => {}
         }
     }
 }
 
-fn control(msg: Incoming) -> Control {
+async fn control<T: Source>(plugin: &T, client: &HubClient, msg: Incoming) -> Control {
     match msg {
         Incoming::Accepted(_) | Incoming::Event(_) => Control::Continue,
+        Incoming::SlotClaim(claim) => {
+            plugin.claim_slots(claim).await;
+            Control::Continue
+        }
+        Incoming::SlotRelease {
+            conn_id,
+            request_id,
+            ranges,
+        } => {
+            plugin.release_slots(&ranges).await;
+            match client.send_slot_released(conn_id, request_id).await {
+                Ok(()) => Control::Continue,
+                Err(_) => Control::End(SessionEnd::Disconnected),
+            }
+        }
         Incoming::Shutdown(shutdown) => {
             log::debug!("Received shutdown message");
             Control::End(SessionEnd::Shutdown {
@@ -155,7 +174,7 @@ async fn run_source<T: Source>(
                 match session.next().await {
                     None => return SessionEnd::Disconnected,
                     Some(msg) => {
-                        if let Control::End(end) = control(msg) {
+                        if let Control::End(end) = control(plugin, client, msg).await {
                             return end;
                         }
                     }
@@ -171,7 +190,7 @@ async fn run_source<T: Source>(
                     result = &mut run => break result,
                     msg = session.next() => match msg {
                         None => return SessionEnd::Disconnected,
-                        Some(msg) => if let Control::End(end) = control(msg) {
+                        Some(msg) => if let Control::End(end) = control(plugin, client, msg).await {
                             return end;
                         },
                     },
@@ -198,7 +217,7 @@ async fn run_source<T: Source>(
                         _ = &mut sleep => break,
                         msg = session.next() => match msg {
                             None => return SessionEnd::Disconnected,
-                            Some(msg) => if let Control::End(end) = control(msg) {
+                            Some(msg) => if let Control::End(end) = control(plugin, client, msg).await {
                                 return end;
                             },
                         },

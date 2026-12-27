@@ -20,6 +20,6 @@ CREATE TABLE move_abandons
 CREATE TABLE rebalance_state
 (
     id          INTEGER     NOT NULL PRIMARY KEY CHECK (id = 1),
-    state       LONGTEXT    NOT NULL CHECK (JSON_TYPE(state) = 'OBJECT'),
+    state       JSON        NOT NULL CHECK (JSON_TYPE(state) = 'OBJECT'),
     update_time DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 ) ENGINE = InnoDB;

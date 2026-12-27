@@ -7,8 +7,9 @@ use crate::stimulus::{Stimulus, StimulusCtx};
 use crate::target::Target;
 use flwrs_plugin::plugin::frame::{PROTOCOL_VERSION, encode_frame, header};
 use flwrs_plugin::schema::protocol::{
-    Ack, Credit, Event, Exit, HubAddress, Nack, Ping, Pong, Redirect, Shutdown,
-    capability::Enum as Capability, msg_code::Enum as MsgCode, plugin_type::Enum as PluginType,
+    Ack, Credit, Event, Exit, HubAddress, Nack, Ping, Pong, Redirect, Shutdown, SlotClaim,
+    SlotRange, SlotRelease, SlotReleased, capability::Enum as Capability,
+    msg_code::Enum as MsgCode, plugin_type::Enum as PluginType,
 };
 use flwrs_plugin::schema::rules;
 use prost::Message;
@@ -91,6 +92,10 @@ pub const CASES: &[(&str, &str)] = &[
         "state",
         "a node keeping its state on the server offers STATE; a plugin sends no state request while the hub hasn't enabled it",
     ),
+    (
+        "slots",
+        "with SLOTS: a release of claimed slots is answered with SLOT_RELEASED and its request id (passes for plugins without it)",
+    ),
 ];
 
 /// A conformance run against one plugin.
@@ -172,6 +177,7 @@ impl Audit {
             "reservations" => reservations(&mut fixture).await,
             "event-log" => crate::audit_event_log::event_log(&mut fixture).await,
             "state" => state(&mut fixture).await,
+            "slots" => slots(&mut fixture).await,
             other => Err(format!("unknown case {other}")),
         };
         fixture.stop().await;
@@ -182,6 +188,51 @@ impl Audit {
 pub(crate) type CaseResultInner = Result<Outcome, String>;
 
 // --- the cases ---
+
+/// With `SLOTS`: the hub claims slots, then releases some; the plugin lets
+/// them go and answers with the release's request id (no other answer).
+async fn slots(f: &mut Fixture) -> CaseResultInner {
+    let (mut conn, init, _) = f.accepted_with(&[Capability::Slots]).await?;
+    if !init.capabilities.contains(&(Capability::Slots as i32)) {
+        return Ok(Outcome::Pass);
+    }
+    conn.writer
+        .send(&SlotClaim {
+            slots: 4,
+            ranges: vec![SlotRange { from: 0, to: 4 }],
+            epoch: 1,
+            key: vec![],
+            ..Default::default()
+        })
+        .await?;
+    conn.writer
+        .send(&SlotRelease {
+            request_id: 7,
+            ranges: vec![SlotRange { from: 0, to: 2 }],
+        })
+        .await?;
+    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        let frame = match conn.reader.next(left).await {
+            Err(_) => return Err("no SLOT_RELEASED within 10 s of a SLOT_RELEASE".into()),
+            Ok(None) => return Err("the plugin closed the connection".into()),
+            Ok(Some(frame)) => frame,
+        };
+        if frame.code() != MsgCode::SlotReleased {
+            continue;
+        }
+        let released: SlotReleased = frame.decode().map_err(|e| e.to_string())?;
+        return if released.request_id == 7 {
+            Ok(Outcome::Pass)
+        } else {
+            Err(format!(
+                "SLOT_RELEASED answered request {}, not 7",
+                released.request_id
+            ))
+        };
+    }
+}
 
 async fn handshake(f: &mut Fixture) -> CaseResultInner {
     let (_, init) = f.handshake().await?;

@@ -1,0 +1,12 @@
+{
+  "bootstrap": "${bootstrap}",
+  "topics": ["${topic}"],
+  "group_id": "${topic}",
+  "start": "earliest",
+  "key_as_text": true,
+  "codec": {
+    "format": "json",
+    "record_schema": { "fields": [{ "key": "n", "type": "I64" }, { "key": "name", "type": "STRING" }] },
+    "on_error": "emit"
+  }
+}

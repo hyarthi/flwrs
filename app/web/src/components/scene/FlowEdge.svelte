@@ -25,6 +25,8 @@
     offset: number;
     /** The target node's inbound queue. */
     queue: NodeQueue | null;
+    /** A shared queue's events waiting (as the last status sample counted). */
+    backlog?: number | null;
     /** `null` = no animation (scene inactive, an end down, a removed edge). */
     flow: EdgeFlow | null;
     onrestore: (id: string) => void;
@@ -44,6 +46,7 @@
   import MemoryStick from '@lucide/svelte/icons/memory-stick';
   import HardDriveDownload from '@lucide/svelte/icons/hard-drive-download';
   import Database from '@lucide/svelte/icons/database';
+  import Users from '@lucide/svelte/icons/users';
 
   let { id, source, target, data: given, selected, markerEnd, sourceX, sourceY, targetX, targetY }: EdgeProps & {
     data?: FlowEdgeData;
@@ -164,7 +167,12 @@
     data.conflict ? 'conflict' : removed ? 'removed' : data.change === 'added' ? 'added' : data.change === 'changed' ? 'changed' : '',
   );
   const configured = $derived(data.mapped || data.filtered);
-  const KIND = { memory: 'In-memory queue', spill: 'Queue spills to disk when memory is short', durable: 'Durable queue (on disk until delivered)' };
+  const KIND = {
+    memory: 'In-memory queue',
+    spill: 'Queue spills to disk when memory is short',
+    durable: 'Durable queue (on disk until delivered)',
+    shared: 'Shared queue: the target node’s replicas take its events, wherever they run',
+  };
 </script>
 
 <BaseEdge path={geometry.full} {markerEnd} class={`flow-edge ${tone} ${selected ? 'selected' : ''}`} interactionWidth={16} />
@@ -237,8 +245,11 @@
     </div>
     {#if data.queue && !removed}
       <span class="kind {data.queue.kind}" title={`${KIND[data.queue.kind]}; when full: ${data.queue.when_full.replace('_', ' ')} (the target node’s)`}>
-        {#if data.queue.kind === 'durable'}<Database size={11} strokeWidth={2} />{:else if data.queue.kind === 'spill'}<HardDriveDownload size={11} strokeWidth={2} />{:else}<MemoryStick size={11} strokeWidth={2} />{/if}
+        {#if data.queue.kind === 'shared'}<Users size={11} strokeWidth={2} />{:else if data.queue.kind === 'durable'}<Database size={11} strokeWidth={2} />{:else if data.queue.kind === 'spill'}<HardDriveDownload size={11} strokeWidth={2} />{:else}<MemoryStick size={11} strokeWidth={2} />{/if}
       </span>
+      {#if data.queue.kind === 'shared' && data.backlog}
+        <span class="backlog" title={`${data.backlog} events waiting in the shared queue`}>{data.backlog}</span>
+      {/if}
     {/if}
   </div>
 </EdgeLabel>
@@ -384,6 +395,16 @@
     color: var(--text);
   }
 
+  .backlog {
+    position: absolute;
+    top: 26px;
+    left: calc(50% + 11px);
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
+    pointer-events: auto;
+  }
+
   .kind {
     position: absolute;
     top: 25px;
@@ -401,7 +422,8 @@
     color: var(--flow-spill);
   }
 
-  .kind.durable {
+  .kind.durable,
+  .kind.shared {
     color: var(--accent);
   }
 </style>

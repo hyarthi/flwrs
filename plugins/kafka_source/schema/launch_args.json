@@ -1,0 +1,635 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "bootstrap": {
+      "description": "The brokers to start from: host:port, comma-separated (e.g. kafka-0:9092,kafka-1:9092).",
+      "minLength": 1,
+      "title": "Brokers",
+      "type": "string",
+      "x-flwrs-group": "Connection",
+      "x-flwrs-order": 100
+    },
+    "client_id": {
+      "description": "The client id the brokers see (quotas, logs). Default: flwrs-<node id>.",
+      "title": "Client id",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Connection",
+      "x-flwrs-order": 101
+    },
+    "codec": {
+      "additionalProperties": false,
+      "description": "Decodes each value into a typed record (the event's value field), with the codec plugin's formats and options. Left out: the value as it is.",
+      "properties": {
+        "avro": {
+          "additionalProperties": false,
+          "properties": {
+            "compression": {
+              "default": "snappy",
+              "description": "Writing container files.",
+              "enum": [
+                "null",
+                "deflate",
+                "snappy",
+                "zstandard"
+              ]
+            },
+            "framing": {
+              "default": "container",
+              "description": "container: an object container file (its rows; its schema inside); datum: one bare datum; single_object: one datum after C3 01 and the schema's fingerprint; confluent: one datum after a 0 byte and the registry's schema id (needs registry).",
+              "enum": [
+                "container",
+                "datum",
+                "single_object",
+                "confluent"
+              ]
+            },
+            "schema": {
+              "description": "The Avro schema (JSON, or its text). Needed for the datum and single_object framings; with container and confluent, what values are read as (schema resolution: defaults, promotions). Types the node's payloads when the record_schema is left out.",
+              "type": [
+                "object",
+                "array",
+                "string",
+                "null"
+              ]
+            }
+          },
+          "title": "Avro options",
+          "type": "object"
+        },
+        "csv": {
+          "additionalProperties": false,
+          "properties": {
+            "columns": {
+              "description": "Column names: instead of the header's (decode), the columns written in order (encode).",
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "comment": {
+              "description": "Lines starting with this character are skipped.",
+              "maxLength": 1,
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "delimiter": {
+              "default": ",",
+              "description": "One ASCII character, e.g. , ; | or a tab.",
+              "maxLength": 1,
+              "minLength": 1,
+              "type": "string"
+            },
+            "empty_is_null": {
+              "default": true,
+              "description": "An empty cell is null (else empty text).",
+              "type": "boolean"
+            },
+            "header": {
+              "default": true,
+              "description": "The first row names the columns (decode); a header row is written (encode).",
+              "type": "boolean"
+            },
+            "quote": {
+              "default": "\"",
+              "maxLength": 1,
+              "minLength": 1,
+              "type": "string"
+            },
+            "trim": {
+              "default": false,
+              "description": "Spaces around cells are removed.",
+              "type": "boolean"
+            }
+          },
+          "title": "CSV options",
+          "type": "object"
+        },
+        "error_field": {
+          "default": "error",
+          "description": "on_error emit: the output field holding the message.",
+          "minLength": 1,
+          "title": "Error field",
+          "type": "string"
+        },
+        "format": {
+          "description": "The values' format. avro and protobuf also through a schema registry (the confluent framings).",
+          "enum": [
+            "json",
+            "yaml",
+            "msgpack",
+            "csv",
+            "xml",
+            "avro",
+            "protobuf"
+          ],
+          "title": "Format"
+        },
+        "on_error": {
+          "default": "drop",
+          "description": "A value that doesn't decode, fit the record schema or pass validate. drop: no event (the record is committed, with a warning); emit: an event with the message in error_field (and the record's other fields).",
+          "enum": [
+            "drop",
+            "emit"
+          ],
+          "title": "When a record fails"
+        },
+        "protobuf": {
+          "additionalProperties": false,
+          "properties": {
+            "framing": {
+              "default": "plain",
+              "description": "plain: one message; delimited: messages each after its varint length; confluent: one message after a 0 byte, the registry's schema id and the message indexes (needs registry).",
+              "enum": [
+                "plain",
+                "delimited",
+                "confluent"
+              ]
+            },
+            "message": {
+              "description": "The message's full name (package.Message). Default: the first message of the main file (proto, else the first of proto_files; with a registry, its schema's first).",
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "proto": {
+              "description": "A .proto file's text (it may import the uploaded proto_files and Google's well-known types).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "title": "Protobuf options",
+          "type": "object"
+        },
+        "record_schema": {
+          "additionalProperties": false,
+          "description": "The fields of a decoded value. Left out: from the format's own schema (Avro, Protobuf), the registry, the sample, else the validate JSON Schema.",
+          "properties": {
+            "fields": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "fields"
+          ],
+          "title": "Record schema",
+          "type": "object"
+        },
+        "records_path": {
+          "description": "A dot path inside the value to the record.",
+          "title": "Records path",
+          "type": "string"
+        },
+        "registry": {
+          "additionalProperties": false,
+          "description": "A registry with the Confluent REST API (Confluent Schema Registry, Redpanda, Karapace, Apicurio's ccompat API), for the confluent framings.",
+          "properties": {
+            "auth": {
+              "default": "none",
+              "description": "basic: username and registry_secret as its password; bearer: registry_secret as the token.",
+              "enum": [
+                "none",
+                "basic",
+                "bearer"
+              ]
+            },
+            "auto_register": {
+              "default": false,
+              "description": "Encoding: register the node's schema under the subject when it isn't.",
+              "type": "boolean"
+            },
+            "subject": {
+              "description": "The subject written under, e.g. orders-value; without a schema of the node's own, its schema types the node.",
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "timeout_ms": {
+              "default": 10000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "url": {
+              "description": "The registry's base URL, e.g. https://registry:8081.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "username": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "version": {
+              "default": "latest",
+              "description": "The subject's version used without a schema of the node's own: latest, or a number.",
+              "type": [
+                "string",
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "url"
+          ],
+          "title": "Schema registry",
+          "type": "object"
+        },
+        "validate": {
+          "description": "A JSON Schema each record (each row of a list of rows; encoding: the value) must pass; failures go by on_error.",
+          "title": "Validate",
+          "type": "object"
+        },
+        "xml": {
+          "additionalProperties": false,
+          "properties": {
+            "attribute_prefix": {
+              "default": "@",
+              "description": "Attributes' keys: this prefix + the name.",
+              "type": "string"
+            },
+            "declaration": {
+              "default": true,
+              "description": "Encoding: an XML declaration is written first.",
+              "type": "boolean"
+            },
+            "keep_namespaces": {
+              "default": false,
+              "description": "Namespace prefixes stay in names (g:price) and xmlns attributes are kept.",
+              "type": "boolean"
+            },
+            "root": {
+              "description": "Encoding: the root element's name (default root).",
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text_key": {
+              "default": "#text",
+              "description": "The key of an element's text when it also has attributes or children.",
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "title": "XML options",
+          "type": "object"
+        }
+      },
+      "required": [
+        "format"
+      ],
+      "title": "Codec",
+      "type": "object",
+      "x-flwrs-group": "Values",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 22
+    },
+    "codec_sample": {
+      "description": "An uploaded sample value: the record's fields are inferred from it when record_schema is left out.",
+      "title": "Sample",
+      "type": "string",
+      "x-flwrs-group": "Values",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 23
+    },
+    "connect_timeout_ms": {
+      "default": 10000,
+      "minimum": 1,
+      "title": "Connect timeout (ms)",
+      "type": "integer",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Connection",
+      "x-flwrs-order": 102
+    },
+    "group_id": {
+      "description": "The consumer or share group (mode assign: where its offsets are kept). Default: flwrs-<node id>.",
+      "minLength": 1,
+      "title": "Group",
+      "type": "string",
+      "x-flwrs-group": "Reading",
+      "x-flwrs-order": 5
+    },
+    "insecure_skip_verify": {
+      "default": false,
+      "description": "Development only: accept any broker certificate.",
+      "title": "Skip certificate checks",
+      "type": "boolean",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "TLS",
+      "x-flwrs-order": 124
+    },
+    "isolation": {
+      "default": "read_committed",
+      "description": "read_committed: records of transactions not committed (yet, or ever) are skipped; read_uncommitted: every record.",
+      "enum": [
+        "read_committed",
+        "read_uncommitted"
+      ],
+      "title": "Isolation",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Reading",
+      "x-flwrs-order": 8
+    },
+    "key_as_text": {
+      "default": false,
+      "description": "The key as text (STRING) instead of bytes.",
+      "title": "Key as text",
+      "type": "boolean",
+      "x-flwrs-group": "Values",
+      "x-flwrs-order": 20
+    },
+    "max_in_flight": {
+      "default": 256,
+      "description": "Records held at once (received, not confirmed by the hub yet); past it, reading pauses.",
+      "minimum": 1,
+      "title": "Most records in flight",
+      "type": "integer",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Reading",
+      "x-flwrs-order": 9
+    },
+    "max_poll_records": {
+      "default": 500,
+      "minimum": 1,
+      "title": "Records per poll",
+      "type": "integer",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Reading",
+      "x-flwrs-order": 10
+    },
+    "mode": {
+      "default": "group",
+      "description": "group: a consumer group (its members split the partitions; offsets committed in order); share: a share group (Kafka 4.2+: records handed out one by one, each acknowledged); assign: the partitions listed, read by this node alone (offsets kept under group_id).",
+      "enum": [
+        "group",
+        "share",
+        "assign"
+      ],
+      "title": "Mode",
+      "x-flwrs-group": "Reading",
+      "x-flwrs-order": 1
+    },
+    "out_schema": {
+      "description": "Set by the configurator from the other settings.",
+      "title": "Out schema",
+      "type": "object",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Values",
+      "x-flwrs-order": 70
+    },
+    "partitions": {
+      "description": "Mode assign: the partitions read.",
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "partitions": {
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "topic": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "topic",
+          "partitions"
+        ],
+        "type": "object"
+      },
+      "title": "Partitions",
+      "type": "array",
+      "x-flwrs-group": "Reading",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 4
+    },
+    "password": {
+      "title": "Password",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-group": "Authentication",
+      "x-flwrs-launch": {
+        "alias": "KAFKA_PASSWORD",
+        "via": "env"
+      },
+      "x-flwrs-order": 112
+    },
+    "proto_files": {
+      "description": "Uploaded .proto files (imported by name) and compiled descriptor sets (.desc, .pb, .binpb).",
+      "items": {
+        "type": "string"
+      },
+      "title": "Proto files",
+      "type": "array",
+      "uniqueItems": true,
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Values",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 24
+    },
+    "registry_ca": {
+      "description": "Uploaded PEM file with the CA(s) of the registry's certificate. Default: the bundled Mozilla roots.",
+      "title": "Registry CA certificate",
+      "type": "string",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Values",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 26
+    },
+    "registry_secret": {
+      "title": "Registry password or token",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Values",
+      "x-flwrs-launch": {
+        "alias": "CODEC_REGISTRY_SECRET",
+        "via": "env"
+      },
+      "x-flwrs-order": 25
+    },
+    "request_timeout_ms": {
+      "default": 30000,
+      "minimum": 1,
+      "title": "Request timeout (ms)",
+      "type": "integer",
+      "x-flwrs-advanced": true,
+      "x-flwrs-group": "Connection",
+      "x-flwrs-order": 103
+    },
+    "sasl_mechanism": {
+      "description": "SASL authentication (over TLS or not): plain, scram_sha256 or scram_sha512. Left out: none.",
+      "enum": [
+        "plain",
+        "scram_sha256",
+        "scram_sha512"
+      ],
+      "title": "SASL mechanism",
+      "x-flwrs-group": "Authentication",
+      "x-flwrs-order": 110
+    },
+    "start": {
+      "default": "latest",
+      "description": "Where a partition without a committed offset starts: earliest, latest (only new records), or timestamp (the first record at or after start_time; not for share groups).",
+      "enum": [
+        "earliest",
+        "latest",
+        "timestamp"
+      ],
+      "title": "Start",
+      "x-flwrs-group": "Reading",
+      "x-flwrs-order": 6
+    },
+    "start_time": {
+      "description": "start timestamp: an RFC 3339 time, e.g. 2026-01-02T03:04:05Z.",
+      "format": "date-time",
+      "title": "Start time",
+      "type": "string",
+      "x-flwrs-group": "Reading",
+      "x-flwrs-order": 7
+    },
+    "tls": {
+      "default": false,
+      "description": "Connect to the brokers over TLS.",
+      "title": "TLS",
+      "type": "boolean",
+      "x-flwrs-group": "TLS",
+      "x-flwrs-order": 120
+    },
+    "tls_ca": {
+      "description": "Uploaded PEM file with the CA(s) of the brokers' certificates. Default: the bundled Mozilla roots.",
+      "title": "CA certificate",
+      "type": "string",
+      "x-flwrs-group": "TLS",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 121
+    },
+    "tls_cert": {
+      "description": "Uploaded PEM file: a client certificate (mTLS), with tls_key.",
+      "title": "Client certificate",
+      "type": "string",
+      "x-flwrs-group": "TLS",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 122
+    },
+    "tls_key": {
+      "description": "Uploaded PEM file: the client certificate's private key.",
+      "title": "Client key",
+      "type": "string",
+      "writeOnly": true,
+      "x-flwrs-group": "TLS",
+      "x-flwrs-launch": {
+        "source": "upload",
+        "via": "file"
+      },
+      "x-flwrs-order": 123
+    },
+    "topic_pattern": {
+      "description": "Mode group, instead of topics: a regular expression; every topic whose whole name matches, also ones made later.",
+      "minLength": 1,
+      "title": "Topic pattern",
+      "type": "string",
+      "x-flwrs-group": "Reading",
+      "x-flwrs-order": 3
+    },
+    "topics": {
+      "description": "The topics read (modes group and share).",
+      "items": {
+        "maxLength": 249,
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": "Topics",
+      "type": "array",
+      "uniqueItems": true,
+      "x-flwrs-group": "Reading",
+      "x-flwrs-launch": {
+        "via": "file"
+      },
+      "x-flwrs-order": 2
+    },
+    "username": {
+      "title": "User name",
+      "type": "string",
+      "x-flwrs-group": "Authentication",
+      "x-flwrs-order": 111
+    },
+    "value_as_text": {
+      "default": false,
+      "description": "Without a codec: the value as text (STRING) instead of bytes.",
+      "title": "Value as text",
+      "type": "boolean",
+      "x-flwrs-group": "Values",
+      "x-flwrs-order": 21
+    },
+    "group_protocol": {
+      "title": "Group protocol",
+      "description": "Mode group: auto (the consumer protocol, KIP-848, where the brokers have it: Kafka 4.0+), consumer, or classic. With the consumer protocol the brokers set the session timeout: a member that crashed keeps its partitions until it ends (45 s by default).",
+      "enum": [
+        "auto",
+        "consumer",
+        "classic"
+      ],
+      "default": "auto",
+      "x-flwrs-group": "Reading",
+      "x-flwrs-order": 11,
+      "x-flwrs-advanced": true
+    },
+    "session_timeout_ms": {
+      "title": "Session timeout (ms)",
+      "description": "group_protocol classic: how long a member that stopped answering keeps its partitions.",
+      "type": "integer",
+      "minimum": 1000,
+      "maximum": 3600000,
+      "default": 45000,
+      "x-flwrs-group": "Reading",
+      "x-flwrs-order": 12,
+      "x-flwrs-advanced": true
+    }
+  },
+  "required": [
+    "bootstrap"
+  ],
+  "title": "Kafka source settings",
+  "type": "object"
+}

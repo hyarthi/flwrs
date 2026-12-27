@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 flwrs-core.workspace = true
+twox-hash.workspace = true # partition keys' hash (XXH3-64), as the protocol spec says
 flwrs-types.workspace = true # value tree, dot paths, Lua sandbox (feature lua via mapping-lua)
 flwrs-plugin-kit = { workspace = true, features = ["state-sqlite"] } # plugins' state on the server (its tables per node); cluster: shared files on its storage locations
 hyper = { workspace = true, optional = true, features = ["client"] } # cluster: API requests forwarded between instances (HTTP/1.1 over the internal channel)
@@ -85,7 +86,7 @@ cluster = [
     "single", "flwrs-plugin-kit/storage-s3", "flwrs-plugin-kit/storage-gcs",
     "flwrs-plugin-kit/storage-azure", "dep:hyper", "dep:hyper-util", "dep:tower",
 ]
-single = ["edge", "swagger-ui", "postgres", "mysql"]
+single = ["edge", "swagger-ui", "postgres", "mysql", "nats", "kafka"]
 edge = ["mapping-lua", "mapping-template", "mapping-formats", "otel", "telemetry-file", "remote", "web-ui"]
 # Postgres stores (`[stores.<name>] backend = "postgres"`) for the main
 # database and node queues: in `single` and up.
@@ -93,6 +94,12 @@ postgres = ["flwrs-core/postgres", "flwrs-plugin-kit/state-postgres"]
 # MySQL / MariaDB stores (`[stores.<name>] backend = "mysql"`) for the main
 # DB and node queues.
 mysql = ["flwrs-core/mysql", "flwrs-plugin-kit/state-mysql"]
+# NATS JetStream stores (`backend = "nats"`): durable and cool scenes'
+# shared node queues as streams.
+nats = ["flwrs-core/nats"]
+# Kafka stores (`backend = "kafka"`): durable and cool scenes' shared node
+# queues as topics (krafka).
+kafka = ["flwrs-core/kafka"]
 # Swagger UI for the management API (its assets are embedded). The OpenAPI
 # document is served either way; the UI is opt-in at run time too
 # (`[http] swagger_ui = true`).
@@ -108,7 +115,7 @@ web-ui = []
 mapping-lua = ["flwrs-types/lua"]
 # Template rules in edge mappings (Jinja syntax, MiniJinja). In `edge`;
 # without it, scenes with template rules can be imported but not run.
-mapping-template = ["dep:minijinja"]
+mapping-template = ["dep:minijinja", "flwrs-plugin/key-template"]
 # Data formats beside JSON in edge mappings' decode / encode rules: YAML,
 # MessagePack, CSV, XML (flwrs-types' codecs). In `edge`; without it, scenes
 # that use them can be imported but not run.

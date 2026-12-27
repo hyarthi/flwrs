@@ -2,7 +2,7 @@
 //! connection the caller holds (one writer at a time: commits are
 //! `BEGIN IMMEDIATE` transactions).
 
-use super::{Commit, Committed, Page, Rules, Tables, Usage, entry_size, plan, trim_below};
+use super::{Commit, Committed, Fence, Page, Rules, Tables, Usage, entry_size, plan, trim_below};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashMap;
 
@@ -10,6 +10,7 @@ struct Names {
     state: String,
     outbox: String,
     meta: String,
+    fences: String,
     prefix: String,
 }
 
@@ -19,6 +20,7 @@ fn names(t: &Tables) -> Names {
         state: format!("\"{p}_state\""),
         outbox: format!("\"{p}_outbox\""),
         meta: format!("\"{p}_meta\""),
+        fences: format!("\"{p}_fences\""),
         prefix: p.clone(),
     }
 }
@@ -30,6 +32,7 @@ pub fn ensure(c: &mut Connection, t: &Tables, scene: &str, node: &str) -> rusqli
         state,
         outbox,
         meta,
+        fences,
         prefix,
     } = names(t);
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -56,6 +59,10 @@ pub fn ensure(c: &mut Connection, t: &Tables, scene: &str, node: &str) -> rusqli
             bytes      INTEGER NOT NULL DEFAULT 0,
             outbox_seq INTEGER NOT NULL DEFAULT 0,
             epoch      INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS {fences} (
+            slot  INTEGER NOT NULL PRIMARY KEY,
+            epoch INTEGER NOT NULL
         );"
     ))?;
     tx.execute(
@@ -63,6 +70,31 @@ pub fn ensure(c: &mut Connection, t: &Tables, scene: &str, node: &str) -> rusqli
         params![scene, node],
     )?;
     tx.commit()
+}
+
+/// Raises the fences of `slots` to their epochs; the epochs they stand at
+/// afterwards.
+pub fn claim_slots(
+    c: &mut Connection,
+    t: &Tables,
+    slots: &[(u32, i64)],
+) -> rusqlite::Result<Vec<(u32, i64)>> {
+    let fences = names(t).fences;
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut now = Vec::with_capacity(slots.len());
+    for (slot, epoch) in slots {
+        let standing: i64 = tx.query_row(
+            &format!(
+                "INSERT INTO {fences} (slot, epoch) VALUES (?1, ?2) \
+                 ON CONFLICT (slot) DO UPDATE SET epoch = max(epoch, excluded.epoch) RETURNING epoch"
+            ),
+            params![slot, epoch],
+            |r| r.get(0),
+        )?;
+        now.push((*slot, standing));
+    }
+    tx.commit()?;
+    Ok(now)
 }
 
 /// Raises the fence to `epoch`; the epoch it stands at afterwards.
@@ -144,7 +176,7 @@ pub fn outbox(
 pub fn commit(
     c: &mut Connection,
     t: &Tables,
-    fence: Option<i64>,
+    fence: Option<Fence>,
     commit: &Commit,
     rules: &Rules,
     now: i64,
@@ -153,6 +185,7 @@ pub fn commit(
         state,
         outbox,
         meta,
+        fences,
         ..
     } = names(t);
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -161,10 +194,24 @@ pub fn commit(
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
-    if let Some(ours) = fence
-        && ours != epoch
-    {
-        return Ok(Committed::Fenced { theirs: epoch });
+    match fence {
+        Some(Fence::Node(ours)) if ours != epoch => {
+            return Ok(Committed::Fenced { theirs: epoch });
+        }
+        Some(Fence::Slot { slot, epoch: ours }) => {
+            let theirs: i64 = tx
+                .query_row(
+                    &format!("SELECT epoch FROM {fences} WHERE slot = ?1"),
+                    [slot],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            if ours != theirs {
+                return Ok(Committed::Fenced { theirs });
+            }
+        }
+        _ => {}
     }
     if let Some((id, _)) = &commit.outbox
         && let Some(data) = tx
@@ -265,9 +312,11 @@ pub fn drop(c: &mut Connection, t: &Tables) -> rusqlite::Result<()> {
         state,
         outbox,
         meta,
+        fences,
         ..
     } = names(t);
     c.execute_batch(&format!(
-        "DROP TABLE IF EXISTS {state}; DROP TABLE IF EXISTS {outbox}; DROP TABLE IF EXISTS {meta};"
+        "DROP TABLE IF EXISTS {state}; DROP TABLE IF EXISTS {outbox}; DROP TABLE IF EXISTS {meta}; \
+         DROP TABLE IF EXISTS {fences};"
     ))
 }

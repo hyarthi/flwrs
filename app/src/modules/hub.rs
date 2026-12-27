@@ -9,6 +9,7 @@ mod link_stats;
 pub(crate) mod live;
 mod pending;
 mod service;
+pub(crate) mod slots;
 #[cfg(test)]
 mod tests;
 #[cfg(feature = "remote")]

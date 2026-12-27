@@ -32,6 +32,7 @@
     },
     "default": "local"
   },
+  "slots": true,
   "ui": {
     "icon": "ui/script.svg",
     "categories": [

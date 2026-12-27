@@ -392,7 +392,7 @@ mod tests {
                 .unwrap();
             // s4 is leaving b.
             for scene in ["s1", "s4"] {
-                b.acquire(&format!("{SCENE_PREFIX}{scene}"), "b", "b1", TTL * 50)
+                b.acquire(&format!("{SCENE_PREFIX}{scene}/0-1"), "b", "b1", TTL * 50)
                     .await
                     .unwrap()
                     .unwrap();
@@ -412,6 +412,7 @@ mod tests {
                 drains: false,
                 abandonable: false,
                 time: Some(1),
+                slots: vec![],
             };
             let rebalance = RebalanceState {
                 mode: super::super::config::RebalanceMode::Suggest,

@@ -68,11 +68,14 @@ pub(crate) struct SceneListRow {
     /// can run.
     pub problems: Vec<String>,
     pub warnings: Vec<String>,
+    /// How it runs in a cluster (`defaults.mode`; `hot` unless it says).
+    pub mode: crate::modules::slots::SceneMode,
 }
 
 impl From<SceneRow> for SceneListRow {
     fn from(row: SceneRow) -> Self {
         Self {
+            mode: row.scene.defaults.mode.unwrap_or_default(),
             id: row.scene.id,
             name: row.scene.name,
             enabled: row.scene.enabled,

@@ -5,6 +5,6 @@
 CREATE TABLE scene_loads
 (
     scene_id    VARCHAR(255) NOT NULL PRIMARY KEY,
-    figures     LONGTEXT     NOT NULL CHECK (JSON_TYPE(figures) = 'OBJECT'),
+    figures     JSON         NOT NULL CHECK (JSON_TYPE(figures) = 'OBJECT'),
     update_time DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 ) ENGINE = InnoDB;

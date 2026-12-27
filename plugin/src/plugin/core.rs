@@ -4,6 +4,7 @@ use crate::plugin::frame::PROTOCOL_VERSION;
 use crate::plugin::live::LiveFeedPublisher;
 use crate::plugin::msg_client::{Connector, HubClient};
 use crate::plugin::reservations::Reservations;
+use crate::plugin::slots::Slots;
 use crate::plugin::state::State;
 use crate::schema::payload::PluginPayload;
 use crate::schema::payload::{
@@ -26,6 +27,10 @@ pub struct InboundEvent {
     /// The hub's routing metadata (event id, trace id, hops, …).
     pub metadata: Option<EventMetadata>,
     pub payload: PluginPayload,
+    /// With `SLOTS`: the slot it belongs to (`None` without the capability).
+    pub slot: Option<u32>,
+    /// With `SLOTS`: the epoch the slot is held at here.
+    pub slot_epoch: u64,
     /// The connection it arrived on (seq numbers are per connection).
     pub(crate) conn_id: u64,
 }
@@ -79,6 +84,7 @@ pub struct InitializeRequest {
     reservations: Option<Reservations>,
     state: Option<State>,
     fence: Option<Fence>,
+    slots: Option<Slots>,
 }
 
 impl InitializeRequest {
@@ -93,6 +99,7 @@ impl InitializeRequest {
             reservations: None,
             state: None,
             fence: None,
+            slots: None,
         }
     }
 
@@ -175,6 +182,19 @@ impl InitializeRequest {
         self
     }
 
+    /// Offers the `SLOTS` capability: the hub names the slots the plugin
+    /// handles here, kept in `slots`; the runner calls the plugin's
+    /// `claim_slots` / `release_slots` hooks.
+    pub fn with_slots(mut self, slots: Slots) -> Self {
+        self.slots = Some(slots);
+        self
+    }
+
+    /// The slots handle the runner connects to the hub client.
+    pub(crate) fn slots(&self) -> Option<Slots> {
+        self.slots.clone()
+    }
+
     /// The fence the runner connects to the hub client.
     pub(crate) fn fence(&self) -> Option<Fence> {
         self.fence.clone()
@@ -213,6 +233,9 @@ impl InitializeRequest {
         }
         if self.reservations.is_some() {
             capabilities.push(Capability::Reservations as i32);
+        }
+        if self.slots.is_some() {
+            capabilities.push(Capability::Slots as i32);
         }
         let state = self.state.as_ref().map(|state| {
             capabilities.push(Capability::State as i32);

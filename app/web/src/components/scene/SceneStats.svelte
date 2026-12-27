@@ -8,6 +8,8 @@
   import { formatRate } from '../../lib/scenes';
   import { purgeSpool, type NodeReport, type SceneStatusEvent, type SceneView } from '../../lib/sceneView';
   import { formatBytes } from '../node/uploads';
+  import { describeSlots } from '../../lib/slots';
+  import SlotStrip from './SlotStrip.svelte';
 
   let { view, status }: { view: SceneView; status: SceneStatusEvent | null } = $props();
 
@@ -78,6 +80,22 @@
       ({status.drain.pending} left; it moves on anyway at {new Date(status.drain.deadline_time).toLocaleTimeString()}).
     </div>
   {/if}
+  {#if status?.partition}
+    {@const p = status.partition}
+    <p class="muted small" role="status">
+      Partitioned: {p.slots} slots{#if status.answered_by}; {status.answered_by} runs {p.here.length ? describeSlots(p.here) : 'none'}{:else if p.here.length}; this server runs {describeSlots(p.here)}{/if}.
+      {#if p.forwarded || p.arrived}Events forwarded to other instances: {p.forwarded}; from them: {p.arrived}.{/if}
+      {#if p.handovers}Slot ranges handed over: {p.handovers}{#if p.handover_timeouts} ({p.handover_timeouts} at their timeout){/if}.{/if}
+    </p>
+    {#if p.handing_over.length}
+      <div class="notice warn" role="status">
+        Handing slots {describeSlots(p.handing_over)} over to another instance: their new events go there, and they move once what's queued for them here is delivered.
+      </div>
+    {/if}
+    {#if status.slot_hosts?.length}
+      <SlotStrip hosts={status.slot_hosts} slots={p.slots} />
+    {/if}
+  {/if}
   {#if status?.errors.length}
     <div class="notice {status.state === 'WAITING' ? 'warn' : 'danger'}"><ul>{#each status.errors as e, i (i)}<li>{e}</li>{/each}</ul></div>
   {/if}
@@ -110,6 +128,7 @@
             <tr>
               <td>
                 <a href={`${base}/nodes/by-id/${encodeURIComponent(r.node_id)}`}>{names.get(r.node_id) ?? r.node_id}</a>
+                {#if r.replicas && r.replicas.length > 1}<span class="muted" title={`Replicas on ${r.replicas.map((x) => x.instance_id).join(', ')}: the counts are theirs added up`}>×{r.replicas.length}</span>{/if}
                 <div class="mono muted">{r.plugin_id} {r.plugin_version}</div>
               </td>
               <td>

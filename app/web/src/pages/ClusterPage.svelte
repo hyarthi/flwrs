@@ -15,6 +15,8 @@
   import Pager from '../components/Pager.svelte';
   import Tabs from '../components/Tabs.svelte';
   import DrainDialog from '../components/cluster/DrainDialog.svelte';
+  import TaintsDialog from '../components/cluster/TaintsDialog.svelte';
+  import { formatTaints } from '../lib/placement';
   import IssuesTable from '../components/cluster/IssuesTable.svelte';
   import LoadCell from '../components/cluster/LoadCell.svelte';
   import MovesTable from '../components/cluster/MovesTable.svelte';
@@ -110,6 +112,7 @@
   let rebalancing = $state(false);
 
   let draining = $state<{ instance: Instance; drain: boolean } | null>(null);
+  let tainting = $state<Instance | null>(null);
 </script>
 
 <Page>
@@ -145,7 +148,7 @@
         </div>
         <table class="table">
           <thead>
-            <tr><th>Instance</th><th>State</th><th>Labels</th><th>Heartbeat</th><th>Scenes</th><th>Load</th><th><span class="sr-only">Actions</span></th></tr>
+            <tr><th>Instance</th><th>State</th><th>Labels and taints</th><th>Heartbeat</th><th>Scenes</th><th>Load</th><th><span class="sr-only">Actions</span></th></tr>
           </thead>
           <tbody>
             {#each data.instances as i (i.id)}
@@ -166,6 +169,9 @@
                 </td>
                 <td class="small">
                   {#each Object.entries(i.labels) as [k, v] (k)}<span class="badge mono">{k}={v}</span>{:else}<span class="muted">—</span>{/each}
+                  {#each i.taints ?? [] as t, n (n)}
+                    <span class="badge warn mono" title={`Taint (${i.taints_from === 'set' ? 'set through the API' : 'from its config'}): only scenes tolerating it are placed here`}>{formatTaints([t])}</span>
+                  {/each}
                 </td>
                 <td class="small muted" title={i.heartbeat_time}>{age(i.heartbeat_age_ms)}</td>
                 <td class="small">
@@ -174,6 +180,9 @@
                 </td>
                 <td>{#if i.load}<LoadCell load={i.load} capacity={capacityOf(i)} />{:else}<span class="muted">—</span>{/if}</td>
                 <td class="actions">
+                  {#if i.alive}
+                    <button class="btn ghost" type="button" title="Taints: which scenes it takes" onclick={() => (tainting = i)}>Taints…</button>
+                  {/if}
                   {#if i.alive && i.state === 'active'}
                     <button class="btn" type="button" onclick={() => (draining = { instance: i, drain: true })}>Drain</button>
                   {:else if i.alive && i.state === 'draining'}
@@ -274,6 +283,9 @@
   <RebalanceDialog onclose={() => (rebalancing = false)} />
 {/if}
 
+{#if tainting}
+  <TaintsDialog instance={tainting} onclose={() => (tainting = null)} />
+{/if}
 {#if draining}
   <DrainDialog id={draining.instance.id} drain={draining.drain} onclose={() => (draining = null)} />
 {/if}

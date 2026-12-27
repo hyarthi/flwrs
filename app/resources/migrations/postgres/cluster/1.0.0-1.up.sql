@@ -13,11 +13,11 @@ CREATE TABLE instances
     incarnation    TEXT        NOT NULL,
     "state"        TEXT        NOT NULL CHECK ("state" IN ('joining', 'active', 'draining', 'left')),
     -- How other instances and remote plugins reach it.
-    addresses      TEXT        NOT NULL DEFAULT '{}' CHECK (json_typeof(addresses::json) = 'object'),
-    labels         TEXT        NOT NULL DEFAULT '{}' CHECK (json_typeof(labels::json) = 'object'),
+    addresses      JSONB       NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(addresses) = 'object'),
+    labels         JSONB       NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(labels) = 'object'),
     -- What it detected about itself and its build (arch, OS, cores, memory,
     -- flavour, version, features).
-    capabilities   TEXT        NOT NULL DEFAULT '{}' CHECK (json_typeof(capabilities::json) = 'object'),
+    capabilities   JSONB       NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(capabilities) = 'object'),
     join_time      TIMESTAMPTZ NOT NULL DEFAULT now(),
     heartbeat_time TIMESTAMPTZ NOT NULL DEFAULT now()
 );

@@ -119,6 +119,9 @@ impl<T: Sink> SinkRunner<T> {
         if let Some(fence) = request.fence() {
             self.client.attach_fence(fence);
         }
+        if let Some(slots) = request.slots() {
+            self.client.attach_slots(slots);
+        }
         let mut init = request.into_initialize(PluginType::Sink);
         init.token = self.connection.resolved_token();
         init.max_unacked = self.max_unacked;
@@ -149,6 +152,26 @@ impl<T: Sink> SinkRunner<T> {
     }
 }
 
+/// Runs every received event to its end and answers it (`Err`: the
+/// connection failed).
+macro_rules! finish_all {
+    ($plugin:expr, $client:expr, $max:expr, $conn:expr, $running:expr, $waiting:expr) => {
+        async {
+            loop {
+                while $running.len() < $max
+                    && let Some(event) = $waiting.pop_front()
+                {
+                    $running.push(consume($plugin, event));
+                }
+                let Some((seq, result)) = $running.next().await else {
+                    break std::io::Result::Ok(());
+                };
+                answer($client, $conn, seq, result).await?;
+            }
+        }
+    };
+}
+
 /// Handles one connection's events, up to `max_concurrent` at a time, and
 /// answers each one when it's done.
 async fn serve<T: Sink>(
@@ -177,23 +200,25 @@ async fn serve<T: Sink>(
                 None => return SessionEnd::Disconnected,
                 Some(Incoming::Accepted(response)) => accept(session, &response, backoff),
                 Some(Incoming::Event(event)) => waiting.push_back(event),
+                Some(Incoming::SlotClaim(claim)) => plugin.claim_slots(claim).await,
+                Some(Incoming::SlotRelease { conn_id, request_id, ranges }) => {
+                    // Every event received before it done first.
+                    if finish_all!(plugin, client, max_concurrent, session.id, running, waiting)
+                        .await
+                        .is_err()
+                    {
+                        return SessionEnd::Disconnected;
+                    }
+                    plugin.release_slots(&ranges).await;
+                    if client.send_slot_released(conn_id, request_id).await.is_err() {
+                        return SessionEnd::Disconnected;
+                    }
+                }
                 Some(Incoming::Shutdown(shutdown)) => {
                     log::debug!("Received shutdown message");
                     plugin.shutdown_started();
                     // Finish what was received before the shutdown.
-                    loop {
-                        while running.len() < max_concurrent
-                            && let Some(event) = waiting.pop_front()
-                        {
-                            running.push(consume(plugin, event));
-                        }
-                        let Some((seq, result)) = running.next().await else {
-                            break;
-                        };
-                        if answer(client, session.id, seq, result).await.is_err() {
-                            break;
-                        }
-                    }
+                    let _ = finish_all!(plugin, client, max_concurrent, session.id, running, waiting).await;
                     return SessionEnd::Shutdown {
                         accepted: session.accepted,
                         reason: shutdown.reason,

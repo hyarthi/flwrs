@@ -5,6 +5,7 @@
   import Trash from '@lucide/svelte/icons/trash-2';
   import Workflow from '@lucide/svelte/icons/workflow';
   import X from '@lucide/svelte/icons/x';
+  import ModeMark from '../components/scene/ModeMark.svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import Page from '../components/Page.svelte';
   import Switch from '../components/Switch.svelte';
@@ -238,7 +239,7 @@
               {@const state = stateOf(row)}
               <tr>
                 <td>
-                  <a class="name" href={`/scenes/by-id/${encodeURIComponent(row.id)}`}>{row.name}</a>
+                  <span class="named"><ModeMark mode={row.mode ?? 'hot'} /><a class="name" href={`/scenes/by-id/${encodeURIComponent(row.id)}`}>{row.name}</a></span>
                   <div class="mono muted">{row.id}</div>
                 </td>
                 <td><span class="badge {state.tone}" title={state.detail}>{state.label}</span></td>
@@ -332,6 +333,11 @@
 {/if}
 
 <style>
+  .named {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+  }
   .drop {
     position: relative;
     min-height: 100%;

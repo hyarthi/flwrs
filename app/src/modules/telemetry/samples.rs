@@ -78,6 +78,13 @@ metrics! {
     CONNECTIONS_IO_ERRORS = "flwrs.node.connections.lost.io_errors", Counter, "{connection}", "Connections lost to a read or write error (e.g. a reset)";
     CONNECTIONS_VIOLATIONS = "flwrs.node.connections.lost.protocol_violations", Counter, "{connection}", "Connections closed for a protocol violation";
     SCENE_UP = "flwrs.scene.up", Gauge, "1", "1 if the scene is running, else 0";
+    SCENE_SLOTS_HELD = "flwrs.scene.slots.held", Gauge, "{slot}", "A partitioned scene's slots this instance holds";
+    SCENE_SLOTS_EVENTS = "flwrs.scene.slots.events", Counter, "{event}", "Events of the slots it holds routed here (by its producers, or forwarded here), since the scene started here";
+    SCENE_SLOTS_BYTES = "flwrs.scene.slots.bytes", Counter, "By", "Bytes of those events";
+    SCENE_SLOTS_QUEUED = "flwrs.scene.slots.queued", Gauge, "{event}", "Events of the slots it holds in the scene's queues here (scenes on several instances)";
+    SCENE_SLOTS_FORWARDED = "flwrs.scene.slots.forwarded", Counter, "{event}", "Events sent to the instances holding their slots";
+    SCENE_SLOTS_ARRIVED = "flwrs.scene.slots.arrived", Counter, "{event}", "Events other instances sent here, queued";
+    SCENE_SLOTS_HANDOVERS = "flwrs.scene.slots.handovers", Counter, "{range}", "Slot ranges handed over to other instances";
     HUB_CONNECTIONS_OPEN = "flwrs.hub.connections.open", Gauge, "{connection}", "Plugin connections past the handshake";
     HUB_CONNECTIONS_PENDING = "flwrs.hub.connections.pending", Gauge, "{connection}", "Connections still in their handshake";
     HUB_CONNECTIONS_REFUSED_BUSY = "flwrs.hub.connections.refused_busy", Counter, "{connection}", "Connections closed at once: too many in their handshake";
@@ -110,6 +117,8 @@ metrics! {
     CLUSTER_MOVES_PIN = "flwrs.cluster.moves.pin", Counter, "{scene}", "Scenes it moved back to where they're pinned";
     CLUSTER_MOVES_UNFIT = "flwrs.cluster.moves.unfit", Counter, "{scene}", "Scenes it moved because their instance no longer met their needs";
     CLUSTER_MOVES_GIVEN_UP = "flwrs.cluster.moves.given_up", Counter, "{scene}", "Rebalancing moves it took back: the scene stayed where it was, its queues not emptied in time";
+    CLUSTER_REPLICAS_ADDED = "flwrs.cluster.replicas.added", Counter, "{replica}", "Replicas autoscaling added to cool scenes' nodes, as their backlogs grew (counted by the assigner)";
+    CLUSTER_REPLICAS_REMOVED = "flwrs.cluster.replicas.removed", Counter, "{replica}", "Replicas autoscaling took away from cool scenes' nodes, as their backlogs stayed low (counted by the assigner)";
     CLUSTER_IMBALANCE = "flwrs.cluster.imbalance", Gauge float, "1", "The load of the most loaded instance less that of the least loaded (reported by the assigner only)";
     CLUSTER_LOAD = "flwrs.cluster.load", Gauge float, "1", "This instance's load: the largest of its shares of capacity (1 = full)";
     CLUSTER_LOAD_CPU = "flwrs.cluster.load.cpu", Gauge float, "1", "CPU its scenes use, as a share of its capacity";
@@ -176,6 +185,17 @@ pub(crate) fn from_snapshot(snapshot: &StatsSnapshot, time: SystemTime) -> Sampl
                     || (status.state == SceneState::Waiting && !status.nodes.is_empty()),
             ),
         );
+        if let Some(p) = &status.partition {
+            let f = &p.figures;
+            let held: u32 = f.held.iter().map(|h| h.range.len()).sum();
+            push(SCENE_SLOTS_HELD, scene.clone(), u64::from(held));
+            push(SCENE_SLOTS_EVENTS, scene.clone(), f.events.iter().sum());
+            push(SCENE_SLOTS_BYTES, scene.clone(), f.bytes.iter().sum());
+            push(SCENE_SLOTS_QUEUED, scene.clone(), f.queued.iter().sum());
+            push(SCENE_SLOTS_FORWARDED, scene.clone(), p.forwarded);
+            push(SCENE_SLOTS_ARRIVED, scene.clone(), p.arrived);
+            push(SCENE_SLOTS_HANDOVERS, scene.clone(), p.handovers);
+        }
         for node in &status.nodes {
             let labels = vec![
                 ("scene.id", scene_id.clone()),
@@ -261,6 +281,8 @@ pub(crate) fn from_snapshot(snapshot: &StatsSnapshot, time: SystemTime) -> Sampl
         push(CLUSTER_MOVES_PIN, vec![], c.moves.pin);
         push(CLUSTER_MOVES_UNFIT, vec![], c.moves.unfit);
         push(CLUSTER_MOVES_GIVEN_UP, vec![], c.moves_given_up);
+        push(CLUSTER_REPLICAS_ADDED, vec![], c.replicas_added);
+        push(CLUSTER_REPLICAS_REMOVED, vec![], c.replicas_removed);
         push(CLUSTER_FENCED_STATE_COMMITS, vec![], c.fenced_state_commits);
         let load = c.load.unwrap_or_default();
         shares.extend([
@@ -367,6 +389,9 @@ mod tests {
                 cpu_cores: 0.5,
                 memory_bytes: 1024,
             }),
+            replicated: false,
+            replicas: vec![],
+            replicas_wanted: None,
         };
         let snapshot = StatsSnapshot {
             overview: Overview {
@@ -395,6 +420,7 @@ mod tests {
                     preflight_retry: None,
                     failed_update: None,
                     drain: None,
+                    partition: None,
                 },
             )],
             cluster: None,

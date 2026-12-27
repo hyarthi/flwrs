@@ -9,6 +9,10 @@
   import GroupEditor from './GroupEditor.svelte';
   import { getInfo, type ServerInfo } from '../../lib/server';
   import { cluster } from '../../lib/cluster.svelte';
+  import { tagProblems } from '../../lib/placement';
+  import { DEFAULT_SLOTS, fromPartitioningForm, modeLabel, readReplicas, toPartitioningForm, toReplicaForm } from '../../lib/slots';
+  import ModeMark from './ModeMark.svelte';
+  import { ROLES, fits, pickStore, type StoreRole } from '../../lib/queueStores';
 
   let { view, onclose }: { view: SceneView; onclose: () => void } = $props();
 
@@ -18,11 +22,24 @@
   let maxHops = $state<number | null | undefined>(current.max_hops);
   let durable = $state(current.defaults.durable ?? false);
   let queueStore = $state(current.defaults.queue_store ?? '');
+  /** The store per kind of queue ('' = the umbrella above). */
+  let roleStores = $state<Record<StoreRole, string>>({
+    spill: current.defaults.spill_queue_store ?? '',
+    durable: current.defaults.durable_queue_store ?? '',
+    cool: current.defaults.cool_queue_store ?? '',
+  });
   let remoteAuth = $state<'' | 'token' | 'mtls'>(current.defaults.remote_auth ?? '');
   /** '' = the server's default (TLS required when the hub has a TLS listener). */
   let requireTls = $state<'' | 'true' | 'false'>(current.defaults.require_tls === undefined ? '' : String(current.defaults.require_tls) as 'true' | 'false');
   let allowLossy = $state(current.defaults.allow_lossy_moves ?? false);
   let drainTimeout = $state(current.defaults.drain_timeout ?? '');
+  let tags = $state((current.defaults.tags ?? []).join(', '));
+  const tagCheck = $derived(tagProblems(tags));
+  let mode = $state(current.defaults.mode ?? 'hot');
+  let replicas = $state(toReplicaForm(current.defaults.replicas));
+  const replicaCheck = $derived(readReplicas(replicas));
+  let partitioning = $state(toPartitioningForm(current.defaults.partitioning));
+  const partitionCheck = $derived(fromPartitioningForm(partitioning));
 
   // Groups: edited as rows; members follow a rename or a delete on save.
   const graph = untrack(() => view.draft?.nodes ?? view.nodes);
@@ -57,13 +74,25 @@
           // What the form doesn't edit is kept as it is.
           ...Object.fromEntries(
             Object.entries(current.defaults).filter(
-              ([k]) => !['durable', 'queue_store', 'remote_auth', 'require_tls', 'allow_lossy_moves', 'drain_timeout'].includes(k),
+              ([k]) =>
+                !['durable', 'queue_store', 'spill_queue_store', 'durable_queue_store', 'cool_queue_store', 'remote_auth', 'require_tls', 'allow_lossy_moves', 'drain_timeout', 'tags'].includes(k) &&
+                // Cluster settings are edited only in cluster mode.
+                !(cluster.instanceId && ['partitioning', 'mode', 'replicas'].includes(k)),
             ),
           ),
+          ...(cluster.instanceId && mode === 'hot' && partitionCheck.value ? { partitioning: partitionCheck.value } : {}),
+          ...(cluster.instanceId && mode === 'cool' ? { mode } : {}),
+          ...(cluster.instanceId && mode === 'cool' && replicaCheck.value
+            ? { replicas: replicaCheck.value }
+            : {}),
           ...(allowLossy ? { allow_lossy_moves: true } : {}),
+          ...(tagCheck.tags.length ? { tags: tagCheck.tags } : {}),
           ...(drainTimeout.trim() ? { drain_timeout: drainTimeout.trim() } : {}),
           ...(durable ? { durable } : {}),
           ...(queueStore ? { queue_store: queueStore } : {}),
+          ...Object.fromEntries(
+            ROLES.filter(({ role }) => roleStores[role]).map(({ role }) => [`${role}_queue_store`, roleStores[role]]),
+          ),
           ...(remoteAuth ? { remote_auth: remoteAuth } : {}),
           ...(requireTls ? { require_tls: requireTls === 'true' } : {}),
         },
@@ -95,6 +124,57 @@
       <input class="input" type="number" min="1" max="10000" step="1" placeholder={info ? `Default (${info.max_hops})` : 'Default'} bind:value={maxHops} />
       <span class="hint">Events are dropped after this many handovers (stops runaway loops). Empty = the server’s default (<code>[director] max_hops</code>).</span>
     </label>
+    {#if cluster.instanceId}
+      <fieldset>
+        <legend>In the cluster</legend>
+        <div class="modes" role="radiogroup" aria-label="How the scene runs">
+          {#each ['hot', 'cool'] as const as m (m)}
+            <label class="mode" title={modeLabel(m)}>
+              <input type="radio" name="mode" value={m} bind:group={mode} /><ModeMark mode={m} /><span>{m === 'cool' ? 'Cool' : 'Hot'}</span>
+            </label>
+          {/each}
+        </div>
+        <span class="hint">{modeLabel(mode)}.</span>
+        {#if mode === 'cool'}
+          <div class="row">
+            <label class="field" title="How many replicas of each node run at least, at most one per instance; a node may set its own.">
+              Replicas per node
+              <input class="input" inputmode="numeric" bind:value={replicas.min} placeholder="Default (1)" />
+            </label>
+            <label class="field" title="Above the least: replicas are added while a node's backlog per replica is over its target, and taken away once it has stayed low ([cluster.autoscale]).">
+              At most
+              <input class="input" inputmode="numeric" bind:value={replicas.max} placeholder="Default (no scaling)" />
+            </label>
+            <label class="field" title="Events waiting per replica a scaling node aims at.">
+              Target backlog
+              <input class="input" inputmode="numeric" bind:value={replicas.target} placeholder="Default (the server’s)" />
+            </label>
+          </div>
+          {#each replicaCheck.problems as p, i (i)}<span class="hint error">{p}</span>{/each}
+        {:else}
+        <label class="check" title="The scene's events are hashed into slots on a key, and its slots spread over several instances, each running every node for its slots.">
+          <input type="checkbox" bind:checked={partitioning.enabled} />Partitioned <span class="muted">(default: off: one slot on one instance)</span>
+        </label>
+        {#if partitioning.enabled}
+          <div class="row">
+            <label class="field" title="How many slots its events are hashed into. Changing it starts the slots' state over.">
+              Slots
+              <input class="input" inputmode="numeric" bind:value={partitioning.slots} placeholder={`Default (${DEFAULT_SLOTS})`} />
+            </label>
+            <label class="field" title="It waits until this many instances can run it.">
+              Hosts, at least
+              <input class="input" inputmode="numeric" bind:value={partitioning.min} placeholder="Default (1)" />
+            </label>
+            <label class="field" title="It runs on at most this many instances at once.">
+              Hosts, at most
+              <input class="input" inputmode="numeric" bind:value={partitioning.max} placeholder="Default (at least)" />
+            </label>
+          </div>
+          {#each partitionCheck.problems as p, i (i)}<span class="hint error">{p}</span>{/each}
+        {/if}
+        {/if}
+      </fieldset>
+    {/if}
     <fieldset>
       <legend>Defaults for the scene’s nodes</legend>
       <label class="check"><input type="checkbox" bind:checked={durable} />Durable queues (events survive a restart) <span class="muted">(default: off)</span></label>
@@ -102,13 +182,18 @@
         <label class="check" title="A move to another instance would lose what nodes keep in their folders (their state set to local). Failover and drains move the scene whatever this says.">
           <input type="checkbox" bind:checked={allowLossy} />Rebalancing may move the scene even when nodes would lose their local state <span class="muted">(default: off)</span>
         </label>
+        <label class="field" title="Names other scenes' placement groups refer to (keep away from, beside, spread among).">
+          Tags
+          <input class="input" bind:value={tags} placeholder="e.g. db, ha-a" />
+          {#each tagCheck.problems as p, i (i)}<span class="hint error">{p}</span>{/each}
+        </label>
         <label class="field" title="When the scene moves to another instance, its sources stop and what's in its memory and spill queues is delivered first, for at most this long; then it moves on and what's left is lost.">
           Longest wait for its queues to empty before a move
           <input class="input" bind:value={drainTimeout} placeholder="The cluster's drain_timeout (e.g. 30s, 5m)" />
         </label>
       {/if}
       <label class="field">
-        Spill and durable queues keep their events in
+        Node queues keep their events in
         <select class="input" bind:value={queueStore}>
           <option value="">The server’s default{info ? ` (${info.queue_store})` : ''}</option>
           {#each info?.stores ?? [] as store (store.name)}
@@ -118,7 +203,25 @@
             <option value={queueStore}>{queueStore} (not on this server)</option>
           {/if}
         </select>
+        <span class="hint">Unless a store is set below for their kind of queue (here or at the server).</span>
       </label>
+      {#each ROLES.filter(({ role }) => role !== 'cool' || cluster.instanceId) as r (r.role)}
+        {@const fallback = info
+          ? pickStore(r.role, {}, { any: queueStore || null }, { any: info.queue_store, [r.role]: info[`${r.role}_queue_store`] })
+          : ''}
+        <label class="field" title={r.hint}>
+          {r.label}
+          <select class="input" bind:value={roleStores[r.role]}>
+            <option value="">The default{fallback ? ` (${fallback})` : ''}</option>
+            {#each (info?.stores ?? []).filter((s) => fits(r.role, s.backend)) as store (store.name)}
+              <option value={store.name}>{store.name} ({store.backend})</option>
+            {/each}
+            {#if roleStores[r.role] && info && !info.stores.some((s) => s.name === roleStores[r.role])}
+              <option value={roleStores[r.role]}>{roleStores[r.role]} (not on this server)</option>
+            {/if}
+          </select>
+        </label>
+      {/each}
       <label class="field">
         Remote nodes authenticate with
         <select class="input" bind:value={remoteAuth}>
@@ -155,12 +258,27 @@
     <p class="muted hint">Saved to the draft: live changes when you submit it.</p>
     <div class="dialog-actions">
       <button class="btn" type="button" onclick={onclose}>Cancel</button>
-      <button class="btn primary" type="submit" disabled={busy || !name.trim() || groupsInvalid || blockedBy.length > 0}>Save to draft</button>
+      <button class="btn primary" type="submit" disabled={busy || !name.trim() || groupsInvalid || blockedBy.length > 0 || tagCheck.problems.length > 0 || (mode === 'hot' && partitionCheck.problems.length > 0) || (mode === 'cool' && replicaCheck.problems.length > 0)}>Save to draft</button>
     </div>
   </form>
 </Modal>
 
 <style>
+  .modes {
+    display: flex;
+    gap: var(--space-4);
+  }
+  .mode {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    cursor: pointer;
+  }
+  .row {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--space-2);
+  }
   form,
   fieldset {
     display: flex;
@@ -183,6 +301,10 @@
 
   .hint {
     font-size: var(--text-xs);
+  }
+
+  .error {
+    color: var(--danger);
   }
 
   ul {

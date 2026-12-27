@@ -22,9 +22,12 @@
 pub(crate) mod mysql;
 pub(crate) mod postgres;
 
+use crate::modules::slots::SlotRange;
+
 use async_trait::async_trait;
 use flwrs_core::store::StoreError;
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -91,6 +94,136 @@ pub(crate) struct Holder {
     pub expire_in_ms: i64,
 }
 
+/// Scenes' slot leases: `scene/<id>/<from>-<to>`.
+pub(crate) const SCENE_PREFIX: &str = "scene/";
+
+/// The lease of `scene`'s slots `range`.
+pub(crate) fn slot_lease(scene: &str, range: SlotRange) -> String {
+    format!("{SCENE_PREFIX}{scene}/{range}")
+}
+
+/// The prefix of every slot lease of `scene`.
+pub(crate) fn scene_leases(scene: &str) -> String {
+    format!("{SCENE_PREFIX}{scene}/")
+}
+
+/// The row `scene/<id>` writers of the scene's slot leases lock (never
+/// held).
+pub(crate) fn scene_lock(scene: &str) -> String {
+    format!("{SCENE_PREFIX}{scene}")
+}
+
+/// A keyed node's partitions are leased as a unit of their own, under its
+/// scene's prefix: `<scene>/<node>` (leases `scene/<scene>/<node>/<from>-<to>`,
+/// locked by `scene/<scene>/<node>`), taken and handed over as a scene's slots.
+pub(crate) fn partition_unit(scene: &str, node: &str) -> String {
+    format!("{scene}/{node}")
+}
+
+/// A partition unit's scene and node (`None` for a scene's own id).
+pub(crate) fn unit_node(unit: &str) -> Option<(&str, &str)> {
+    unit.split_once('/')
+}
+
+/// The scene and slots a slot lease is for (a partition unit's
+/// `<scene>/<node>` for a keyed node's).
+pub(crate) fn lease_slots(resource: &str) -> Option<(&str, SlotRange)> {
+    let (scene, range) = resource.strip_prefix(SCENE_PREFIX)?.rsplit_once('/')?;
+    Some((scene, SlotRange::parse(range)?))
+}
+
+/// One of a scene's slot leases as `acquire_slots` reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SlotLeaseRow {
+    pub resource: String,
+    pub owner: Option<String>,
+    pub incarnation: Option<String>,
+    pub epoch: i64,
+    /// Held and not expired.
+    pub live: bool,
+}
+
+/// What `acquire_slots` writes.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SlotsPlan {
+    /// Another incarnation holds overlapping slots.
+    Refused,
+    /// This incarnation holds exactly that range: renewed.
+    Renew,
+    /// `copies`: (row, new resource) copied as they are (what's left of an
+    /// overlapping row, trimmed or split); then `deletes`; then the range's
+    /// row written with `epoch`. `fresh`: slots changed hands (a change
+    /// others notice); else this incarnation goes on with slots it held.
+    Take {
+        copies: Vec<(String, String)>,
+        deletes: Vec<String>,
+        epoch: i64,
+        fresh: bool,
+    },
+}
+
+/// Whether `prune_leases` keeps `resource`: it's in `keep`, or `prefix` +
+/// its first segment is.
+pub(crate) fn kept(resource: &str, prefix: &str, keep: &std::collections::HashSet<String>) -> bool {
+    if keep.contains(resource) {
+        return true;
+    }
+    let Some(rest) = resource.strip_prefix(prefix) else {
+        return false;
+    };
+    let first = rest.split_once('/').map_or(rest, |(f, _)| f);
+    keep.contains(&format!("{prefix}{first}"))
+}
+
+/// The rule every backend's `acquire_slots` follows. `rows`: the scene's
+/// slot leases (rows that aren't one are ignored). The new range's epoch:
+/// the overlapping rows' highest, kept when they're all this incarnation's
+/// live ones (it goes on holding those slots, so nothing of its own is
+/// fenced), else + 1 (above every epoch those slots had).
+pub(crate) fn plan_slots(
+    scene: &str,
+    rows: &[SlotLeaseRow],
+    want: SlotRange,
+    id: &str,
+    incarnation: &str,
+) -> SlotsPlan {
+    let overlapping: Vec<(&SlotLeaseRow, SlotRange)> = rows
+        .iter()
+        .filter_map(|r| {
+            let (s, range) = lease_slots(&r.resource)?;
+            (s == scene && range.overlaps(&want)).then_some((r, range))
+        })
+        .collect();
+    let mine = |r: &SlotLeaseRow| {
+        r.live && r.owner.as_deref() == Some(id) && r.incarnation.as_deref() == Some(incarnation)
+    };
+    if overlapping.iter().any(|(r, _)| r.live && !mine(r)) {
+        return SlotsPlan::Refused;
+    }
+    if let [(r, range)] = overlapping.as_slice()
+        && *range == want
+        && mine(r)
+    {
+        return SlotsPlan::Renew;
+    }
+    let going_on = !overlapping.is_empty() && overlapping.iter().all(|(r, _)| mine(r));
+    let top = overlapping.iter().map(|(r, _)| r.epoch).max().unwrap_or(0);
+    let mut copies = vec![];
+    let mut deletes = vec![];
+    for (r, range) in &overlapping {
+        for left in range.minus(&want) {
+            copies.push((r.resource.clone(), slot_lease(scene, left)));
+        }
+        deletes.push(r.resource.clone());
+    }
+    SlotsPlan::Take {
+        copies,
+        deletes,
+        epoch: if going_on { top } else { top + 1 },
+        fresh: !going_on,
+    }
+}
+
 /// An instance's last status report.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct StatusReport {
@@ -135,6 +268,91 @@ pub(crate) struct Assignment {
     /// only).
     #[serde(skip)]
     pub age_ms: Option<i64>,
+    /// The slot map: the instances running it and their slots (one host,
+    /// `instance_id`, holding `[0, 1)` for a scene without partitioning).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<crate::modules::slots::HostSlots>,
+    /// A cool scene's: where each node's replicas run (its `instance_id`
+    /// is then the first replica's, for display; `hosts` stays empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replicas: Vec<crate::modules::cool::NodeReplicas>,
+}
+
+impl Assignment {
+    /// Its slot map; a row without one (written before slot maps) is
+    /// `instance_id` holding `[0, 1)`.
+    pub(crate) fn slot_map(&self) -> Vec<crate::modules::slots::HostSlots> {
+        if !self.hosts.is_empty() {
+            return self.hosts.clone();
+        }
+        self.instance_id
+            .iter()
+            .map(|id| crate::modules::slots::HostSlots {
+                instance_id: id.clone(),
+                slots: vec![SlotRange { from: 0, to: 1 }],
+            })
+            .collect()
+    }
+
+    /// A cool scene's nodes with a replica on `instance`.
+    pub(crate) fn replicas_on(&self, instance: &str) -> BTreeSet<String> {
+        self.replicas
+            .iter()
+            .filter(|n| n.instances.iter().any(|i| i == instance))
+            .map(|n| n.node_id.clone())
+            .collect()
+    }
+
+    /// A cool scene's keyed nodes' partitions `instance` holds: the lease
+    /// unit ([`partition_unit`]) → its ranges.
+    pub(crate) fn partitions_on(&self, instance: &str) -> Vec<(String, Vec<SlotRange>)> {
+        self.replicas
+            .iter()
+            .filter_map(|n| {
+                let ranges = n
+                    .partitions
+                    .iter()
+                    .find(|h| h.instance_id == instance)?
+                    .slots
+                    .clone();
+                (!ranges.is_empty()).then(|| (partition_unit(&self.scene_id, &n.node_id), ranges))
+            })
+            .collect()
+    }
+
+    /// Whether it's a cool scene's (placed by node).
+    pub(crate) fn is_cool(&self) -> bool {
+        !self.replicas.is_empty()
+    }
+
+    /// The slots `instance` runs (none when it isn't one of its hosts).
+    pub(crate) fn slots_of(&self, instance: &str) -> Vec<SlotRange> {
+        self.slot_map()
+            .into_iter()
+            .find(|h| h.instance_id == instance)
+            .map(|h| h.slots)
+            .unwrap_or_default()
+    }
+}
+
+/// A slot map as stored.
+pub(crate) fn hosts_json(hosts: &[crate::modules::slots::HostSlots]) -> String {
+    serde_json::to_string(hosts).unwrap_or_else(|_| "[]".into())
+}
+
+/// A cool scene's replicas as stored.
+pub(crate) fn replicas_json(replicas: &[crate::modules::cool::NodeReplicas]) -> String {
+    serde_json::to_string(replicas).unwrap_or_else(|_| "[]".into())
+}
+
+/// Stored replicas; ones that don't read are none (a newer instance's).
+pub(crate) fn replicas_of(text: &str) -> Vec<crate::modules::cool::NodeReplicas> {
+    serde_json::from_str(text).unwrap_or_default()
+}
+
+/// A stored slot map; one that doesn't read is none (a newer instance's).
+pub(crate) fn hosts_of(text: &str) -> Vec<crate::modules::slots::HostSlots> {
+    serde_json::from_str(text).unwrap_or_default()
 }
 
 /// A move its owner gave up: it keeps running the scene at `epoch`.
@@ -160,6 +378,27 @@ pub(crate) struct MoveOrder {
 pub(crate) struct PinRow {
     pub scene_id: String,
     pub target: serde_json::Value,
+    /// It stays unplaced while no instance of the target can run it,
+    /// rather than running elsewhere.
+    pub hold: bool,
+}
+
+/// What an order does to the scene's pin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pinning {
+    /// Dropped.
+    None,
+    /// Kept there; elsewhere while it can't run there.
+    Pinned,
+    /// Kept there; nowhere while it can't run there.
+    Held,
+}
+
+/// An instance's taints as set at run time (a JSON array of `Taint`s).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TaintRow {
+    pub instance_id: String,
+    pub taints: serde_json::Value,
 }
 
 /// A location held cluster-wide by a node.
@@ -316,10 +555,43 @@ pub(crate) trait Backbone: Send + Sync {
 
     /// The lease's epoch, held or not (`None`: never taken). Lease rows
     /// stay when freed, so it's the highest epoch ever granted for it.
+    // Scenes' leases are slot ranges now (`last_epoch_under`); kept for the
+    // conformance tests of plain leases.
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn last_epoch(&self, resource: &str) -> Result<Option<i64>, StoreError>;
 
+    /// Takes slots `range` of `scene` (lease `scene/<id>/<from>-<to>`) for
+    /// `ttl`, trimming or splitting the scene's other slot leases that
+    /// overlap it (`plan_slots`): `None` while another incarnation holds one
+    /// of them, or when the instance's row isn't this incarnation's. Writers
+    /// of one scene's slot leases take turns on the row `scene/<id>`.
+    async fn acquire_slots(
+        &self,
+        scene: &str,
+        range: SlotRange,
+        id: &str,
+        incarnation: &str,
+        ttl: Duration,
+    ) -> Result<Option<Grant>, StoreError>;
+
+    /// The highest epoch of any lease whose resource starts with `prefix`,
+    /// held or not (`None`: none).
+    async fn last_epoch_under(&self, prefix: &str) -> Result<Option<i64>, StoreError>;
+
+    /// Who holds `scene`'s slot `slot` now (its range's lease).
+    async fn slot_holder(&self, scene: &str, slot: u32) -> Result<Option<Holder>, StoreError> {
+        Ok(self
+            .holders(&scene_leases(scene))
+            .await?
+            .into_iter()
+            .find(|(r, _)| lease_slots(r).is_some_and(|(_, range)| range.contains(slot)))
+            .map(|(_, h)| h))
+    }
+
     /// Deletes the leases whose resource starts with `prefix`, isn't in
-    /// `keep`, and expired more than `age` ago; how many went. (Their epochs
+    /// `keep` (nor is `prefix` + its first segment, so `scene/<id>` keeps
+    /// every lease of the scene), and expired more than `age` ago; how many
+    /// went. (Their epochs
     /// start over if the resource is ever taken again: only for resources
     /// that are gone for good, such as deleted scenes.)
     async fn prune_leases(
@@ -333,7 +605,8 @@ pub(crate) trait Backbone: Send + Sync {
     async fn assignments(&self) -> Result<Vec<Assignment>, StoreError>;
 
     /// Writes the assigner's decisions in one transaction: `set` upserted (a
-    /// row's `assign_time` moves only when its instance changes), `remove`
+    /// row's `assign_time` moves only when its instance or slot map
+    /// changes), `remove`
     /// deleted. Only while `id` / `incarnation` holds lease `lease` as
     /// `epoch`, unexpired (`None` otherwise: another instance assigns now).
     /// The counter's new value.
@@ -411,7 +684,7 @@ pub(crate) trait Backbone: Send + Sync {
     /// Records an operator's move, replacing the scene's earlier order, and
     /// with it the scene's pin: the order's target, or none. A change (its
     /// counter's new value), so the assigner hears of it.
-    async fn order_move(&self, order: &MoveOrder, pin: bool) -> Result<i64, StoreError>;
+    async fn order_move(&self, order: &MoveOrder, pin: Pinning) -> Result<i64, StoreError>;
 
     /// The orders not carried out yet, by scene.
     async fn move_orders(&self) -> Result<Vec<MoveOrder>, StoreError>;
@@ -432,6 +705,17 @@ pub(crate) trait Backbone: Send + Sync {
         keep: &std::collections::HashSet<String>,
         age: Duration,
     ) -> Result<u64, StoreError>;
+
+    /// Sets an instance's taints (a JSON array), replacing its config's;
+    /// `None` clears them, so its config's apply again. A change.
+    async fn set_taints(
+        &self,
+        instance_id: &str,
+        taints: Option<&serde_json::Value>,
+    ) -> Result<i64, StoreError>;
+
+    /// The taints set at run time, by instance.
+    async fn taints(&self) -> Result<Vec<TaintRow>, StoreError>;
 
     /// Asks for a rebalancing pass (a change); a pending one is replaced.
     async fn order_rebalance(&self, order_id: &str) -> Result<i64, StoreError>;
@@ -797,6 +1081,228 @@ pub(crate) mod tests {
         }
     }
 
+    fn slots(from: u32, to: u32) -> SlotRange {
+        SlotRange::new(from, to).unwrap()
+    }
+
+    fn lease_row(range: &str, owner: Option<(&str, &str)>, epoch: i64, live: bool) -> SlotLeaseRow {
+        SlotLeaseRow {
+            resource: format!("scene/s/{range}"),
+            owner: owner.map(|o| o.0.to_string()),
+            incarnation: owner.map(|o| o.1.to_string()),
+            epoch,
+            live,
+        }
+    }
+
+    /// The rule `acquire_slots` follows, without a database.
+    #[test]
+    fn slot_lease_plans() {
+        let a = Some(("a", "a1"));
+        let b = Some(("b", "b1"));
+        // Nothing there: a fresh range at epoch 1.
+        assert_eq!(
+            plan_slots("s", &[], slots(0, 4), "a", "a1"),
+            SlotsPlan::Take {
+                copies: vec![],
+                deletes: vec![],
+                epoch: 1,
+                fresh: true
+            }
+        );
+        // Held by another, live: refused; expired: taken above its epoch,
+        // what's left of it kept as it was.
+        let theirs = [lease_row("0-8", b, 5, true)];
+        assert_eq!(
+            plan_slots("s", &theirs, slots(4, 8), "a", "a1"),
+            SlotsPlan::Refused
+        );
+        let expired = [lease_row("0-8", b, 5, false)];
+        assert_eq!(
+            plan_slots("s", &expired, slots(4, 8), "a", "a1"),
+            SlotsPlan::Take {
+                copies: vec![("scene/s/0-8".into(), "scene/s/0-4".into())],
+                deletes: vec!["scene/s/0-8".into()],
+                epoch: 6,
+                fresh: true
+            }
+        );
+        // Its own exact range: renewed. Part of its own: it goes on at the
+        // same epoch, the rest split off.
+        let own = [lease_row("0-8", a, 3, true)];
+        assert_eq!(
+            plan_slots("s", &own, slots(0, 8), "a", "a1"),
+            SlotsPlan::Renew
+        );
+        assert_eq!(
+            plan_slots("s", &own, slots(2, 4), "a", "a1"),
+            SlotsPlan::Take {
+                copies: vec![
+                    ("scene/s/0-8".into(), "scene/s/0-2".into()),
+                    ("scene/s/0-8".into(), "scene/s/4-8".into())
+                ],
+                deletes: vec!["scene/s/0-8".into()],
+                epoch: 3,
+                fresh: false
+            }
+        );
+        // Another incarnation of the same instance doesn't count as its own.
+        assert_eq!(
+            plan_slots("s", &own, slots(0, 8), "a", "a2"),
+            SlotsPlan::Refused
+        );
+        // Its own and free slots together: above both.
+        let mixed = [
+            lease_row("0-4", a, 3, true),
+            lease_row("4-8", None, 7, false),
+        ];
+        assert_eq!(
+            plan_slots("s", &mixed, slots(0, 8), "a", "a1"),
+            SlotsPlan::Take {
+                copies: vec![],
+                deletes: vec!["scene/s/0-4".into(), "scene/s/4-8".into()],
+                epoch: 8,
+                fresh: true
+            }
+        );
+        // Other scenes' rows and the lock row aren't looked at.
+        let other = [
+            SlotLeaseRow {
+                resource: "scene/t/0-8".into(),
+                ..lease_row("0-8", b, 9, true)
+            },
+            SlotLeaseRow {
+                resource: "scene/s".into(),
+                ..lease_row("0-8", None, 0, false)
+            },
+        ];
+        assert!(matches!(
+            plan_slots("s", &other, slots(0, 8), "a", "a1"),
+            SlotsPlan::Take { epoch: 1, .. }
+        ));
+        assert!(kept(
+            "scene/s/0-1",
+            "scene/",
+            &["scene/s".to_string()].into()
+        ));
+        assert!(!kept(
+            "scene/t/0-1",
+            "scene/",
+            &["scene/s".to_string()].into()
+        ));
+        assert_eq!(lease_slots("scene/s/0-1"), Some(("s", slots(0, 1))));
+        assert_eq!(lease_slots("scene/s"), None);
+    }
+
+    /// Slot leases on each database: taken, split as their holder goes on
+    /// with part of them, refused while another holds overlapping slots,
+    /// taken over above every epoch those slots had once released; the slot
+    /// map stored with the assignment.
+    #[tokio::test]
+    async fn slot_leases_split_and_move() {
+        for (label, b) in backbones().await {
+            let long = TTL * 20;
+            for (id, inc) in [("a", "a1"), ("b", "b1")] {
+                b.join(&member(id, inc), long).await.unwrap();
+            }
+            let g = b
+                .acquire_slots("s", slots(0, 8), "a", "a1", long)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(g.version.is_some(), "{label}: a change");
+            // b can't take any of them.
+            assert_eq!(
+                b.acquire_slots("s", slots(6, 10), "b", "b1", long)
+                    .await
+                    .unwrap(),
+                None,
+                "{label}"
+            );
+            // a goes on with 0-4, same epoch, no change; 4-8 still its own.
+            let kept = b
+                .acquire_slots("s", slots(0, 4), "a", "a1", long)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((kept.epoch, kept.version), (g.epoch, None), "{label}");
+            let held: Vec<(String, String)> = b
+                .holders("scene/s/")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(r, h)| (r, h.owner))
+                .collect();
+            assert_eq!(
+                held,
+                [
+                    ("scene/s/0-4".to_string(), "a".to_string()),
+                    ("scene/s/4-8".to_string(), "a".to_string())
+                ],
+                "{label}"
+            );
+            assert_eq!(
+                b.slot_holder("s", 5).await.unwrap().map(|h| h.owner),
+                Some("a".into()),
+                "{label}"
+            );
+            // Renewal still works on the parts.
+            assert!(
+                b.renew("scene/s/4-8", "a", "a1", g.epoch, long)
+                    .await
+                    .unwrap(),
+                "{label}"
+            );
+            // Released, 4-8 goes to b above its epoch.
+            b.release("scene/s/4-8", "a", "a1", g.epoch)
+                .await
+                .unwrap()
+                .unwrap();
+            let gb = b
+                .acquire_slots("s", slots(4, 8), "b", "b1", long)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(gb.epoch, g.epoch + 1, "{label}");
+            assert_eq!(
+                b.last_epoch_under("scene/s/").await.unwrap(),
+                Some(g.epoch + 1),
+                "{label}"
+            );
+            assert_eq!(b.last_epoch_under("scene/none/").await.unwrap(), None);
+            // The slot map goes with the assignment.
+            let ga = b
+                .acquire("cluster/assigner", "a", "a1", long)
+                .await
+                .unwrap()
+                .unwrap();
+            let hosts = vec![
+                crate::modules::slots::HostSlots {
+                    instance_id: "a".into(),
+                    slots: vec![slots(0, 4)],
+                },
+                crate::modules::slots::HostSlots {
+                    instance_id: "b".into(),
+                    slots: vec![slots(4, 8)],
+                },
+            ];
+            let set = [Assignment {
+                scene_id: "s".into(),
+                instance_id: Some("a".into()),
+                hosts: hosts.clone(),
+                ..Default::default()
+            }];
+            b.assign("cluster/assigner", "a", "a1", ga.epoch, &set, &[])
+                .await
+                .unwrap()
+                .unwrap();
+            let rows = b.assignments().await.unwrap();
+            assert_eq!(rows[0].hosts, hosts, "{label}");
+            assert_eq!(rows[0].slots_of("b"), [slots(4, 8)], "{label}");
+            assert!(rows[0].slots_of("c").is_empty(), "{label}");
+        }
+    }
+
     /// Assignments are written only by the assigner lease's holder, at its
     /// current epoch; a row's time stays while its instance does.
     #[tokio::test]
@@ -882,6 +1388,36 @@ pub(crate) mod tests {
                 time,
                 "{label}"
             );
+            // Same instance, another slot map (slots moving): a new time.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let r = |a, b| crate::modules::slots::SlotRange::new(a, b).unwrap();
+            b.assign(
+                "cluster/assigner",
+                "a",
+                "a1",
+                g.epoch,
+                &[Assignment {
+                    hosts: vec![
+                        crate::modules::slots::HostSlots {
+                            instance_id: "a".into(),
+                            slots: vec![r(0, 1)],
+                        },
+                        crate::modules::slots::HostSlots {
+                            instance_id: "b".into(),
+                            slots: vec![r(1, 2)],
+                        },
+                    ],
+                    ..row("s1", Some("a"), Some("x"))
+                }],
+                &[],
+            )
+            .await
+            .unwrap();
+            assert_ne!(
+                b.assignments().await.unwrap()[0].assign_time,
+                time,
+                "{label}: slots moved"
+            );
             b.assign(
                 "cluster/assigner",
                 "a",
@@ -910,7 +1446,7 @@ pub(crate) mod tests {
                 "{label}: {rows:?}"
             );
             // Holders by prefix.
-            b.acquire("scene/s1", "b", "b1", long)
+            b.acquire("scene/s1/0-1", "b", "b1", long)
                 .await
                 .unwrap()
                 .unwrap();
@@ -922,7 +1458,7 @@ pub(crate) mod tests {
             assert_eq!(held.len(), 1, "{label}: {held:?}");
             assert_eq!(
                 (held[0].0.as_str(), held[0].1.owner.as_str()),
-                ("scene/s1", "b"),
+                ("scene/s1/0-1", "b"),
                 "{label}"
             );
         }
@@ -937,7 +1473,7 @@ pub(crate) mod tests {
             let long = TTL * 20;
             b.join(&member("a", "a1"), long).await.unwrap();
             let g = b
-                .acquire("scene/s1", "a", "a1", long)
+                .acquire("scene/s1/0-1", "a", "a1", long)
                 .await
                 .unwrap()
                 .unwrap();
@@ -995,16 +1531,24 @@ pub(crate) mod tests {
                 target: json!({"instance": to}),
             };
             let before = b.version().await.unwrap();
-            let v = b.order_move(&order("o1", "s1", "a"), true).await.unwrap();
+            let v = b
+                .order_move(&order("o1", "s1", "a"), Pinning::Pinned)
+                .await
+                .unwrap();
             assert!(v > before, "{label}: a change");
-            b.order_move(&order("o2", "s2", "a"), false).await.unwrap();
+            b.order_move(&order("o2", "s2", "a"), Pinning::None)
+                .await
+                .unwrap();
             let pin = |scene: &str, to: &str| PinRow {
                 scene_id: scene.into(),
                 target: json!({"instance": to}),
+                hold: false,
             };
             assert_eq!(b.pins().await.unwrap(), [pin("s1", "a")], "{label}");
             // Replaced, pin too; clearing the old order leaves the new one.
-            b.order_move(&order("o3", "s1", "b"), true).await.unwrap();
+            b.order_move(&order("o3", "s1", "b"), Pinning::Held)
+                .await
+                .unwrap();
             b.clear_orders(&["o1".into(), "o2".into()]).await.unwrap();
             b.clear_orders(&[]).await.unwrap();
             assert_eq!(
@@ -1012,13 +1556,23 @@ pub(crate) mod tests {
                 [order("o3", "s1", "b")],
                 "{label}"
             );
-            assert_eq!(b.pins().await.unwrap(), [pin("s1", "b")], "{label}");
+            let held = PinRow {
+                hold: true,
+                ..pin("s1", "b")
+            };
+            assert_eq!(b.pins().await.unwrap(), [held], "{label}");
             // A move without a pin drops the pin.
-            b.order_move(&order("o4", "s1", "a"), false).await.unwrap();
+            b.order_move(&order("o4", "s1", "a"), Pinning::None)
+                .await
+                .unwrap();
             assert!(b.pins().await.unwrap().is_empty(), "{label}");
             assert_eq!(b.unpin("s1").await.unwrap(), None, "{label}");
-            b.order_move(&order("o5", "s1", "a"), true).await.unwrap();
-            b.order_move(&order("o6", "s2", "a"), true).await.unwrap();
+            b.order_move(&order("o5", "s1", "a"), Pinning::Pinned)
+                .await
+                .unwrap();
+            b.order_move(&order("o6", "s2", "a"), Pinning::Pinned)
+                .await
+                .unwrap();
             assert!(b.unpin("s1").await.unwrap().is_some(), "{label}");
             // Gone scenes' pins go, once old enough.
             let none = std::collections::HashSet::new();
@@ -1040,6 +1594,32 @@ pub(crate) mod tests {
             );
             b.clear_rebalance_order("r2").await.unwrap();
             assert_eq!(b.rebalance_order().await.unwrap(), None, "{label}");
+
+            // Taints set at run time: a change; cleared, gone.
+            assert!(b.taints().await.unwrap().is_empty(), "{label}");
+            let taints = json!([{"key": "gpu", "effect": "no_schedule"}]);
+            let before = b.version().await.unwrap();
+            assert!(b.set_taints("a", Some(&taints)).await.unwrap() > before);
+            b.set_taints("b", Some(&json!([]))).await.unwrap();
+            b.set_taints("a", Some(&taints)).await.unwrap();
+            let rows = b.taints().await.unwrap();
+            assert_eq!(
+                rows,
+                [
+                    TaintRow {
+                        instance_id: "a".into(),
+                        taints: taints.clone()
+                    },
+                    TaintRow {
+                        instance_id: "b".into(),
+                        taints: json!([])
+                    }
+                ],
+                "{label}"
+            );
+            b.set_taints("a", None).await.unwrap();
+            b.set_taints("b", None).await.unwrap();
+            assert!(b.taints().await.unwrap().is_empty(), "{label}");
         }
     }
 
@@ -1147,12 +1727,12 @@ pub(crate) mod tests {
                 b.join(&member(id, inc), long).await.unwrap();
             }
             let ga = b
-                .acquire("scene/s1", "a", "a1", long)
+                .acquire("scene/s1/0-1", "a", "a1", long)
                 .await
                 .unwrap()
                 .unwrap();
             let gb = b
-                .acquire("scene/s2", "b", "b1", long)
+                .acquire("scene/s2/0-1", "b", "b1", long)
                 .await
                 .unwrap()
                 .unwrap();
@@ -1250,7 +1830,9 @@ pub(crate) mod tests {
                 "{label}"
             );
             // s1's lease goes: its rows don't count, and s2 may take them.
-            b.release("scene/s1", "a", "a1", ga.epoch).await.unwrap();
+            b.release("scene/s1/0-1", "a", "a1", ga.epoch)
+                .await
+                .unwrap();
             assert!(b.locations().await.unwrap().is_empty(), "{label}");
             b.reserve_locations(&hb, &[w("m", "s3://b/in/x")], Some(&[]))
                 .await

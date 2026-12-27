@@ -1,0 +1,39 @@
+# Durable queues on a message broker: the main database and spill queues on
+# Postgres, durable queues on Kafka (or NATS JetStream). Brokers never hold
+# spill queues or a database; their bookkeeping (fences, acknowledgements
+# that came out of order) goes in the queue ledger, beside the main database.
+#
+# Every key: docs/configuration.md (Stores, [director])
+
+[http]
+port = 8080
+
+[stores.pg]
+backend = "postgres"
+url = "postgres://flwrs@db.example.com:5432/flwrs"
+password_file = "/run/secrets/flwrs-pg"
+
+[stores.kafka]
+backend = "kafka"
+bootstrap = ["kafka-0.example.com:9093", "kafka-1.example.com:9093"]
+ca = "/etc/flwrs/kafka-ca.pem"
+sasl = { mechanism = "scram_sha512", username = "flwrs", password_file = "/run/secrets/flwrs-kafka" }
+replication_factor = 3
+
+# The same on NATS JetStream:
+# [stores.nats]
+# backend = "nats"
+# url = "tls://nats.example.com:4222"
+# credentials_file = "/run/secrets/flwrs.creds"
+# replicas = 3
+
+[db.main]
+store = "pg"
+
+[director]
+queue_store = "pg"            # the umbrella: what a kind below doesn't override
+durable_queue_store = "kafka"
+# spill_queue_store = "pg"    # spill queues: a database or file store, never a broker
+# cool_queue_store = "kafka"  # cluster mode: cool scenes' shared queues
+# A scene or a node can still pick others (defaults.durable_queue_store,
+# runtime.queue.durable_store, …).

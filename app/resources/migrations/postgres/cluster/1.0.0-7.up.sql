@@ -20,6 +20,6 @@ CREATE TABLE move_abandons
 CREATE TABLE rebalance_state
 (
     id          INTEGER     PRIMARY KEY CHECK (id = 1),
-    state       TEXT        NOT NULL CHECK (json_typeof(state::json) = 'object'),
+    state       JSONB       NOT NULL CHECK (jsonb_typeof(state) = 'object'),
     update_time TIMESTAMPTZ NOT NULL DEFAULT now()
 );

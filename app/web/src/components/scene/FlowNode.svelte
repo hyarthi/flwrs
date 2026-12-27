@@ -25,6 +25,8 @@
     devices: { kind: string; device: string; clash: boolean }[];
     /** It has an inject preset that repeats while the scene runs. */
     repeats: boolean;
+    /** A cool scene's node in a cluster: its replicas running and placed, where, and its queue's backlog. */
+    replicas?: { running: number; wanted: number | null; instances: string[]; backlog: number | null } | null;
     onopen: (id: string) => void;
     onrestore: (id: string) => void;
   }
@@ -128,6 +130,15 @@
   </span>
 
   <span class="marks">
+    {#if data.replicas && !removed}
+      {@const r = data.replicas}
+      {@const scaling = r.wanted !== null && r.wanted !== r.running}
+      <span
+        class="replicas"
+        class:scaling
+        title={`${r.running} replica${r.running === 1 ? '' : 's'} running${r.instances.length ? ` (${r.instances.join(', ')})` : ''}${scaling ? `; ${r.wanted} placed: scaling` : ''}${r.backlog !== null ? `; ${r.backlog} events waiting` : ''}`}
+      >×{scaling ? `${r.running}/${r.wanted}` : r.running}</span>
+    {/if}
     {#if data.repeats && !removed}
       <span class="mark" title="Sends a repeating inject preset while the scene runs (the node’s Inject tab)"><RepeatIcon size={14} strokeWidth={2} /></span>
     {/if}
@@ -391,6 +402,16 @@
 
   .mark {
     color: var(--text-muted);
+  }
+
+  .replicas {
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
+  }
+
+  .replicas.scaling {
+    color: var(--warn);
   }
 
   .mark.danger {

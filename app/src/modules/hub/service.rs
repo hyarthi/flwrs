@@ -95,6 +95,15 @@ pub(crate) struct ExpectedNode {
     /// The node's own flow limits (its runtime settings, or its plugin's
     /// defaults); `None` in each: the hub's.
     pub flow: Flow,
+    /// The slots of its scene this instance holds (capability `SLOTS`).
+    pub slots: Option<super::slots::SceneSlots>,
+    /// The key's paths when the plugin is to emit only its slots' share
+    /// (sent in its slot claims; empty: it emits everything).
+    pub filter_key: crate::modules::slots::Filter,
+    /// A cool scene's remote node with replicas on other instances: while a
+    /// plugin is connected as it, another one is sent to a replica that has
+    /// none (`Redirector::locate_replica`) instead of replacing it.
+    pub replicated: bool,
 }
 
 /// A node's flow limits (`runtime.credit_window`, `credit_bytes`,
@@ -148,6 +157,21 @@ pub(crate) struct Transport {
 pub(crate) trait Redirector: Send + Sync {
     /// Where the node of a plugin this hub doesn't expect runs.
     async fn locate(&self, init: &InitInfo, transport: &Transport) -> Located;
+
+    /// Where to send a plugin for a replicated node (a cool scene's remote
+    /// node) whose replica here has a plugin connected already: another
+    /// instance running a replica of it with none. `Later` when there's
+    /// none: the plugin comes back after its backoff.
+    async fn locate_replica(
+        &self,
+        init: &InitInfo,
+        transport: &Transport,
+        scene_id: &str,
+        node_id: &str,
+    ) -> Located {
+        let _ = (init, transport, scene_id, node_id);
+        Located::Later("no other replica".into())
+    }
 
     /// Passes the plugin's connection through to `to` (after [`locate`]
     /// answered [`Located::Proxy`]), until either side closes it.
@@ -233,6 +257,9 @@ pub(crate) enum HubEvent {
         seq: u64,
         event: DataEvent,
         size: usize,
+        /// A transform output's input (`FrameHeader.input_seq`, a seq of
+        /// this connection's deliveries), 0 for none.
+        input_seq: u64,
     },
     /// A consumer acknowledged events the hub sent on `conn_id`.
     Acked {
@@ -348,6 +375,8 @@ struct ConnShared {
     credit: Option<Credits>,
     /// The hub's pings waiting for their PONG.
     pings: Pings,
+    /// With SLOTS: the slots claimed to the plugin.
+    slots: Option<super::slots::ConnSlots>,
 }
 
 /// Metadata of the inputs sent to a transform: every unacked one, plus the
@@ -721,11 +750,29 @@ impl LinkSender {
             conn.close.cancel();
             return Err(HubError::NotConnected);
         };
+        let (slot, slot_epoch) = match &conn.shared.slots {
+            Some(slots) => {
+                // Claims first: the event's slot is the plugin's before it.
+                let claims = slots.catch_up();
+                if !claims.is_empty() {
+                    conn.out
+                        .send(claims)
+                        .await
+                        .map_err(|_| HubError::NotConnected)?;
+                }
+                let hash = event.metadata.as_ref().and_then(|m| m.partition_hash);
+                let (slot, epoch) = slots.scene.stamp(hash);
+                (Some(slot), epoch)
+            }
+            None => (None, 0),
+        };
         let header = FrameHeader {
             code: MsgCode::Event as i32,
             seq,
             metadata: event.metadata.clone(),
             attempt: event.attempt.max(1),
+            slot,
+            slot_epoch,
             ..Default::default()
         };
         let frame = encode_frame(&header, &event.body);
@@ -740,6 +787,23 @@ impl LinkSender {
             .map_err(|_| HubError::NotConnected)?;
         seqs.advance();
         Ok((conn.id, seq))
+    }
+
+    /// Waits until the plugin has released `from..to` of its scene's slots
+    /// (being handed over: [`super::slots::SceneSlots::start_release`]), or
+    /// holds none of them; at once when it isn't connected or doesn't take
+    /// slots. A connection that ends meanwhile counts as released.
+    pub(crate) async fn slots_released(&self, from: u32, to: u32) {
+        let Some(conn) = self.current_conn() else {
+            return;
+        };
+        let Some(slots) = &conn.shared.slots else {
+            return;
+        };
+        tokio::select! {
+            _ = slots.until_free_of(from, to) => {}
+            _ = conn.close.cancelled() => {}
+        }
     }
 
     /// Asks the plugin to stop (`Shutdown`).
@@ -835,6 +899,9 @@ impl Inner {
 enum Verdict {
     /// Unknown instance id or wrong token: reply `Shutdown`, tell nobody.
     Refused(String),
+    /// A replicated node whose replica here has a plugin already: sent to
+    /// another replica's instance, if one has none.
+    Replica { scene_id: String, node_id: String },
     /// Wrong protocol version, type, version or schemas: reply `Shutdown`,
     /// tell the director.
     Mismatch {
@@ -895,6 +962,7 @@ fn negotiate(
         event_log: init.capabilities.contains(&Capability::EventLog),
         reservations: init.capabilities.contains(&Capability::Reservations),
         state: false,
+        slots: false,
     }
 }
 
@@ -951,6 +1019,17 @@ fn authenticate(
             chosen = Some((node_id, free));
         }
     }
+    if let Some((node_id, false)) = chosen
+        && inner.redirector.get().is_some()
+        && nodes.get(node_id).is_some_and(|e| e.expected.replicated)
+    {
+        // Its replica here is taken: another replica's, not this one.
+        let entry = &nodes[node_id];
+        return Verdict::Replica {
+            scene_id: entry.expected.scene_id.clone(),
+            node_id: node_id.clone(),
+        };
+    }
     let Some((node_id, _)) = chosen else {
         return Verdict::Refused(if candidates == 0 {
             format!("unknown instance id {:?}", init.instance_id)
@@ -977,6 +1056,8 @@ fn authenticate(
     let mut negotiated = negotiate(&inner.config, plugin_type, init, &entry.expected.flow);
     negotiated.state =
         init.capabilities.contains(&Capability::State) && entry.expected.state.is_some();
+    negotiated.slots =
+        init.capabilities.contains(&Capability::Slots) && entry.expected.slots.is_some();
     let flow = entry.expected.flow;
     let credit = negotiated.credits.then(|| {
         let window = flow.credit_window.unwrap_or(inner.config.credit_window);
@@ -1007,6 +1088,14 @@ fn authenticate(
                 .then(|| Mutex::new(InputMemory::default())),
             credit,
             pings: Pings::new(entry.stats.clone()),
+            slots: entry
+                .expected
+                .slots
+                .clone()
+                .filter(|_| negotiated.slots)
+                .map(|scene| {
+                    super::slots::ConnSlots::new(scene, entry.expected.filter_key.clone())
+                }),
         }),
     };
     let superseded = match entry.conn.replace(conn.clone()) {
@@ -1252,6 +1341,45 @@ async fn serve_connection(
         None => peer.to_string(),
     };
     let (expected, events, conn, superseded) = match verdict {
+        Verdict::Replica { scene_id, node_id } => {
+            let redirector = inner.redirector.get().expect("checked by authenticate");
+            match redirector
+                .locate_replica(&init, &transport, &scene_id, &node_id)
+                .await
+            {
+                Located::Redirect(redirect)
+                    if init.capabilities.contains(&Capability::Redirect) =>
+                {
+                    log::debug!(
+                        "Hub: plugin instance [{}] from {from} sent to {:?} ({})",
+                        init.instance_id,
+                        redirect.hubs,
+                        redirect.reason
+                    );
+                    return reply_redirect(writer, redirect).await;
+                }
+                Located::Proxy(to) if transport.via.is_none() => {
+                    log::debug!(
+                        "Hub: plugin instance [{}] from {peer} passed through to instance {} ({})",
+                        init.instance_id,
+                        to.instance_id,
+                        to.reason
+                    );
+                    return redirector
+                        .proxy(to, initialize, transport, peer, reader, writer)
+                        .await;
+                }
+                _ => {
+                    log::debug!(
+                        "Hub: plugin instance [{}] from {from}: every replica of [{scene_id}/{node_id}] has a plugin; closed for now",
+                        init.instance_id
+                    );
+                    let mut writer = writer;
+                    let _ = writer.shutdown().await;
+                    return;
+                }
+            }
+        }
         Verdict::Refused(reason) => {
             if let Some(redirector) = inner.redirector.get() {
                 match redirector.locate(&init, &transport).await {
@@ -1349,6 +1477,10 @@ async fn serve_connection(
             bytes: credit.bytes.as_ref().map_or(0, |b| b.window),
         }));
     }
+    if let Some(slots) = &conn.shared.slots {
+        // Before any event: the slots held now.
+        accept.extend(slots.catch_up());
+    }
     if let Err(err) = write_and_flush(&mut writer, &accept).await {
         log::warn!("Hub: {tag} couldn't send InitializeResponse: {err}");
         unregister(&inner, &expected.node_id, conn.id);
@@ -1376,6 +1508,9 @@ async fn serve_connection(
                 text_search: init.event_log_text_search,
             },
         );
+    }
+    if conn.shared.slots.is_some() {
+        tokio::spawn(watch_slots(conn.clone()));
     }
     tokio::spawn(write_frames(
         writer,
@@ -1541,6 +1676,30 @@ impl Running {
                     }
                     _ => None,
                 };
+                // A new trace in a slot the plugin names (a timer's output):
+                // the slot is its key's hash. One this instance doesn't hold
+                // is refused.
+                let metadata = match (frame.header.slot, &self.conn.shared.slots, metadata) {
+                    (Some(slot), Some(slots), None) => {
+                        if !slots.scene.holds(slot) {
+                            send_routed(
+                                &self.conn,
+                                seq,
+                                Routed::Rejected {
+                                    reason: format!("slot {slot} isn't held here"),
+                                    retry: false,
+                                },
+                            )
+                            .await;
+                            return Ok(true);
+                        }
+                        Some(EventMetadata {
+                            partition_hash: Some(u64::from(slot)),
+                            ..Default::default()
+                        })
+                    }
+                    (_, _, metadata) => metadata,
+                };
                 let size = frame.body.len();
                 HubEvent::Event {
                     conn_id: self.conn.id,
@@ -1551,6 +1710,7 @@ impl Running {
                         attempt: 0,
                     },
                     size,
+                    input_seq: frame.header.input_seq,
                 }
             }
             MsgCode::Ack => {
@@ -1597,6 +1757,14 @@ impl Running {
             }
             MsgCode::LiveFeed => {
                 self.live_feed(&frame)?;
+                return Ok(true);
+            }
+            MsgCode::SlotReleased => {
+                let Some(slots) = &self.conn.shared.slots else {
+                    return Err("SlotReleased without SLOTS".into());
+                };
+                let released: flwrs_plugin::schema::protocol::SlotReleased = decode(&frame)?;
+                slots.released(released.request_id);
                 return Ok(true);
             }
             MsgCode::StateGet
@@ -1786,6 +1954,52 @@ impl Running {
                 return Err(e);
             }
         };
+        // With SLOTS: a request about a slot this instance doesn't hold
+        // (handed over, or never here) is refused before the store sees it.
+        let (request_id, slot) = match &request {
+            Request::Get(r) => (r.request_id, r.slot),
+            Request::Scan(r) => (r.request_id, r.slot),
+            Request::Outbox(r) => (r.request_id, None),
+            Request::Commit(r) => (r.request_id, r.slot),
+        };
+        // With SLOTS, a request names its slot (none: slot 0; an outbox read
+        // names none and is fenced by nothing), fenced by it at the epoch
+        // it's held at here.
+        use crate::modules::plugin_state::At;
+        let is_outbox = matches!(request, Request::Outbox(_));
+        let (at, not_held) = match &self.conn.shared.slots {
+            None => (At::Node, None),
+            Some(_) if is_outbox => (At::Unfenced, None),
+            Some(slots) => {
+                let slot = slot.unwrap_or(0);
+                match slots
+                    .scene
+                    .held()
+                    .epoch(slot)
+                    .filter(|_| slots.scene.holds(slot))
+                {
+                    Some(epoch) => (
+                        At::Slot(slot, i64::try_from(epoch).unwrap_or(i64::MAX)),
+                        None,
+                    ),
+                    None => (At::Node, Some(slot)),
+                }
+            }
+        };
+        if let Some(slot) = not_held {
+            self.state_requests.fetch_sub(1, Ordering::SeqCst);
+            let result = flwrs_plugin::schema::protocol::StateResult {
+                request_id,
+                status: Status::NotHeld as i32,
+                message: format!("slot {slot} isn't held here"),
+                ..Default::default()
+            };
+            let out = self.conn.out.clone();
+            tokio::spawn(async move {
+                let _ = out.send(encode_message(&result)).await;
+            });
+            return Ok(());
+        }
         let (out, options, count, tag) = (
             self.conn.out.clone(),
             self.state_options,
@@ -1794,10 +2008,10 @@ impl Running {
         );
         tokio::spawn(async move {
             let result = match request {
-                Request::Get(r) => state.get(r).await,
-                Request::Scan(r) => state.scan(r).await,
-                Request::Outbox(r) => state.outbox(r, &options).await,
-                Request::Commit(r) => state.commit(r, &options).await,
+                Request::Get(r) => state.get(r, at).await,
+                Request::Scan(r) => state.scan(r, at).await,
+                Request::Outbox(r) => state.outbox(r, &options, at).await,
+                Request::Commit(r) => state.commit(r, &options, at).await,
             };
             let fenced = result.status == Status::Fenced as i32;
             if result.status == Status::Unavailable as i32 {
@@ -2008,6 +2222,27 @@ async fn write_and_flush(writer: &mut BoxedWriter, frame: &[u8]) -> std::io::Res
 /// Writes queued frames, a PING every heartbeat interval, and the watched
 /// live channels when they change (the newest list only, so it takes no room
 /// in the queue and can't be held up by it).
+/// Tells a plugin with SLOTS what its scene's slots become, as they change
+/// (under the seq lock, so a claim goes before the events of its slots, and
+/// a release after them).
+async fn watch_slots(conn: ConnHandle) {
+    let Some(slots) = &conn.shared.slots else {
+        return;
+    };
+    let mut changes = slots.scene.subscribe();
+    loop {
+        tokio::select! {
+            _ = conn.close.cancelled() => return,
+            changed = changes.changed() => if changed.is_err() { return },
+        }
+        let _seqs = conn.shared.seqs.lock().await;
+        let frames = slots.catch_up();
+        if !frames.is_empty() && conn.out.send(frames).await.is_err() {
+            return;
+        }
+    }
+}
+
 async fn write_frames(
     mut writer: BoxedWriter,
     mut frames: mpsc::Receiver<Vec<u8>>,

@@ -33,6 +33,7 @@ use crate::plugin::frame::{
 };
 use crate::plugin::live::LiveFeedPublisher;
 use crate::plugin::reservations::Reservations;
+use crate::plugin::slots::{Claim, SlotRange, Slots};
 use crate::plugin::state::State;
 use crate::schema::payload::PluginPayload;
 use crate::schema::protocol::{
@@ -74,6 +75,16 @@ pub(crate) enum Incoming {
     Accepted(InitializeResponse),
     Shutdown(Shutdown),
     Event(InboundEvent),
+    /// `SLOTS`: the hub claimed slots for the plugin (already in its
+    /// `Slots`); the runner calls the plugin's hook.
+    SlotClaim(Claim),
+    /// `SLOTS`: the hub asks the plugin to let slots go; the runner calls the
+    /// plugin's hook once earlier events are done, then answers.
+    SlotRelease {
+        conn_id: u64,
+        request_id: u64,
+        ranges: Vec<SlotRange>,
+    },
 }
 
 /// The hub's answer to an emitted event.
@@ -94,6 +105,8 @@ struct Conn {
     reservations: bool,
     /// The hub enabled STATE on this connection.
     state: bool,
+    /// The hub enabled SLOTS on this connection.
+    slots: bool,
     /// Emitted events waiting for the hub's ACK / NACK.
     confirms: HashMap<u64, oneshot::Sender<Confirmation>>,
 }
@@ -131,6 +144,8 @@ pub(crate) struct HubClient {
     reservations: OnceLock<Reservations>,
     /// The plugin's state, if it offers the capability.
     state: OnceLock<State>,
+    /// The plugin's slots, if it offers the capability.
+    slots: OnceLock<Slots>,
     fence: OnceLock<crate::plugin::fence::Fence>,
     /// The plugin offered REDIRECT in its `Initialize`.
     follows_redirects: AtomicBool,
@@ -172,6 +187,7 @@ impl HubClient {
             event_log: OnceLock::new(),
             reservations: OnceLock::new(),
             state: OnceLock::new(),
+            slots: OnceLock::new(),
             fence: OnceLock::new(),
             follows_redirects: AtomicBool::new(false),
             redirect: parking_lot::Mutex::new(Redirected::default()),
@@ -306,6 +322,7 @@ impl HubClient {
             event_log: false,
             reservations: false,
             state: false,
+            slots: false,
             confirms: HashMap::new(),
         });
         self.stage.send_replace(Stage::Down);
@@ -437,6 +454,18 @@ impl HubClient {
         input: Option<InputRef>,
         confirm: bool,
     ) -> io::Result<(u64, Option<oneshot::Receiver<Confirmation>>)> {
+        self.send_event_in(payload, input, None, confirm).await
+    }
+
+    /// [`Self::send_event`] naming the output's slot (`SLOTS`; left out on a
+    /// connection without the capability, and on outputs linked to an input).
+    pub(crate) async fn send_event_in(
+        &self,
+        payload: PluginPayload,
+        input: Option<InputRef>,
+        slot: Option<u32>,
+        confirm: bool,
+    ) -> io::Result<(u64, Option<oneshot::Receiver<Confirmation>>)> {
         let body = Event {
             payload: Some(payload),
         }
@@ -466,6 +495,7 @@ impl HubClient {
                 code: MsgCode::Event as i32,
                 seq,
                 input_seq,
+                slot: slot.filter(|_| conn.slots && input_seq == 0),
                 ..Default::default()
             };
             let result = conn.write(&encode_frame(&header, &body)).await;
@@ -538,6 +568,10 @@ impl HubClient {
             if let Some(fence) = self.fence.get() {
                 fence.accepted(response.fence);
             }
+            conn.slots = has(Capability::Slots) && self.slots.get().is_some();
+            if let Some(slots) = self.slots.get() {
+                slots.connection_started(conn.slots);
+            }
             if conn.event_log
                 && let Some(log) = self.event_log.get()
             {
@@ -572,6 +606,34 @@ impl HubClient {
     /// Connects the plugin's fence: it follows each accepted connection's epoch.
     pub(crate) fn attach_fence(&self, fence: crate::plugin::fence::Fence) {
         let _ = self.fence.set(fence);
+    }
+
+    /// Connects the plugin's slots: the hub's claims and releases update it.
+    pub(crate) fn attach_slots(&self, slots: Slots) {
+        let _ = self.slots.set(slots);
+    }
+
+    /// The plugin's slots for a slot message on connection `id`: `Err` when
+    /// the hub didn't negotiate `SLOTS` there.
+    async fn slots_for(&self, id: u64, what: &str) -> Result<Option<Slots>, String> {
+        let guard = self.conn.lock().await;
+        let Some(conn) = guard.as_ref().filter(|c| c.id == id) else {
+            return Ok(None);
+        };
+        if !conn.slots {
+            return Err(format!(
+                "protocol violation by the hub: {what} without SLOTS"
+            ));
+        }
+        Ok(self.slots.get().cloned())
+    }
+
+    /// Answers a `SlotRelease` on connection `id`, if it's still current
+    /// (a new connection's claims say what's held anyway).
+    pub(crate) async fn send_slot_released(&self, id: u64, request_id: u64) -> io::Result<()> {
+        let frame = encode_message(&crate::schema::protocol::SlotReleased { request_id });
+        self.send_frame_if(&frame, Stage::Ready, Some(id), |c| c.slots)
+            .await
     }
 
     /// Connects the plugin's state: its requests go through this client.
@@ -842,7 +904,9 @@ fn allowed(plugin_type: PluginType, code: MsgCode) -> bool {
         | MsgCode::EventLogQuery
         | MsgCode::EventLogCancel
         | MsgCode::ReserveResult
-        | MsgCode::StateResult => true,
+        | MsgCode::StateResult
+        | MsgCode::SlotClaim
+        | MsgCode::SlotRelease => true,
         _ => false,
     }
 }
@@ -1033,6 +1097,38 @@ async fn read_loop(
                 client.state_result(conn_id, decode(&frame)?).await?;
                 None
             }
+            MsgCode::SlotClaim => {
+                let claim: crate::schema::protocol::SlotClaim = decode(&frame)?;
+                match client.slots_for(conn_id, "SlotClaim").await? {
+                    Some(slots) => {
+                        let claim = Claim::from_wire(&claim);
+                        slots.claimed(&claim);
+                        Some(Incoming::SlotClaim(claim))
+                    }
+                    None => None,
+                }
+            }
+            MsgCode::SlotRelease => {
+                let release: crate::schema::protocol::SlotRelease = decode(&frame)?;
+                match client.slots_for(conn_id, "SlotRelease").await? {
+                    Some(slots) => {
+                        let ranges: Vec<SlotRange> = release
+                            .ranges
+                            .iter()
+                            .filter_map(SlotRange::from_wire)
+                            .collect();
+                        // Out of what's held at once, so the plugin's other
+                        // tasks stop using them; its hook runs in turn.
+                        slots.released(&ranges);
+                        Some(Incoming::SlotRelease {
+                            conn_id,
+                            request_id: release.request_id,
+                            ranges,
+                        })
+                    }
+                    None => None,
+                }
+            }
             MsgCode::EventLogCancel => {
                 let cancel: EventLogCancel = decode(&frame)?;
                 if let Some(log) = client.event_log_for(conn_id, "EventLogCancel").await? {
@@ -1049,6 +1145,8 @@ async fn read_loop(
                     attempt: frame.header.attempt.max(1),
                     metadata: frame.header.metadata.clone(),
                     payload: event.payload.unwrap_or_default(),
+                    slot: frame.header.slot,
+                    slot_epoch: frame.header.slot_epoch,
                     conn_id,
                 }))
             }

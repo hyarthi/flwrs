@@ -1,0 +1,33 @@
+# Requests to the echo responder tests/trellis.rs runs: the reply (its data,
+# its headers) as the output, the id kept. A service's error is refused
+# retryably (on_error nack), a subject nobody answers too, a subject outside
+# allowed_subjects for good.
+name = "replies as events"
+launch_args = "echo.json"
+
+[[steps]]
+send = "payloads/hello.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "data", eq = "hello" }]
+
+[[steps]]
+redeliver = 1
+expect_ack = "ack"
+expect_outputs = [{ path = "id", eq = 1 }]
+
+[[steps]]
+send = "payloads/hello.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "headers.x-reply[0]", eq = "yes" }]
+
+[[steps]]
+send = "payloads/fail.json"
+expect_ack = { nack = { retryable = true } }
+
+[[steps]]
+send = "payloads/nobody.json"
+expect_ack = { nack = { retryable = true } }
+
+[[steps]]
+send = "payloads/outside.json"
+expect_ack = { nack = { retryable = false } }

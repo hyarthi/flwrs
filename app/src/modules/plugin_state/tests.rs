@@ -100,7 +100,7 @@ fn text(entries: Vec<(String, Vec<u8>)>) -> Vec<(String, String)> {
 async fn applied(
     store: &dyn StateStore,
     node: &NodeKey,
-    fence: Option<i64>,
+    fence: Option<Fence>,
     commit: &Commit,
     rules: &Rules,
 ) -> Usage {
@@ -303,14 +303,72 @@ async fn limits_refuse_growth_only() {
 }
 
 #[tokio::test]
+async fn slots_are_fenced_each() {
+    for (name, store, _cleanup, _dir) in backends().await {
+        let a = node("counter", "spread", "n1");
+        let at = |slot, epoch| Some(Fence::Slot { slot, epoch });
+        // Two instances: one holds slot 0 at epoch 3, the other slot 1 at 5.
+        store.claim_slots(&a, &[(0, 3)]).await.unwrap();
+        store.claim_slots(&a, &[(1, 5)]).await.unwrap();
+        applied(&*store, &a, at(0, 3), &puts(&[("k0", "a")]), &rules()).await;
+        applied(&*store, &a, at(1, 5), &puts(&[("k1", "b")]), &rules()).await;
+        // Slot 0 moves on (epoch 6): its previous host is fenced, the other
+        // slot's isn't.
+        store.claim_slots(&a, &[(0, 6)]).await.unwrap();
+        let late = store
+            .commit(&a, at(0, 3), &puts(&[("k0", "late")]), &rules(), now_ms())
+            .await
+            .unwrap();
+        assert_eq!(late, Committed::Fenced { theirs: 6 }, "{name}");
+        assert!(
+            matches!(
+                store.claim_slots(&a, &[(0, 3)]).await,
+                Err(StoreError::Fenced(_))
+            ),
+            "{name}"
+        );
+        applied(&*store, &a, at(1, 5), &puts(&[("k1", "c")]), &rules()).await;
+        applied(&*store, &a, at(0, 6), &puts(&[("k0", "d")]), &rules()).await;
+        let got = store
+            .get(&a, &["k0".into(), "k1".into()], now_ms())
+            .await
+            .unwrap();
+        assert_eq!(
+            text(got),
+            [("k0".into(), "d".into()), ("k1".into(), "c".into())],
+            "{name}"
+        );
+        // A slot never claimed refuses.
+        let never = store
+            .commit(&a, at(2, 1), &puts(&[("k2", "x")]), &rules(), now_ms())
+            .await
+            .unwrap();
+        assert_eq!(never, Committed::Fenced { theirs: 0 }, "{name}");
+    }
+}
+
+#[tokio::test]
 async fn a_previous_owner_is_fenced() {
     for (name, store, _cleanup, _dir) in backends().await {
         let a = node("counter", "s1", "n1");
         store.claim(&a, 1).await.unwrap();
-        applied(&*store, &a, Some(1), &puts(&[("k", "old")]), &rules()).await;
+        applied(
+            &*store,
+            &a,
+            Some(Fence::Node(1)),
+            &puts(&[("k", "old")]),
+            &rules(),
+        )
+        .await;
         store.claim(&a, 2).await.unwrap();
         let outcome = store
-            .commit(&a, Some(1), &puts(&[("k", "late")]), &rules(), now_ms())
+            .commit(
+                &a,
+                Some(Fence::Node(1)),
+                &puts(&[("k", "late")]),
+                &rules(),
+                now_ms(),
+            )
             .await
             .unwrap();
         assert_eq!(outcome, Committed::Fenced { theirs: 2 }, "{name}");
@@ -318,7 +376,14 @@ async fn a_previous_owner_is_fenced() {
             store.claim(&a, 1).await,
             Err(StoreError::Fenced(_))
         ));
-        applied(&*store, &a, Some(2), &puts(&[("k", "new")]), &rules()).await;
+        applied(
+            &*store,
+            &a,
+            Some(Fence::Node(2)),
+            &puts(&[("k", "new")]),
+            &rules(),
+        )
+        .await;
         let got = store.get(&a, &["k".into()], now_ms()).await.unwrap();
         assert_eq!(text(got), [("k".into(), "new".into())], "{name}");
         // Every node's fence is its own.

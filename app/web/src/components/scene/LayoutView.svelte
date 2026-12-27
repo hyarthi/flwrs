@@ -56,6 +56,7 @@
     type Conflict,
     type GraphEdge,
     type GraphNode,
+    type NodeReport,
     type NodeState,
     type Plugin,
     type Position,
@@ -210,6 +211,18 @@
     view.scene.enabled && (status?.state === 'RUNNING' || (status?.state === 'WAITING' && status.nodes.length > 0)),
   );
 
+  /** A cool scene's node's replicas, from its (merged) report. */
+  function replicasOf(r: NodeReport | undefined): FlowNodeData['replicas'] {
+    if (!r || (!r.replicas?.length && r.replicas_wanted === undefined)) return null;
+    const running = (r.replicas ?? []).filter((x) => x.status.state === 'RUNNING');
+    return {
+      running: running.length,
+      wanted: r.replicas_wanted ?? null,
+      instances: running.map((x) => x.instance_id),
+      backlog: r.queue?.shared ? r.queue.len : null,
+    };
+  }
+
   function healthOf(n: Row<GraphNode>, state: NodeState | undefined): FlowNodeData['health'] {
     if (!view.scene.enabled || n.change === 'removed' || !liveNodeIds.has(n.id)) return null;
     if (state === 'RUNNING') return 'ok';
@@ -294,6 +307,7 @@
     ];
     const warnings = check.warnings;
     const live = states;
+    const reports = new Map((status?.nodes ?? []).map((r) => [r.node_id, r]));
     const byId = pluginById;
     const groupList = sceneGroups;
     const colorOf = groupColor;
@@ -346,6 +360,7 @@
               family: groupList.find((g) => g.id === id)?.family ?? 'unknown',
             })),
             repeats: repeats(n.config),
+            replicas: replicasOf(reports.get(n.id)),
             devices: (claims[n.id] ?? []).map((d) => ({
               kind: d.kind,
               device: d.device,
@@ -375,6 +390,7 @@
           via: e.via,
           offset: spread.get(e.id) ?? 0,
           queue: queues[e.target_node_id] ?? null,
+          backlog: reports.get(e.target_node_id)?.queue?.shared ? (reports.get(e.target_node_id)?.queue?.len ?? null) : null,
           flow: flowOf(e, byNode),
           onrestore: restoreEdge,
           onconfig: (id: string) => (editingEdge = id),

@@ -1,0 +1,7 @@
+{
+  "url": "${url}",
+  "mode": "kv",
+  "bucket": "${bucket}",
+  "keys": ["config.>"],
+  "as_text": true
+}

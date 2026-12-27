@@ -1,10 +1,12 @@
 -- The main database on MySQL / MariaDB, as the SQLite chain has it at
 -- 1.0.0-15 (one script: there's no older MySQL schema to upgrade). Same
 -- tables, columns and rules; integers are BIGINT, times DATETIME(6) in UTC,
--- names VARCHAR (indexed text has a length in MySQL), and JSON is kept as
--- the text the server wrote (checked to parse), as in SQLite. Connections
--- run with ANSI_QUOTES, so "name" quotes a name. The database is utf8mb4
--- with binary collation (text compares as in SQLite and Postgres).
+-- names VARCHAR (indexed text has a length in MySQL), and JSON is JSON
+-- (MySQL keeps it parsed, without key order or spacing; MariaDB keeps the
+-- text), but for undo snapshots, compared as the text the server wrote.
+-- Connections run with ANSI_QUOTES, so "name" quotes a name. The database
+-- is utf8mb4 with binary collation (text compares as in SQLite and
+-- Postgres).
 
 CREATE TABLE scenes
 (
@@ -12,8 +14,8 @@ CREATE TABLE scenes
     "name"      VARCHAR(512) NOT NULL,
     enabled     BOOLEAN      NOT NULL DEFAULT FALSE,
     max_hops    BIGINT       CHECK (max_hops IS NULL OR max_hops BETWEEN 1 AND 10000),
-    defaults    LONGTEXT     NOT NULL DEFAULT ('{}') CHECK (JSON_TYPE(defaults) = 'OBJECT'),
-    "groups"    LONGTEXT     NOT NULL DEFAULT ('[]') CHECK (JSON_TYPE("groups") = 'ARRAY'),
+    defaults    JSON         NOT NULL DEFAULT ('{}') CHECK (JSON_TYPE(defaults) = 'OBJECT'),
+    "groups"    JSON         NOT NULL DEFAULT ('[]') CHECK (JSON_TYPE("groups") = 'ARRAY'),
     revision    BIGINT       NOT NULL DEFAULT 0,
     create_time DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     update_time DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
@@ -30,10 +32,10 @@ CREATE TABLE plugins
     "version"          VARCHAR(255) NOT NULL,
     "type"             VARCHAR(16)  NOT NULL CHECK ("type" IN ('SOURCE', 'SINK', 'TRANSFORM')),
     description        LONGTEXT,
-    manifest           LONGTEXT     NOT NULL CHECK (JSON_TYPE(manifest) = 'OBJECT'),
-    launch_args_schema LONGTEXT     CHECK (launch_args_schema IS NULL OR JSON_VALID(launch_args_schema)),
-    in_schema          LONGTEXT     CHECK (in_schema IS NULL OR JSON_VALID(in_schema)),
-    out_schema         LONGTEXT     CHECK (out_schema IS NULL OR JSON_VALID(out_schema)),
+    manifest           JSON         NOT NULL CHECK (JSON_TYPE(manifest) = 'OBJECT'),
+    launch_args_schema JSON,
+    in_schema          JSON,
+    out_schema         JSON,
     install_path       LONGTEXT     NOT NULL,
     archive_sha256     VARCHAR(255) NOT NULL,
     create_time        DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
@@ -55,8 +57,8 @@ CREATE TABLE scene_nodes
     "type"         VARCHAR(16)  NOT NULL CHECK ("type" IN ('SOURCE', 'SINK', 'TRANSFORM')),
     plugin_id      VARCHAR(255) NOT NULL,
     plugin_version VARCHAR(255),
-    config         LONGTEXT     NOT NULL DEFAULT ('{}') CHECK (JSON_TYPE(config) = 'OBJECT'),
-    ui             LONGTEXT     CHECK (ui IS NULL OR JSON_TYPE(ui) = 'OBJECT'),
+    config         JSON         NOT NULL DEFAULT ('{}') CHECK (JSON_TYPE(config) = 'OBJECT'),
+    ui             JSON         CHECK (ui IS NULL OR JSON_TYPE(ui) = 'OBJECT'),
     create_time    DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     update_time    DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     UNIQUE KEY scene_nodes__scene_id_idx (scene_id, id),
@@ -76,8 +78,8 @@ CREATE TABLE scene_edges
     source_node_id VARCHAR(255) NOT NULL,
     target_node_id VARCHAR(255) NOT NULL,
     -- NULL: pass events through as-is.
-    mapping        LONGTEXT     CHECK (mapping IS NULL OR JSON_TYPE(mapping) = 'OBJECT'),
-    ui             LONGTEXT     CHECK (ui IS NULL OR JSON_TYPE(ui) = 'OBJECT'),
+    mapping        JSON         CHECK (mapping IS NULL OR JSON_TYPE(mapping) = 'OBJECT'),
+    ui             JSON         CHECK (ui IS NULL OR JSON_TYPE(ui) = 'OBJECT'),
     create_time    DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     update_time    DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     UNIQUE KEY scene_edges__direction_idx (scene_id, source_node_id, target_node_id),
@@ -112,8 +114,8 @@ CREATE TABLE scene_drafts
     base_revision   BIGINT       NOT NULL,
     "name"          VARCHAR(512) NOT NULL,
     max_hops        BIGINT       CHECK (max_hops IS NULL OR max_hops BETWEEN 1 AND 10000),
-    defaults        LONGTEXT     NOT NULL DEFAULT ('{}') CHECK (JSON_TYPE(defaults) = 'OBJECT'),
-    "groups"        LONGTEXT     NOT NULL DEFAULT ('[]') CHECK (JSON_TYPE("groups") = 'ARRAY'),
+    defaults        JSON         NOT NULL DEFAULT ('{}') CHECK (JSON_TYPE(defaults) = 'OBJECT'),
+    "groups"        JSON         NOT NULL DEFAULT ('[]') CHECK (JSON_TYPE("groups") = 'ARRAY'),
     -- Hash of the live settings at the base (to tell who changed what).
     base_hash       VARCHAR(255) NOT NULL,
     -- Set by a rebase when the draft and live both changed the settings.
@@ -121,7 +123,7 @@ CREATE TABLE scene_drafts
     history_at      BIGINT       NOT NULL DEFAULT 0,
     -- A submit its pre-flight check held back.
     submit_state    VARCHAR(16)  CHECK (submit_state IN ('WAITING', 'FAILED')),
-    submit_problems LONGTEXT     CHECK (submit_problems IS NULL OR JSON_TYPE(submit_problems) = 'ARRAY'),
+    submit_problems JSON         CHECK (submit_problems IS NULL OR JSON_TYPE(submit_problems) = 'ARRAY'),
     submit_message  LONGTEXT,
     submit_time     DATETIME(6),
     submit_id       VARCHAR(255),
@@ -138,8 +140,8 @@ CREATE TABLE scene_draft_nodes
     "type"         VARCHAR(16)  NOT NULL CHECK ("type" IN ('SOURCE', 'SINK', 'TRANSFORM')),
     plugin_id      VARCHAR(255) NOT NULL,
     plugin_version VARCHAR(255),
-    config         LONGTEXT     NOT NULL DEFAULT ('{}') CHECK (JSON_TYPE(config) = 'OBJECT'),
-    ui             LONGTEXT     CHECK (ui IS NULL OR JSON_TYPE(ui) = 'OBJECT'),
+    config         JSON         NOT NULL DEFAULT ('{}') CHECK (JSON_TYPE(config) = 'OBJECT'),
+    ui             JSON         CHECK (ui IS NULL OR JSON_TYPE(ui) = 'OBJECT'),
     create_time    DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     update_time    DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     base_hash      VARCHAR(255),
@@ -159,8 +161,8 @@ CREATE TABLE scene_draft_edges
     scene_id       VARCHAR(255) NOT NULL,
     source_node_id VARCHAR(255) NOT NULL,
     target_node_id VARCHAR(255) NOT NULL,
-    mapping        LONGTEXT     CHECK (mapping IS NULL OR JSON_TYPE(mapping) = 'OBJECT'),
-    ui             LONGTEXT     CHECK (ui IS NULL OR JSON_TYPE(ui) = 'OBJECT'),
+    mapping        JSON         CHECK (mapping IS NULL OR JSON_TYPE(mapping) = 'OBJECT'),
+    ui             JSON         CHECK (ui IS NULL OR JSON_TYPE(ui) = 'OBJECT'),
     create_time    DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     update_time    DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     base_hash      VARCHAR(255),
@@ -219,8 +221,8 @@ CREATE TABLE scene_node_configure_warnings
 (
     node_id  VARCHAR(255) NOT NULL,
     args_key VARCHAR(255) NOT NULL,
-    warnings LONGTEXT     NOT NULL CHECK (JSON_TYPE(warnings) = 'ARRAY'),
-    errors   LONGTEXT     NOT NULL DEFAULT ('[]') CHECK (JSON_TYPE(errors) = 'ARRAY'),
+    warnings JSON         NOT NULL CHECK (JSON_TYPE(warnings) = 'ARRAY'),
+    errors   JSON         NOT NULL DEFAULT ('[]') CHECK (JSON_TYPE(errors) = 'ARRAY'),
     run_time DATETIME(6)  NOT NULL,
     PRIMARY KEY (node_id, args_key)
 ) ENGINE = InnoDB;

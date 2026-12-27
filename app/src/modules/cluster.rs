@@ -18,12 +18,16 @@ mod api_instance;
 #[cfg(feature = "cluster")]
 pub(crate) mod assign;
 #[cfg(feature = "cluster")]
+pub(crate) mod autoscale;
+#[cfg(feature = "cluster")]
 pub(crate) mod backbone;
 #[cfg(feature = "cluster")]
 pub(crate) mod balance;
 #[cfg(feature = "cluster")]
 pub(crate) mod capacity;
 pub(crate) mod config;
+#[cfg(feature = "cluster")]
+pub(crate) mod cool_status;
 #[cfg(feature = "cluster")]
 pub(crate) mod files;
 #[cfg(feature = "cluster")]
@@ -47,7 +51,7 @@ pub(crate) mod status;
 
 use config::{ClusterSettings, StoreUse};
 use flwrs_core::store::{BUILT_IN, stores};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// Cluster mode as [`init`] resolved it: `None` = off.
 static SETTINGS: OnceLock<Option<ClusterSettings>> = OnceLock::new();
@@ -55,6 +59,12 @@ static SETTINGS: OnceLock<Option<ClusterSettings>> = OnceLock::new();
 /// The cluster database, open while cluster mode is on.
 #[cfg(feature = "cluster")]
 static DB: OnceLock<flwrs_core::db::Database> = OnceLock::new();
+
+/// The cluster DB, once cluster mode has opened it.
+#[cfg(feature = "cluster")]
+pub(crate) fn database() -> Option<&'static flwrs_core::db::Database> {
+    DB.get()
+}
 
 /// This instance's part in the cluster, set up while cluster mode is on.
 #[cfg(feature = "cluster")]
@@ -377,6 +387,20 @@ pub(crate) fn scene_stopped(scene_id: &str) {
     let _ = scene_id;
 }
 
+/// The director handed `range` of `scene_id` over to its next host (cluster
+/// mode: those slots' leases may go).
+#[cfg_attr(
+    not(feature = "cluster"),
+    allow(dead_code, reason = "slots are handed over only in cluster mode")
+)]
+pub(crate) fn slots_released(scene_id: &str, range: crate::modules::slots::SlotRange) {
+    #[cfg(feature = "cluster")]
+    if let Some(rt) = RUNTIME.get() {
+        rt.slots_released(scene_id, range);
+    }
+    let _ = (scene_id, range);
+}
+
 /// The director stopped every scene at shutdown (cluster mode: every scene
 /// lease may go, those of scenes it never started too).
 pub(crate) fn director_stopped() {
@@ -402,6 +426,107 @@ pub(crate) fn assignment(scene_id: &str) -> Option<(Option<String>, Option<Strin
     None
 }
 
+/// A scene's status as JSON, with the other instances' replicas merged in
+/// for a cool scene (as it is otherwise, or with cluster mode off).
+pub(crate) async fn cool_status(scene_id: &str, local: serde_json::Value) -> serde_json::Value {
+    #[cfg(feature = "cluster")]
+    return cool_status::merged(scene_id, local).await;
+    #[cfg(not(feature = "cluster"))]
+    {
+        let _ = scene_id;
+        local
+    }
+}
+
+/// The instances running a cool scene's node's replicas, as the
+/// assignments were last read (none off cluster mode).
+pub(crate) fn replica_instances(scene_id: &str, node_id: &str) -> Vec<String> {
+    #[cfg(feature = "cluster")]
+    if let Some(rt) = RUNTIME.get() {
+        return rt
+            .assignments()
+            .into_iter()
+            .find(|a| a.scene_id == scene_id)
+            .and_then(|a| a.replicas.into_iter().find(|r| r.node_id == node_id))
+            .map(|r| r.instances)
+            .unwrap_or_default();
+    }
+    let _ = (scene_id, node_id);
+    vec![]
+}
+
+/// The cool scenes this instance runs replicas of, and their nodes with a
+/// replica here, as they change (`None` with cluster mode off: every node
+/// runs here, once).
+pub(crate) fn replicas_watch() -> Option<
+    tokio::sync::watch::Receiver<
+        std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    >,
+> {
+    #[cfg(feature = "cluster")]
+    if let Some(rt) = RUNTIME.get() {
+        return Some(rt.replicas());
+    }
+    None
+}
+
+/// Keyed nodes' partitions this instance holds (unit `<scene>/<node>` →
+/// ranges with epochs); `None` off cluster mode.
+pub(crate) fn partitions_watch()
+-> Option<tokio::sync::watch::Receiver<std::sync::Arc<crate::modules::slots::OwnedSlots>>> {
+    #[cfg(feature = "cluster")]
+    if let Some(rt) = RUNTIME.get() {
+        return Some(rt.partitions());
+    }
+    None
+}
+
+/// A cool scene's nodes with a replica here (none off cluster mode).
+pub(crate) fn cool_nodes_here(scene_id: &str) -> std::collections::BTreeSet<String> {
+    #[cfg(feature = "cluster")]
+    if let Some(rt) = RUNTIME.get() {
+        return rt
+            .replicas()
+            .borrow()
+            .get(scene_id)
+            .cloned()
+            .unwrap_or_default();
+    }
+    let _ = scene_id;
+    Default::default()
+}
+
+/// The slot ranges of the scenes this instance runs, as they change
+/// (`None` with cluster mode off: every scene's slots are here).
+pub(crate) fn slots_watch()
+-> Option<tokio::sync::watch::Receiver<Arc<crate::modules::slots::OwnedSlots>>> {
+    #[cfg(feature = "cluster")]
+    if let Some(rt) = RUNTIME.get() {
+        return Some(rt.slots());
+    }
+    None
+}
+
+/// The instance the slot map puts `slot` of `scene_id` on (`None`: off
+/// cluster mode, or nowhere now).
+#[cfg_attr(
+    not(feature = "cluster"),
+    allow(dead_code, reason = "events are forwarded only in cluster mode")
+)]
+pub(crate) fn slot_host(scene_id: &str, slot: u32) -> Option<String> {
+    #[cfg(feature = "cluster")]
+    if let Some(rt) = RUNTIME.get() {
+        let map = rt
+            .assignments()
+            .into_iter()
+            .find(|a| a.scene_id == scene_id)?
+            .slot_map();
+        return crate::modules::slots::host_of(&map, slot).map(str::to_string);
+    }
+    let _ = (scene_id, slot);
+    None
+}
+
 /// The assignments as they're read (`None` with cluster mode off).
 #[cfg(feature = "cluster")]
 pub(crate) fn assignments_changed()
@@ -414,6 +539,49 @@ pub(crate) fn assignments_changed()
 #[cfg(feature = "cluster")]
 const PEER_LOOKUP: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Where a run-time call about a node goes: for a cool scene's node, this
+/// instance if a replica of it runs here, else the first instance running
+/// one (`None`: answered here: nowhere, or here); otherwise the scene's
+/// ([`scene_peer`]).
+#[cfg(feature = "cluster")]
+pub(crate) async fn node_peer(scene_id: &str, node_id: &str) -> Option<forward::Peer> {
+    let rt = RUNTIME.get()?;
+    let me = &rt.settings().instance_id;
+    let cool = rt
+        .assignments()
+        .into_iter()
+        .find(|a| a.scene_id == scene_id && a.is_cool());
+    let Some(a) = cool else {
+        return scene_peer(scene_id).await;
+    };
+    let instances: Vec<String> = a
+        .replicas
+        .iter()
+        .find(|r| r.node_id == node_id)
+        .map(|r| r.instances.clone())
+        .unwrap_or_default();
+    if instances.is_empty() || instances.iter().any(|i| i == me) {
+        return None;
+    }
+    instances.iter().find_map(|i| peer_of(rt, i))
+}
+
+/// An instance's internal address, as it publishes it.
+#[cfg(feature = "cluster")]
+fn peer_of(rt: &runtime::Runtime, instance: &str) -> Option<forward::Peer> {
+    let address = rt
+        .view()
+        .addresses
+        .get(instance)?
+        .get("internal")?
+        .as_str()
+        .and_then(redirect::parse_address)?;
+    Some(forward::Peer {
+        instance_id: instance.to_string(),
+        address,
+    })
+}
+
 /// The other instance a request about `scene_id` goes to: the one holding
 /// its lease, else, while nobody does, the one it's assigned to; `None`
 /// when that's this instance or none (or not a live member with an
@@ -425,8 +593,9 @@ pub(crate) async fn scene_peer(scene_id: &str) -> Option<forward::Peer> {
     if rt.owned().borrow().contains_key(scene_id) {
         return None;
     }
-    let resource = format!("{}{scene_id}", runtime::SCENE_PREFIX);
-    let holder = tokio::time::timeout(PEER_LOOKUP, rt.backbone().holder(&resource)).await;
+    // Who runs slot 0 (singleton sources' slot): the scene's whole, unless
+    // it's partitioned.
+    let holder = tokio::time::timeout(PEER_LOOKUP, rt.backbone().slot_holder(scene_id, 0)).await;
     let owner = match holder {
         Ok(Ok(Some(holder))) => holder.owner,
         Ok(Ok(None)) => rt
@@ -443,17 +612,7 @@ pub(crate) async fn scene_peer(scene_id: &str) -> Option<forward::Peer> {
     if &owner == me {
         return None;
     }
-    let address = rt
-        .view()
-        .addresses
-        .get(&owner)?
-        .get("internal")?
-        .as_str()
-        .and_then(redirect::parse_address)?;
-    Some(forward::Peer {
-        instance_id: owner,
-        address,
-    })
+    peer_of(rt, &owner)
 }
 
 /// Where a request pinned to instance `id` (`forward::INSTANCE_HEADER`)
@@ -513,11 +672,12 @@ pub(crate) async fn purge_fence(scene_id: &str) -> Result<Option<i64>, PurgeRefu
         if let Some(epoch) = rt.owned().borrow().get(scene_id) {
             return Ok(Some(*epoch));
         }
-        let resource = format!("{}{scene_id}", runtime::SCENE_PREFIX);
+        let prefix = backbone::scene_leases(scene_id);
         let unavailable = |e: flwrs_core::store::StoreError| {
             PurgeRefused::Unavailable(format!("cluster database: {e}"))
         };
-        if let Some(holder) = rt.backbone().holder(&resource).await.map_err(unavailable)? {
+        let holders = rt.backbone().holders(&prefix).await.map_err(unavailable)?;
+        if let Some((_, holder)) = holders.into_iter().next() {
             return Err(PurgeRefused::Elsewhere(
                 if holder.owner == rt.settings().instance_id {
                     "the scene is stopping on this instance; try again in a moment".to_string()
@@ -531,7 +691,7 @@ pub(crate) async fn purge_fence(scene_id: &str) -> Result<Option<i64>, PurgeRefu
         }
         return rt
             .backbone()
-            .last_epoch(&resource)
+            .last_epoch_under(&prefix)
             .await
             .map_err(unavailable);
     }
@@ -549,6 +709,19 @@ pub(crate) async fn overview(
         return status::merged(rt, local).await;
     }
     local
+}
+
+/// A partitioned scene's slots on each instance running it, as reported
+/// (`None` with cluster mode off).
+pub(crate) async fn scene_slots(
+    scene_id: &str,
+) -> Option<Vec<crate::modules::director::handle::SlotHost>> {
+    #[cfg(feature = "cluster")]
+    if let Some(rt) = RUNTIME.get() {
+        return Some(status::scene_slots(rt, scene_id).await);
+    }
+    let _ = scene_id;
+    None
 }
 
 /// Whether this instance is the assigner now (never with cluster mode off).
@@ -570,12 +743,35 @@ pub(crate) async fn held_scenes() -> Result<std::collections::HashSet<String>, S
             .await
             .map(|held| {
                 held.into_iter()
-                    .filter_map(|(r, _)| r.strip_prefix(runtime::SCENE_PREFIX).map(str::to_string))
+                    .filter_map(|(r, _)| backbone::lease_slots(&r).map(|(s, _)| s.to_string()))
                     .collect()
             })
             .map_err(|e| e.to_string());
     }
     Ok(Default::default())
+}
+
+/// The instances alive now, as the cluster DB says (cluster mode; `None`
+/// off it).
+pub(crate) async fn live_instances() -> Result<Option<std::collections::HashSet<String>>, String> {
+    #[cfg(feature = "cluster")]
+    if let Some(rt) = RUNTIME.get() {
+        return rt
+            .backbone()
+            .members(rt.settings().lease_ttl)
+            .await
+            .map(|members| {
+                Some(
+                    members
+                        .into_iter()
+                        .filter(|m| m.alive)
+                        .map(|m| m.id)
+                        .collect(),
+                )
+            })
+            .map_err(|e| e.to_string());
+    }
+    Ok(None)
 }
 
 /// How long lease rows of deleted scenes are kept after they expired.
@@ -685,6 +881,8 @@ struct Rounds {
     seeded: bool,
     /// The state last written, and when.
     written: Option<(assign::RebalanceState, std::time::Instant)>,
+    /// Cool scenes' nodes scaled by their backlogs.
+    scaler: autoscale::Scaler,
 }
 
 #[cfg(feature = "cluster")]
@@ -715,6 +913,115 @@ const RECENT_MOVES: usize = 20;
 #[cfg(feature = "cluster")]
 const STATE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// What autoscaling asked of a node this round: (scene, node, from, to).
+#[cfg(feature = "cluster")]
+type Scaling = (String, String, u32, u32);
+
+/// Replicas added and taken away by the rows written: of the nodes
+/// autoscaling changed, how far their placed counts went its way.
+#[cfg(feature = "cluster")]
+fn scalings(asked: &[Scaling], written: &[backbone::Assignment]) -> (u64, u64) {
+    let (mut up, mut down) = (0, 0);
+    for (scene, node, from, to) in asked {
+        let Some(placed) = written
+            .iter()
+            .find(|a| &a.scene_id == scene)
+            .and_then(|a| a.replicas.iter().find(|r| &r.node_id == node))
+            .map(|r| r.instances.len() as u32)
+        else {
+            continue;
+        };
+        if to > from && placed > *from {
+            up += u64::from(placed.min(*to) - from);
+        } else if to < from && placed < *from {
+            down += u64::from(from - placed.max(*to));
+        }
+    }
+    (up, down)
+}
+
+/// Cool scenes' nodes that scale (`replicas.max` above `min`) get the
+/// count their backlogs call for, in place of `min`, before placing; the
+/// changes asked for.
+#[cfg(feature = "cluster")]
+async fn scale(
+    rt: &'static runtime::Runtime,
+    current: &[backbone::Assignment],
+    needs: &mut [crate::modules::scene::placement::Needs],
+    scaler: &mut autoscale::Scaler,
+) -> Vec<Scaling> {
+    let mut asked = vec![];
+    let scaling = |n: &crate::modules::scene::placement::NodeNeeds| n.max_replicas > n.replicas;
+    if !needs
+        .iter()
+        .any(|s| s.cool.as_ref().is_some_and(|c| c.iter().any(scaling)))
+    {
+        scaler.retain(|_, _| false);
+        return asked;
+    }
+    let fresh = status::STALE_AFTER.as_millis() as i64;
+    let reports: Vec<serde_json::Value> = match rt.backbone().status_reports().await {
+        Ok(rows) => rows
+            .into_iter()
+            .filter(|r| r.age_ms <= fresh)
+            .map(|r| r.report)
+            .collect(),
+        Err(e) => {
+            log::debug!("Cluster: the status reports didn't read, so nothing scales: {e}");
+            vec![]
+        }
+    };
+    let backlogs = autoscale::backlogs(&reports);
+    let settings = &rt.settings().autoscale;
+    let now = std::time::Instant::now();
+    let mut scaled = std::collections::BTreeSet::new();
+    for scene in needs.iter_mut() {
+        let Some(nodes) = scene.cool.as_mut() else {
+            continue;
+        };
+        let placed = current.iter().find(|a| a.scene_id == scene.scene_id);
+        for node in nodes.iter_mut().filter(|n| n.max_replicas > n.replicas) {
+            let bounds = autoscale::Bounds {
+                min: node.replicas,
+                max: node.max_replicas,
+                target: node.target_backlog.unwrap_or(settings.target_backlog),
+                down_after: settings.scale_down_after,
+            };
+            let now_running = placed
+                .and_then(|a| a.replicas.iter().find(|r| r.node_id == node.node_id))
+                .map_or(bounds.min, |r| r.instances.len() as u32);
+            let key = (scene.scene_id.clone(), node.node_id.clone());
+            let backlog = backlogs.get(&key).copied();
+            let to = scaler.decide(
+                &scene.scene_id,
+                &node.node_id,
+                now_running,
+                backlog,
+                bounds,
+                now,
+            );
+            if to != now_running {
+                asked.push((
+                    scene.scene_id.clone(),
+                    node.node_id.clone(),
+                    now_running,
+                    to,
+                ));
+                log::info!(
+                    "Cluster: scene [{}] node [{}]: {now_running} → {to} replicas (backlog {})",
+                    scene.scene_id,
+                    node.node_id,
+                    backlog.unwrap_or(0)
+                );
+            }
+            node.replicas = to;
+            scaled.insert(key);
+        }
+    }
+    scaler.retain(|s, n| scaled.contains(&(s.to_string(), n.to_string())));
+    asked
+}
+
 #[cfg(feature = "cluster")]
 async fn assign_once(
     rt: &'static runtime::Runtime,
@@ -722,16 +1029,17 @@ async fn assign_once(
     epoch: i64,
     rounds: &mut Rounds,
 ) -> Result<(), String> {
-    let needs = crate::modules::scene::service()
+    let mut needs = crate::modules::scene::service()
         .placement_needs()
         .await
         .map_err(|e| e.to_string())?;
     let view = rt.view();
+    let taints = rt.backbone().taints().await.map_err(|e| e.to_string())?;
     let members: Vec<assign::Candidate> = view
         .members
         .iter()
         .filter(|(id, _)| view.active.contains(id))
-        .filter_map(|(id, caps)| candidate(id, caps))
+        .filter_map(|(id, caps)| candidate(id, caps, &taints))
         .collect();
     let current = rt
         .backbone()
@@ -740,13 +1048,13 @@ async fn assign_once(
         .map_err(|e| e.to_string())?;
     // The scenes' loads as last measured; without them, placement goes by
     // estimates (each scene's nodes).
-    let known: std::collections::BTreeMap<String, balance::Load> =
+    let figures: std::collections::BTreeMap<String, balance::Figures> =
         match rt.backbone().scene_loads().await {
             Ok(rows) => rows
                 .into_iter()
                 .filter_map(|row| {
-                    let load: balance::Load = serde_json::from_value(row.figures).ok()?;
-                    load.sane().then_some((row.scene_id, load))
+                    let figures: balance::Figures = serde_json::from_value(row.figures).ok()?;
+                    figures.load.sane().then_some((row.scene_id, figures))
                 })
                 .collect(),
             Err(e) => {
@@ -754,7 +1062,9 @@ async fn assign_once(
                 Default::default()
             }
         };
+    let known = balance::with_hosts(figures, &mut needs);
     let b = rt.backbone();
+    let scaled = scale(rt, &current, &mut needs, &mut rounds.scaler).await;
     let settings = &rt.settings().rebalance;
     if !rounds.seeded {
         if let Ok(Some((state, _))) = b.rebalance_state().await
@@ -775,10 +1085,7 @@ async fn assign_once(
             .map_err(|e| e.to_string())?
             .into_iter()
             .filter_map(|(r, h)| {
-                Some((
-                    r.strip_prefix(runtime::SCENE_PREFIX)?.to_string(),
-                    (h.owner, h.epoch),
-                ))
+                Some((backbone::lease_slots(&r)?.0.to_string(), (h.owner, h.epoch)))
             })
             .collect();
         assign::take_abandons(&current, &abandons, &holders)
@@ -837,6 +1144,9 @@ async fn assign_once(
                     let mut figures = FIGURES.lock();
                     figures.moves.add(&moves);
                     figures.given_up += given_up;
+                    let (up, down) = scalings(&scaled, &decision.set);
+                    figures.scaled_up += up;
+                    figures.scaled_down += down;
                 }
                 let made: Vec<&assign::Move> = decision
                     .ordered
@@ -972,9 +1282,15 @@ async fn leaving(
         .collect()
 }
 
-/// An instance as the assigner sees it, from its row's capabilities.
+/// An instance as the assigner sees it, from its row's capabilities, and
+/// its taints: those set at run time (`set`, by instance) where there are,
+/// else its config's (advertised beside its capabilities).
 #[cfg(feature = "cluster")]
-fn candidate(id: &str, caps: &serde_json::Value) -> Option<assign::Candidate> {
+fn candidate(
+    id: &str,
+    caps: &serde_json::Value,
+    set: &[backbone::TaintRow],
+) -> Option<assign::Candidate> {
     Some(assign::Candidate {
         id: id.to_string(),
         caps: read_caps(caps)?,
@@ -983,7 +1299,31 @@ fn candidate(id: &str, caps: &serde_json::Value) -> Option<assign::Candidate> {
             .get("capacity")
             .and_then(|c| serde_json::from_value(c.clone()).ok())
             .unwrap_or_default(),
+        taints: taints_of(id, caps, set),
     })
+}
+
+/// An instance's taints in effect: set at run time, else its config's.
+/// Taints that don't read (a newer instance's) are left out.
+#[cfg(feature = "cluster")]
+pub(crate) fn taints_of(
+    id: &str,
+    caps: &serde_json::Value,
+    set: &[backbone::TaintRow],
+) -> Vec<flwrs_types::groups::Taint> {
+    let list = set
+        .iter()
+        .find(|r| r.instance_id == id)
+        .map(|r| &r.taints)
+        .or_else(|| caps.get("taints"));
+    list.and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|t| serde_json::from_value(t.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Now, in Unix ms.
@@ -1124,6 +1464,10 @@ pub(crate) struct ClusterStats {
     /// Rebalancing moves it took back: the owner kept the scene, whose
     /// queues didn't empty in time.
     pub moves_given_up: u64,
+    /// Replicas autoscaling added to cool scenes' nodes, and took away
+    /// (counted by the assigner once written).
+    pub replicas_added: u64,
+    pub replicas_removed: u64,
     /// On the assigner: how far apart the most and the least loaded
     /// instances are (none with fewer than two).
     pub imbalance: Option<f64>,
@@ -1181,6 +1525,9 @@ pub(crate) struct LoadShares {
 struct Figures {
     moves: Moves,
     given_up: u64,
+    /// Replicas autoscaling added and took away (nodes' counts moved).
+    scaled_up: u64,
+    scaled_down: u64,
     imbalance: Option<f64>,
     load: Option<LoadShares>,
 }
@@ -1222,6 +1569,8 @@ pub(crate) fn stats() -> Option<ClusterStats> {
             }),
             moves: figures.moves,
             moves_given_up: figures.given_up,
+            replicas_added: figures.scaled_up,
+            replicas_removed: figures.scaled_down,
             imbalance: figures.imbalance.filter(|_| status.assigner),
             load: figures.load,
             fenced_state_commits: fenced_state_commits(),
@@ -1639,8 +1988,8 @@ fn track_loads(rt: &'static runtime::Runtime, shutdown: tokio_util::sync::Cancel
                 match tokio::time::timeout(CALL, b.scene_loads()).await {
                     Ok(Ok(rows)) => {
                         for row in rows {
-                            if let Ok(load) = serde_json::from_value(row.figures) {
-                                tracker.seed(&row.scene_id, load);
+                            if let Ok(figures) = serde_json::from_value(row.figures) {
+                                tracker.seed_figures(&row.scene_id, figures);
                             }
                         }
                         seeded = true;
@@ -1658,9 +2007,20 @@ fn track_loads(rt: &'static runtime::Runtime, shutdown: tokio_util::sync::Cancel
                 .map(|r| (r.instance_id, r.age_ms, r.report))
                 .collect();
             let assignments = rt.assignments();
-            let assigned: std::collections::BTreeMap<String, String> = assignments
+            // Each scene's hosts, the host of slot 0 first.
+            let assigned: std::collections::BTreeMap<String, Vec<String>> = assignments
                 .iter()
-                .filter_map(|a| Some((a.scene_id.clone(), a.instance_id.clone()?)))
+                .filter_map(|a| {
+                    let first = a.instance_id.clone()?;
+                    let mut hosts = vec![first.clone()];
+                    hosts.extend(
+                        a.slot_map()
+                            .into_iter()
+                            .map(|h| h.instance_id)
+                            .filter(|h| *h != first),
+                    );
+                    Some((a.scene_id.clone(), hosts))
+                })
                 .collect();
             let now_ms = start.elapsed().as_millis() as i64;
             let samples = balance::samples(&reports, &assigned, now_ms);
@@ -1672,12 +2032,12 @@ fn track_loads(rt: &'static runtime::Runtime, shutdown: tokio_util::sync::Cancel
                     assignments.iter().map(|a| a.scene_id.as_str()).collect();
                 tracker.retain(|id| enabled.contains(id));
             }
-            let loads = tracker.loads();
+            let figures = tracker.figures();
             let measured: Vec<(String, serde_json::Value)> = samples
                 .iter()
                 .filter_map(|s| {
-                    let load = loads.get(&s.scene_id)?;
-                    Some((s.scene_id.clone(), serde_json::to_value(load).ok()?))
+                    let f = figures.get(&s.scene_id)?;
+                    Some((s.scene_id.clone(), serde_json::to_value(f).ok()?))
                 })
                 .collect();
             if let Ok(Err(e)) = tokio::time::timeout(CALL, b.put_loads(&measured)).await {
@@ -1817,6 +2177,14 @@ fn capabilities() -> tokio::sync::watch::Receiver<serde_json::Value> {
                 serde_json::to_value(crate::modules::server_config::api::features())
                     .unwrap_or_default(),
             );
+            if let Some(s) = SETTINGS.get().and_then(Option::as_ref)
+                && !s.taints.is_empty()
+            {
+                map.insert(
+                    "taints".into(),
+                    serde_json::to_value(&s.taints).unwrap_or_default(),
+                );
+            }
         }
         caps
     };
@@ -1956,13 +2324,20 @@ fn main_store() -> String {
 fn store_uses() -> Vec<StoreUse> {
     let main = main_store();
     let cluster = flwrs_core::db::configured_store("cluster").unwrap_or_else(|| main.clone());
-    let queues = crate::modules::director::config::DirectorConfig::read().queue_store;
+    let director = crate::modules::director::config::DirectorConfig::read();
     [
-        ("[db.main] store", main),
-        ("[db.cluster] store", cluster),
-        ("[director] queue_store", queues),
+        ("[db.main] store", Some(main)),
+        ("[db.cluster] store", Some(cluster)),
+        ("[director] queue_store", Some(director.queue_store)),
+        ("[director] spill_queue_store", director.spill_queue_store),
+        (
+            "[director] durable_queue_store",
+            director.durable_queue_store,
+        ),
+        ("[director] cool_queue_store", director.cool_queue_store),
     ]
     .into_iter()
+    .filter_map(|(setting, store)| store.map(|s| (setting, s)))
     .map(|(setting, store)| StoreUse {
         setting,
         backend: stores()
@@ -1978,6 +2353,28 @@ fn store_uses() -> Vec<StoreUse> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Only what autoscaling asked for, as far as it was placed.
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn scalings_count_what_was_placed() {
+        let row = |node: &str, n: usize| backbone::Assignment {
+            scene_id: "s".into(),
+            replicas: vec![crate::modules::cool::NodeReplicas {
+                node_id: node.into(),
+                instances: (0..n).map(|i| format!("i{i}")).collect(),
+                partitions: vec![],
+            }],
+            ..Default::default()
+        };
+        let asked = |node: &str, from, to| ("s".to_string(), node.to_string(), from, to);
+        // Asked for 1 → 4, two instances fit: one added.
+        assert_eq!(scalings(&[asked("n", 1, 4)], &[row("n", 2)]), (1, 0));
+        assert_eq!(scalings(&[asked("n", 3, 2)], &[row("n", 2)]), (0, 1));
+        // Not written (unchanged rows aren't): nothing.
+        assert_eq!(scalings(&[asked("n", 1, 3)], &[]), (0, 0));
+        assert_eq!(scalings(&[], &[row("n", 5)]), (0, 0));
+    }
 
     /// The gap has to last: a round within the threshold starts the wait
     /// over.

@@ -24,7 +24,7 @@ use crate::modules::hub::{
 use crate::modules::node_config::{EffectiveAuth, LaunchMode};
 use crate::modules::scene::service::SceneSnapshot;
 use flwrs_plugin::schema::protocol::capability::Enum as Capability;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -79,6 +79,69 @@ pub(crate) fn parse_address(address: &str) -> Option<(String, u16)> {
     (!host.is_empty()).then(|| (host.to_string(), port))
 }
 
+/// Which instances have a plugin connected for which replicated nodes:
+/// instance → (scene, node), from their status reports.
+pub(crate) type Connected = BTreeMap<String, BTreeSet<(String, String)>>;
+
+/// The connected replicas the status reports list.
+pub(crate) fn connected_of(reports: &[super::backbone::StatusReport]) -> Connected {
+    let mut out = Connected::new();
+    for r in reports {
+        let Some(scenes) = r.report.get("scenes").and_then(|s| s.as_array()) else {
+            continue;
+        };
+        for scene in scenes {
+            let Some(id) = scene.get("scene_id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            for node in scene
+                .get("connected_replicas")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|n| n.as_str())
+            {
+                out.entry(r.instance_id.clone())
+                    .or_default()
+                    .insert((id.to_string(), node.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// The instances to send a plugin for `c` to: its scene's owner, or for a
+/// cool scene's node its replicas' instances, those without a plugin for it
+/// first (none of those that have one: a second plugin would only replace
+/// it); never this one.
+fn targets_of<'a>(
+    c: &Candidate,
+    assignments: &'a [Assignment],
+    self_id: &str,
+    connected: &Connected,
+) -> Vec<&'a str> {
+    let Some(a) = assignments.iter().find(|a| a.scene_id == c.scene_id) else {
+        return vec![];
+    };
+    if !a.is_cool() {
+        return a
+            .instance_id
+            .as_deref()
+            .filter(|owner| *owner != self_id)
+            .into_iter()
+            .collect();
+    }
+    let key = (c.scene_id.clone(), c.node_id.clone());
+    a.replicas
+        .iter()
+        .find(|r| r.node_id == c.node_id)
+        .into_iter()
+        .flat_map(|r| r.instances.iter().map(String::as_str))
+        .filter(|i| *i != self_id)
+        .filter(|i| !connected.get(*i).is_some_and(|set| set.contains(&key)))
+        .collect()
+}
+
 /// Where to send the plugin. Among the candidates its credentials match,
 /// the first whose scene is assigned to another live instance: a plugin
 /// that follows redirects is sent there if that instance takes redirects
@@ -95,6 +158,7 @@ pub(crate) fn choose(
     assignments: &[Assignment],
     self_id: &str,
     addresses: &BTreeMap<String, serde_json::Value>,
+    connected: &Connected,
 ) -> Located {
     let key = if transport.tls {
         "redirect_tls"
@@ -111,19 +175,21 @@ pub(crate) fn choose(
     let follows = init.capabilities.contains(&Capability::Redirect);
     matching
         .iter()
-        .find_map(|c| {
-            let owner = assignments
-                .iter()
-                .find(|a| a.scene_id == c.scene_id)?
-                .instance_id
-                .as_deref()
-                .filter(|owner| *owner != self_id)?;
+        .flat_map(|c| {
+            targets_of(c, assignments, self_id, connected)
+                .into_iter()
+                .map(move |owner| (*c, owner))
+        })
+        .find_map(|(c, owner)| {
             let published = addresses.get(owner)?;
             let reason = format!(
                 "node {} of scene {} runs on instance {owner}",
                 c.node_id, c.scene_id
             );
             let at = |key: &str| parse_address(published.get(key)?.as_str()?);
+            // Redirected when it can be; else (an ingress or load balancer
+            // in front of the hubs, or a plugin that doesn't follow
+            // redirects) passed through.
             if follows && let Some(hub) = at(key) {
                 return Some(Located::Redirect(Redirect {
                     hubs: vec![hub],
@@ -164,6 +230,16 @@ impl ClusterRedirector {
             rt,
             tls_available,
             index: tokio::sync::Mutex::new(Index::default()),
+        }
+    }
+
+    /// Which instances have plugins connected for replicated nodes, by
+    /// their last status reports (none when the database doesn't answer:
+    /// every replica a candidate then).
+    async fn connected(&self) -> Connected {
+        match tokio::time::timeout(PROXY_CONNECT, self.rt.backbone().status_reports()).await {
+            Ok(Ok(reports)) => connected_of(&reports),
+            _ => Connected::new(),
         }
     }
 
@@ -215,14 +291,53 @@ impl Redirector for ClusterRedirector {
         if candidates.is_empty() {
             return Located::Unknown;
         }
+        let assignments = self.rt.assignments();
+        let connected = if candidates.iter().any(|c| {
+            assignments
+                .iter()
+                .any(|a| a.scene_id == c.scene_id && a.is_cool())
+        }) {
+            self.connected().await
+        } else {
+            Connected::new()
+        };
         choose(
+            &candidates,
+            init,
+            transport,
+            &assignments,
+            &self.rt.settings().instance_id,
+            &self.rt.view().addresses,
+            &connected,
+        )
+    }
+
+    async fn locate_replica(
+        &self,
+        init: &InitInfo,
+        transport: &Transport,
+        scene_id: &str,
+        node_id: &str,
+    ) -> Located {
+        let Some(candidates) = self.candidates(&init.instance_id).await else {
+            return Located::Later("the main database didn't answer".into());
+        };
+        let candidates: Vec<Candidate> = candidates
+            .into_iter()
+            .filter(|c| c.scene_id == scene_id && c.node_id == node_id)
+            .collect();
+        match choose(
             &candidates,
             init,
             transport,
             &self.rt.assignments(),
             &self.rt.settings().instance_id,
             &self.rt.view().addresses,
-        )
+            &self.connected().await,
+        ) {
+            Located::Unknown => Located::Later("no other replica".into()),
+            other => other,
+        }
     }
 
     async fn proxy(
@@ -374,6 +489,96 @@ mod tests {
         via: None,
     };
 
+    /// A cool scene's row: `node`'s replicas on `instances`.
+    fn cool(scene: &str, node: &str, instances: &[&str]) -> Assignment {
+        Assignment {
+            scene_id: scene.into(),
+            instance_id: instances.first().map(|i| i.to_string()),
+            replicas: vec![crate::modules::cool::NodeReplicas {
+                node_id: node.into(),
+                instances: instances.iter().map(|i| i.to_string()).collect(),
+                partitions: vec![],
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn replicas_go_where_none_is_connected_redirected_or_passed_through() {
+        let init = init_with("rid", "secret");
+        let candidates = [token("s1", "secret", false)];
+        let rows = [cool("s1", "s1-node", &["me", "a", "c"])];
+        let busy = |on: &[&str]| -> Connected {
+            on.iter()
+                .map(|i| {
+                    (
+                        i.to_string(),
+                        BTreeSet::from([("s1".to_string(), "s1-node".to_string())]),
+                    )
+                })
+                .collect()
+        };
+        // The first free replica elsewhere: a takes redirects.
+        let got = sent(choose(
+            &candidates,
+            &init,
+            &PLAIN,
+            &rows,
+            "me",
+            &addresses(),
+            &busy(&["me"]),
+        ));
+        assert_eq!(got.hubs, [("10.0.0.1".to_string(), 7400)]);
+        // a has one: c, which takes no redirects (an ingress in front of
+        // it): passed through.
+        let got = passed(choose(
+            &candidates,
+            &init,
+            &PLAIN,
+            &rows,
+            "me",
+            &addresses(),
+            &busy(&["me", "a"]),
+        ));
+        assert_eq!(got.instance_id, "c");
+        assert_eq!(got.address, ("10.0.0.3".to_string(), 7402));
+        // A plugin that doesn't follow redirects: passed through to a.
+        let mut plain = init_with("rid", "secret");
+        plain.capabilities.clear();
+        let got = passed(choose(
+            &candidates,
+            &plain,
+            &PLAIN,
+            &rows,
+            "me",
+            &addresses(),
+            &busy(&["me"]),
+        ));
+        assert_eq!(got.instance_id, "a");
+        // Every replica has one: later.
+        assert!(matches!(
+            choose(
+                &candidates,
+                &init,
+                &PLAIN,
+                &rows,
+                "me",
+                &addresses(),
+                &busy(&["me", "a", "c"]),
+            ),
+            Located::Later(_)
+        ));
+        // Reported connections are read from the status reports.
+        let report = super::super::backbone::StatusReport {
+            instance_id: "a".into(),
+            incarnation: "i".into(),
+            report: json!({"scenes": [{"scene_id": "s1", "connected_replicas": ["s1-node"]}]}),
+            age_ms: 0,
+            time_ms: 0,
+        };
+        assert_eq!(connected_of(&[report]), busy(&["a"]));
+    }
+
     #[test]
     fn addresses_parse_with_and_without_brackets() {
         assert_eq!(
@@ -397,6 +602,7 @@ mod tests {
             &[assignment("s1", Some("a"))],
             "me",
             &addresses(),
+            &Connected::new(),
         ));
         assert_eq!(got.hubs, [("10.0.0.1".to_string(), 7400)]);
         assert!(got.reason.contains("instance a"), "{}", got.reason);
@@ -413,6 +619,7 @@ mod tests {
             &[assignment("s1", Some("a"))],
             "me",
             &addresses(),
+            &Connected::new(),
         ));
         assert_eq!(got.hubs[0].1, 7401);
         // b has no TLS listener: a TLS plugin is passed through.
@@ -423,6 +630,7 @@ mod tests {
             &[assignment("s1", Some("b"))],
             "me",
             &addresses(),
+            &Connected::new(),
         ));
         assert_eq!(
             (got.instance_id.as_str(), got.address),
@@ -435,6 +643,7 @@ mod tests {
             &[assignment("s1", Some("b"))],
             "me",
             &addresses(),
+            &Connected::new(),
         ));
         assert_eq!(got.hubs, [("fd00::2".to_string(), 7400)]);
     }
@@ -451,7 +660,8 @@ mod tests {
                 &PLAIN,
                 &assignments,
                 "me",
-                &addresses()
+                &addresses(),
+                &Connected::new()
             ),
             Located::Unknown
         );
@@ -459,7 +669,15 @@ mod tests {
         let candidates = [token("s1", "secret", true)];
         let init = init_with("rid", "secret");
         assert_eq!(
-            choose(&candidates, &init, &PLAIN, &assignments, "me", &addresses()),
+            choose(
+                &candidates,
+                &init,
+                &PLAIN,
+                &assignments,
+                "me",
+                &addresses(),
+                &Connected::new()
+            ),
             Located::Unknown
         );
         // mTLS: the pinned certificate only.
@@ -482,7 +700,8 @@ mod tests {
                 &with(&"cd".repeat(32)),
                 &assignments,
                 "me",
-                &addresses()
+                &addresses(),
+                &Connected::new()
             ),
             Located::Unknown
         );
@@ -493,7 +712,8 @@ mod tests {
                 &with(&"ab".repeat(32)),
                 &assignments,
                 "me",
-                &addresses()
+                &addresses(),
+                &Connected::new()
             ),
             Located::Redirect(_)
         ));
@@ -510,6 +730,7 @@ mod tests {
             &[assignment("s1", Some("c"))],
             "me",
             &addresses(),
+            &Connected::new(),
         ));
         assert_eq!(got.address, ("10.0.0.3".to_string(), 7402));
         assert!(got.reason.contains("instance c"), "{}", got.reason);
@@ -526,6 +747,7 @@ mod tests {
             &[assignment("s1", Some("a"))],
             "me",
             &addresses(),
+            &Connected::new(),
         ));
         assert_eq!(got.address, ("10.0.0.1".to_string(), 7402));
     }
@@ -543,7 +765,15 @@ mod tests {
             // Known, so closed for now (it comes back), not refused.
             assert!(
                 matches!(
-                    choose(&candidates, &init, &PLAIN, &assignments, "me", &addresses()),
+                    choose(
+                        &candidates,
+                        &init,
+                        &PLAIN,
+                        &assignments,
+                        "me",
+                        &addresses(),
+                        &Connected::new()
+                    ),
                     Located::Later(_)
                 ),
                 "{assignments:?}"
@@ -562,6 +792,7 @@ mod tests {
             &[assignment("s1", Some("a")), assignment("s2", Some("b"))],
             "me",
             &addresses(),
+            &Connected::new(),
         ));
         assert_eq!(got.hubs[0].0, "fd00::2");
     }

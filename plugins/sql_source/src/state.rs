@@ -5,11 +5,17 @@
 //! `m/basis`, `m/cursor`, `s/<row key>`). Settings that change what the
 //! rows mean (the query, the emit mode, the cursor or key columns) start it
 //! over.
+//!
+//! A node filtering its rows by slot (several hosts, each its slots' share)
+//! keeps a cursor per slot (`m/cursor/<slot>`, falling back to `m/cursor`),
+//! and asks the node store about each slot's keys in that slot, so a slot's
+//! progress moves with it.
 
 use flwrs_plugin_kit::state::node::{NodeError, NodeStore};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value as Json;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +38,17 @@ const BASIS: &str = "m/basis";
 const CURSOR: &str = "m/cursor";
 const SEEN: &str = "s/";
 
+/// A key's new value (`None`: removed).
+type Change = (String, Option<Vec<u8>>);
+
+/// Where a cursor is kept: the node's, or a slot's.
+fn cursor_name(slot: Option<u32>) -> String {
+    match slot {
+        Some(slot) => format!("{CURSOR}/{slot}"),
+        None => CURSOR.to_string(),
+    }
+}
+
 fn node_err(e: NodeError) -> String {
     format!("the state store: {}", e.message)
 }
@@ -46,9 +63,9 @@ impl State {
         }
     }
 
-    /// The node store, once its basis is this one's (a different one: what
-    /// it kept is dropped).
-    fn store(&self) -> Result<Option<&NodeStore>, String> {
+    /// The node store for requests about `slot` (none: the node's), once
+    /// its basis is this one's (a different one: what it kept is dropped).
+    fn store(&self, slot: Option<u32>) -> Result<Option<NodeStore>, String> {
         let State::Node {
             store,
             basis,
@@ -56,6 +73,10 @@ impl State {
         } = self
         else {
             return Ok(None);
+        };
+        let store = match slot {
+            Some(slot) => store.in_slot(slot),
+            None => NodeStore::clone(store),
         };
         if !checked.load(Ordering::Acquire) {
             let old = store.load(BASIS).map_err(node_err)?;
@@ -69,6 +90,13 @@ impl State {
                     .into_iter()
                     .map(|(k, _)| (k, None))
                     .collect();
+                changes.extend(
+                    store
+                        .load_prefix(&format!("{CURSOR}/"))
+                        .map_err(node_err)?
+                        .into_iter()
+                        .map(|(k, _)| (k, None)),
+                );
                 changes.push((CURSOR.into(), None));
                 changes.push((BASIS.into(), Some(basis.as_bytes().to_vec())));
                 store.save(changes).map_err(node_err)?;
@@ -115,28 +143,40 @@ impl State {
         }
     }
 
-    pub fn cursor(&self) -> Result<Option<Json>, String> {
-        if let Some(store) = self.store()? {
-            return store
-                .load(CURSOR)
-                .map_err(node_err)?
-                .map(|t| serde_json::from_slice(&t).map_err(|e| e.to_string()))
-                .transpose();
+    /// The cursor (`slot`: that slot's, else the node's).
+    pub fn cursor(&self, slot: Option<u32>) -> Result<Option<Json>, String> {
+        let names: Vec<String> = match slot {
+            Some(slot) => vec![cursor_name(Some(slot)), CURSOR.to_string()],
+            None => vec![CURSOR.to_string()],
+        };
+        for name in names {
+            let text = if let Some(store) = self.store(slot)? {
+                store
+                    .load(&name)
+                    .map_err(node_err)?
+                    .map(|t| String::from_utf8_lossy(&t).into_owned())
+            } else {
+                self.conn()
+                    .lock()
+                    .query_row(
+                        "SELECT value FROM meta WHERE name = ?1",
+                        params![name.trim_start_matches("m/")],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?
+            };
+            if let Some(text) = text {
+                return serde_json::from_str(&text)
+                    .map(Some)
+                    .map_err(|e| e.to_string());
+            }
         }
-        let text: Option<String> = self
-            .conn()
-            .lock()
-            .query_row("SELECT value FROM meta WHERE name = 'cursor'", [], |r| {
-                r.get(0)
-            })
-            .optional()
-            .map_err(|e| e.to_string())?;
-        text.map(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
-            .transpose()
+        Ok(None)
     }
 
-    pub fn hash(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
-        if let Some(store) = self.store()? {
+    pub fn hash(&self, slot: Option<u32>, key: &str) -> Result<Option<Vec<u8>>, String> {
+        if let Some(store) = self.store(slot)? {
             return store.load(&format!("{SEEN}{key}")).map_err(node_err);
         }
         self.conn()
@@ -148,29 +188,44 @@ impl State {
             .map_err(|e| e.to_string())
     }
 
-    /// Notes what was confirmed: the cursor, and rows' hashes.
-    pub fn save(&self, cursor: Option<&Json>, seen: &[(String, Vec<u8>)]) -> Result<(), String> {
-        if let Some(store) = self.store()? {
-            let mut changes: Vec<(String, Option<Vec<u8>>)> = seen
-                .iter()
-                .map(|(k, h)| (format!("{SEEN}{k}"), Some(h.clone())))
-                .collect();
-            if let Some(c) = cursor {
-                changes.push((CURSOR.into(), Some(c.to_string().into_bytes())));
+    /// Notes what was confirmed: the cursors (by slot, or the node's), and
+    /// rows' hashes (by slot).
+    pub fn save(
+        &self,
+        cursors: &BTreeMap<Option<u32>, Json>,
+        seen: &[(Option<u32>, String, Vec<u8>)],
+    ) -> Result<(), String> {
+        if matches!(self, State::Node { .. }) {
+            let mut by_slot: BTreeMap<Option<u32>, Vec<Change>> = BTreeMap::new();
+            for (slot, k, h) in seen {
+                by_slot
+                    .entry(*slot)
+                    .or_default()
+                    .push((format!("{SEEN}{k}"), Some(h.clone())));
             }
-            return store.save(changes).map_err(node_err);
+            for (slot, c) in cursors {
+                by_slot
+                    .entry(*slot)
+                    .or_default()
+                    .push((cursor_name(*slot), Some(c.to_string().into_bytes())));
+            }
+            for (slot, changes) in by_slot {
+                let store = self.store(slot)?.expect("a node store");
+                store.save(changes).map_err(node_err)?;
+            }
+            return Ok(());
         }
         let mut conn = self.conn().lock();
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        if let Some(c) = cursor {
+        for (slot, c) in cursors {
             tx.execute(
-                "INSERT INTO meta (name, value) VALUES ('cursor', ?1)
+                "INSERT INTO meta (name, value) VALUES (?1, ?2)
                  ON CONFLICT (name) DO UPDATE SET value = excluded.value",
-                params![c.to_string()],
+                params![cursor_name(*slot).trim_start_matches("m/"), c.to_string()],
             )
             .map_err(|e| e.to_string())?;
         }
-        for (key, hash) in seen {
+        for (_, key, hash) in seen {
             tx.execute(
                 "INSERT INTO seen (key, hash) VALUES (?1, ?2)
                  ON CONFLICT (key) DO UPDATE SET hash = excluded.hash",
@@ -192,18 +247,26 @@ mod tests {
         let path = dir.path().join(FILE);
         let (s, reset) = State::open(&path, "a").unwrap();
         assert!(!reset);
-        assert_eq!(s.cursor().unwrap(), None);
-        s.save(Some(&Json::from(5)), &[("k".into(), vec![1])])
-            .unwrap();
+        assert_eq!(s.cursor(None).unwrap(), None);
+        s.save(
+            &[(None, Json::from(5))].into(),
+            &[(None, "k".into(), vec![1])],
+        )
+        .unwrap();
         drop(s);
         let (s, reset) = State::open(&path, "a").unwrap();
         assert!(!reset);
-        assert_eq!(s.cursor().unwrap(), Some(Json::from(5)));
-        assert_eq!(s.hash("k").unwrap(), Some(vec![1]));
+        assert_eq!(s.cursor(None).unwrap(), Some(Json::from(5)));
+        assert_eq!(s.hash(None, "k").unwrap(), Some(vec![1]));
+        // A slot's cursor: the node's until it has its own.
+        assert_eq!(s.cursor(Some(3)).unwrap(), Some(Json::from(5)));
+        s.save(&[(Some(3), Json::from(9))].into(), &[]).unwrap();
+        assert_eq!(s.cursor(Some(3)).unwrap(), Some(Json::from(9)));
+        assert_eq!(s.cursor(None).unwrap(), Some(Json::from(5)));
         drop(s);
         let (s, reset) = State::open(&path, "b").unwrap();
         assert!(reset);
-        assert_eq!(s.cursor().unwrap(), None);
-        assert_eq!(s.hash("k").unwrap(), None);
+        assert_eq!(s.cursor(None).unwrap(), None);
+        assert_eq!(s.hash(None, "k").unwrap(), None);
     }
 }

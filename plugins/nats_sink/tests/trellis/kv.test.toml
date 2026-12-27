@@ -1,0 +1,16 @@
+# KV writes: a put, a create of a key that has a value (refused for good),
+# an update at the put's revision (tests/trellis.rs reads the value).
+name = "writes a KV bucket"
+launch_args = "kv.json"
+
+[[steps]]
+send = "payloads/kv_put.json"
+expect_ack = "ack"
+
+[[steps]]
+send = "payloads/kv_create.json"
+expect_ack = { nack = { retryable = false } }
+
+[[steps]]
+send = "payloads/kv_update.json"
+expect_ack = "ack"

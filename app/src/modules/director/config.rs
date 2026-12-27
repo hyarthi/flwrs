@@ -23,10 +23,18 @@ pub(crate) struct DirectorConfig {
     /// An event is dropped once it has been handed over this many times
     /// (stops runaway loops in cyclic scenes).
     pub max_hops: u32,
-    /// The store (`[stores.<name>]`) spill and durable queues keep their
-    /// events in, for nodes and scenes that don't say (`runtime.queue.store`,
-    /// a scene's `defaults.queue_store`).
+    /// The store (`[stores.<name>]`) node queues keep their events in, for
+    /// nodes and scenes that don't say (`runtime.queue.store`, a scene's
+    /// `defaults.queue_store`), unless a store for their kind is set (below).
     pub queue_store: String,
+    /// The store of spill queues (a database or file store, never a message
+    /// broker), for nodes and scenes that don't say; none: `queue_store`.
+    /// Also where tunnel logs and plugins' state go unless they say.
+    pub spill_queue_store: Option<String>,
+    /// The store of hot scenes' durable queues; none: `queue_store`.
+    pub durable_queue_store: Option<String>,
+    /// The store of cool scenes' shared queues; none: `queue_store`.
+    pub cool_queue_store: Option<String>,
     /// File stores: where queue files go,
     /// `<spool_dir>/<scene-id>/<node-id>.<ulid>.db` (relative to the store's
     /// `dir`). Orphans (of deleted scenes and nodes) go when the director
@@ -44,7 +52,8 @@ pub(crate) struct DirectorConfig {
     /// (the tables can be made beforehand by an administrator).
     pub queue_tables: QueueTables,
     /// The store tunnel logs are kept in (tunnel sinks with
-    /// `transport.type = "log"` that don't name one); none: `queue_store`.
+    /// `transport.type = "log"` that don't name one); none:
+    /// `spill_queue_store`, else `queue_store`.
     pub tunnel_store: Option<String>,
     /// Postgres stores: the schema holding tunnel logs' tables; MySQL /
     /// MariaDB stores: the database. File stores: a file per tunnel under
@@ -82,6 +91,9 @@ impl Default for DirectorConfig {
         Self {
             max_hops: 32,
             queue_store: flwrs_core::store::BUILT_IN.to_string(),
+            spill_queue_store: None,
+            durable_queue_store: None,
+            cool_queue_store: None,
             spool_dir: PathBuf::from("./scenes"),
             queue_schema: "flwrs_queues".to_string(),
             queue_tables: QueueTables::default(),
@@ -100,6 +112,24 @@ impl Default for DirectorConfig {
 }
 
 impl DirectorConfig {
+    /// The stores the server names for node queues.
+    pub(crate) fn store_picks(&self) -> super::queue::picks::StorePicks {
+        super::queue::picks::StorePicks {
+            any: Some(self.queue_store.clone()),
+            spill: self.spill_queue_store.clone(),
+            durable: self.durable_queue_store.clone(),
+            cool: self.cool_queue_store.clone(),
+        }
+    }
+
+    /// Where data that needs a database (tunnel logs, plugins' state) goes
+    /// unless it names a store: the spill queues' store (never a broker).
+    pub(crate) fn database_store(&self) -> &str {
+        self.spill_queue_store
+            .as_deref()
+            .unwrap_or(&self.queue_store)
+    }
+
     pub(crate) fn read() -> Self {
         // A missing or invalid section falls back to the defaults (errors are
         // printed by the config reader).

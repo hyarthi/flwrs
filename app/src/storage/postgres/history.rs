@@ -4,26 +4,29 @@
 //! text). The rules are `scene::service::draft::history`'s.
 
 use super::{Client, Result, exec, one, opt};
+use flwrs_core::postgres::{JsonParam, JsonText};
 
-const SNAPSHOT: &str = "SELECT json_build_object(
-    'draft', (SELECT json_build_object('base_revision', base_revision, 'name', \"name\", 'max_hops', max_hops,
-                  'defaults', defaults, 'groups', \"groups\", 'base_hash', base_hash, 'conflict', conflict)
+const SNAPSHOT: &str = "SELECT jsonb_build_object(
+    'draft', (SELECT jsonb_build_object('base_revision', base_revision, 'name', \"name\", 'max_hops', max_hops,
+                  'defaults', defaults::text, 'groups', \"groups\"::text, 'base_hash', base_hash,
+                  'conflict', conflict)
               FROM scene_drafts WHERE scene_id = $1),
-    'nodes', COALESCE((SELECT json_agg(json_build_object('id', id, 'name', \"name\", 'type', \"type\",
-                 'plugin_id', plugin_id, 'plugin_version', plugin_version, 'config', config,
+    'nodes', COALESCE((SELECT jsonb_agg(jsonb_build_object('id', id, 'name', \"name\", 'type', \"type\",
+                 'plugin_id', plugin_id, 'plugin_version', plugin_version, 'config', config::text,
                  'create_time', create_time, 'update_time', update_time, 'base_hash', base_hash,
-                 'removed', removed::int, 'conflict', conflict, 'ui', ui) ORDER BY create_time, id)
-              FROM scene_draft_nodes WHERE scene_id = $1), '[]'::json),
-    'edges', COALESCE((SELECT json_agg(json_build_object('id', id, 'name', \"name\",
-                 'source_node_id', source_node_id, 'target_node_id', target_node_id, 'mapping', mapping,
+                 'removed', removed::int, 'conflict', conflict, 'ui', ui::text) ORDER BY create_time, id)
+              FROM scene_draft_nodes WHERE scene_id = $1), '[]'::jsonb),
+    'edges', COALESCE((SELECT jsonb_agg(jsonb_build_object('id', id, 'name', \"name\",
+                 'source_node_id', source_node_id, 'target_node_id', target_node_id,
+                 'mapping', mapping::text,
                  'create_time', create_time, 'update_time', update_time, 'base_hash', base_hash,
-                 'removed', removed::int, 'conflict', conflict, 'ui', ui) ORDER BY create_time, id)
-              FROM scene_draft_edges WHERE scene_id = $1), '[]'::json),
-    'uploads', COALESCE((SELECT json_agg(json_build_object('node_id', u.node_id, 'name', u.\"name\",
+                 'removed', removed::int, 'conflict', conflict, 'ui', ui::text) ORDER BY create_time, id)
+              FROM scene_draft_edges WHERE scene_id = $1), '[]'::jsonb),
+    'uploads', COALESCE((SELECT jsonb_agg(jsonb_build_object('node_id', u.node_id, 'name', u.\"name\",
                    'sha256', u.sha256, 'size', u.\"size\", 'create_time', u.create_time)
                    ORDER BY u.node_id, u.\"name\")
                 FROM scene_draft_node_uploads u JOIN scene_draft_nodes n ON n.id = u.node_id
-                WHERE n.scene_id = $1), '[]'::json))::text";
+                WHERE n.scene_id = $1), '[]'::jsonb))::text";
 
 /// The draft's state now, as a snapshot (equal snapshots = equal states).
 pub(super) async fn history_snapshot(c: &impl Client, scene_id: &str) -> Result<String> {
@@ -62,7 +65,7 @@ pub(super) async fn history_state(
         c,
         "SELECT snapshot, undo_group, label FROM scene_draft_history WHERE scene_id = $1 AND seq = $2",
         &[&scene_id, &seq],
-        |r| Ok((r.try_get(0)?, r.try_get(1)?, r.try_get(2)?)),
+        |r| Ok((r.try_get::<_, JsonText>(0)?.0, r.try_get(1)?, r.try_get(2)?)),
     )
     .await
 }
@@ -107,7 +110,7 @@ pub(super) async fn history_insert(
             &seq,
             &label,
             &group,
-            &snapshot,
+            &JsonParam(snapshot),
             &i64::try_from(snapshot.len()).unwrap_or(i64::MAX),
         ],
     )
@@ -116,7 +119,7 @@ pub(super) async fn history_insert(
         c,
         "INSERT INTO scene_draft_history_uploads (scene_id, seq, \"name\", sha256) \
          SELECT $1, $2, e->>'name', e->>'sha256' \
-         FROM json_array_elements(($3::text::json)->'uploads') e",
+         FROM jsonb_array_elements(($3::text::jsonb)->'uploads') e",
         &[&scene_id, &seq, &snapshot],
     )
     .await?;
@@ -193,7 +196,7 @@ pub(super) async fn history_next(
         "SELECT seq, snapshot FROM scene_draft_history WHERE scene_id = $1 AND seq > $2 ORDER BY seq LIMIT 1"
     };
     opt(c, sql, &[&scene_id, &at], |r| {
-        Ok((r.try_get(0)?, r.try_get(1)?))
+        Ok((r.try_get(0)?, r.try_get::<_, JsonText>(1)?.0))
     })
     .await
 }
@@ -232,9 +235,10 @@ pub(super) async fn history_restore(c: &impl Client, scene_id: &str, snapshot: &
         c,
         "UPDATE scene_drafts SET base_revision = (s->'draft'->>'base_revision')::bigint, \
              \"name\" = s->'draft'->>'name', max_hops = (s->'draft'->>'max_hops')::bigint, \
-             defaults = s->'draft'->>'defaults', \"groups\" = COALESCE(s->'draft'->>'groups', '[]'), \
+             defaults = (s->'draft'->>'defaults')::jsonb, \
+             \"groups\" = COALESCE(s->'draft'->>'groups', '[]')::jsonb, \
              base_hash = s->'draft'->>'base_hash', conflict = s->'draft'->>'conflict' \
-         FROM (SELECT $2::text::json AS s) x \
+         FROM (SELECT $2::text::jsonb AS s) x \
          WHERE scene_id = $1",
         &[&scene_id, &snapshot],
     )
@@ -243,10 +247,10 @@ pub(super) async fn history_restore(c: &impl Client, scene_id: &str, snapshot: &
         c,
         "INSERT INTO scene_draft_nodes (id, \"name\", scene_id, \"type\", plugin_id, plugin_version, config, \
              create_time, update_time, base_hash, removed, conflict, ui) \
-         SELECT e->>'id', e->>'name', $1, e->>'type', e->>'plugin_id', e->>'plugin_version', e->>'config', \
+         SELECT e->>'id', e->>'name', $1, e->>'type', e->>'plugin_id', e->>'plugin_version', (e->>'config')::jsonb, \
              (e->>'create_time')::timestamptz, (e->>'update_time')::timestamptz, e->>'base_hash', \
-             (e->>'removed')::int = 1, e->>'conflict', e->>'ui' \
-         FROM json_array_elements(($2::text::json)->'nodes') WITH ORDINALITY AS t(e, i) ORDER BY i",
+             (e->>'removed')::int = 1, e->>'conflict', (e->>'ui')::jsonb \
+         FROM jsonb_array_elements(($2::text::jsonb)->'nodes') WITH ORDINALITY AS t(e, i) ORDER BY i",
         &[&scene_id, &snapshot],
     )
     .await?;
@@ -254,10 +258,10 @@ pub(super) async fn history_restore(c: &impl Client, scene_id: &str, snapshot: &
         c,
         "INSERT INTO scene_draft_edges (id, \"name\", scene_id, source_node_id, target_node_id, mapping, \
              create_time, update_time, base_hash, removed, conflict, ui) \
-         SELECT e->>'id', e->>'name', $1, e->>'source_node_id', e->>'target_node_id', e->>'mapping', \
+         SELECT e->>'id', e->>'name', $1, e->>'source_node_id', e->>'target_node_id', (e->>'mapping')::jsonb, \
              (e->>'create_time')::timestamptz, (e->>'update_time')::timestamptz, e->>'base_hash', \
-             (e->>'removed')::int = 1, e->>'conflict', e->>'ui' \
-         FROM json_array_elements(($2::text::json)->'edges') WITH ORDINALITY AS t(e, i) ORDER BY i",
+             (e->>'removed')::int = 1, e->>'conflict', (e->>'ui')::jsonb \
+         FROM jsonb_array_elements(($2::text::jsonb)->'edges') WITH ORDINALITY AS t(e, i) ORDER BY i",
         &[&scene_id, &snapshot],
     )
     .await?;
@@ -266,7 +270,7 @@ pub(super) async fn history_restore(c: &impl Client, scene_id: &str, snapshot: &
         "INSERT INTO scene_draft_node_uploads (node_id, \"name\", sha256, \"size\", create_time) \
          SELECT e->>'node_id', e->>'name', e->>'sha256', (e->>'size')::bigint, \
              (e->>'create_time')::timestamptz \
-         FROM json_array_elements(($1::text::json)->'uploads') e",
+         FROM jsonb_array_elements(($1::text::jsonb)->'uploads') e",
         &[&snapshot],
     )
     .await?;

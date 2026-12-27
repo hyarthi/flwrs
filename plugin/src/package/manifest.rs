@@ -202,6 +202,47 @@ pub struct StateDecl {
     pub lossless_drain: bool,
 }
 
+/// Where a source's nodes run when a cluster runs their scene on several
+/// instances at once (manifest `partitioning`; a node's `partition.run`
+/// overrides it).
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Partitioning {
+    /// On one instance (the default): a camera, a timer, a change stream:
+    /// input that two copies would read twice.
+    #[default]
+    OneHost,
+    /// On every instance, each getting its own share of the input from
+    /// outside (servers behind a load balancer, a shared subscription).
+    EveryHost,
+    /// On every instance, each reading the same input and emitting only
+    /// what belongs to its slots there (capability `SLOTS`, the node's key):
+    /// a table, a folder.
+    Filtered,
+}
+
+/// A kind of partition key a filtering source can tell its share by
+/// (manifest `filter_keys`).
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterKey {
+    /// Dot paths (`SlotClaim.key`): every filtering source.
+    Fields,
+    /// A template (`SlotClaim.key_template`): the Rust SDK's `key-template`
+    /// feature, or an implementation of the protocol's rendering.
+    Template,
+}
+
+impl Partitioning {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Partitioning::OneHost => "one_host",
+            Partitioning::EveryHost => "every_host",
+            Partitioning::Filtered => "filtered",
+        }
+    }
+}
+
 /// Where a node's state lives.
 #[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -389,6 +430,19 @@ pub struct Manifest {
     /// Whether its nodes keep state, and where (version 2 and up).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<StateDecl>,
+    /// The plugin offers `SLOTS` (keeps per-slot state the hub can move):
+    /// what lets its stateful nodes run in a scene spread over several
+    /// instances (version 2 and up).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slots: bool,
+    /// A source: where its nodes run when their scene runs on several
+    /// instances at once (version 2 and up; none: one instance).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partitioning: Option<Partitioning>,
+    /// With `partitioning: filtered`: the kinds of key it can filter by
+    /// (none: `fields`). A node keyed otherwise runs on one instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_keys: Option<Vec<FilterKey>>,
     /// Every other field. Only `x-*` ones are allowed (a warning); the rest
     /// are errors in [`Manifest::validate`].
     #[serde(flatten)]
@@ -420,6 +474,13 @@ impl std::fmt::Display for NoFit {
 }
 
 impl Manifest {
+    /// The key kinds its filtering nodes can tell their share by.
+    pub fn filter_keys(&self) -> Vec<FilterKey> {
+        self.filter_keys
+            .clone()
+            .unwrap_or_else(|| vec![FilterKey::Fields])
+    }
+
     /// A remote plugin definition (`"launch": "remote"`): nothing to run here.
     pub fn is_remote_only(&self) -> bool {
         self.launch == Some(PluginLaunch::Remote)
@@ -632,6 +693,22 @@ impl Manifest {
                 errors.push("state needs manifest_version 2 or later".into());
             }
             errors.extend(state.validate());
+        }
+        if self.partitioning.is_some() {
+            if self.manifest_version < 2 {
+                errors.push("partitioning needs manifest_version 2 or later".into());
+            }
+            if self.plugin_type != PluginType::Source {
+                errors.push("partitioning is for sources".into());
+            }
+        }
+        if let Some(keys) = &self.filter_keys {
+            if self.partitioning != Some(Partitioning::Filtered) {
+                errors.push("filter_keys is for partitioning: filtered".into());
+            }
+            if keys.is_empty() {
+                errors.push("filter_keys: at least one kind".into());
+            }
         }
         if let Some(defaults) = &self.runtime_defaults
             && !defaults.is_object()
@@ -1113,6 +1190,9 @@ mod tests {
             configurator: None,
             threads: None,
             state: None,
+            slots: false,
+            partitioning: None,
+            filter_keys: None,
             extensions: Default::default(),
         }
     }

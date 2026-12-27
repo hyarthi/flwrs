@@ -19,12 +19,20 @@ pub(crate) fn check_runtime_defaults(manifest: &Manifest) -> Vec<String> {
     match crate::modules::node_config::RuntimeConfig::parse(defaults) {
         Ok(runtime) => {
             let mut problems = runtime.validate("runtime_defaults");
-            if runtime.queue.as_ref().is_some_and(|q| q.store.is_some()) {
-                problems.push(
-                    "runtime_defaults.queue.store: where queued events are kept is the \
-                     server's choice, not a plugin's"
-                        .into(),
-                );
+            if let Some(queue) = &runtime.queue {
+                for (key, set) in [
+                    ("store", queue.store.is_some()),
+                    ("spill_store", queue.spill_store.is_some()),
+                    ("durable_store", queue.durable_store.is_some()),
+                    ("cool_store", queue.cool_store.is_some()),
+                ] {
+                    if set {
+                        problems.push(format!(
+                            "runtime_defaults.queue.{key}: where queued events are kept is \
+                             the server's choice, not a plugin's"
+                        ));
+                    }
+                }
             }
             if runtime.allow_lossy_moves.is_some() {
                 problems.push(
@@ -70,6 +78,9 @@ mod tests {
             configurator: None,
             threads: None,
             state: None,
+            slots: false,
+            partitioning: None,
+            filter_keys: None,
             extensions: Default::default(),
         };
         assert!(check_runtime_defaults(&m).is_empty());

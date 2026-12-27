@@ -5,7 +5,7 @@ CREATE TABLE move_orders
 (
     scene_id   TEXT        PRIMARY KEY,
     order_id   TEXT        NOT NULL,
-    target     TEXT        NOT NULL CHECK (json_typeof(target::json) = 'object'),
+    target     JSONB       NOT NULL CHECK (jsonb_typeof(target) = 'object'),
     order_time TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -14,7 +14,7 @@ CREATE TABLE move_orders
 CREATE TABLE scene_pins
 (
     scene_id TEXT        PRIMARY KEY,
-    target   TEXT        NOT NULL CHECK (json_typeof(target::json) = 'object'),
+    target   JSONB       NOT NULL CHECK (jsonb_typeof(target) = 'object'),
     pin_time TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 

@@ -1,0 +1,24 @@
+{
+  "fields": [
+    { "key": "topic", "description": "The record's topic.", "type": "STRING" },
+    { "key": "partition", "description": "Its partition.", "type": "I32" },
+    { "key": "offset", "description": "Its offset in the partition.", "type": "I64" },
+    { "key": "timestamp", "description": "Its timestamp (see timestamp_type); null when it has none.", "type": "DATETIME" },
+    { "key": "timestamp_type", "description": "create_time (set by the producer) or log_append_time (by the broker).", "type": "STRING" },
+    { "key": "key", "description": "The record's key; null without one.", "type": "BYTES" },
+    {
+      "key": "headers",
+      "description": "Its headers in order, {key, value}; repeated keys kept.",
+      "type": "ARRAY",
+      "nested_type_definition": {
+        "type": "OBJECT",
+        "object_fields": [
+          { "key": "key", "type": "STRING" },
+          { "key": "value", "description": "Null for a header without a value.", "type": "BYTES" }
+        ]
+      }
+    },
+    { "key": "receive_time", "description": "When the plugin received it.", "type": "DATETIME" },
+    { "key": "value", "description": "The record's value; null for a tombstone.", "type": "BYTES" }
+  ]
+}

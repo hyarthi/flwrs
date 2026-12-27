@@ -138,6 +138,8 @@ pub(crate) struct Negotiated {
     pub reservations: bool,
     /// The node's state kept by the hub.
     pub state: bool,
+    /// The scene's slots claimed to and released by the plugin.
+    pub slots: bool,
 }
 
 impl Negotiated {
@@ -164,6 +166,9 @@ impl Negotiated {
         if self.state {
             caps.push(Capability::State as i32);
         }
+        if self.slots {
+            caps.push(Capability::Slots as i32);
+        }
         caps
     }
 }
@@ -184,7 +189,8 @@ pub(crate) fn plugin_may_send(plugin_type: PluginType, code: MsgCode) -> bool {
         | MsgCode::StateGet
         | MsgCode::StateScan
         | MsgCode::StateOutbox
-        | MsgCode::StateCommit => true,
+        | MsgCode::StateCommit
+        | MsgCode::SlotReleased => true,
         MsgCode::Event => plugin_type != PluginType::Sink,
         MsgCode::Ack | MsgCode::Nack => plugin_type != PluginType::Source,
         _ => false,

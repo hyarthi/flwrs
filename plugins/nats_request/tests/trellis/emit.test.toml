@@ -1,0 +1,14 @@
+# on_error emit: a service's error becomes an event with the error and the
+# kept fields.
+name = "errors as events"
+launch_args = "emit.json"
+
+[[steps]]
+send = "payloads/fail.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "nats_error", contains = "no such sensor" }]
+
+[[steps]]
+send = "payloads/fail.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "id", eq = 2 }]

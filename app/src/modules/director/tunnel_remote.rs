@@ -218,7 +218,7 @@ async fn prepare(m: &Manager, wanted: &HashSet<SubscriberKey>) {
         HashSet::new()
     };
     let scene = queue_scene(&m.sink_scene, &m.sink_node);
-    if let Err(err) = store.prepare_scene(&scene, &keep, m.fence).await {
+    if let Err(err) = store.prepare_scene(&scene, &keep, m.fence.clone()).await {
         log::warn!("{} couldn't prepare its subscribers' queues: {err}", m.tag);
     }
 }

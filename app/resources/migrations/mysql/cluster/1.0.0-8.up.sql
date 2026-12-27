@@ -5,7 +5,7 @@ CREATE TABLE move_orders
 (
     scene_id   VARCHAR(64) NOT NULL PRIMARY KEY,
     order_id   VARCHAR(64) NOT NULL,
-    target     LONGTEXT    NOT NULL CHECK (JSON_TYPE(target) = 'OBJECT'),
+    target     JSON        NOT NULL CHECK (JSON_TYPE(target) = 'OBJECT'),
     order_time DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 ) ENGINE = InnoDB;
 
@@ -14,7 +14,7 @@ CREATE TABLE move_orders
 CREATE TABLE scene_pins
 (
     scene_id VARCHAR(64) NOT NULL PRIMARY KEY,
-    target   LONGTEXT    NOT NULL CHECK (JSON_TYPE(target) = 'OBJECT'),
+    target   JSON        NOT NULL CHECK (JSON_TYPE(target) = 'OBJECT'),
     pin_time DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 ) ENGINE = InnoDB;
 

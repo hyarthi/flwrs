@@ -63,6 +63,8 @@ pub(crate) enum Output {
         seq: u64,
         event: DataEvent,
         size: usize,
+        /// A transform output's input (0: none).
+        input_seq: u64,
     },
     Acked {
         conn_id: u64,
@@ -272,11 +274,13 @@ impl Supervisor {
                     seq,
                     event,
                     size,
+                    input_seq,
                 }) => self.forward(Output::Event {
                     conn_id,
                     seq,
                     event,
                     size,
+                    input_seq,
                 }),
                 Some(HubEvent::Acked {
                     conn_id,

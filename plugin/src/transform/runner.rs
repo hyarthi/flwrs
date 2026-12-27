@@ -103,6 +103,9 @@ impl<T: Transform> TransformRunner<T> {
         if let Some(fence) = request.fence() {
             self.client.attach_fence(fence);
         }
+        if let Some(slots) = request.slots() {
+            self.client.attach_slots(slots);
+        }
         let mut init = request.into_initialize(PluginType::Transform);
         init.token = self.connection.resolved_token();
         init.max_unacked = self.max_unacked;
@@ -145,6 +148,24 @@ impl<T: Transform> TransformRunner<T> {
                         }
                     };
                     if sent.is_err() {
+                        return SessionEnd::Disconnected;
+                    }
+                }
+                Incoming::SlotClaim(claim) => self.plugin.claim_slots(claim).await,
+                Incoming::SlotRelease {
+                    conn_id,
+                    request_id,
+                    ranges,
+                } => {
+                    // Events are handled one at a time: every earlier one is
+                    // done.
+                    self.plugin.release_slots(&ranges).await;
+                    if self
+                        .client
+                        .send_slot_released(conn_id, request_id)
+                        .await
+                        .is_err()
+                    {
                         return SessionEnd::Disconnected;
                     }
                 }

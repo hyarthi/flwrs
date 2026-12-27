@@ -5,6 +5,7 @@ use crate::storage::{EdgeValues, NodeValues, SceneNameRow, ScenePageRow, Store, 
 use super::rows;
 use super::{Client, Result, TableNames, all, exec, json_text, one, opt};
 use chrono::Local;
+use flwrs_core::postgres::JsonParam;
 use flwrs_core::postgres::tokio_postgres::types::ToSql;
 use flwrs_types::groups::Group;
 
@@ -259,14 +260,15 @@ pub(super) async fn scene_names(c: &impl Client, ids: &[String]) -> Result<Vec<S
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     all(
         c,
-        "SELECT s.id, s.\"name\", k.mobility FROM scenes s \
+        "SELECT s.id, s.\"name\", k.mobility, s.defaults FROM scenes s \
          LEFT JOIN scene_checks k ON k.scene_id = s.id WHERE s.id = ANY($1)",
         &[&ids],
         |r| {
             Ok(SceneNameRow {
                 id: r.try_get(0)?,
                 name: r.try_get(1)?,
-                mobility: r.try_get(2)?,
+                mobility: rows::json_opt(r, "mobility")?,
+                defaults: rows::json_str(r, "defaults")?,
             })
         },
     )
@@ -356,7 +358,7 @@ pub(super) async fn insert_node(
             &v.node_type,
             &v.plugin_id,
             &v.plugin_version,
-            &v.config,
+            &JsonParam(v.config),
         ],
         rows::node,
     )
@@ -384,7 +386,7 @@ pub(super) async fn update_node(
             &v.node_type,
             &v.plugin_id,
             &v.plugin_version,
-            &v.config,
+            &JsonParam(v.config),
             &Local::now(),
             &scene_id,
             &id,
@@ -408,7 +410,7 @@ pub(super) async fn get_ui(
             store.nodes()
         ),
         &[&scene_id, &id],
-        |r| Ok(r.try_get(0)?),
+        |r| rows::json_opt(r, "ui"),
     )
     .await
 }
@@ -428,7 +430,7 @@ pub(super) async fn set_ui(
             "UPDATE {} SET ui = $1 WHERE scene_id = $2 AND id = $3",
             store.nodes()
         ),
-        &[&ui, &scene_id, &id],
+        &[&ui.map(JsonParam), &scene_id, &id],
     )
     .await?;
     Ok(n > 0)
@@ -448,7 +450,7 @@ pub(super) async fn set_edge_ui(
             "UPDATE {} SET ui = $1 WHERE scene_id = $2 AND id = $3",
             store.edges()
         ),
-        &[&ui, &scene_id, &id],
+        &[&ui.map(JsonParam), &scene_id, &id],
     )
     .await?;
     Ok(n > 0)
@@ -531,7 +533,7 @@ pub(super) async fn insert_edge(
             &scene_id,
             &v.source_node_id,
             &v.target_node_id,
-            &v.mapping,
+            &v.mapping.map(JsonParam),
         ],
         rows::edge,
     )
@@ -558,7 +560,7 @@ pub(super) async fn update_edge(
             &v.name,
             &v.source_node_id,
             &v.target_node_id,
-            &v.mapping,
+            &v.mapping.map(JsonParam),
             &Local::now(),
             &scene_id,
             &id,

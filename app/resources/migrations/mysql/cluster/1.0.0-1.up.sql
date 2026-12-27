@@ -13,11 +13,11 @@ CREATE TABLE instances
     incarnation    VARCHAR(64)  NOT NULL,
     "state"        VARCHAR(16)  NOT NULL CHECK ("state" IN ('joining', 'active', 'draining', 'left')),
     -- How other instances and remote plugins reach it.
-    addresses      LONGTEXT     NOT NULL DEFAULT ('{}') CHECK (JSON_TYPE(addresses) = 'OBJECT'),
-    labels         LONGTEXT     NOT NULL DEFAULT ('{}') CHECK (JSON_TYPE(labels) = 'OBJECT'),
+    addresses      JSON         NOT NULL DEFAULT ('{}') CHECK (JSON_TYPE(addresses) = 'OBJECT'),
+    labels         JSON         NOT NULL DEFAULT ('{}') CHECK (JSON_TYPE(labels) = 'OBJECT'),
     -- What it detected about itself and its build (arch, OS, cores, memory,
     -- flavour, version, features).
-    capabilities   LONGTEXT     NOT NULL DEFAULT ('{}') CHECK (JSON_TYPE(capabilities) = 'OBJECT'),
+    capabilities   JSON         NOT NULL DEFAULT ('{}') CHECK (JSON_TYPE(capabilities) = 'OBJECT'),
     join_time      DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     heartbeat_time DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     KEY instances__heartbeat_time_idx (heartbeat_time)

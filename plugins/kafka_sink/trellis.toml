@@ -1,0 +1,7 @@
+# flwrs-trellis settings for the Kafka sink.
+# The behaviour tests (tests/trellis/*.test.toml) need the brokers
+# FLWRS_TEST_KAFKA names, so they run with `cargo test` (tests/trellis.rs).
+
+[audit]
+# Without brokers the audit checks the protocol (events are refused, retryable).
+launch_args = "tests/trellis/audit.json"

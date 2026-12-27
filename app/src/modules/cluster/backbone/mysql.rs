@@ -3,9 +3,11 @@
 
 use super::{
     AbandonRow, Assignment, Backbone, Grant, Holder, IssueRow, Joined, LocationClash,
-    LocationHolder, LocationRow, Member, MemberRow, MoveOrder, PinRow, SceneLoadRow, StatusReport,
-    clashes, json, ms, not_holder,
+    LocationHolder, LocationRow, Member, MemberRow, MoveOrder, PinRow, Pinning, SceneLoadRow,
+    SlotLeaseRow, SlotsPlan, StatusReport, TaintRow, clashes, json, ms, not_holder, plan_slots,
+    scene_leases, scene_lock, slot_lease,
 };
+use crate::modules::slots::SlotRange;
 use async_trait::async_trait;
 use flwrs_core::mysql::Pool;
 use flwrs_core::mysql::mysql_async::Transaction;
@@ -330,6 +332,133 @@ impl Backbone for MysqlBackbone {
         Ok(Some(grant))
     }
 
+    async fn acquire_slots(
+        &self,
+        scene: &str,
+        range: SlotRange,
+        id: &str,
+        incarnation: &str,
+        ttl: Duration,
+    ) -> Result<Option<Grant>, StoreError> {
+        let mut c = self.pool.get().await?;
+        let mut tx = flwrs_core::mysql::begin(&mut c).await?;
+        let member: Option<i64> = tx
+            .exec_first(
+                "SELECT 1 FROM instances
+                 WHERE id = ? AND incarnation = ? AND \"state\" <> 'left' LOCK IN SHARE MODE",
+                (id, incarnation),
+            )
+            .await?;
+        if member.is_none() {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let lock = scene_lock(scene);
+        tx.exec_drop(
+            "INSERT INTO leases (resource) VALUES (?) ON DUPLICATE KEY UPDATE resource = resource",
+            (&lock,),
+        )
+        .await?;
+        let _: Option<i64> = tx
+            .exec_first(
+                "SELECT 1 FROM leases WHERE resource = ? FOR UPDATE",
+                (&lock,),
+            )
+            .await?;
+        let prefix = scene_leases(scene);
+        let read: Vec<(String, Option<String>, Option<String>, i64, i64)> = tx
+            .exec(
+                "SELECT resource, owner, owner_incarnation, epoch,
+                        owner IS NOT NULL AND expire_time > NOW(6)
+                 FROM leases WHERE LEFT(resource, CHAR_LENGTH(?)) = ? FOR UPDATE",
+                (&prefix, &prefix),
+            )
+            .await?;
+        let rows: Vec<SlotLeaseRow> = read
+            .into_iter()
+            .map(|(resource, owner, incarnation, epoch, live)| SlotLeaseRow {
+                resource,
+                owner,
+                incarnation,
+                epoch,
+                live: live != 0,
+            })
+            .collect();
+        let resource = slot_lease(scene, range);
+        let grant = match plan_slots(scene, &rows, range, id, incarnation) {
+            SlotsPlan::Refused => {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+            SlotsPlan::Renew => {
+                tx.exec_drop(
+                    format!("UPDATE leases SET expire_time = {LATER} WHERE resource = ?"),
+                    (micros(ttl), &resource),
+                )
+                .await?;
+                let epoch = rows
+                    .iter()
+                    .find(|r| r.resource == resource)
+                    .map_or(0, |r| r.epoch);
+                Grant {
+                    epoch,
+                    version: None,
+                }
+            }
+            SlotsPlan::Take {
+                copies,
+                deletes,
+                epoch,
+                fresh,
+            } => {
+                for (from, to) in &copies {
+                    tx.exec_drop(
+                        "INSERT INTO leases
+                             (resource, owner, owner_incarnation, epoch, acquire_time, expire_time)
+                         SELECT ?, owner, owner_incarnation, epoch, acquire_time, expire_time
+                         FROM leases WHERE resource = ?",
+                        (to, from),
+                    )
+                    .await?;
+                }
+                for gone in &deletes {
+                    tx.exec_drop("DELETE FROM leases WHERE resource = ?", (gone,))
+                        .await?;
+                }
+                tx.exec_drop(
+                    format!(
+                        "INSERT INTO leases
+                             (resource, owner, owner_incarnation, epoch, acquire_time, expire_time)
+                         VALUES (?, ?, ?, ?, NOW(6), {LATER})"
+                    ),
+                    (&resource, id, incarnation, epoch, micros(ttl)),
+                )
+                .await?;
+                Grant {
+                    epoch,
+                    version: if fresh {
+                        Some(bump(&mut tx).await?)
+                    } else {
+                        None
+                    },
+                }
+            }
+        };
+        tx.commit().await?;
+        Ok(Some(grant))
+    }
+
+    async fn last_epoch_under(&self, prefix: &str) -> Result<Option<i64>, StoreError> {
+        let mut c = self.pool.get().await?;
+        let top: Option<Option<i64>> = c
+            .exec_first(
+                "SELECT MAX(epoch) FROM leases WHERE LEFT(resource, CHAR_LENGTH(?)) = ?",
+                (prefix, prefix),
+            )
+            .await?;
+        Ok(top.flatten())
+    }
+
     async fn renew(
         &self,
         resource: &str,
@@ -428,7 +557,7 @@ impl Backbone for MysqlBackbone {
             )
             .await?;
         let mut pruned = 0;
-        for resource in stale.iter().filter(|r| !keep.contains(*r)) {
+        for resource in stale.iter().filter(|r| !super::kept(r, prefix, keep)) {
             c.exec_drop(
                 "DELETE FROM leases WHERE resource = ? \
                  AND expire_time < DATE_SUB(NOW(6), INTERVAL ? MICROSECOND)",
@@ -479,6 +608,8 @@ impl Backbone for MysqlBackbone {
             Option<String>,
             bool,
             i64,
+            String,
+            String,
         );
         let rows: Vec<Row> = c
             .query(concat!(
@@ -486,20 +617,34 @@ impl Backbone for MysqlBackbone {
                 t!("assign_time"),
                 ", cause, abandonable, ",
                 age!("assign_time"),
-                " FROM assignments ORDER BY scene_id"
+                ", hosts, replicas FROM assignments ORDER BY scene_id"
             ))
             .await?;
         Ok(rows
             .into_iter()
             .map(
-                |(scene_id, instance_id, problem, time, cause, abandonable, age)| Assignment {
+                |(
                     scene_id,
                     instance_id,
                     problem,
-                    assign_time: Some(time),
+                    time,
                     cause,
                     abandonable,
-                    age_ms: Some(age),
+                    age,
+                    hosts,
+                    replicas,
+                )| {
+                    Assignment {
+                        scene_id,
+                        instance_id,
+                        problem,
+                        assign_time: Some(time),
+                        cause,
+                        abandonable,
+                        age_ms: Some(age),
+                        hosts: super::hosts_of(&hosts),
+                        replicas: super::replicas_of(&replicas),
+                    }
                 },
             )
             .collect())
@@ -532,20 +677,25 @@ impl Backbone for MysqlBackbone {
         for a in set {
             tx.exec_drop(
                 "INSERT INTO assignments
-                     (scene_id, instance_id, problem, cause, abandonable, assign_time)
-                 VALUES (?, ?, ?, ?, ?, NOW(6))
+                     (scene_id, instance_id, problem, cause, abandonable, hosts, replicas, assign_time)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, NOW(6))
                  ON DUPLICATE KEY UPDATE
-                     assign_time = IF(instance_id <=> VALUES(instance_id), assign_time, NOW(6)),
+                     assign_time = IF(instance_id <=> VALUES(instance_id) AND hosts = VALUES(hosts),
+                         assign_time, NOW(6)),
                      instance_id = VALUES(instance_id),
                      problem = VALUES(problem),
                      cause = VALUES(cause),
-                     abandonable = VALUES(abandonable)",
+                     abandonable = VALUES(abandonable),
+                     hosts = VALUES(hosts),
+                     replicas = VALUES(replicas)",
                 (
                     &a.scene_id,
                     &a.instance_id,
                     &a.problem,
                     &a.cause,
                     a.abandonable,
+                    super::hosts_json(&a.hosts),
+                    super::replicas_json(&a.replicas),
                 ),
             )
             .await?;
@@ -568,14 +718,14 @@ impl Backbone for MysqlBackbone {
         let mut c = self.pool.get().await?;
         let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         // The scene's lease first (as a takeover takes it), then the lock.
-        let lease = format!("scene/{}", h.scene_id);
+        let lease = scene_leases(h.scene_id);
         let held: Option<i64> = tx
             .exec_first(
                 "SELECT 1 FROM leases
-                 WHERE resource = ? AND owner = ? AND owner_incarnation = ? AND epoch = ?
-                   AND expire_time > NOW(6)
+                 WHERE LEFT(resource, CHAR_LENGTH(?)) = ? AND owner = ? AND owner_incarnation = ?
+                   AND epoch = ? AND expire_time > NOW(6)
                  LOCK IN SHARE MODE",
-                (&lease, h.instance_id, h.incarnation, h.epoch),
+                (&lease, &lease, h.instance_id, h.incarnation, h.epoch),
             )
             .await?;
         if held.is_none() {
@@ -586,9 +736,11 @@ impl Backbone for MysqlBackbone {
             .await?;
         tx.query_drop(
             "DELETE r FROM reservations r
-             LEFT JOIN leases l ON l.resource = CONCAT('scene/', r.scene_id)
-                 AND l.owner = r.instance_id AND l.epoch = r.epoch AND l.expire_time > NOW(6)
-             WHERE l.resource IS NULL",
+             WHERE NOT EXISTS (SELECT 1 FROM leases l
+                 WHERE LEFT(l.resource, CHAR_LENGTH(CONCAT('scene/', r.scene_id, '/')))
+                       = CONCAT('scene/', r.scene_id, '/')
+                   AND l.owner = r.instance_id AND l.epoch = r.epoch
+                   AND l.expire_time > NOW(6))",
         )
         .await?;
         let others: Vec<LocationRow> = tx
@@ -702,8 +854,11 @@ impl Backbone for MysqlBackbone {
         Ok(c.query_map(
             "SELECT r.scene_id, r.node_id, r.location, r.requested, r.instance_id
                  FROM reservations r
-                 JOIN leases l ON l.resource = CONCAT('scene/', r.scene_id)
-                     AND l.owner = r.instance_id AND l.epoch = r.epoch AND l.expire_time > NOW(6)
+                 WHERE EXISTS (SELECT 1 FROM leases l
+                     WHERE LEFT(l.resource, CHAR_LENGTH(CONCAT('scene/', r.scene_id, '/')))
+                           = CONCAT('scene/', r.scene_id, '/')
+                       AND l.owner = r.instance_id AND l.epoch = r.epoch
+                       AND l.expire_time > NOW(6))
                  ORDER BY r.scene_id, r.node_id, r.location",
             location_row,
         )
@@ -883,14 +1038,14 @@ impl Backbone for MysqlBackbone {
     ) -> Result<bool, StoreError> {
         let mut c = self.pool.get().await?;
         let mut tx = flwrs_core::mysql::begin(&mut c).await?;
-        let lease = format!("scene/{scene_id}");
+        let lease = scene_leases(scene_id);
         let held: Option<i64> = tx
             .exec_first(
                 "SELECT 1 FROM leases
-                 WHERE resource = ? AND owner = ? AND owner_incarnation = ? AND epoch = ?
-                   AND expire_time > NOW(6)
+                 WHERE LEFT(resource, CHAR_LENGTH(?)) = ? AND owner = ? AND owner_incarnation = ?
+                   AND epoch = ? AND expire_time > NOW(6)
                  LOCK IN SHARE MODE",
-                (&lease, id, incarnation, epoch),
+                (&lease, &lease, id, incarnation, epoch),
             )
             .await?;
         if held.is_none() {
@@ -961,7 +1116,7 @@ impl Backbone for MysqlBackbone {
         Ok(row.map(|(s, age)| (serde_json::from_str(&s).unwrap_or_default(), age)))
     }
 
-    async fn order_move(&self, order: &MoveOrder, pin: bool) -> Result<i64, StoreError> {
+    async fn order_move(&self, order: &MoveOrder, pin: Pinning) -> Result<i64, StoreError> {
         let mut c = self.pool.get().await?;
         let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         let target = order.target.to_string();
@@ -973,11 +1128,13 @@ impl Backbone for MysqlBackbone {
             (&order.scene_id, &order.order_id, &target),
         )
         .await?;
-        if pin {
+        if pin != Pinning::None {
+            let hold = pin == Pinning::Held;
             tx.exec_drop(
-                "INSERT INTO scene_pins (scene_id, target, pin_time) VALUES (?, ?, NOW(6))
-                 ON DUPLICATE KEY UPDATE target = VALUES(target), pin_time = VALUES(pin_time)",
-                (&order.scene_id, &target),
+                "INSERT INTO scene_pins (scene_id, target, hold, pin_time) VALUES (?, ?, ?, NOW(6))
+                 ON DUPLICATE KEY UPDATE target = VALUES(target), hold = VALUES(hold),
+                     pin_time = VALUES(pin_time)",
+                (&order.scene_id, &target, hold),
             )
             .await?;
         } else {
@@ -1021,14 +1178,60 @@ impl Backbone for MysqlBackbone {
 
     async fn pins(&self) -> Result<Vec<PinRow>, StoreError> {
         let mut c = self.pool.get().await?;
-        let rows: Vec<(String, String)> = c
-            .query("SELECT scene_id, target FROM scene_pins ORDER BY scene_id")
+        let rows: Vec<(String, String, bool)> = c
+            .query("SELECT scene_id, target, hold FROM scene_pins ORDER BY scene_id")
             .await?;
         Ok(rows
             .into_iter()
-            .map(|(scene_id, target)| PinRow {
+            .map(|(scene_id, target, hold)| PinRow {
                 scene_id,
                 target: json(&target),
+                hold,
+            })
+            .collect())
+    }
+
+    async fn set_taints(
+        &self,
+        instance_id: &str,
+        taints: Option<&serde_json::Value>,
+    ) -> Result<i64, StoreError> {
+        let mut c = self.pool.get().await?;
+        let mut tx = flwrs_core::mysql::begin(&mut c).await?;
+        match taints {
+            Some(t) => {
+                tx.exec_drop(
+                    "INSERT INTO instance_taints (instance_id, taints, update_time)
+                     VALUES (?, ?, NOW(6))
+                     ON DUPLICATE KEY UPDATE taints = VALUES(taints),
+                         update_time = VALUES(update_time)",
+                    (instance_id, t.to_string()),
+                )
+                .await?;
+            }
+            None => {
+                tx.exec_drop(
+                    "DELETE FROM instance_taints WHERE instance_id = ?",
+                    (instance_id,),
+                )
+                .await?;
+            }
+        }
+        let version = bump(&mut tx).await?;
+        tx.commit().await?;
+        Ok(version)
+    }
+
+    async fn taints(&self) -> Result<Vec<TaintRow>, StoreError> {
+        let mut c = self.pool.get().await?;
+        let rows: Vec<(String, String)> = c
+            .query("SELECT instance_id, taints FROM instance_taints ORDER BY instance_id")
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(instance_id, taints)| TaintRow {
+                instance_id,
+                taints: json(&taints),
             })
             .collect())
     }

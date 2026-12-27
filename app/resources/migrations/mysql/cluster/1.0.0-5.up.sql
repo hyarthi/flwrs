@@ -6,6 +6,6 @@ CREATE TABLE status_reports
 (
     instance_id VARCHAR(255) NOT NULL PRIMARY KEY,
     incarnation VARCHAR(64)  NOT NULL,
-    report      LONGTEXT     NOT NULL CHECK (JSON_TYPE(report) = 'OBJECT'),
+    report      JSON         NOT NULL CHECK (JSON_TYPE(report) = 'OBJECT'),
     report_time DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 ) ENGINE = InnoDB;

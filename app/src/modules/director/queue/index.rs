@@ -69,6 +69,13 @@ impl DiskIndex {
         }
     }
 
+    /// Rows taken over from another queue, after every row here (their
+    /// seqs are newer): counted as unlisted.
+    pub fn adopted(&mut self, rows: u64, bytes: u64) {
+        self.unlisted += rows;
+        self.unlisted_bytes += bytes;
+    }
+
     /// Rows the file had at open, none of them listed yet.
     pub fn opened(&mut self, rows: u64, bytes: u64) {
         self.unlisted = rows;

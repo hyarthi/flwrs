@@ -64,9 +64,21 @@ impl Engine {
         payload: &PluginPayload,
         meta: Option<&EventMetadata>,
     ) -> Result<Vec<PluginPayload>, String> {
+        self.process_in(payload, meta, None)
+    }
+
+    /// [`process`](Self::process) for an input of `slot` (a partitioned
+    /// scene's): its state requests name the slot, fenced by it.
+    pub fn process_in(
+        &mut self,
+        payload: &PluginPayload,
+        meta: Option<&EventMetadata>,
+        slot: Option<u32>,
+    ) -> Result<Vec<PluginPayload>, String> {
         let event_id = meta
             .map(|m| m.event_id.as_str())
             .filter(|id| !id.is_empty());
+        self.state.lock().store.set_slot(slot);
         let state = self.state.clone();
         crate::host::process_once(&state, event_id, || self.run(payload, meta))
     }

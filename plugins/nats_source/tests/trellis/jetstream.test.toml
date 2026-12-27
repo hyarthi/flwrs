@@ -1,0 +1,25 @@
+# A JetStream message is acknowledged only once the hub confirmed its
+# event: with no credit it waits; after a restart the consumer delivers it
+# again (once the ack wait is over), and then it goes out.
+name = "jetstream messages wait for the hub"
+launch_args = "jetstream.json"
+initial_credit = 0
+return_credit = false
+
+[[steps]]
+stimulus = true
+within_ms = 500
+expect_outputs = [{ count = 0 }]
+
+[[steps]]
+restart = true
+
+[[steps]]
+grant = 2
+within_ms = 10000
+expect_outputs = [{ path = "data", eq = "m1" }]
+
+[[steps]]
+stimulus = true
+within_ms = 5000
+expect_outputs = [{ path = "stream_sequence", eq = 2 }]

@@ -55,6 +55,10 @@ export interface PluginInfo {
   ui: { icon: boolean; categories: string[]; color: string | null; docs: boolean } | null;
   configured_fields: string[];
   takes_threads: boolean;
+  /** Where a source's nodes run in a scene spread over instances when they don't say. */
+  partitioning: 'one_host' | 'every_host' | 'filtered';
+  /** With `filtered`: the kinds of key it can filter by. */
+  filter_keys?: ('fields' | 'template')[];
   manifest_version: number;
   /** A remote plugin definition (manifest `launch: "remote"`). */
   remote_only: boolean;

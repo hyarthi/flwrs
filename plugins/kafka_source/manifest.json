@@ -1,0 +1,38 @@
+{
+  "manifest_version": 3,
+  "id": "kafka-source",
+  "name": "Kafka source",
+  "version": "0.0.1",
+  "type": "SOURCE",
+  "partitioning": "every_host",
+  "description": "Turns Apache Kafka records into events: a consumer group, a share group (Kafka 4.2+) or assigned partitions; offsets committed once the hub has the events. Values as bytes or text, or decoded from JSON, Avro, Protobuf and more (also through a schema registry).",
+  "executable": "bin/flwrs-kafka-source",
+  "launch_args_schema": "schema/launch_args.json",
+  "launch_args_style": "flags",
+  "threads": {
+    "via": "arg",
+    "name": "threads"
+  },
+  "payload_schemas": {
+    "out": {
+      "from_launch_args": "/out_schema",
+      "default": "schema/out.json"
+    }
+  },
+  "configurator": {
+    "executable": "bin/flwrs-kafka-source-config",
+    "fields": [
+      "out_schema"
+    ],
+    "preflight": true
+  },
+  "ui": {
+    "icon": "ui/kafka.svg",
+    "categories": [
+      "Inputs",
+      "Kafka",
+      "Messaging"
+    ],
+    "docs": "README.md"
+  }
+}

@@ -3,7 +3,7 @@
 //! schema, so the connection's `search_path` doesn't matter; keys are
 //! `COLLATE "C"`, so they sort by their bytes.
 
-use super::{Commit, Committed, Page, Rules, Tables, Usage, entry_size, plan, trim_below};
+use super::{Commit, Committed, Fence, Page, Rules, Tables, Usage, entry_size, plan, trim_below};
 use std::collections::HashMap;
 use tokio_postgres::{Client, Error};
 
@@ -12,6 +12,7 @@ struct Names {
     state: String,
     outbox: String,
     meta: String,
+    fences: String,
     prefix: String,
 }
 
@@ -22,6 +23,7 @@ fn names(t: &Tables) -> Names {
         state: format!("{schema}.\"{p}_state\""),
         outbox: format!("{schema}.\"{p}_outbox\""),
         meta: format!("{schema}.\"{p}_meta\""),
+        fences: format!("{schema}.\"{p}_fences\""),
         schema,
         prefix: p.clone(),
     }
@@ -51,6 +53,7 @@ pub async fn ensure(
         state,
         outbox,
         meta,
+        fences,
         prefix,
     } = names(t);
     let tx = c.transaction().await?;
@@ -89,6 +92,10 @@ pub async fn ensure(
             bytes      BIGINT   NOT NULL DEFAULT 0,
             outbox_seq BIGINT   NOT NULL DEFAULT 0,
             epoch      BIGINT   NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS {fences} (
+            slot  INTEGER NOT NULL PRIMARY KEY,
+            epoch BIGINT  NOT NULL
         );"
     ))
     .await?;
@@ -111,6 +118,30 @@ pub async fn claim(c: &Client, t: &Tables, epoch: i64) -> Result<i64, Error> {
     )
     .await?
     .get(0))
+}
+
+/// Raises the fences of `slots` to their epochs; the epochs they stand at
+/// afterwards (each slot's own, or a higher one).
+pub async fn claim_slots(
+    c: &Client,
+    t: &Tables,
+    slots: &[(u32, i64)],
+) -> Result<Vec<(u32, i64)>, Error> {
+    let fences = names(t).fences;
+    let numbers: Vec<i32> = slots.iter().map(|(s, _)| *s as i32).collect();
+    let epochs: Vec<i64> = slots.iter().map(|(_, e)| *e).collect();
+    Ok(c.query(
+        &format!(
+            "INSERT INTO {fences} (slot, epoch) SELECT * FROM unnest($1::int[], $2::bigint[]) \
+                 ON CONFLICT (slot) DO UPDATE SET epoch = GREATEST({fences}.epoch, EXCLUDED.epoch) \
+                 RETURNING slot, epoch"
+        ),
+        &[&numbers, &epochs],
+    )
+    .await?
+    .iter()
+    .map(|r| (r.get::<_, i32>(0) as u32, r.get(1)))
+    .collect())
 }
 
 /// The unexpired values of `keys` (absent ones left out), in their order.
@@ -186,7 +217,7 @@ pub async fn outbox(
 pub async fn commit(
     c: &mut Client,
     t: &Tables,
-    fence: Option<i64>,
+    fence: Option<Fence>,
     commit: &Commit,
     rules: &Rules,
     now: i64,
@@ -195,6 +226,7 @@ pub async fn commit(
         state,
         outbox,
         meta,
+        fences,
         ..
     } = names(t);
     let tx = c.transaction().await?;
@@ -207,10 +239,24 @@ pub async fn commit(
         .await?;
     let (keys, bytes, seq, epoch): (i64, i64, i64, i64) =
         (row.get(0), row.get(1), row.get(2), row.get(3));
-    if let Some(ours) = fence
-        && ours != epoch
-    {
-        return Ok(Committed::Fenced { theirs: epoch });
+    match fence {
+        Some(Fence::Node(ours)) if ours != epoch => {
+            return Ok(Committed::Fenced { theirs: epoch });
+        }
+        Some(Fence::Slot { slot, epoch: ours }) => {
+            // In share mode: a claim of the slot waits for this commit.
+            let theirs: i64 = tx
+                .query_opt(
+                    &format!("SELECT epoch FROM {fences} WHERE slot = $1 FOR SHARE"),
+                    &[&(slot as i32)],
+                )
+                .await?
+                .map_or(0, |r| r.get(0));
+            if ours != theirs {
+                return Ok(Committed::Fenced { theirs });
+            }
+        }
+        _ => {}
     }
     if let Some((id, _)) = &commit.outbox
         && let Some(row) = tx
@@ -331,10 +377,12 @@ pub async fn drop(c: &Client, t: &Tables) -> Result<(), Error> {
         state,
         outbox,
         meta,
+        fences,
         ..
     } = names(t);
     c.batch_execute(&format!(
-        "DROP TABLE IF EXISTS {state}; DROP TABLE IF EXISTS {outbox}; DROP TABLE IF EXISTS {meta};"
+        "DROP TABLE IF EXISTS {state}; DROP TABLE IF EXISTS {outbox}; DROP TABLE IF EXISTS {meta}; \
+         DROP TABLE IF EXISTS {fences};"
     ))
     .await
 }

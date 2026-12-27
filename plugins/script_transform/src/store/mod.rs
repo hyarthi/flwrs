@@ -215,6 +215,13 @@ pub trait StateBackend: Send {
         now: i64,
     ) -> Result<(), CommitError>;
 
+    /// The slot the next requests are about (a partitioned scene's, `SLOTS`;
+    /// `None`: none named). Only the `server` backend keeps slots; the
+    /// default ignores it.
+    fn set_slot(&mut self, slot: Option<u32>) {
+        let _ = slot;
+    }
+
     /// Tests: the backend itself.
     #[cfg(test)]
     fn as_any(&self) -> &dyn std::any::Any;
@@ -245,6 +252,12 @@ impl Store {
             (backend, None) => return Err(format!("state backend {backend:?}: no store given")),
         };
         Self::with_backend(backend, settings)
+    }
+
+    /// The slot the next input's requests are about (see
+    /// [`StateBackend::set_slot`]).
+    pub fn set_slot(&mut self, slot: Option<u32>) {
+        self.backend.set_slot(slot);
     }
 
     /// An in-memory store (tests, template checks).

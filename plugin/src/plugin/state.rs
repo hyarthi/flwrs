@@ -14,6 +14,10 @@
 //! [`StateError::AlreadyApplied`]); a commit without one isn't
 //! ([`StateError::Interrupted`]: it may or may not have been applied).
 //!
+//! With `SLOTS` (a partitioned scene's plugin), each slot's keys are its
+//! own: [`State::in_slot`] gives the handle for one slot, and a request for
+//! a slot that isn't the plugin's here fails [`StateError::NotHeld`].
+//!
 //! A plugin that waits for its state from synchronous code on the runner's
 //! task (`block_in_place` in `process_event`) blocks the reconnect it would
 //! wait for: [`State::no_wait`] makes a request fail with
@@ -57,6 +61,9 @@ pub enum StateError {
     Refused(String),
     /// The node's scene is owned elsewhere now: stop.
     Fenced(String),
+    /// `SLOTS`: the request's slot isn't the plugin's here (released, or
+    /// never claimed): drop what's being done for it.
+    NotHeld(String),
     /// The store didn't answer; try again later.
     Unavailable(String),
     /// A commit without an outbox id was cut off by a reconnect: it may or
@@ -81,6 +88,7 @@ impl std::fmt::Display for StateError {
             Self::AlreadyApplied(_) => f.write_str("the commit was applied before"),
             Self::Refused(m) => write!(f, "state request refused: {m}"),
             Self::Fenced(m) => write!(f, "the node runs elsewhere now: {m}"),
+            Self::NotHeld(m) => write!(f, "the slot isn't this plugin's here: {m}"),
             Self::Unavailable(m) => write!(f, "the state store didn't answer: {m}"),
             Self::Interrupted => {
                 f.write_str("cut off by the connection's end (a commit may have been applied)")
@@ -131,6 +139,8 @@ enum Offered {
 #[derive(Clone)]
 pub struct State {
     inner: Arc<Inner>,
+    /// The slot its requests are about (`None`: slot 0, unnamed).
+    slot: Option<u32>,
 }
 
 struct Inner {
@@ -169,7 +179,22 @@ impl State {
                 offered: watch::Sender::new(Offered::Unknown),
                 no_wait: AtomicBool::new(false),
             }),
+            slot: None,
         }
+    }
+
+    /// The same state, for `slot`'s keys (capability `SLOTS`): every
+    /// request names the slot.
+    pub fn in_slot(&self, slot: u32) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            slot: Some(slot),
+        }
+    }
+
+    /// The slot this handle's requests are about (`None`: unnamed, slot 0).
+    pub fn slot(&self) -> Option<u32> {
+        self.slot
     }
 
     /// Requests never wait for a connection: one made while none is ready,
@@ -225,6 +250,7 @@ impl State {
             .request(true, |request_id| StateGet {
                 request_id,
                 keys: keys.clone(),
+                slot: self.slot,
             })
             .await?;
         Ok(entries(result.entries))
@@ -241,6 +267,7 @@ impl State {
                 from: from.to_string(),
                 to: to.to_string(),
                 limit,
+                slot: self.slot,
             })
             .await?;
         Ok(Scanned {
@@ -303,6 +330,7 @@ impl State {
                 changes: changes.clone(),
                 outbox_id: outbox_id.clone(),
                 outbox_data: outbox_data.clone(),
+                slot: self.slot,
             })
             .await?;
         Ok(Usage {
@@ -402,6 +430,7 @@ fn outcome(result: StateResult) -> Result<StateResult, StateError> {
         Status::Refused => Err(StateError::Refused(result.message)),
         Status::Fenced => Err(StateError::Fenced(result.message)),
         Status::Unavailable => Err(StateError::Unavailable(result.message)),
+        Status::NotHeld => Err(StateError::NotHeld(result.message)),
         Status::Undefined => Err(StateError::Refused(format!(
             "the hub answered without a status: {}",
             result.message

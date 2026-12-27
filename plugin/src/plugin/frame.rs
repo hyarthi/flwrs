@@ -13,8 +13,8 @@
 use crate::schema::protocol::{
     Ack, Credit, ErrorEvent, Event, EventLogCancel, EventLogQuery, EventLogResult, Exit,
     FrameHeader, Initialize, InitializeResponse, LiveFeed, LiveFeedControl, LogEvent, Nack, Ping,
-    Pong, Release, Reserve, ReserveResult, Shutdown, StateCommit, StateGet, StateOutbox,
-    StateResult, StateScan, msg_code::Enum as MsgCode,
+    Pong, Release, Reserve, ReserveResult, Shutdown, SlotClaim, SlotRelease, SlotReleased,
+    StateCommit, StateGet, StateOutbox, StateResult, StateScan, msg_code::Enum as MsgCode,
 };
 use bytes::Bytes;
 use prost::Message;
@@ -167,6 +167,9 @@ wire_message! {
     StateOutbox => StateOutbox,
     StateCommit => StateCommit,
     StateResult => StateResult,
+    SlotClaim => SlotClaim,
+    SlotRelease => SlotRelease,
+    SlotReleased => SlotReleased,
 }
 
 /// A header with only a code (every frame except data events).
@@ -391,6 +394,8 @@ mod tests {
             }),
             attempt: 2,
             flags: 0,
+            slot: Some(5),
+            slot_epoch: 3,
         };
         write_frame(&mut a, &event_header, b"hello").await.unwrap();
         write_message(&mut a, &Shutdown::default()).await.unwrap();

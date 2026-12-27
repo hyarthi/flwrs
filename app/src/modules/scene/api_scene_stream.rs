@@ -67,6 +67,10 @@ pub(crate) struct SceneStatusEvent {
     /// scene, or while none does, the one it's assigned to).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<String>,
+    /// A partitioned scene: its slots on each host (in cluster mode as the
+    /// hosts last reported them), slot by slot.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub slot_hosts: Vec<crate::modules::director::handle::SlotHost>,
 }
 
 #[utoipa::path(
@@ -239,7 +243,7 @@ impl Feed {
                         .map(|e| (e.source_node_id.as_str(), e.target_node_id.as_str()))
                         .collect(),
                 ),
-                scene.defaults.durable,
+                &scene.defaults,
                 spill,
             )
             .await;
@@ -265,7 +269,7 @@ impl Feed {
                         .collect(),
                 );
                 let queues = service
-                    .node_queues(&present, &edges, draft.row.defaults.durable, spill)
+                    .node_queues(&present, &edges, &draft.row.defaults, spill)
                     .await;
                 (
                     Some(DraftResponse::from(draft)),
@@ -308,6 +312,11 @@ impl Feed {
                 fields.remove(own);
             }
             fields.insert("time".into(), chrono::Utc::now().timestamp_millis().into());
+            if let Some(hosts) = crate::modules::cluster::scene_slots(&self.id).await
+                && !hosts.is_empty()
+            {
+                fields.insert("slot_hosts".into(), serde_json::to_value(hosts).ok()?);
+            }
             return Some(json_event("status", &answer));
         }
         let status = tokio::time::timeout(
@@ -318,14 +327,31 @@ impl Feed {
         .ok()?
         .ok()?
         .1;
-        Some(json_event(
-            "status",
-            &SceneStatusEvent {
-                time: chrono::Utc::now().timestamp_millis(),
-                status,
-                answered_by: crate::modules::cluster::instance_id().map(str::to_string),
-            },
-        ))
+        let time = chrono::Utc::now().timestamp_millis();
+        let slot_hosts = match crate::modules::cluster::scene_slots(&self.id).await {
+            Some(hosts) => hosts,
+            None => status
+                .partition
+                .as_ref()
+                .map(|p| crate::modules::director::handle::SlotHost {
+                    instance_id: None,
+                    sample_time: time,
+                    stale: false,
+                    figures: p.figures.clone(),
+                })
+                .into_iter()
+                .collect(),
+        };
+        let event = SceneStatusEvent {
+            time,
+            status,
+            answered_by: crate::modules::cluster::instance_id().map(str::to_string),
+            slot_hosts,
+        };
+        // A cool scene: the other instances' replicas too.
+        let value = serde_json::to_value(&event).ok()?;
+        let value = crate::modules::cluster::cool_status(&self.id, value).await;
+        Some(json_event("status", &value))
     }
 }
 

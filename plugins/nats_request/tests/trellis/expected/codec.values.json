@@ -1,0 +1,72 @@
+{
+  "schemas": {
+    "in": {
+      "fields": [
+        {
+          "key": "subject",
+          "type": "STRING"
+        },
+        {
+          "key": "headers",
+          "nestedTypeDefinition": {
+            "nestedTypeDefinition": {
+              "type": "STRING"
+            },
+            "type": "ARRAY"
+          },
+          "type": "MAP"
+        },
+        {
+          "key": "data",
+          "objectFields": [
+            {
+              "key": "id",
+              "type": "U32"
+            },
+            {
+              "key": "name",
+              "type": "STRING"
+            }
+          ],
+          "type": "OBJECT"
+        }
+      ]
+    },
+    "out": {
+      "fields": [
+        {
+          "key": "subject",
+          "type": "STRING"
+        },
+        {
+          "key": "headers",
+          "nestedTypeDefinition": {
+            "nestedTypeDefinition": {
+              "type": "STRING"
+            },
+            "type": "ARRAY"
+          },
+          "type": "MAP"
+        },
+        {
+          "key": "receive_time",
+          "type": "DATETIME"
+        },
+        {
+          "key": "data",
+          "objectFields": [
+            {
+              "key": "id",
+              "type": "U32"
+            },
+            {
+              "key": "name",
+              "type": "STRING"
+            }
+          ],
+          "type": "OBJECT"
+        }
+      ]
+    }
+  }
+}

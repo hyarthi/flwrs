@@ -96,15 +96,46 @@ fn a_node_keeps_reads_fences_and_sweeps_its_state() {
     // Fences: a newer owner's claim refuses the older one's commits.
     assert_eq!(sqlite::claim(&mut c, &a, 1).unwrap(), 1);
     assert!(matches!(
-        sqlite::commit(&mut c, &a, Some(1), &put(&[("a", "1")]), &r, 0).unwrap(),
+        sqlite::commit(&mut c, &a, Some(Fence::Node(1)), &put(&[("a", "1")]), &r, 0).unwrap(),
         Committed::Applied(_)
     ));
     assert_eq!(sqlite::claim(&mut c, &a, 2).unwrap(), 2);
     assert_eq!(sqlite::claim(&mut c, &a, 1).unwrap(), 2);
     assert_eq!(
-        sqlite::commit(&mut c, &a, Some(1), &put(&[("a", "2")]), &r, 0).unwrap(),
+        sqlite::commit(&mut c, &a, Some(Fence::Node(1)), &put(&[("a", "2")]), &r, 0).unwrap(),
         Committed::Fenced { theirs: 2 }
     );
+
+    // Fences per slot: each slot's own.
+    let one = |k: &str, v: &str| put(&[(k, v)]);
+    let at = |slot: u32, epoch: i64| Some(Fence::Slot { slot, epoch });
+    assert_eq!(
+        sqlite::commit(&mut c, &a, at(7, 1), &one("s7", "x"), &r, 0).unwrap(),
+        Committed::Fenced { theirs: 0 },
+        "a slot never claimed"
+    );
+    assert_eq!(
+        sqlite::claim_slots(&mut c, &a, &[(7, 3), (8, 1)]).unwrap(),
+        [(7, 3), (8, 1)]
+    );
+    assert_eq!(
+        sqlite::claim_slots(&mut c, &a, &[(7, 2)]).unwrap(),
+        [(7, 3)],
+        "never lowered"
+    );
+    assert!(matches!(
+        sqlite::commit(&mut c, &a, at(7, 3), &one("s7", "x"), &r, 0).unwrap(),
+        Committed::Applied(_)
+    ));
+    assert_eq!(
+        sqlite::commit(&mut c, &a, at(8, 0), &one("s8", "z"), &r, 0).unwrap(),
+        Committed::Fenced { theirs: 1 }
+    );
+    let gone = Commit {
+        changes: [("s7".to_string(), None)].into(),
+        outbox: None,
+    };
+    sqlite::commit(&mut c, &a, at(7, 3), &gone, &r, 0).unwrap();
 
     // Expiry, swept with the totals.
     let expiring = Commit {
@@ -112,7 +143,7 @@ fn a_node_keeps_reads_fences_and_sweeps_its_state() {
         outbox: None,
     };
     assert!(matches!(
-        sqlite::commit(&mut c, &a, Some(2), &expiring, &r, 0).unwrap(),
+        sqlite::commit(&mut c, &a, Some(Fence::Node(2)), &expiring, &r, 0).unwrap(),
         Committed::Applied(Usage { keys: 4, .. })
     ));
     assert_eq!(sqlite::get(&c, &a, &["t".into()], 10).unwrap(), vec![]);
@@ -122,7 +153,7 @@ fn a_node_keeps_reads_fences_and_sweeps_its_state() {
         outbox: None,
     };
     assert_eq!(
-        sqlite::commit(&mut c, &a, Some(2), &deleted, &r, 0).unwrap(),
+        sqlite::commit(&mut c, &a, Some(Fence::Node(2)), &deleted, &r, 0).unwrap(),
         Committed::Applied(Usage {
             keys: 2,
             bytes: 2 + 3

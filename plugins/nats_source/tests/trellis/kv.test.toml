@@ -1,0 +1,21 @@
+# A KV bucket's current values, then its changes: config.a is there before
+# the start (1, after an older value), the stimuli put and delete config.b.
+# No credit at first, so the current value is the first step's output.
+name = "kv changes as events"
+launch_args = "kv.json"
+initial_credit = 0
+
+[[steps]]
+grant = 1
+within_ms = 5000
+expect_outputs = [{ path = "data", eq = "1" }]
+
+[[steps]]
+stimulus = true
+within_ms = 5000
+expect_outputs = [{ path = "key", eq = "config.b" }]
+
+[[steps]]
+stimulus = true
+within_ms = 5000
+expect_outputs = [{ path = "operation", eq = "delete" }]

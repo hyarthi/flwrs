@@ -382,6 +382,7 @@ fn read_part(
                 trace_id: row.get(4)?,
                 origin_node_id: row.get(5)?,
                 hops: row.get(6)?,
+                ..Default::default()
             }),
             attempt: row.get(7)?,
             size: row.get(8)?,
@@ -544,6 +545,7 @@ mod tests {
                 origin_node_id: "n1".into(),
                 hops: 1,
                 create_time: Some(ms_timestamp(ms - 5)),
+                ..Default::default()
             },
             attempt: 1,
             size: 10,

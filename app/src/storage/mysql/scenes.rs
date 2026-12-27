@@ -267,7 +267,7 @@ pub(super) async fn scene_names(c: &mut Conn, ids: &[String]) -> Result<Vec<Scen
     let mut out = vec![];
     for chunk in ids.chunks(500) {
         let sql = format!(
-            "SELECT s.id, s.\"name\", k.mobility FROM scenes s \
+            "SELECT s.id, s.\"name\", k.mobility, s.defaults FROM scenes s \
              LEFT JOIN scene_checks k ON k.scene_id = s.id WHERE s.id IN ({})",
             vec!["?"; chunk.len()].join(", ")
         );
@@ -278,6 +278,7 @@ pub(super) async fn scene_names(c: &mut Conn, ids: &[String]) -> Result<Vec<Scen
                     id: at(r, 0)?,
                     name: at(r, 1)?,
                     mobility: at(r, 2)?,
+                    defaults: at(r, 3)?,
                 })
             })
             .await?,

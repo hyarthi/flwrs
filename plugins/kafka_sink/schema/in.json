@@ -1,0 +1,21 @@
+{
+  "fields": [
+    { "key": "topic", "description": "The topic the record goes to (one allowed_topics lists, if set).", "type": "STRING" },
+    { "key": "key", "description": "The record's key; null: none.", "type": "BYTES" },
+    { "key": "partition", "description": "The partition; null: by the key (or spread without one).", "type": "I32" },
+    {
+      "key": "headers",
+      "description": "Headers, {key, value}, in order.",
+      "type": "ARRAY",
+      "nested_type_definition": {
+        "type": "OBJECT",
+        "object_fields": [
+          { "key": "key", "type": "STRING" },
+          { "key": "value", "description": "Null for a header without a value.", "type": "BYTES" }
+        ]
+      }
+    },
+    { "key": "timestamp", "description": "The record's timestamp; null: when it's sent.", "type": "DATETIME" },
+    { "key": "value", "description": "The record's value; null: a tombstone.", "type": "BYTES" }
+  ]
+}

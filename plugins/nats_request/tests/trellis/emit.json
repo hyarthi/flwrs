@@ -1,0 +1,7 @@
+{
+  "url": "${url}",
+  "subject": "${subject}.echo",
+  "keep": { "fields": [{ "key": "id", "type": "U64" }] },
+  "on_error": "emit",
+  "as_text": true
+}

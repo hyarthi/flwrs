@@ -1,0 +1,12 @@
+{
+  "bootstrap": "${bootstrap}",
+  "topics": [
+    "${topic}"
+  ],
+  "group_id": "${topic}",
+  "start": "earliest",
+  "key_as_text": true,
+  "value_as_text": true,
+  "group_protocol": "classic",
+  "session_timeout_ms": 6000
+}

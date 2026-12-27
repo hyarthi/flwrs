@@ -1,0 +1,7 @@
+{
+  "topic": "${topic}",
+  "key": "k1",
+  "headers": [{ "key": "h", "value": "1" }, { "key": "h", "value": "2" }],
+  "timestamp": "2026-01-02T03:04:05Z",
+  "value": "v1"
+}

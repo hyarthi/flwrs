@@ -508,6 +508,8 @@ mod tests {
             scene: scene.into(),
             node: node.into(),
             fence: None,
+            owner: None,
+            spread: false,
         }
     }
 
@@ -658,11 +660,15 @@ mod tests {
 
     fn settings(default_store: &str) -> QueueStoreSettings {
         QueueStoreSettings {
-            default_store: default_store.into(),
+            picks: crate::modules::director::queue::picks::StorePicks {
+                any: Some(default_store.into()),
+                ..Default::default()
+            },
             spool_dir: "spool".into(),
             min_free_bytes: 0,
             postgres_schema: "flwrs_queues".into(),
             postgres_tables: Default::default(),
+            ledger: crate::modules::director::queue::ledger::Ledger::of_server(),
         }
     }
 
@@ -670,7 +676,7 @@ mod tests {
     fn every_store_gets_a_queue_backend() {
         let stores = stores("[fast]\nbackend = \"sqlite\"\ndir = \"/ssd\"");
         let queues = QueueStores::new(&stores, &settings("fast")).unwrap();
-        assert_eq!(queues.default_store(), "fast");
+        assert_eq!(queues.picks().any.as_deref(), Some("fast"));
         let names: Vec<&str> = queues.all().map(|b| b.name()).collect();
         assert_eq!(names, ["fast", "sqlite"]);
         assert!(queues.get("pg").is_err());

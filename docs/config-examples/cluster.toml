@@ -37,6 +37,7 @@ enabled = true
 instance_id = "flwrs-0"      # FLWRS_INSTANCE_ID wins: set it per instance
 secret_file = "/run/secrets/flwrs-cluster"   # the same on every instance (or FLWRS_CLUSTER_SECRET)
 labels = { zone = "a" }
+# taints = [{ key = "gpu", effect = "no_schedule" }]   # only scenes tolerating it come here
 # lease_ttl = "15s"; lease_renew_every = "5s"; check_every = "5s"; drain_timeout = "60s"
 
 [cluster.internal]           # UDP and TCP: change notices, plugins passed through

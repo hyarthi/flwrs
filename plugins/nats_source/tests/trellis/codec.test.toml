@@ -1,0 +1,15 @@
+# Data decoded by a codec: the record in `data`, beside the message's
+# fields; data
+# that doesn't decode is dropped (on_error).
+name = "data decoded as JSON"
+launch_args = "codec.json"
+
+[[steps]]
+stimulus = true
+within_ms = 5000
+expect_outputs = [{ path = "data.name", eq = "sensor 1" }]
+
+[[steps]]
+stimulus = true
+within_ms = 1000
+expect_outputs = [{ count = 0 }]

@@ -14,10 +14,10 @@ mod rows;
 mod scenes;
 
 use super::*;
-use flwrs_core::postgres::WRITE_LOCK;
 use flwrs_core::postgres::deadpool_postgres::{GenericClient, Object, Pool, Transaction};
 use flwrs_core::postgres::tokio_postgres::Row;
-use flwrs_core::postgres::tokio_postgres::types::ToSql;
+use flwrs_core::postgres::tokio_postgres::types::{IsNull, ToSql, Type, to_sql_checked};
+use flwrs_core::postgres::{JsonParam, WRITE_LOCK};
 
 type Result<T, E = StoreError> = std::result::Result<T, E>;
 
@@ -85,9 +85,31 @@ async fn exec(c: &impl Client, sql: &str, params: Params<'_>) -> Result<u64> {
     Ok(c.execute(&statement, params).await?)
 }
 
-/// A value for a JSON column (kept as text, as the SQLite backend keeps it).
-fn json_text<T: serde::Serialize + ?Sized>(value: &T) -> Result<String> {
-    serde_json::to_string(value).map_err(StoreError::other)
+/// A value for a JSON column (`jsonb`), serialized.
+fn json_text<T: serde::Serialize + ?Sized>(value: &T) -> Result<JsonOwned> {
+    serde_json::to_string(value)
+        .map(JsonOwned)
+        .map_err(StoreError::other)
+}
+
+/// Serialized JSON bound to a `jsonb` column (as [`JsonParam`]).
+#[derive(Debug)]
+struct JsonOwned(String);
+
+impl ToSql for JsonOwned {
+    fn to_sql(
+        &self,
+        ty: &Type,
+        out: &mut bytes::BytesMut,
+    ) -> std::result::Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        JsonParam(&self.0).to_sql(ty, out)
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        <JsonParam<'_> as ToSql>::accepts(ty)
+    }
+
+    to_sql_checked!();
 }
 
 /// The main database in a Postgres schema.

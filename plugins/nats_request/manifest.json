@@ -1,0 +1,39 @@
+{
+  "manifest_version": 3,
+  "id": "nats-request",
+  "name": "NATS request",
+  "version": "0.0.1",
+  "type": "TRANSFORM",
+  "description": "Sends a NATS request per event and emits the reply (its data and headers, optionally decoded by a format), keeping the event's chosen fields.",
+  "executable": "bin/flwrs-nats-request",
+  "launch_args_schema": "schema/launch_args.json",
+  "launch_args_style": "flags",
+  "threads": {
+    "via": "arg",
+    "name": "threads"
+  },
+  "payload_schemas": {
+    "in": {
+      "from_launch_args": "/schemas/in"
+    },
+    "out": {
+      "from_launch_args": "/schemas/out"
+    }
+  },
+  "configurator": {
+    "executable": "bin/flwrs-nats-request-config",
+    "fields": [
+      "schemas"
+    ],
+    "preflight": true
+  },
+  "ui": {
+    "icon": "ui/nats.svg",
+    "categories": [
+      "Transform",
+      "NATS",
+      "Messaging"
+    ],
+    "docs": "README.md"
+  }
+}

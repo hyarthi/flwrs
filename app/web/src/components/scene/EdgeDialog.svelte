@@ -307,7 +307,7 @@
     }
   }
 
-  const KIND_LABEL = { memory: 'in memory', spill: 'in memory, spilling to disk', durable: 'durable (on disk until delivered)' };
+  const KIND_LABEL = { memory: 'in memory', spill: 'in memory, spilling to disk', durable: 'durable (on disk until delivered)', shared: 'shared by the target node’s replicas (in the queue store)' };
   const pretty = (v: unknown) => JSON.stringify(v, null, 2);
 </script>
 

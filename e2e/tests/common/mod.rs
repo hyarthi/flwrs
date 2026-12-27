@@ -195,6 +195,10 @@ pub fn run_to_exit(dir: &Path, binary: &Path, config: &str) -> (ExitStatus, Stri
     (status, text)
 }
 
+/// How long a REST call may take, its answer read: a call that hangs fails
+/// the test, naming the call, instead of holding it until it's killed.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// A REST call: the status and the JSON answer.
 pub async fn call(
     client: &reqwest::Client,
@@ -202,7 +206,7 @@ pub async fn call(
     url: &str,
     body: Option<Value>,
 ) -> (u16, Value) {
-    let mut request = client.request(method, url);
+    let mut request = client.request(method.clone(), url).timeout(CALL_TIMEOUT);
     if let Some(body) = body {
         request = request
             .header("content-type", "application/json")
@@ -211,9 +215,12 @@ pub async fn call(
     let response = request
         .send()
         .await
-        .unwrap_or_else(|e| panic!("{url}: {e}"));
+        .unwrap_or_else(|e| panic!("{method} {url}: {e}"));
     let status = response.status().as_u16();
-    let text = response.text().await.unwrap();
+    let text = response
+        .text()
+        .await
+        .unwrap_or_else(|e| panic!("{method} {url}: its answer: {e}"));
     (
         status,
         serde_json::from_str(&text).unwrap_or(Value::String(text)),

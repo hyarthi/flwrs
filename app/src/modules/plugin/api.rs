@@ -46,6 +46,15 @@ pub(crate) struct PluginInfo {
     /// Whether the plugin takes a core count (manifest `threads`), so a
     /// node's `runtime.threads` reaches it.
     pub takes_threads: bool,
+    /// Where a source's nodes run in a scene spread over instances when
+    /// they don't say (manifest `partitioning`): `one_host` (the default),
+    /// `every_host`, or `filtered` (each instance reads its slots' share,
+    /// given a key).
+    pub partitioning: &'static str,
+    /// With `filtered`: the kinds of key it can filter by (manifest
+    /// `filter_keys`: `fields`, `template`); a node keyed otherwise runs on
+    /// one instance.
+    pub filter_keys: Vec<&'static str>,
     /// What a node of this plugin gets for each run-time setting it leaves
     /// out, in the shape of a node's `runtime`: the manifest's
     /// `runtime_defaults`, else the built-in defaults, with the server's
@@ -142,6 +151,21 @@ impl PluginInfo {
                 .map(|c| c.fields.clone())
                 .unwrap_or_default(),
             takes_threads: manifest.as_ref().is_some_and(|m| m.threads.is_some()),
+            partitioning: manifest
+                .as_ref()
+                .and_then(|m| m.partitioning)
+                .unwrap_or_default()
+                .as_str(),
+            filter_keys: manifest
+                .as_ref()
+                .map(|m| m.filter_keys())
+                .unwrap_or_else(|| vec![flwrs_plugin::package::FilterKey::Fields])
+                .into_iter()
+                .map(|k| match k {
+                    flwrs_plugin::package::FilterKey::Fields => "fields",
+                    flwrs_plugin::package::FilterKey::Template => "template",
+                })
+                .collect(),
             node_defaults: service.node_defaults(manifest.as_ref()),
             manifest_version: manifest.as_ref().map_or(0, |m| m.manifest_version),
             remote_only: manifest.as_ref().is_some_and(|m| m.is_remote_only()),

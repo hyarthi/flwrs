@@ -55,6 +55,15 @@ pub(crate) struct NodeSpec {
     /// Where the node keeps its state (manifest `state` and its setting);
     /// `None`: the plugin keeps none worth moving.
     pub state: Option<flwrs_plugin::package::StateKind>,
+    /// The slots of its scene held here (set by the director; capability
+    /// `SLOTS`).
+    pub slots: Option<crate::modules::hub::slots::SceneSlots>,
+    /// The key's paths when the plugin is to emit only what belongs to its
+    /// slots here (set by the director; sent in its slot claims).
+    pub filter_key: crate::modules::slots::Filter,
+    /// A cool scene's remote node with replicas on other instances (set by
+    /// the director): a second plugin for it is sent to another replica.
+    pub replicated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -165,9 +174,9 @@ pub(crate) struct QueueSpec {
     pub spill: SpillSpec,
     /// `runtime.queue.durable`; `None` = the scene's default.
     pub durable: Option<bool>,
-    /// `runtime.queue.store` (the node's own only); `None` = the scene's
-    /// default, else `[director] queue_store`.
-    pub store: Option<String>,
+    /// The node's own `runtime.queue.store`, `spill_store`,
+    /// `durable_store`, `cool_store` (`queue::picks`).
+    pub stores: crate::modules::director::queue::picks::StorePicks,
 }
 
 pub(crate) const DEFAULT_MAX_ATTEMPTS: u32 = 5;
@@ -260,7 +269,7 @@ impl QueueSpec {
                 .map(to_usize),
             spill_enabled: spill_field(n, d, |s| s.enabled),
             durable: n.and_then(|q| q.durable).or(d.and_then(|q| q.durable)),
-            store: n.and_then(|q| q.store.clone()),
+            stores: n.map(|q| q.store_picks()).unwrap_or_default(),
             spill: SpillSpec {
                 memory_max_events: spill_field(n, d, |s| s.memory_max_events)
                     .map_or(DEFAULT_SPILL_MEMORY_MAX_EVENTS, to_usize),
@@ -293,7 +302,7 @@ pub(crate) fn node_defaults(
     manifest_defaults: &RuntimeConfig,
     spill_default: bool,
     plugin_threads: Option<u32>,
-    queue_store: &str,
+    queue_stores: &crate::modules::director::queue::picks::StorePicks,
     (credit_window, credit_bytes): (u32, u64),
 ) -> serde_json::Value {
     let none = RuntimeConfig::default();
@@ -306,8 +315,21 @@ pub(crate) fn node_defaults(
         "max_bytes": queue.max_bytes,
         "block_timeout_ms": ms(queue.block_timeout),
         "spill": { "enabled": queue.spill_enabled.unwrap_or(spill_default) },
-        "store": queue_store,
     });
+    {
+        use crate::modules::director::queue::picks::{StoreRole, pick};
+        let none = Default::default();
+        let at = |role| pick(role, &none, &none, queue_stores);
+        queue_json["store"] = serde_json::json!(
+            queue_stores
+                .any
+                .as_deref()
+                .unwrap_or(flwrs_core::store::BUILT_IN)
+        );
+        queue_json["spill_store"] = serde_json::json!(at(StoreRole::Spill));
+        queue_json["durable_store"] = serde_json::json!(at(StoreRole::Durable));
+        queue_json["cool_store"] = serde_json::json!(at(StoreRole::Cool));
+    }
     if let Some(when_full) = queue.when_full {
         queue_json["when_full"] = serde_json::json!(when_full);
     }
@@ -326,6 +348,9 @@ pub(crate) fn node_defaults(
         "kill_grace_ms": ms(timings.kill_grace),
         "shutdown_grace_ms": ms(timings.shutdown_grace),
     });
+    if let Some(requests) = manifest_defaults.requests {
+        out["requests"] = serde_json::to_value(requests).unwrap_or_default();
+    }
     if let Some(max) = timings.max_restarts {
         out["max_restarts"] = serde_json::json!(max);
     }
@@ -666,6 +691,9 @@ impl NodeSpec {
                 .state
                 .as_ref()
                 .map(|s| s.kind_for(&config.launch_args)),
+            slots: None,
+            filter_key: Default::default(),
+            replicated: false,
         })
     }
 
@@ -694,6 +722,9 @@ impl NodeSpec {
                 })
                 .flatten()
                 .map(Arc::new),
+            slots: self.slots.clone(),
+            filter_key: self.filter_key.clone(),
+            replicated: self.replicated,
         }
     }
 
@@ -719,6 +750,13 @@ mod defaults_tests {
     use super::*;
     use serde_json::json;
 
+    fn sqlite_picks() -> crate::modules::director::queue::picks::StorePicks {
+        crate::modules::director::queue::picks::StorePicks {
+            any: Some("sqlite".into()),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn node_defaults_follow_the_manifest_then_the_builtins() {
         // Nothing from the manifest: the built-in values and the server's.
@@ -726,7 +764,10 @@ mod defaults_tests {
             &RuntimeConfig::default(),
             true,
             Some(2),
-            "sqlite",
+            &crate::modules::director::queue::picks::StorePicks {
+                any: Some("sqlite".into()),
+                ..Default::default()
+            },
             (64, 1 << 26),
         );
         assert_eq!(builtin["queue"]["capacity"], json!(DEFAULT_QUEUE_CAPACITY));
@@ -762,7 +803,7 @@ mod defaults_tests {
             "max_unacked_bytes": 2048
         }))
         .unwrap();
-        let ours = node_defaults(&manifest, true, Some(2), "sqlite", (64, 1 << 26));
+        let ours = node_defaults(&manifest, true, Some(2), &sqlite_picks(), (64, 1 << 26));
         assert_eq!(ours["queue"]["capacity"], json!(7));
         assert_eq!(ours["queue"]["when_full"], json!("drop_oldest"));
         assert_eq!(ours["queue"]["durable"], json!(true));
@@ -780,7 +821,7 @@ mod defaults_tests {
                 &RuntimeConfig::default(),
                 false,
                 Some(0),
-                "sqlite",
+                &sqlite_picks(),
                 (64, 1 << 26)
             )
             .get("threads")

@@ -24,7 +24,15 @@ fn main() -> ExitCode {
 
 async fn run(args: Args) -> ExitCode {
     let settings = match args.settings() {
-        Ok(settings) => settings,
+        Ok(mut settings) => {
+            if let Ok(instance) = std::env::var(config::SPREAD_ENV)
+                && !instance.is_empty()
+            {
+                settings.spread_over(&args.bootstrap.id, &instance);
+                log::info!("on several instances: subscriptions shared ($share)");
+            }
+            settings
+        }
         Err(problems) => {
             for problem in problems {
                 eprintln!("{problem}");

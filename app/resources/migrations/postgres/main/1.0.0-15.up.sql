@@ -1,7 +1,7 @@
 -- The main database on Postgres, as the SQLite chain has it at 1.0.0-15
 -- (one script: there's no older Postgres schema to upgrade). Same tables,
 -- columns and rules; integers are BIGINT, times TIMESTAMPTZ, and JSON is
--- kept as the text the server wrote (checked to parse), as in SQLite.
+-- JSONB (key order and spacing aren't kept; the server parses it anyway).
 
 CREATE TABLE scenes
 (
@@ -9,8 +9,8 @@ CREATE TABLE scenes
     "name"      TEXT        NOT NULL,
     enabled     BOOLEAN     NOT NULL DEFAULT FALSE,
     max_hops    BIGINT      CHECK (max_hops IS NULL OR max_hops BETWEEN 1 AND 10000),
-    defaults    TEXT        NOT NULL DEFAULT '{}' CHECK (json_typeof(defaults::json) = 'object'),
-    "groups"    TEXT        NOT NULL DEFAULT '[]' CHECK (json_typeof("groups"::json) = 'array'),
+    defaults    JSONB       NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(defaults) = 'object'),
+    "groups"    JSONB       NOT NULL DEFAULT '[]' CHECK (jsonb_typeof("groups") = 'array'),
     revision    BIGINT      NOT NULL DEFAULT 0,
     create_time TIMESTAMPTZ NOT NULL DEFAULT now(),
     update_time TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -27,10 +27,10 @@ CREATE TABLE plugins
     "version"          TEXT        NOT NULL,
     "type"             TEXT        NOT NULL CHECK ("type" IN ('SOURCE', 'SINK', 'TRANSFORM')),
     description        TEXT,
-    manifest           TEXT        NOT NULL CHECK (json_typeof(manifest::json) = 'object'),
-    launch_args_schema TEXT        CHECK (launch_args_schema IS NULL OR launch_args_schema::json IS NOT NULL),
-    in_schema          TEXT        CHECK (in_schema IS NULL OR in_schema::json IS NOT NULL),
-    out_schema         TEXT        CHECK (out_schema IS NULL OR out_schema::json IS NOT NULL),
+    manifest           JSONB       NOT NULL CHECK (jsonb_typeof(manifest) = 'object'),
+    launch_args_schema JSONB,
+    in_schema          JSONB,
+    out_schema         JSONB,
     install_path       TEXT        NOT NULL,
     archive_sha256     TEXT        NOT NULL,
     create_time        TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -52,8 +52,8 @@ CREATE TABLE scene_nodes
     "type"         TEXT        NOT NULL CHECK ("type" IN ('SOURCE', 'SINK', 'TRANSFORM')),
     plugin_id      TEXT        NOT NULL,
     plugin_version TEXT,
-    config         TEXT        NOT NULL DEFAULT '{}' CHECK (json_typeof(config::json) = 'object'),
-    ui             TEXT        CHECK (ui IS NULL OR json_typeof(ui::json) = 'object'),
+    config         JSONB       NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(config) = 'object'),
+    ui             JSONB       CHECK (ui IS NULL OR jsonb_typeof(ui) = 'object'),
     create_time    TIMESTAMPTZ NOT NULL DEFAULT now(),
     update_time    TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (scene_id, id)
@@ -73,8 +73,8 @@ CREATE TABLE scene_edges
     source_node_id TEXT        NOT NULL,
     target_node_id TEXT        NOT NULL,
     -- NULL: pass events through as-is.
-    mapping        TEXT        CHECK (mapping IS NULL OR json_typeof(mapping::json) = 'object'),
-    ui             TEXT        CHECK (ui IS NULL OR json_typeof(ui::json) = 'object'),
+    mapping        JSONB       CHECK (mapping IS NULL OR jsonb_typeof(mapping) = 'object'),
+    ui             JSONB       CHECK (ui IS NULL OR jsonb_typeof(ui) = 'object'),
     create_time    TIMESTAMPTZ NOT NULL DEFAULT now(),
     update_time    TIMESTAMPTZ NOT NULL DEFAULT now(),
     FOREIGN KEY (scene_id, source_node_id) REFERENCES scene_nodes (scene_id, id) ON DELETE CASCADE,
@@ -105,8 +105,8 @@ CREATE TABLE scene_drafts
     base_revision   BIGINT      NOT NULL,
     "name"          TEXT        NOT NULL,
     max_hops        BIGINT      CHECK (max_hops IS NULL OR max_hops BETWEEN 1 AND 10000),
-    defaults        TEXT        NOT NULL DEFAULT '{}' CHECK (json_typeof(defaults::json) = 'object'),
-    "groups"        TEXT        NOT NULL DEFAULT '[]' CHECK (json_typeof("groups"::json) = 'array'),
+    defaults        JSONB       NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(defaults) = 'object'),
+    "groups"        JSONB       NOT NULL DEFAULT '[]' CHECK (jsonb_typeof("groups") = 'array'),
     -- Hash of the live settings at the base (to tell who changed what).
     base_hash       TEXT        NOT NULL,
     -- Set by a rebase when the draft and live both changed the settings.
@@ -114,7 +114,7 @@ CREATE TABLE scene_drafts
     history_at      BIGINT      NOT NULL DEFAULT 0,
     -- A submit its pre-flight check held back.
     submit_state    TEXT        CHECK (submit_state IN ('WAITING', 'FAILED')),
-    submit_problems TEXT        CHECK (submit_problems IS NULL OR json_typeof(submit_problems::json) = 'array'),
+    submit_problems JSONB       CHECK (submit_problems IS NULL OR jsonb_typeof(submit_problems) = 'array'),
     submit_message  TEXT,
     submit_time     TIMESTAMPTZ,
     submit_id       TEXT,
@@ -130,8 +130,8 @@ CREATE TABLE scene_draft_nodes
     "type"         TEXT        NOT NULL CHECK ("type" IN ('SOURCE', 'SINK', 'TRANSFORM')),
     plugin_id      TEXT        NOT NULL,
     plugin_version TEXT,
-    config         TEXT        NOT NULL DEFAULT '{}' CHECK (json_typeof(config::json) = 'object'),
-    ui             TEXT        CHECK (ui IS NULL OR json_typeof(ui::json) = 'object'),
+    config         JSONB       NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(config) = 'object'),
+    ui             JSONB       CHECK (ui IS NULL OR jsonb_typeof(ui) = 'object'),
     create_time    TIMESTAMPTZ NOT NULL DEFAULT now(),
     update_time    TIMESTAMPTZ NOT NULL DEFAULT now(),
     base_hash      TEXT,
@@ -148,8 +148,8 @@ CREATE TABLE scene_draft_edges
     scene_id       TEXT        NOT NULL REFERENCES scene_drafts (scene_id) ON DELETE CASCADE,
     source_node_id TEXT        NOT NULL,
     target_node_id TEXT        NOT NULL,
-    mapping        TEXT        CHECK (mapping IS NULL OR json_typeof(mapping::json) = 'object'),
-    ui             TEXT        CHECK (ui IS NULL OR json_typeof(ui::json) = 'object'),
+    mapping        JSONB       CHECK (mapping IS NULL OR jsonb_typeof(mapping) = 'object'),
+    ui             JSONB       CHECK (ui IS NULL OR jsonb_typeof(ui) = 'object'),
     create_time    TIMESTAMPTZ NOT NULL DEFAULT now(),
     update_time    TIMESTAMPTZ NOT NULL DEFAULT now(),
     base_hash      TEXT,
@@ -181,7 +181,7 @@ CREATE TABLE scene_draft_history
     label       TEXT        NOT NULL,
     -- Requests sent with the same undo group make one step.
     undo_group  TEXT,
-    snapshot    TEXT        NOT NULL CHECK (snapshot::json IS NOT NULL),
+    snapshot    JSONB       NOT NULL,
     "size"      BIGINT      NOT NULL,
     create_time TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (scene_id, seq)
@@ -201,8 +201,8 @@ CREATE TABLE scene_node_configure_warnings
 (
     node_id  TEXT        NOT NULL,
     args_key TEXT        NOT NULL,
-    warnings TEXT        NOT NULL CHECK (json_typeof(warnings::json) = 'array'),
-    errors   TEXT        NOT NULL DEFAULT '[]' CHECK (json_typeof(errors::json) = 'array'),
+    warnings JSONB       NOT NULL CHECK (jsonb_typeof(warnings) = 'array'),
+    errors   JSONB       NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(errors) = 'array'),
     run_time TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (node_id, args_key)
 );

@@ -5,6 +5,7 @@ use crate::engine::Engine;
 use crate::store::{NodeStore, UNAVAILABLE};
 use flwrs_plugin::plugin::core::{InboundEvent, InitializeRequest};
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, TransformError};
+use flwrs_plugin::plugin::slots::Slots;
 use flwrs_plugin::schema::payload::{PluginPayload, SchemaDefinition};
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
 use flwrs_plugin::transform::local_sink::LocalSink;
@@ -51,6 +52,10 @@ impl Transform for ScriptTransform {
             .with_in_schema(self.input.clone().into())
             .with_out_schema(self.output.clone().into());
         Ok(match &self.node {
+            // Kept on the server, its state follows the slots of a
+            // partitioned scene (`SLOTS`): each event's requests name its
+            // slot. Nothing is kept here, so its slot hooks do nothing.
+            Some(node) if node.keeps_slots() => node.attach(request).with_slots(Slots::new()),
             Some(node) => node.attach(request),
             None => request,
         })
@@ -65,7 +70,10 @@ impl Transform for ScriptTransform {
     }
 
     fn process_event(&mut self, event: InboundEvent) -> Result<Vec<PluginPayload>, TransformError> {
-        match self.engine.process(&event.payload, event.metadata.as_ref()) {
+        match self
+            .engine
+            .process_in(&event.payload, event.metadata.as_ref(), event.slot)
+        {
             Ok(outputs) => Ok(outputs),
             Err(e) => rejected(e, self.on_error),
         }
