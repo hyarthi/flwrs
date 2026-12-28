@@ -4,6 +4,7 @@
 
 use clap::{Parser, ValueEnum};
 use flwrs_plugin::cli::{Bootstrap, read_json, read_text};
+use flwrs_plugin_kit::binary::BinaryAs;
 use flwrs_plugin_kit::server::{ServerArgs, ServerSettings};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -46,6 +47,10 @@ pub struct Args {
     /// JSON file: Swagger UI for the document, {"enabled", "path", "public"}
     #[arg(long)]
     pub swagger_ui: Option<PathBuf>,
+
+    /// The body field: bytes in the event, or a blob (a reference to the hub's blob store)
+    #[arg(long, default_value = "bytes", value_parser = BinaryAs::parse)]
+    pub binary_as: BinaryAs,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +94,8 @@ pub struct Settings {
     pub enqueue_timeout: Duration,
     pub hide_error_details: bool,
     pub swagger_ui: SwaggerUi,
+    /// How the body (as sent) is declared and made.
+    pub binary_as: BinaryAs,
 }
 
 impl Args {
@@ -154,6 +161,7 @@ impl Args {
                 ack_mode: self.ack_mode,
                 enqueue_timeout: Duration::from_millis(self.enqueue_timeout_ms),
                 hide_error_details: self.hide_error_details,
+                binary_as: self.binary_as,
                 swagger_ui: SwaggerUi {
                     path: swagger_ui.path.trim_end_matches('/').to_string(),
                     ..swagger_ui

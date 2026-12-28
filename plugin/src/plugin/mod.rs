@@ -1,3 +1,4 @@
+pub mod blob;
 pub mod core;
 pub(crate) mod credits;
 pub mod error;

@@ -1,0 +1,15 @@
+# Files under `${dir}` (made by tests/trellis.rs, which checks them).
+# Blob references in (written as files) and out (binary_as blob).
+name = "blob references written and read"
+launch_args = "blob.json"
+
+[[steps]]
+send = "payloads/blob.json"
+expect_ack = "ack"
+expect_outputs = [{ payload = "expected/blob.json", match = "subset" }]
+
+# Not UTF-8: the blob is made, the text read fails (emitted with the error).
+[[steps]]
+send = "payloads/blob_bytes.json"
+expect_ack = "ack"
+expect_outputs = [{ payload = "expected/blob_bytes.json", match = "subset" }]

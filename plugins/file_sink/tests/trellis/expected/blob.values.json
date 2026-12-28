@@ -1,0 +1,17 @@
+{
+  "in_schema": {
+    "fields": [
+      {
+        "description": "The bytes written",
+        "key": "content",
+        "type": "BLOB_REF"
+      },
+      {
+        "description": "Part of the file's path",
+        "key": "name",
+        "type": "STRING"
+      }
+    ]
+  },
+  "reservations": []
+}

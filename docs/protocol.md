@@ -112,10 +112,11 @@ message FrameHeader {
   uint32 flags = 6;            // reserved, must be 0
   optional uint32 slot = 7;    // EVENT, with SLOTS: the event's slot (section 24)
   uint64 slot_epoch = 8;       // EVENT from the hub, with SLOTS: the slot's epoch here
+  bool blob = 9;               // EVENT, with BLOB_REF: the body is a BlobRef (section 25)
 }
 ```
 
-Only `code` is used by every frame. The other fields are for `EVENT` frames, and a receiver ignores them on other codes. `flags` is reserved for features negotiated in a later version (batching, compression). A sender MUST leave it 0, and a receiver MUST treat any bit it doesn't know as a protocol violation, since it can't decode the body correctly without knowing what the bit means. `slot` and `slot_epoch` are only used with capability `SLOTS` ([section 24](#24-slots-capability-slots)).
+Only `code` is used by every frame. The other fields are for `EVENT` frames, and a receiver ignores them on other codes. `flags` is reserved for features negotiated in a later version (batching, compression). A sender MUST leave it 0, and a receiver MUST treat any bit it doesn't know as a protocol violation, since it can't decode the body correctly without knowing what the bit means. `slot` and `slot_epoch` are only used with capability `SLOTS` ([section 24](#24-slots-capability-slots)), and `blob` only with `BLOB_REF` ([section 25](#25-blobs-capability-blob_ref)): a frame with `blob` set on a connection without it is a protocol violation.
 
 ### 4.2 Message codes
 
@@ -151,13 +152,19 @@ Each code names exactly one body type. The table also says who may send it.
 | 26 | `SLOT_CLAIM` | `SlotClaim` | hub | Only with capability `SLOTS` ([section 24](#24-slots-capability-slots)). |
 | 27 | `SLOT_RELEASE` | `SlotRelease` | hub | Only with capability `SLOTS`. |
 | 28 | `SLOT_RELEASED` | `SlotReleased` | plugin | Only with capability `SLOTS`. |
+| 29 | `BLOB_CREATE` | `BlobCreate` | plugin | Only with capability `BLOB_REF` ([section 25](#25-blobs-capability-blob_ref)). |
+| 30 | `BLOB_CREATED` | `BlobCreated` | hub | Only with capability `BLOB_REF`. |
+| 31 | `BLOB_WRITE` | `BlobWrite` | plugin | Only with capability `BLOB_REF`. |
+| 32 | `BLOB_WRITTEN` | `BlobWritten` | hub | Only with capability `BLOB_REF`. |
+| 33 | `BLOB_READ` | `BlobRead` | plugin | Only with capability `BLOB_REF`. |
+| 34 | `BLOB_DATA` | `BlobData` | hub | Only with capability `BLOB_REF`. |
 
 Code `0` (`UNDEFINED`) is never valid. What each plugin type may send and receive after the handshake:
 
 | | Source | Transform | Sink |
 |---|---|---|---|
-| plugin → hub | `EVENT`, `LOG`, `ERROR`, `EXIT`, `PING`, `PONG`, `LIVE_FEED`, `EVENT_LOG_RESULT`, `RESERVE`, `RELEASE`, the `STATE_*` requests, `SLOT_RELEASED` | all of the source's, plus `ACK`, `NACK` | `LOG`, `ERROR`, `EXIT`, `PING`, `PONG`, `LIVE_FEED`, `EVENT_LOG_RESULT`, `RESERVE`, `RELEASE`, the `STATE_*` requests, `SLOT_RELEASED`, `ACK`, `NACK` |
-| hub → plugin | `SHUTDOWN`, `PING`, `PONG`, `CREDIT`, `ACK`, `NACK`, `LIVE_FEED_CONTROL`, `EVENT_LOG_QUERY`, `EVENT_LOG_CANCEL`, `RESERVE_RESULT`, `STATE_RESULT`, `SLOT_CLAIM`, `SLOT_RELEASE` | all of the source's, plus `EVENT` | `SHUTDOWN`, `PING`, `PONG`, `EVENT`, `LIVE_FEED_CONTROL`, `EVENT_LOG_QUERY`, `EVENT_LOG_CANCEL`, `RESERVE_RESULT`, `STATE_RESULT`, `SLOT_CLAIM`, `SLOT_RELEASE` |
+| plugin → hub | `EVENT`, `LOG`, `ERROR`, `EXIT`, `PING`, `PONG`, `LIVE_FEED`, `EVENT_LOG_RESULT`, `RESERVE`, `RELEASE`, the `STATE_*` requests, `SLOT_RELEASED`, `BLOB_CREATE`, `BLOB_WRITE`, `BLOB_READ` | all of the source's, plus `ACK`, `NACK` | `LOG`, `ERROR`, `EXIT`, `PING`, `PONG`, `LIVE_FEED`, `EVENT_LOG_RESULT`, `RESERVE`, `RELEASE`, the `STATE_*` requests, `SLOT_RELEASED`, `BLOB_CREATE`, `BLOB_WRITE`, `BLOB_READ`, `ACK`, `NACK` |
+| hub → plugin | `SHUTDOWN`, `PING`, `PONG`, `CREDIT`, `ACK`, `NACK`, `LIVE_FEED_CONTROL`, `EVENT_LOG_QUERY`, `EVENT_LOG_CANCEL`, `RESERVE_RESULT`, `STATE_RESULT`, `SLOT_CLAIM`, `SLOT_RELEASE`, `BLOB_CREATED`, `BLOB_WRITTEN`, `BLOB_DATA` | all of the source's, plus `EVENT` | `SHUTDOWN`, `PING`, `PONG`, `EVENT`, `LIVE_FEED_CONTROL`, `EVENT_LOG_QUERY`, `EVENT_LOG_CANCEL`, `RESERVE_RESULT`, `STATE_RESULT`, `SLOT_CLAIM`, `SLOT_RELEASE`, `BLOB_CREATED`, `BLOB_WRITTEN`, `BLOB_DATA` |
 
 `ACK` and `NACK` go from consumers to the hub (for events the hub delivered), and from the hub to producers (for events they sent). A code outside its row is a protocol violation ([section 13](#13-errors-and-protocol-violations)).
 
@@ -168,7 +175,7 @@ The definitions are in [`plugin/schema/protocol.proto`](../plugin/schema/protoco
 | Message | Fields |
 |---|---|
 | `Initialize` | `instance_id`, `plugin_version`, `plugin_type`, `token`, `in_schema`, `out_schema`, `min_protocol_version`, `max_protocol_version`, `capabilities`, `max_unacked`, `max_unacked_bytes`, `event_log` (`EventLogFeatures`: `text_search`) |
-| `InitializeResponse` | `protocol_version`, `capabilities`, `heartbeat_interval_ms`, `max_unacked`, `fence`, `max_unacked_bytes` |
+| `InitializeResponse` | `protocol_version`, `capabilities`, `heartbeat_interval_ms`, `max_unacked`, `fence`, `max_unacked_bytes`, `max_event_bytes`, `blob_fallback` (with `BLOB_REF`) |
 | `Event` | `payload` (a `PluginPayload`) |
 | `Ack` | `up_to`, `seqs` |
 | `Nack` | `seq`, `reason`, `retry` |
@@ -183,6 +190,7 @@ The definitions are in [`plugin/schema/protocol.proto`](../plugin/schema/protoco
 | `EventLogQuery` | `query_id`, `filter` (`EventLogFilter`: `after_seq`, `before_seq`, `from_time`, `to_time`, `event_ids`, `trace_ids`, `origin_node_ids`, `text`), `newest_first`, `limit`, `follow`, `max_payload_bytes` |
 | `EventLogResult` | `query_id`, `log_id`, `entries` (`EventLogEntry`: `log_seq`, `receive_time`, `metadata`, `attempt`, `size`, `payload`, `payload_omitted`), `more`, `missed`, `error`, `done` |
 | `EventLogCancel` | `query_id` |
+| `BlobCreate`, `BlobCreated`, `BlobWrite`, `BlobWritten`, `BlobRead`, `BlobData` | [section 25](#25-blobs-capability-blob_ref) |
 
 Every enum's zero value is `UNDEFINED`, so a field that was never set can't be mistaken for a real value. Enums are wrapped in a message (`MsgCode.Enum`, `PluginType.Enum`, …) to keep their value names scoped.
 
@@ -211,7 +219,7 @@ The hub may also close a new connection right away, before reading anything, whe
 - `instance_id`, `plugin_version`, `plugin_type` and `token` (empty when the node uses a client certificate instead, [section 14](#14-security));
 - the payload schemas: `in_schema` for sinks and transforms, `out_schema` for sources and transforms ([section 11](#11-payloads-and-schemas));
 - the protocol versions the plugin speaks, `min_protocol_version` ..= `max_protocol_version`. Version 2 is the one described here;
-- the optional `capabilities` it supports (`ACKS`, `CREDITS`, `CREDIT_BYTES`, `LIVE_FEED`, `EVENT_LOG`, `RESERVATIONS`, `REDIRECT`, `STATE`, `SLOTS`), and, for a consumer with `ACKS`, its `max_unacked` and `max_unacked_bytes` windows; with `EVENT_LOG`, what its log offers (`event_log`); with `STATE`, how its outbox is kept (`state`).
+- the optional `capabilities` it supports (`ACKS`, `CREDITS`, `CREDIT_BYTES`, `LIVE_FEED`, `EVENT_LOG`, `RESERVATIONS`, `REDIRECT`, `STATE`, `SLOTS`, `BLOB_REF`), and, for a consumer with `ACKS`, its `max_unacked` and `max_unacked_bytes` windows; with `EVENT_LOG`, what its log offers (`event_log`); with `STATE`, how its outbox is kept (`state`).
 
 The hub then checks, in order:
 
@@ -219,7 +227,7 @@ The hub then checks, in order:
 2. **Protocol version.** The hub picks the highest version both sides speak. If there's none, the reply is `Shutdown` ("no common protocol version: hub speaks 2..2").
 3. **Declaration.** `plugin_type` and `plugin_version` equal the installed plugin's manifest, and the declared schemas are well formed and structurally equal to the node's: the manifest's, or the node's own when the plugin takes its payload schemas from its settings ([plugin specification, section 3.5](plugin-spec.md#35-per-node-payload-schemas); [section 11.4](#114-schema-rules)). Otherwise the reply is `Shutdown` with every difference in `reason`. The hub doesn't relaunch a local plugin rejected this way: the same executable would fail the same way.
 
-If all pass, the hub answers `InitializeResponse` with the protocol version in use, the capabilities enabled (a subset of those offered), its heartbeat interval and, with `ACKS`, the consumer window it will use. If the node already had a connection, the new one replaces it and the old one is closed ("newest connection wins"). This recovers from half-open connections.
+If all pass, the hub answers `InitializeResponse` with the protocol version in use, the capabilities enabled (a subset of those offered), its heartbeat interval, with `ACKS` the consumer window it will use, and `max_event_bytes`: the largest event body it takes from this plugin (the node's limit; 0 = not said, the limit of [section 12](#12-limits) applies). With `BLOB_REF`, `blob_fallback` says whether a producer may send a larger event as a blob instead ([section 25](#25-blobs-capability-blob_ref)). If the node already had a connection, the new one replaces it and the old one is closed ("newest connection wins"). This recovers from half-open connections.
 
 ### 6.2 Before and after acceptance
 
@@ -403,6 +411,7 @@ message Field { string key = 1; FieldValue value = 2; }
 | `MAP` | `map` | String keys; values share one type (`nested_type_definition`). |
 | `OBJECT` | `object` | Named fields with their own types (`object_fields`). |
 | `PACKED_F32`, `PACKED_F64`, `PACKED_I32`, `PACKED_I64`, `PACKED_U32`, `PACKED_U64` | `packed_f32`, … | Packed numeric arrays (section 11.2). |
+| `BLOB_REF` | `blob_ref` | A reference to bytes in the hub's blob store (`BlobRef`, [section 25](#25-blobs-capability-blob_ref)); only for plugins with `BLOB_REF`. |
 
 ### 11.2 Packed numeric arrays
 
@@ -438,14 +447,15 @@ Every implementation enforces the same limits, so a frame accepted by one side i
 | Header (`header_len`) | at most 4 KiB |
 | First frame (`Initialize`) | at most 1 MiB, within 10 s of connecting |
 | Connections still in their handshake | 256 at once, 8 per address (loopback not counted) by default; configurable. More are closed at once (section 6.1). |
-| Event body, as accepted by the hub | 16 MiB by default (configurable, and lower per node). Larger events are skipped without being buffered, and NACKed (`retry = false`) to producers with `ACKS`. |
+| Event body, as accepted by the hub | 16 MiB by default (configurable, and lower per node; told in `InitializeResponse.max_event_bytes`). Larger events are skipped without being buffered, and NACKed (`retry = false`) to producers with `ACKS`; with `BLOB_REF` and `blob_fallback`, send them as blobs instead (section 25). |
+| `BLOB_WRITE` data, `BLOB_DATA` data | at most 1 MiB a frame; on a connection with `BLOB_REF` the hub reads frames up to its event limit or 1 MiB + 4 KiB, whichever is larger |
 | Nesting depth of payload values and schemas | at most 32 levels |
 | `LiveFeed` body, as kept by the hub | 4 MiB by default (`[hub] max_live_feed_bytes`; a node's lower event limit also applies). Larger frames are dropped; the connection stays. |
 | Live feed channels | 16 per connection, names of 1 to 64 characters |
 | Event log queries | 16 open per connection; pages of 1 to 1000 entries; a result at most 4 MiB |
 | State requests | 16 outstanding per connection; keys of 1 to 1024 bytes; values at most 4 MiB; scans of 1 to 10 000 entries; outbox windows up to 1 000 000 records |
 
-Protobuf itself allows messages up to 2 GiB, and most libraries limit decoding to 100 levels of nesting, so these limits are below every library default. Keep events small: results, labels, detections, small crops. For anything over about 1 MiB, pass a reference (a key in an object store, a file name in a shared folder) instead of the data.
+Protobuf itself allows messages up to 2 GiB, and most libraries limit decoding to 100 levels of nesting, so these limits are below every library default. Keep events small: results, labels, detections, small crops. For anything over about 1 MiB, pass a reference instead of the data: a `BLOB_REF` field ([section 25](#25-blobs-capability-blob_ref)), or a key in an object store or a file name in a shared folder.
 
 ## 13. Errors and protocol violations
 
@@ -650,4 +660,39 @@ In a cluster, a **partitioned scene** can run on several servers at once, each h
 **Filtering.** When a source runs on several servers at once and is to read only its share of an input they all see, its claims carry `key`: the node's partition key, as dot paths into the events it emits (`a.b`, `a[0]`, `a["k"]`). The source then emits only the events whose key falls in a slot claimed to it, so each event is emitted by one server: the slot is the key's hash modulo `slots`, the hash as the hub computes it for `partition_hash` ([section 7.2](#72-metadata)): with one path naming an integer, the integer itself (two's complement as u64); otherwise XXH3-64 (seed 0) of the key's bytes: a string's UTF-8, bytes as they are, an integer in decimal, anything else (a missing field: nothing) its JSON form (keys sorted, times RFC 3339 in UTC with 0, 3, 6 or 9 fraction digits, bytes base64); several paths: each part as a u32 LE length and its bytes. Its progress (a cursor, what it has read) is best kept per slot, in its state on the server under each slot, so a slot's progress moves with it. A source whose manifest says it can filter by templates (`filter_keys`, [plugin specification](plugin-spec.md)) may get `key_template` instead of `key`: the node's key as a template, rendered from each event as [section 7.2](#72-metadata) says; the slot is the rendered text's XXH3-64 modulo `slots`. A source that can't render it (it didn't declare it) emits everything. Without `key` (empty) and `key_template`, it emits everything, as without `SLOTS`. A source that waits for the first claim before reading never reads a slot it doesn't hold.
 
 **State by slot.** Keys stay the node's (one key space, whatever the slot: a slot count change doesn't strand them), but each request says which slot it's made for: `StateGet`, `StateScan` and `StateCommit` carry `slot` (unset: slot 0). The hub answers `NOT_HELD` for a slot it doesn't hold here, and fences the request by the slot's epoch: a server that lost the slot gets `FENCED`. A plugin keeps the keys of one partition key within the slot of that key's events (the events of one key all come in one slot); one whose own timers scan its state per slot (windows, scheduled outputs) puts the slot in those keys, so each server scans only its own. `StateOutbox` isn't fenced (it only reads).
+
+## 25. Blobs (capability `BLOB_REF`)
+
+The hub keeps a **blob store**: bytes too large to travel inside an event, kept once and named by a `BlobRef`. Blobs carry two things:
+
+- **Whole events** too large for where they go. An `EVENT` frame whose header has `blob` set carries a `BlobRef` as its body instead of an `Event`; the blob holds the encoded `Event`, exactly the bytes the body would have been. The hub sends events this way when a scene allows it and an event is over its target's limit, and a producer sends its own this way when its event is over `max_event_bytes` and `blob_fallback` is set.
+- **Payload fields** of type `BLOB_REF` ([section 11.1](#111-payloads)): a file, an image, a document handed along by reference.
+
+A plugin offers `BLOB_REF` in `Initialize`; the hub enables it when it has a store (on a single server a folder, in a cluster the instances' shared files). The reference SDK offers it always and handles blob events for the plugin: they arrive in its handlers as ordinary events, and its outputs over the limit go as blobs. A plugin without the capability never gets a blob event: one meant for it is dead-lettered (and reported to the scene's error catch) instead.
+
+```proto
+message BlobRef {
+  string id = 1;                              // the blob's name in the hub's store
+  uint64 size = 2;                            // its length in bytes
+  bytes sha256 = 3;                           // its SHA-256 (32 bytes), or empty: not known
+  string content_type = 4;                    // the bytes' media type, if known
+  google.protobuf.Timestamp expire_time = 5;  // after this the hub may have deleted it
+  oneof access {                              // set by the hub, for this connection only
+    string path = 6;                          // a file the plugin may read itself
+    string url = 7;                           // a short-lived URL to GET
+  }
+}
+```
+
+**Receiving a blob event.** The frame's `seq`, `metadata` and `attempt` are the event's, as always. The plugin reads the blob's bytes from `path` or `url` when the reference has one, else through the hub (`BLOB_READ`), decodes them as an `Event` and handles it like any other, answering by the frame's `seq` (`ACK`, `NACK`, a transform's outputs with `input_seq`). It must have read the bytes before it answers: once the event is acknowledged (or dead-lettered), the hub deletes its blob. A blob it can't read (gone, its size not what the reference says) is a failure not worth retrying: `NACK` with `retry = false`.
+
+**Sending a blob event.** The producer creates a blob, writes the encoded `Event` into it, then sends an `EVENT` frame with `blob` set and the `BlobRef` the hub gave it as the body. The hub checks that this connection created the blob and hasn't named it in an event before, and that the blob holds `size` bytes; otherwise it answers `NACK` (`retry = false`). Credit, byte credit and seqs count the frame as sent (its body is the reference). A blob is never sent twice: an event sent again after a lost connection goes in a new blob.
+
+**Creating a blob.** `BlobCreate { request_id, size, sha256, content_type, direct }`, answered by `BlobCreated { request_id, blob | error, target }`. `size` is exact; `sha256` is optional (when given, the hub checks it against bytes sent with `BLOB_WRITE`; a plugin writing a target itself is trusted). With `direct`, the plugin would rather write the bytes itself, and the hub may give it a `target`: a `path` (a local plugin on a server with a folder store: write the whole file there and close it before naming the blob) or a `url` (one `PUT` of exactly `size` bytes). Without a target, the plugin sends the bytes with `BlobWrite { blob_id, offset, data, last }`: parts in order from offset 0, each at most 1 MiB, `last` on the final one; the hub answers `BlobWritten { blob_id, error }` after the last part or at the first failure (a part out of order, more bytes than declared, fewer at the end, a SHA-256 that doesn't match), and the blob is then complete. A plugin may write several blobs at once, but each blob's parts in order. A blob left unfinished for 10 minutes is dropped. A connection may name in events only blobs it created; it remembers its newest 4096 created and not yet sent.
+
+**Reading a blob.** `BlobRead { request_id, blob_id, offset, max_bytes }` (`max_bytes` 0: the hub's chunk, at most 1 MiB), answered by `BlobData { request_id, offset, data, eof, error }`. Several reads may be outstanding; each answer names its request. A plugin reads the blobs it's handed (an event's, a field's).
+
+**Fields.** A plugin sees `BLOB_REF` values only where its schemas declare `BLOB_REF` fields. Where an edge's mapping turns a field from one type into the other, the hub converts it, by the target's schema: a reference into `BYTES` (or `STRING`) by reading the blob, and `BYTES` into a reference by writing one; it reads at most `[blobs] max_fetch_bytes` (64 MiB by default) for this, and fails the mapping for a larger blob. An edge without a mapping passes references as they are where its target declares them too; where the target declares bytes or text there instead, the hub converts them the same way. The other way round isn't converted: a plugin declaring a `BLOB_REF` field may get `BYTES` (or `STRING`) there from a producer that sends bytes, so it takes either. The hub sets no `access` on references in fields: read them through the hub. A field's blob is kept until its `expire_time` (by default a day after it was written).
+
+**Lifetime.** The hub deletes an event's blob once the event is delivered, dead-lettered or dropped; every blob goes when its `expire_time` passes, at the latest. Blob ids are long and random, so a blob can't be found by guessing one, and an `access` path or URL is good for this connection only (a URL expires within minutes).
 

@@ -29,19 +29,20 @@
 
 use super::Moves;
 use super::backbone::{AbandonRow, Assignment};
-use super::balance::{Estimate, Load, scene_load, shares};
+use super::balance::{Estimate, Load, dominant, scene_load};
 use super::capacity::Capacity;
 pub(crate) use super::config::RebalanceMode;
+use super::orchestration::Orchestration;
 use super::orders::Orders;
 use crate::modules::cool::NodeReplicas;
 use crate::modules::reservations::Resource;
 use crate::modules::scene::mobility::Mobility;
-use crate::modules::scene::placement::{Needs, Requested, SpreadRule, exclusive_clash, nowhere};
+use crate::modules::scene::placement::{Needs, Requested, by_reason, exclusive_clash, nowhere};
 use crate::modules::slots::{self, HostSlots, Layout, SlotRange};
 use flwrs_plugin::package::Capabilities;
 use flwrs_types::groups::{Taint, TaintEffect};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// A live, active instance as the assigner sees it.
 #[derive(Debug, Clone)]
@@ -54,10 +55,12 @@ pub(crate) struct Candidate {
     pub capacity: Capacity,
     /// What it takes only from scenes that tolerate it.
     pub taints: Vec<Taint>,
+    /// What it carries beside its scenes (the assigner's own work).
+    pub base: Load,
 }
 
 /// What to write.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct Decision {
     /// New or changed rows.
     pub set: Vec<Assignment>,
@@ -210,6 +213,8 @@ pub(crate) struct RebalanceState {
     pub planned: Vec<Move>,
     /// The latest moves made, newest last.
     pub recent: Vec<Move>,
+    /// What the assigner's own work costs its instance.
+    pub orchestration: Option<Orchestration>,
 }
 
 /// Moves that gain less than this (in share) aren't worth making.
@@ -219,6 +224,168 @@ const MIN_GAIN: f64 = 0.01;
 /// it, slots moved, the scene's index, to, the range, the cost moved, the
 /// shares from-after / to-before / to-after).
 type SlotMove<'a> = (f64, u32, usize, &'a Candidate, SlotRange, Load, [f64; 3]);
+
+/// What the plan looks up again and again, worked out once: members by id
+/// and by label, scenes by id, tag and tunnel. Members and scenes go by
+/// their index.
+struct Index<'a> {
+    all: Vec<usize>,
+    members: HashMap<&'a str, usize>,
+    /// Members with a label value, in order.
+    labels: HashMap<(&'a str, &'a str), Vec<usize>>,
+    /// Each member's labels (for the values spread over).
+    caps: Vec<&'a Capabilities>,
+    needs: &'a [Needs],
+    scenes: HashMap<&'a str, usize>,
+    tags: HashMap<&'a str, Vec<usize>>,
+    tunnels: HashMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> Index<'a> {
+    fn new(members: &'a [Candidate], scenes: &'a [Needs]) -> Self {
+        let mut index = Index {
+            all: (0..members.len()).collect(),
+            members: HashMap::new(),
+            labels: HashMap::new(),
+            caps: members.iter().map(|m| &m.caps).collect(),
+            needs: scenes,
+            scenes: HashMap::new(),
+            tags: HashMap::new(),
+            tunnels: HashMap::new(),
+        };
+        for (i, m) in members.iter().enumerate() {
+            index.members.insert(&m.id, i);
+            for (k, v) in &m.caps.labels {
+                index.labels.entry((k, v)).or_default().push(i);
+            }
+        }
+        for (ix, s) in scenes.iter().enumerate() {
+            index.scenes.insert(&s.scene_id, ix);
+            for t in &s.tags {
+                index.tags.entry(t).or_default().push(ix);
+            }
+            for t in &s.tunnels {
+                index.tunnels.entry(t).or_default().push(ix);
+            }
+        }
+        index
+    }
+
+    fn member(&self, id: &str) -> Option<usize> {
+        self.members.get(id).copied()
+    }
+
+    /// The members worth looking at for a scene, in order: those with the
+    /// rarest label value it requires (the others can't run it), or all.
+    fn candidates<'s>(&'s self, needs: &'s Needs) -> impl Iterator<Item = usize> + 's {
+        const NONE: &[usize] = &[];
+        needs
+            .selectors
+            .iter()
+            .filter(|s| s.required)
+            .flat_map(|s| &s.labels)
+            .map(|(k, v)| {
+                self.labels
+                    .get(&(k.as_str(), v.as_str()))
+                    .map_or(NONE, Vec::as_slice)
+            })
+            .min_by_key(|with| with.len())
+            .unwrap_or(&self.all)
+            .iter()
+            .copied()
+    }
+
+    /// How many of a scene's tunnel partners run on each member so far.
+    fn partners_on(&self, ix: usize, placed: &Placed) -> HashMap<usize, usize> {
+        let mut partners: Vec<usize> = self.needs[ix]
+            .tunnels
+            .iter()
+            .flat_map(|t| &self.tunnels[t.as_str()])
+            .copied()
+            .filter(|&o| o != ix)
+            .collect();
+        partners.sort_unstable();
+        partners.dedup();
+        let mut on = HashMap::new();
+        for at in partners.into_iter().filter_map(|o| placed.at[o]) {
+            *on.entry(at).or_default() += 1;
+        }
+        on
+    }
+
+    /// For each of a scene's spread rules: how many scenes tagged `among`
+    /// (itself aside) each value of its label runs so far.
+    fn domains(&self, ix: usize, placed: &Placed) -> Vec<Domains<'a>> {
+        self.needs[ix]
+            .spread
+            .iter()
+            .map(|sp| {
+                let mut on = vec![0u64; self.caps.len()];
+                for &o in self.tags.get(sp.among.as_str()).into_iter().flatten() {
+                    if o != ix
+                        && let Some(at) = placed.at[o]
+                    {
+                        on[at] += 1;
+                    }
+                }
+                let mut scenes: BTreeMap<&str, u64> = BTreeMap::new();
+                for (caps, n) in self.caps.iter().zip(on) {
+                    if let Some(d) = caps.labels.get(&sp.label) {
+                        *scenes.entry(d).or_default() += n;
+                    }
+                }
+                Domains {
+                    fewest: scenes.values().copied().min().unwrap_or(0),
+                    scenes,
+                }
+            })
+            .collect()
+    }
+}
+
+/// A spread rule's domains (the values of its label among the members) and
+/// the scenes each runs.
+struct Domains<'a> {
+    scenes: BTreeMap<&'a str, u64>,
+    fewest: u64,
+}
+
+impl Domains<'_> {
+    fn scenes(&self, domain: &str) -> u64 {
+        self.scenes.get(domain).copied().unwrap_or(0)
+    }
+}
+
+/// Where scenes are placed so far, both ways.
+#[derive(Clone)]
+struct Placed {
+    /// Scene → member.
+    at: Vec<Option<usize>>,
+    /// Member → scenes.
+    on: Vec<BTreeSet<usize>>,
+}
+
+impl Placed {
+    fn new(members: usize, scenes: usize) -> Self {
+        Self {
+            at: vec![None; scenes],
+            on: vec![BTreeSet::new(); members],
+        }
+    }
+
+    /// Places a scene, from wherever it was.
+    fn put(&mut self, ix: usize, member: usize) {
+        self.take(ix);
+        self.at[ix] = Some(member);
+        self.on[member].insert(ix);
+    }
+
+    fn take(&mut self, ix: usize) {
+        if let Some(was) = self.at[ix].take() {
+            self.on[was].remove(&ix);
+        }
+    }
+}
 
 /// `known`: the scenes' last measured loads (`balance::Tracker`, kept in
 /// the cluster database).
@@ -242,37 +409,30 @@ pub(crate) fn plan(
         .collect();
     let mut load: BTreeMap<&str, Carried> = members
         .iter()
-        .map(|m| (m.id.as_str(), Carried::default()))
+        .map(|m| {
+            let carried = Carried {
+                scenes: 0,
+                load: m.base,
+            };
+            (m.id.as_str(), carried)
+        })
         .collect();
     let mut want: BTreeMap<&str, Want> = BTreeMap::new();
 
+    let index = Index::new(members, scenes);
     struct Unit<'a> {
         scenes: Vec<&'a Needs>,
-        needs: Needs,
+        needs: &'a Needs,
         load: Load,
     }
     let units: Vec<Unit> = scenes
         .iter()
         .map(|s| Unit {
             scenes: vec![s],
-            needs: s.clone(),
+            needs: s,
             load: cost[s.scene_id.as_str()],
         })
         .collect();
-    // How many of a unit's tunnel partners are placed on a member so far.
-    let partners_on = |unit: &Unit, m: &Candidate, want: &BTreeMap<&str, Want>| -> usize {
-        scenes
-            .iter()
-            .filter(|o| {
-                unit.scenes.iter().all(|s| s.scene_id != o.scene_id)
-                    && !o.tunnels.is_disjoint(&unit.needs.tunnels)
-                    && want
-                        .get(o.scene_id.as_str())
-                        .and_then(|w| w.instance_id.as_deref())
-                        == Some(m.id.as_str())
-            })
-            .count()
-    };
     // What the scenes placed so far hold exclusively, per member: a unit
     // holding an overlapping device or local path goes elsewhere.
     type Held<'a> = BTreeMap<&'a str, Vec<(String, Resource)>>;
@@ -281,125 +441,91 @@ pub(crate) fn plan(
         held.get(m.id.as_str())
             .and_then(|h| exclusive_clash(&unit.needs.exclusive, h))
     };
-    // Where each unit was placed (by index; units are scenes, in order).
-    type Placed<'a> = BTreeMap<usize, &'a str>;
-    let mut placed: Placed = BTreeMap::new();
+    let mut placed = Placed::new(members.len(), scenes.len());
     // What cool scenes' replicas request, per member.
     let mut cool_requested: BTreeMap<String, Requested> = BTreeMap::new();
-    // What the hot scenes placed request, per member.
-    let scenes_on = |placed: &Placed| -> BTreeMap<String, Requested> {
-        let mut out: BTreeMap<String, Requested> = BTreeMap::new();
-        for (&ix, &at) in placed {
-            out.entry(at.to_string())
-                .or_default()
-                .add(&scenes[ix].requests);
-        }
-        out
-    };
-    // The scenes placed on a member so far, but `except`.
-    let on = |m: &str, placed: &Placed, except: usize| -> Vec<&Needs> {
-        placed
-            .iter()
-            .filter(|&(&o, &at)| o != except && at == m)
-            .map(|(&o, _)| &scenes[o])
-            .collect()
-    };
-    // A spread rule's domains (the values of its label among the members)
-    // and how many scenes tagged `among` each runs so far, but `except`.
-    let domains = |sp: &SpreadRule, placed: &Placed, except: usize| -> BTreeMap<&str, u64> {
-        let mut counts: BTreeMap<&str, u64> = members
-            .iter()
-            .filter_map(|m| m.caps.labels.get(&sp.label).map(|d| (d.as_str(), 0)))
-            .collect();
-        for (&o, &at) in placed {
-            if o == except || !scenes[o].tags.contains(&sp.among) {
-                continue;
-            }
-            let d = members
-                .iter()
-                .find(|m| m.id == at)
-                .and_then(|m| m.caps.labels.get(&sp.label));
-            if let Some(d) = d {
-                *counts.entry(d.as_str()).or_default() += 1;
-            }
-        }
-        counts
-    };
     // Why a unit can't go to a member (empty: it can). `staying`: it runs
     // there already, so only what moves scenes off counts (its needs,
     // `no_execute` taints); what's only weighed when placing (other taints,
     // requests, anti-affinity, spread) doesn't evict it.
-    let why_not = |ix: usize, m: &Candidate, held: &Held, placed: &Placed, staying: bool| {
-        let unit: &Unit = &units[ix];
-        let n = &unit.needs;
-        let mut why = n.unmet(&m.caps, true);
-        why.extend(n.missing_features(Some(&m.features)));
-        why.extend(clash(unit, m, held));
-        let effects: &[TaintEffect] = if staying {
-            &[TaintEffect::NoExecute]
-        } else {
-            &[TaintEffect::NoSchedule, TaintEffect::NoExecute]
-        };
-        for t in n.untolerated(&m.taints, effects) {
-            why.push(format!("taint {} not tolerated", t.describe()));
-        }
-        if staying {
-            return why;
-        }
-        let others = on(&m.id, placed, ix);
-        if !n.requests.is_empty() {
-            let mut used = Requested::default();
-            for o in &others {
-                used.add(&o.requests);
-            }
-            let cpu_left = (m.capacity.cores - used.cpu).max(0.0);
-            if n.requests.cpu > cpu_left + 1e-9 {
-                why.push(format!(
-                    "it requests {} cores, {} left",
-                    round2(n.requests.cpu),
-                    round2(cpu_left)
-                ));
-            }
-            let memory = m.capacity.memory_bytes;
-            if memory > 0 && n.requests.memory_bytes > memory.saturating_sub(used.memory_bytes) {
-                why.push(format!(
-                    "it requests {} MiB of memory, {} MiB left",
-                    n.requests.memory_bytes >> 20,
-                    memory.saturating_sub(used.memory_bytes) >> 20
-                ));
-            }
-        }
-        for o in &others {
-            for a in n.apart.iter().filter(|a| a.required) {
-                if let Some(t) = a.tags.intersection(&o.tags).next() {
-                    why.push(format!(
-                        "scene {} tagged {t} runs there (group {})",
-                        o.scene_id, a.group
-                    ));
-                }
-            }
-            for a in o.apart.iter().filter(|a| a.required) {
-                if let Some(t) = a.tags.intersection(&n.tags).next() {
-                    why.push(format!(
-                        "scene {} runs there and keeps away from tag {t}",
-                        o.scene_id
-                    ));
-                }
-            }
-        }
-        for sp in n.spread.iter().filter(|s| s.required) {
-            let Some(d) = m.caps.labels.get(&sp.label) else {
-                why.push(format!(
-                    "no label {} to spread by (group {})",
-                    sp.label, sp.group
-                ));
-                continue;
+    let why_not =
+        |ix: usize, mi: usize, held: &Held, placed: &Placed, spreads: &[Domains], staying: bool| {
+            let m = &members[mi];
+            let unit: &Unit = &units[ix];
+            let n = unit.needs;
+            let mut why = n.unmet(&m.caps, true);
+            why.extend(n.missing_features(Some(&m.features)));
+            why.extend(clash(unit, m, held));
+            let effects: &[TaintEffect] = if staying {
+                &[TaintEffect::NoExecute]
+            } else {
+                &[TaintEffect::NoSchedule, TaintEffect::NoExecute]
             };
-            let counts = domains(sp, placed, ix);
-            let fewest = counts.values().copied().min().unwrap_or(0);
-            let here = counts.get(d.as_str()).copied().unwrap_or(0);
-            if here + 1 > fewest + u64::from(sp.max_skew) {
-                why.push(format!(
+            for t in n.untolerated(&m.taints, effects) {
+                why.push(format!("taint {} not tolerated", t.describe()));
+            }
+            if staying {
+                return why;
+            }
+            let others = || {
+                placed.on[mi]
+                    .iter()
+                    .filter(|&&o| o != ix)
+                    .map(|&o| &scenes[o])
+            };
+            if !n.requests.is_empty() {
+                let mut used = Requested::default();
+                for o in others() {
+                    used.add(&o.requests);
+                }
+                let cpu_left = (m.capacity.cores - used.cpu).max(0.0);
+                if n.requests.cpu > cpu_left + 1e-9 {
+                    why.push(format!(
+                        "it requests {} cores, {} left",
+                        round2(n.requests.cpu),
+                        round2(cpu_left)
+                    ));
+                }
+                let memory = m.capacity.memory_bytes;
+                if memory > 0 && n.requests.memory_bytes > memory.saturating_sub(used.memory_bytes)
+                {
+                    why.push(format!(
+                        "it requests {} MiB of memory, {} MiB left",
+                        n.requests.memory_bytes >> 20,
+                        memory.saturating_sub(used.memory_bytes) >> 20
+                    ));
+                }
+            }
+            for o in others() {
+                for a in n.apart.iter().filter(|a| a.required) {
+                    if let Some(t) = a.tags.intersection(&o.tags).next() {
+                        why.push(format!(
+                            "scene {} tagged {t} runs there (group {})",
+                            o.scene_id, a.group
+                        ));
+                    }
+                }
+                for a in o.apart.iter().filter(|a| a.required) {
+                    if let Some(t) = a.tags.intersection(&n.tags).next() {
+                        why.push(format!(
+                            "scene {} runs there and keeps away from tag {t}",
+                            o.scene_id
+                        ));
+                    }
+                }
+            }
+            for (sp, counts) in n.spread.iter().zip(spreads).filter(|(s, _)| s.required) {
+                let Some(d) = m.caps.labels.get(&sp.label) else {
+                    why.push(format!(
+                        "no label {} to spread by (group {})",
+                        sp.label, sp.group
+                    ));
+                    continue;
+                };
+                let fewest = counts.fewest;
+                let here = counts.scenes(d);
+                if here + 1 > fewest + u64::from(sp.max_skew) {
+                    why.push(format!(
                     "spread over {} (group {}): {}={d} would run {} tagged {}, the fewest {fewest}",
                     sp.label,
                     sp.group,
@@ -407,27 +533,30 @@ pub(crate) fn plan(
                     here + 1,
                     sp.among
                 ));
+                }
             }
-        }
-        why
+            why
+        };
+    let fits = |ix: usize, mi: usize, held: &Held, placed: &Placed, spreads: &[Domains]| {
+        why_not(ix, mi, held, placed, spreads, false).is_empty()
     };
-    let fits = |ix: usize, m: &Candidate, held: &Held, placed: &Placed| {
-        why_not(ix, m, held, placed, false).is_empty()
-    };
-    let stays = |ix: usize, m: &Candidate, held: &Held, placed: &Placed| {
-        why_not(ix, m, held, placed, true).is_empty()
+    let stays = |ix: usize, mi: usize, held: &Held, placed: &Placed| {
+        why_not(ix, mi, held, placed, &[], true).is_empty()
     };
     // How much a member suits a unit, beyond fitting: fewer
     // `prefer_no_schedule` taints it doesn't tolerate, then its weighted
     // preferences met (label selectors, settings' needs with fallback,
     // `with`, preferred `apart_from` and spread).
-    let score = |ix: usize, m: &Candidate, placed: &Placed| -> (i64, u64) {
-        let n = &units[ix].needs;
+    let score = |ix: usize, mi: usize, placed: &Placed, spreads: &[Domains]| -> (i64, u64) {
+        let (n, m) = (units[ix].needs, &members[mi]);
         let tainted = n
             .untolerated(&m.taints, &[TaintEffect::PreferNoSchedule])
             .len() as i64;
-        let others = on(&m.id, placed, ix);
-        let tagged = |tags: &BTreeSet<String>| others.iter().any(|o| !o.tags.is_disjoint(tags));
+        let tagged = |tags: &BTreeSet<String>| {
+            placed.on[mi]
+                .iter()
+                .any(|&o| o != ix && !scenes[o].tags.is_disjoint(tags))
+        };
         let mut points = n.preference(&m.caps);
         for w in &n.with {
             if tagged(&w.tags) {
@@ -439,13 +568,11 @@ pub(crate) fn plan(
                 points += u64::from(a.weight);
             }
         }
-        for sp in n.spread.iter().filter(|s| !s.required) {
-            if let Some(d) = m.caps.labels.get(&sp.label) {
-                let counts = domains(sp, placed, ix);
-                let fewest = counts.values().copied().min().unwrap_or(0);
-                if counts.get(d.as_str()).copied().unwrap_or(0) == fewest {
-                    points += u64::from(sp.weight);
-                }
+        for (sp, counts) in n.spread.iter().zip(spreads).filter(|(s, _)| !s.required) {
+            if let Some(d) = m.caps.labels.get(&sp.label)
+                && counts.scenes(d) == counts.fewest
+            {
+                points += u64::from(sp.weight);
             }
         }
         (-tainted, points)
@@ -457,32 +584,33 @@ pub(crate) fn plan(
     let best_of = |ix: usize,
                    among: &dyn Fn(&Candidate) -> bool,
                    load: &BTreeMap<&str, Carried>,
-                   want: &BTreeMap<&str, Want>,
                    held: &Held,
                    placed: &Placed|
      -> Option<usize> {
         let unit: &Unit = &units[ix];
         let pin = orders.pins.get(&unit.scenes[0].scene_id);
-        let after = |m: &Candidate| {
+        let spreads = index.domains(ix, placed);
+        let partners = index.partners_on(ix, placed);
+        let after = |mi: usize| {
+            let m = &members[mi];
             let c = load[m.id.as_str()];
             let mut total = c.load;
             total.add(&unit.load);
-            let share = shares(c.scenes + unit.scenes.len() as u64, total, &m.capacity).dominant;
+            let share = dominant(c.scenes + unit.scenes.len() as u64, &total, &m.capacity);
             (
                 (
                     pin.is_some_and(|p| p.matches(m)),
-                    score(ix, m, placed),
-                    partners_on(unit, m, want),
+                    score(ix, mi, placed, &spreads),
+                    partners.get(&mi).copied().unwrap_or(0),
                 ),
                 share,
                 c,
             )
         };
-        members
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| among(m) && fits(ix, m, held, placed))
-            .map(|(i, m)| (i, m, after(m)))
+        index
+            .candidates(unit.needs)
+            .filter(|&i| among(&members[i]) && fits(ix, i, held, placed, &spreads))
+            .map(|i| (i, &members[i], after(i)))
             .min_by(|(_, a, (ap, ash, ac)), (_, b, (bp, bsh, bc))| {
                 bp.cmp(ap)
                     .then(ash.total_cmp(bsh))
@@ -507,9 +635,7 @@ pub(crate) fn plan(
         }
         let pin = orders.pins.get(id)?;
         let a = now.get(id.as_str())?;
-        let on = members
-            .iter()
-            .find(|m| a.instance_id.as_deref() == Some(m.id.as_str()))?;
+        let on = &members[index.member(a.instance_id.as_deref()?)?];
         let settled = a.age_ms.is_none_or(|age| age >= orders.settle_ms);
         (!pin.matches(on) && settled).then_some((pin, PIN))
     };
@@ -518,10 +644,10 @@ pub(crate) fn plan(
         .filter(|&ix| scenes[ix].cool.is_none())
         .collect();
     order.sort_by_key(|&ix| target_of(ix).map(|(_, cause)| cause == PIN));
-    let mut ordered: Vec<(usize, &str, &str, &'static str)> = vec![];
+    let mut ordered: Vec<(usize, usize, usize, &'static str)> = vec![];
     let mut refused = vec![];
     for scene in orders.moves.keys() {
-        match scenes.iter().find(|s| s.scene_id == *scene) {
+        match index.scenes.get(scene.as_str()).map(|&ix| &scenes[ix]) {
             None => refused.push((scene.clone(), "the scene isn't enabled".to_string())),
             Some(s) if s.cool.is_some() => refused.push((
                 scene.clone(),
@@ -535,37 +661,37 @@ pub(crate) fn plan(
     let mut pending = vec![];
     for ix in order {
         let unit = &units[ix];
-        let current = current_of(ix).and_then(|id| members.iter().find(|m| m.id == id));
+        let current = current_of(ix).and_then(|id| index.member(id));
         let mut cause = None;
         let mut keep = None;
         if let Some((target, why)) = target_of(ix) {
             // Already on one of the target's: it stays there.
             let to = current
-                .filter(|m| target.matches(m) && stays(ix, m, &held, &placed))
-                .or_else(|| {
-                    best_of(ix, &|m| target.matches(m), &load, &want, &held, &placed)
-                        .map(|i| &members[i])
-                });
+                .filter(|&m| target.matches(&members[m]) && stays(ix, m, &held, &placed))
+                .or_else(|| best_of(ix, &|m| target.matches(m), &load, &held, &placed));
             match to {
                 Some(m) => {
-                    if let Some(from) = current.filter(|c| c.id != m.id) {
-                        ordered.push((ix, from.id.as_str(), m.id.as_str(), why));
+                    if let Some(from) = current.filter(|&c| c != m) {
+                        ordered.push((ix, from, m, why));
                     }
                     cause = Some(why);
                     keep = Some(m);
                 }
                 None if why == MANUAL => {
+                    let spreads = index.domains(ix, &placed);
                     let mut whys = vec![];
-                    for m in members.iter().filter(|m| target.matches(m)) {
-                        let unmet = why_not(ix, m, &held, &placed, false);
-                        whys.push(format!("{}: {}", m.id, unmet.join(", ")));
+                    for (i, m) in members.iter().enumerate() {
+                        if target.matches(m) {
+                            let unmet = why_not(ix, i, &held, &placed, &spreads, false);
+                            whys.push((m.id.as_str(), unmet.join(", ")));
+                        }
                     }
                     refused.push((
                         unit.scenes[0].scene_id.clone(),
                         if whys.is_empty() {
                             format!("there's no live, active {}", target.group())
                         } else {
-                            format!("it can't run there: {}", whys.join("; "))
+                            format!("it can't run there: {}", by_reason(whys))
                         },
                     ));
                 }
@@ -579,10 +705,13 @@ pub(crate) fn plan(
             .then(|| orders.pins.get(&unit.scenes[0].scene_id))
             .flatten();
         let keep = keep.or_else(|| {
-            current.filter(|m| held_to.is_none_or(|t| t.matches(m)) && stays(ix, m, &held, &placed))
+            current.filter(|&m| {
+                held_to.is_none_or(|t| t.matches(&members[m])) && stays(ix, m, &held, &placed)
+            })
         });
         match keep {
-            Some(m) => {
+            Some(mi) => {
+                let m = &members[mi];
                 held.entry(m.id.as_str())
                     .or_default()
                     .extend(unit.needs.exclusive.iter().cloned());
@@ -604,7 +733,7 @@ pub(crate) fn plan(
                     );
                 }
                 carry(unit.scenes.iter().copied(), &m.id, &cost, &mut load);
-                placed.insert(ix, m.id.as_str());
+                placed.put(ix, mi);
             }
             None => pending.push(ix),
         }
@@ -631,9 +760,9 @@ pub(crate) fn plan(
             .then(|| orders.pins.get(id))
             .flatten();
         let among = |m: &Candidate| held_to.is_none_or(|t| t.matches(m));
-        let best = best_of(ix, &among, &load, &want, &held, &placed).map(|i| &members[i]);
-        match best {
-            Some(m) => {
+        match best_of(ix, &among, &load, &held, &placed) {
+            Some(mi) => {
+                let m = &members[mi];
                 held.entry(m.id.as_str())
                     .or_default()
                     .extend(unit.needs.exclusive.iter().cloned());
@@ -649,31 +778,19 @@ pub(crate) fn plan(
                     );
                 }
                 carry(unit.scenes.iter().copied(), &m.id, &cost, &mut load);
-                placed.insert(ix, m.id.as_str());
+                placed.put(ix, mi);
             }
             None => {
-                let caps: Vec<(String, Capabilities)> = members
-                    .iter()
-                    .map(|m| (m.id.clone(), m.caps.clone()))
-                    .collect();
-                let features: crate::modules::scene::placement::Features = members
-                    .iter()
-                    .map(|m| (m.id.clone(), m.features.clone()))
-                    .collect();
-                let whys = |pick: &dyn Fn(&Candidate) -> bool| -> String {
-                    members
-                        .iter()
-                        .filter(|m| pick(m))
-                        .map(|m| {
-                            format!(
-                                "{}: {}",
-                                m.id,
-                                why_not(ix, m, &held, &placed, false).join(", ")
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                };
+                let spreads = index.domains(ix, &placed);
+                let whys =
+                    |pick: &dyn Fn(&Candidate) -> bool| -> String {
+                        by_reason(members.iter().enumerate().filter(|(_, m)| pick(m)).map(
+                            |(i, m)| {
+                                let why = why_not(ix, i, &held, &placed, &spreads, false);
+                                (m.id.as_str(), why.join(", "))
+                            },
+                        ))
+                    };
                 let problem = if let Some(t) = held_to {
                     let why = whys(&|m| t.matches(m));
                     if why.is_empty() {
@@ -684,7 +801,12 @@ pub(crate) fn plan(
                     } else {
                         format!("it's held on {}, where it can't run: {why}", t.group())
                     }
-                } else if let Some(static_why) = nowhere(&unit.needs, &caps, Some(&features)) {
+                } else if let Some(static_why) = nowhere(
+                    unit.needs,
+                    members
+                        .iter()
+                        .map(|m| (m.id.as_str(), &m.caps, Some(&m.features))),
+                ) {
                     static_why
                 } else {
                     format!(
@@ -707,7 +829,7 @@ pub(crate) fn plan(
         }
     }
 
-    let share_of = |m: &Candidate, c: &Carried| shares(c.scenes, c.load, &m.capacity).dominant;
+    let share_of = |m: &Candidate, c: &Carried| dominant(c.scenes, &c.load, &m.capacity);
 
     // Each placed scene's slot map: the instance placed above and, for a
     // scene running on several, the best fitting others (those it runs on
@@ -726,15 +848,17 @@ pub(crate) fn plan(
         let had = now.get(id).map(|a| a.slot_map()).unwrap_or_default();
         let mut chosen = vec![first.clone()];
         if layout.max_hosts > 1 {
-            let mut others: Vec<&Candidate> = members
-                .iter()
-                .filter(|m| m.id != first && fits(ix, m, &held, &placed))
+            let spreads = index.domains(ix, &placed);
+            let mut others: Vec<(&Candidate, (i64, u64))> = index
+                .candidates(needs)
+                .filter(|&i| members[i].id != first && fits(ix, i, &held, &placed, &spreads))
+                .map(|i| (&members[i], score(ix, i, &placed, &spreads)))
                 .collect();
-            others.sort_by(|a, b| {
+            others.sort_by(|(a, sa), (b, sb)| {
                 let ran = |m: &Candidate| had.iter().any(|h| h.instance_id == m.id);
                 ran(b)
                     .cmp(&ran(a))
-                    .then(score(ix, b, &placed).cmp(&score(ix, a, &placed)))
+                    .then(sb.cmp(sa))
                     .then(
                         share_of(a, &load[a.id.as_str()])
                             .total_cmp(&share_of(b, &load[b.id.as_str()])),
@@ -745,7 +869,7 @@ pub(crate) fn plan(
                 others
                     .into_iter()
                     .take(layout.max_hosts as usize - 1)
-                    .map(|m| m.id.clone()),
+                    .map(|(m, _)| m.id.clone()),
             );
         }
         if (chosen.len() as u32) < layout.min_hosts {
@@ -766,7 +890,7 @@ pub(crate) fn plan(
                 c.scenes = c.scenes.saturating_sub(1);
                 c.load.sub(&cost[id]);
             }
-            placed.remove(&ix);
+            placed.take(ix);
             continue;
         }
         let hosts = if same_hosts(&had, &chosen, layout) {
@@ -798,6 +922,16 @@ pub(crate) fn plan(
 
     // Cool scenes: each node's replicas on as many fitting instances.
     let mut replicas: BTreeMap<usize, Vec<NodeReplicas>> = BTreeMap::new();
+    // What the hot scenes placed request, per member.
+    let hot: BTreeMap<String, Requested> = members
+        .iter()
+        .zip(&placed.on)
+        .map(|(m, on)| {
+            let mut sum = Requested::default();
+            on.iter().for_each(|&ix| sum.add(&scenes[ix].requests));
+            (m.id.clone(), sum)
+        })
+        .collect();
     for (ix, s) in scenes.iter().enumerate() {
         let Some(nodes) = &s.cool else { continue };
         let (placed_nodes, problem) = place_cool(
@@ -808,7 +942,7 @@ pub(crate) fn plan(
             &mut load,
             &mut held,
             &mut cool_requested,
-            &scenes_on(&placed),
+            &hot,
         );
         let first = placed_nodes
             .iter()
@@ -860,8 +994,7 @@ pub(crate) fn plan(
     let ordered = ordered
         .into_iter()
         .map(|(ix, from, to, cause)| {
-            let member = |id: &str| members.iter().find(|m| m.id == id).expect("a member");
-            let (from, to) = (member(from), member(to));
+            let (from, to) = (&members[from], &members[to]);
             let with = |m: &Candidate| {
                 let mut c = load[m.id.as_str()];
                 c.scenes += 1;
@@ -905,27 +1038,14 @@ pub(crate) fn plan(
             if gap.spread <= rebalance.threshold {
                 break;
             }
-            let from = members
-                .iter()
-                .find(|m| m.id == gap.highest)
-                .expect("a member");
+            let fi = index.member(&gap.highest).expect("a member");
+            let from = &members[fi];
             let before = gap.highest_share;
-            // Partners of a unit placed on a member (units are scenes, by
-            // index): a move parting them counts against it.
-            let partners_at = |ix: usize, on: &str, placed: &BTreeMap<usize, &str>| -> i64 {
-                placed
-                    .iter()
-                    .filter(|&(&o, &at)| {
-                        o != ix && at == on && !scenes[o].tunnels.is_disjoint(&scenes[ix].tunnels)
-                    })
-                    .count() as i64
-            };
-            let mut best: Option<(f64, i64, usize, &Candidate, f64, f64, f64)> = None;
-            for (&ix, &on) in &placed {
+            let mut best: Option<(f64, i64, usize, usize, f64, f64, f64)> = None;
+            for &ix in &placed.on[fi] {
                 let unit = &units[ix];
                 let id = &unit.scenes[0].scene_id;
-                if on != from.id
-                    || moved.contains(&ix)
+                if moved.contains(&ix)
                     || orders.moves.contains_key(id)
                     || slot_costs.contains_key(&ix)
                 {
@@ -948,17 +1068,17 @@ pub(crate) fn plan(
                 let c = load[from.id.as_str()];
                 let mut rest = c.load;
                 rest.sub(&unit.load);
-                let from_after = shares(c.scenes.saturating_sub(n), rest, &from.capacity).dominant;
-                // Its own holdings don't count against it where it is.
-                let mut held_wo = held.clone();
-                if let Some(h) = held_wo.get_mut(from.id.as_str()) {
-                    h.retain(|(sid, _)| unit.scenes.iter().all(|s| s.scene_id != *sid));
-                }
-                for to in members {
-                    if to.id == from.id
+                let from_after = dominant(c.scenes.saturating_sub(n), &rest, &from.capacity);
+                let spreads = index.domains(ix, &placed);
+                let partners = index.partners_on(ix, &placed);
+                let partners_at = |mi: usize| partners.get(&mi).copied().unwrap_or(0) as i64;
+                let from_score = score(ix, fi, &placed, &spreads);
+                for ti in index.candidates(unit.needs) {
+                    let to = &members[ti];
+                    if ti == fi
                         || pin.is_some_and(|p| !p.matches(to))
-                        || !fits(ix, to, &held_wo, &placed)
-                        || score(ix, to, &placed) < score(ix, from, &placed)
+                        || !fits(ix, ti, &held, &placed, &spreads)
+                        || score(ix, ti, &placed, &spreads) < from_score
                     {
                         continue;
                     }
@@ -966,14 +1086,13 @@ pub(crate) fn plan(
                     let mut total = t.load;
                     total.add(&unit.load);
                     let to_before = share_of(to, &t);
-                    let to_after = shares(t.scenes + n, total, &to.capacity).dominant;
+                    let to_after = dominant(t.scenes + n, &total, &to.capacity);
                     let worst = from_after.max(to_after);
                     if worst >= before - MIN_GAIN {
                         continue;
                     }
                     // Partners left behind, less those joined.
-                    let parts =
-                        partners_at(ix, &from.id, &placed) - partners_at(ix, &to.id, &placed);
+                    let parts = partners_at(fi) - partners_at(ti);
                     let better = match &best {
                         None => true,
                         // Clearly better for the load: that decides.
@@ -986,11 +1105,11 @@ pub(crate) fn plan(
                             .then(to_after.total_cmp(bto_after))
                             .then(unit.needs.nodes.cmp(&units[*bix].needs.nodes))
                             .then(unit.scenes[0].scene_id.cmp(&units[*bix].scenes[0].scene_id))
-                            .then(to.id.cmp(&bto.id))
+                            .then(to.id.cmp(&members[*bto].id))
                             .is_lt(),
                     };
                     if better {
-                        best = Some((worst, parts, ix, to, from_after, to_before, to_after));
+                        best = Some((worst, parts, ix, ti, from_after, to_before, to_after));
                     }
                 }
             }
@@ -1019,7 +1138,7 @@ pub(crate) fn plan(
                 }
                 let c = load[from.id.as_str()];
                 for host in map.iter().filter(|h| h.instance_id != from.id) {
-                    let Some(to) = members.iter().find(|m| m.id == host.instance_id) else {
+                    let Some(to) = index.member(&host.instance_id).map(|i| &members[i]) else {
                         continue;
                     };
                     let t = load[to.id.as_str()];
@@ -1029,10 +1148,10 @@ pub(crate) fn plan(
                             let moving = cost_of(costs, &[part]);
                             let mut rest = c.load;
                             rest.sub(&moving);
-                            let from_after = shares(c.scenes, rest, &from.capacity).dominant;
+                            let from_after = dominant(c.scenes, &rest, &from.capacity);
                             let mut more = t.load;
                             more.add(&moving);
-                            let to_after = shares(t.scenes, more, &to.capacity).dominant;
+                            let to_after = dominant(t.scenes, &more, &to.capacity);
                             let worst = from_after.max(to_after);
                             if worst >= before - MIN_GAIN {
                                 continue;
@@ -1105,9 +1224,10 @@ pub(crate) fn plan(
                 });
                 continue;
             }
-            let Some((_, _, ix, to, from_after, to_before, to_after)) = best else {
+            let Some((_, _, ix, ti, from_after, to_before, to_after)) = best else {
                 break;
             };
+            let to = &members[ti];
             let unit = &units[ix];
             let drains = drains(unit.scenes[0]);
             let abandonable = unit.scenes.iter().any(|s| {
@@ -1127,7 +1247,7 @@ pub(crate) fn plan(
             held.entry(to.id.as_str())
                 .or_default()
                 .extend(unit.needs.exclusive.iter().cloned());
-            placed.insert(ix, to.id.as_str());
+            placed.put(ix, ti);
             moved.insert(ix);
             moves.push(Move {
                 cause: REBALANCE.into(),
@@ -1179,10 +1299,7 @@ pub(crate) fn plan(
     for (scene_id, mut w) in want {
         // The slot map worked out above, unless the scene moved since (a
         // scene on one host: all its slots go with it).
-        let ix = scenes
-            .iter()
-            .position(|s| s.scene_id == scene_id)
-            .expect("a scene placed");
+        let ix = index.scenes[scene_id];
         let layout = scenes[ix].layout;
         let cool = replicas.remove(&ix);
         let hosts = match (&w.instance_id, maps.remove(&ix)) {
@@ -1326,7 +1443,7 @@ fn place_cool<'a>(
                     let tainted = n
                         .untolerated(&m.taints, &[TaintEffect::PreferNoSchedule])
                         .len();
-                    let share = shares(c.scenes + 1, total, &m.capacity).dominant;
+                    let share = dominant(c.scenes + 1, &total, &m.capacity);
                     (
                         m,
                         (std::cmp::Reverse(tainted), n.preference(&m.caps)),
@@ -1356,17 +1473,12 @@ fn place_cool<'a>(
             requested.entry(m.id.clone()).or_default().add(&n.requests);
         }
         if chosen.len() < count {
-            let whys: Vec<String> = members
-                .iter()
-                .filter(|m| chosen.iter().all(|c| c.id != m.id))
-                .map(|m| {
-                    format!(
-                        "{}: {}",
-                        m.id,
-                        why_not(m, held, requested, false).join(", ")
-                    )
-                })
-                .collect();
+            let whys = by_reason(
+                members
+                    .iter()
+                    .filter(|m| chosen.iter().all(|c| c.id != m.id))
+                    .map(|m| (m.id.as_str(), why_not(m, held, requested, false).join(", "))),
+            );
             problems.push(format!(
                 "node {}: {} of its {count} replicas can run ({})",
                 node.node_id,
@@ -1374,7 +1486,7 @@ fn place_cool<'a>(
                 if whys.is_empty() {
                     "no other live instance".to_string()
                 } else {
-                    whys.join("; ")
+                    whys
                 }
             ));
         }
@@ -1628,7 +1740,7 @@ pub(crate) fn moves_by_cause(
 mod tests {
     use super::*;
     use crate::modules::cluster::orders::Target;
-    use crate::modules::scene::placement::{Apart, Selector, With};
+    use crate::modules::scene::placement::{Apart, Selector, SpreadRule, With};
     use flwrs_plugin::package::Device;
 
     /// Nothing measured.
@@ -1656,6 +1768,7 @@ mod tests {
 
     fn sized(id: &str, cores: f64, events: f64) -> Candidate {
         Candidate {
+            base: Load::default(),
             capacity: Capacity {
                 cores,
                 memory_bytes: 1 << 30,
@@ -2039,6 +2152,7 @@ mod tests {
         // Preferring a's label: they stay.
         let with_label = [
             Candidate {
+                base: Load::default(),
                 caps: member("a", &[("zone", "x")], &[]).caps,
                 ..sized("a", 4.0, 10_000.0)
             },
@@ -2210,6 +2324,7 @@ mod tests {
         }];
         let members = [
             Candidate {
+                base: Load::default(),
                 caps: member("a", &[("zone", "x")], &[]).caps,
                 ..sized("a", 4.0, 10_000.0)
             },
@@ -2243,6 +2358,7 @@ mod tests {
             })
             .collect();
         Candidate {
+            base: Load::default(),
             id: id.into(),
             caps,
             features: ["mapping-lua".to_string()].into(),
@@ -2290,6 +2406,74 @@ mod tests {
             rows.remove(r);
         }
         rows
+    }
+
+    /// How long the assigner's rounds take at 500 instances (on request:
+    /// `cargo test --release -p flwrs-app assigner_rounds_at_500 -- --ignored --nocapture`).
+    #[test]
+    #[ignore = "a measurement, run on request"]
+    fn assigner_rounds_at_500_instances() {
+        let members: Vec<Candidate> = (0..500)
+            .map(|i| {
+                member(
+                    &format!("i{i:03}"),
+                    &[("zone", ["a", "b", "c"][i % 3])],
+                    &[],
+                )
+            })
+            .collect();
+        for scenes_count in [2_000usize, 10_000] {
+            let scenes: Vec<Needs> = (0..scenes_count)
+                .map(|i| scene(&format!("s{i:05}"), 3 + i % 7))
+                .collect();
+            let known = BTreeMap::new();
+            let started = std::time::Instant::now();
+            let first = super::plan(
+                &[],
+                &members,
+                &scenes,
+                &known,
+                &Rebalance::OFF,
+                &Orders::default(),
+            );
+            let placing = started.elapsed();
+            let current: Vec<Assignment> = first
+                .set
+                .iter()
+                .map(|a| Assignment {
+                    age_ms: Some(3_600_000),
+                    ..a.clone()
+                })
+                .collect();
+            let started = std::time::Instant::now();
+            let steady = super::plan(
+                &current,
+                &members,
+                &scenes,
+                &known,
+                &auto(true),
+                &Orders::default(),
+            );
+            let steady_time = started.elapsed();
+            // One instance gone: its scenes placed elsewhere.
+            let left: Vec<Candidate> = members[1..].to_vec();
+            let started = std::time::Instant::now();
+            let failover = super::plan(
+                &current,
+                &left,
+                &scenes,
+                &known,
+                &auto(true),
+                &Orders::default(),
+            );
+            let failover_time = started.elapsed();
+            println!(
+                "500 instances, {scenes_count} scenes: first placement {placing:?} ({} rows), a steady round {steady_time:?} ({} changed), a failover round {failover_time:?} ({} changed)",
+                first.set.len(),
+                steady.set.len(),
+                failover.set.len()
+            );
+        }
     }
 
     #[test]
@@ -2830,6 +3014,7 @@ mod tests {
 
     fn tainted(id: &str, taints: &[(&str, TaintEffect)]) -> Candidate {
         Candidate {
+            base: Load::default(),
             taints: taints
                 .iter()
                 .map(|(k, e)| Taint {

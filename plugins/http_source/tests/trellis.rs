@@ -1,6 +1,7 @@
 //! The HTTP source checked with trellis: the protocol audit (requests as the
 //! stimulus), requests becoming typed events (and the ones refused), HTTP
-//! backpressure, Swagger UI, and the configurator (`*.configure.toml`).
+//! backpressure, Swagger UI, bodies as blobs (`binary_as`), and the
+//! configurator (`*.configure.toml`).
 
 use flwrs_trellis::{Audit, Outcome, StimulusCtx, Target, Tester, free_port};
 use parking_lot::Mutex;
@@ -184,6 +185,27 @@ async fn requests_become_typed_events() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn bodies_become_blobs() {
+    let port = free_port();
+    run(
+        "blobs.test.toml",
+        port,
+        vec![
+            req(
+                "POST",
+                "/devices/d1",
+                Some("application/octet-stream"),
+                "raw bytes",
+                201,
+            ),
+            req("POST", "/devices/d1", JSON, r#"{"temp": 21.5}"#, 201),
+            req("GET", "/devices/d2", None, "", 200),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn backpressure_is_http_503() {
     let port = free_port();
     run(
@@ -204,6 +226,7 @@ async fn the_configurator_derives_the_out_schema() {
         "devices.configure.toml",
         "yaml.configure.toml",
         "oneof.configure.toml",
+        "blobs.configure.toml",
     ] {
         let result = tester.run_file(&dir().join(file)).await;
         assert_eq!(

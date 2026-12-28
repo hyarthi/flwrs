@@ -1,0 +1,13 @@
+# Bodies by blob reference (body_blob): read from the hub's blob store and
+# sent; with body set too the event is refused for good. `${mock}` is the
+# port of the mock server tests/trellis.rs starts (`/body` answers 200 only
+# for the body `from a blob`).
+name = "bodies from blobs"
+
+[[steps]]
+send = "payloads/blob.json"
+expect_ack = "ack"
+
+[[steps]]
+send = "payloads/blob_and_body.json"
+expect_ack = { nack = { retryable = false } }

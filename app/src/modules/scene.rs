@@ -84,6 +84,15 @@ pub(crate) async fn init(director: DirectorHandle) -> &'static Service {
 }
 
 /// The scene service. Panics if [`init`] hasn't run.
+/// The scene service, if it's set up (it isn't in some unit tests).
+#[cfg_attr(
+    not(feature = "cluster"),
+    allow(dead_code, reason = "cluster mode's change log")
+)]
+pub(crate) fn try_service() -> Option<&'static Service> {
+    SERVICE.get()
+}
+
 pub(crate) fn service() -> &'static Service {
     SERVICE
         .get()

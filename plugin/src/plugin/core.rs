@@ -33,6 +33,9 @@ pub struct InboundEvent {
     pub slot_epoch: u64,
     /// The connection it arrived on (seq numbers are per connection).
     pub(crate) conn_id: u64,
+    /// Sent as a blob (`BLOB_REF`): the runner reads it into `payload`
+    /// before the plugin sees the event.
+    pub(crate) blob: Option<Box<crate::schema::payload::BlobRef>>,
 }
 
 impl InboundEvent {
@@ -85,6 +88,7 @@ pub struct InitializeRequest {
     state: Option<State>,
     fence: Option<Fence>,
     slots: Option<Slots>,
+    blobs: crate::plugin::blob::Blobs,
 }
 
 impl InitializeRequest {
@@ -100,7 +104,15 @@ impl InitializeRequest {
             state: None,
             fence: None,
             slots: None,
+            blobs: crate::plugin::blob::Blobs::new(),
         }
+    }
+
+    /// The plugin's blobs (capability `BLOB_REF`, always offered): reading
+    /// and making blobs for `BLOB_REF` fields. The runners use it for blob
+    /// events on their own.
+    pub fn blobs(&self) -> crate::plugin::blob::Blobs {
+        self.blobs.clone()
     }
 
     pub fn with_id(mut self, id: String) -> Self {
@@ -227,6 +239,7 @@ impl InitializeRequest {
             Capability::Credits as i32,
             Capability::CreditBytes as i32,
             Capability::Redirect as i32,
+            Capability::BlobRef as i32,
         ];
         if self.live_feed.is_some() {
             capabilities.push(Capability::LiveFeed as i32);

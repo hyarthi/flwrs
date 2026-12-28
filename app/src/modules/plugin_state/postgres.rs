@@ -9,7 +9,7 @@ use super::{
     valid_prefix,
 };
 use async_trait::async_trait;
-use flwrs_core::postgres::deadpool_postgres::{Object, Pool};
+use flwrs_core::postgres::{Client, GenericClient, Pool};
 use flwrs_core::store::{PostgresStore, StoreError};
 use flwrs_plugin_kit::state::postgres as ops;
 use std::collections::HashSet;
@@ -41,7 +41,7 @@ impl PostgresState {
         })
     }
 
-    async fn client(&self) -> Result<Object, StoreError> {
+    async fn client(&self) -> Result<Client, StoreError> {
         self.pool
             .get_or_try_init(|| flwrs_core::postgres::open(&self.store, &self.prefix))
             .await?
@@ -83,15 +83,21 @@ impl PostgresState {
     }
 
     /// The node's tables, made (and registered) on first use, and a client.
-    async fn node(&self, node: &NodeKey) -> Result<(Tables, Object), StoreError> {
+    async fn node(&self, node: &NodeKey) -> Result<(Tables, Client), StoreError> {
         let schema = self.schema(&node.plugin_id).await?;
         let tables = Self::tables(&schema, node)?;
         let mut client = self.client().await?;
         let mut nodes = self.nodes.lock().await;
         if !nodes.contains(node) {
-            ops::ensure(&mut client, &tables, false, &node.scene_id, &node.node_id)
-                .await
-                .map_err(pg)?;
+            ops::ensure(
+                client.raw_mut(),
+                &tables,
+                false,
+                &node.scene_id,
+                &node.node_id,
+            )
+            .await
+            .map_err(pg)?;
             client
                 .execute(
                     &format!(
@@ -116,13 +122,15 @@ impl StateStore for PostgresState {
 
     async fn claim_slots(&self, node: &NodeKey, slots: &[(u32, i64)]) -> Result<(), StoreError> {
         let (t, client) = self.node(node).await?;
-        let now = ops::claim_slots(&client, &t, slots).await.map_err(pg)?;
+        let now = ops::claim_slots(client.raw(), &t, slots)
+            .await
+            .map_err(pg)?;
         super::slots_claimed(&node.scene_id, slots, &now)
     }
 
     async fn claim(&self, node: &NodeKey, epoch: i64) -> Result<(), StoreError> {
         let (t, client) = self.node(node).await?;
-        let now = ops::claim(&client, &t, epoch).await.map_err(pg)?;
+        let now = ops::claim(client.raw(), &t, epoch).await.map_err(pg)?;
         if now == epoch {
             Ok(())
         } else {
@@ -137,7 +145,7 @@ impl StateStore for PostgresState {
         now: i64,
     ) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
         let (t, client) = self.node(node).await?;
-        ops::get(&client, &t, keys, now).await.map_err(pg)
+        ops::get(client.raw(), &t, keys, now).await.map_err(pg)
     }
 
     async fn scan(
@@ -149,7 +157,7 @@ impl StateStore for PostgresState {
         now: i64,
     ) -> Result<Page, StoreError> {
         let (t, client) = self.node(node).await?;
-        ops::scan(&client, &t, from, to, limit, now)
+        ops::scan(client.raw(), &t, from, to, limit, now)
             .await
             .map_err(pg)
     }
@@ -161,7 +169,7 @@ impl StateStore for PostgresState {
         oldest: i64,
     ) -> Result<Option<Vec<u8>>, StoreError> {
         let (t, client) = self.node(node).await?;
-        ops::outbox(&client, &t, id, oldest).await.map_err(pg)
+        ops::outbox(client.raw(), &t, id, oldest).await.map_err(pg)
     }
 
     async fn commit(
@@ -173,7 +181,7 @@ impl StateStore for PostgresState {
         now: i64,
     ) -> Result<Committed, StoreError> {
         let (t, mut client) = self.node(node).await?;
-        ops::commit(&mut client, &t, fence, commit, rules, now)
+        ops::commit(client.raw_mut(), &t, fence, commit, rules, now)
             .await
             .map_err(pg)
     }
@@ -222,7 +230,7 @@ impl StateStore for PostgresState {
                 node_id: node.clone(),
             };
             self.nodes.lock().await.remove(&key);
-            ops::drop(&client, &Self::tables(&schema, &key)?)
+            ops::drop(client.raw(), &Self::tables(&schema, &key)?)
                 .await
                 .map_err(pg)?;
             client
@@ -245,7 +253,7 @@ impl StateStore for PostgresState {
                 node_id: node,
             };
             let (t, mut client) = self.node(&key).await?;
-            gone += ops::sweep(&mut client, &t, now).await.map_err(pg)?;
+            gone += ops::sweep(client.raw_mut(), &t, now).await.map_err(pg)?;
         }
         Ok(gone)
     }

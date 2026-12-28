@@ -145,6 +145,7 @@ pub fn codec_property(codec_schema: &Json, title: &str, description: &str, order
         .expect("the codec's properties")
         .clone();
     for key in [
+        "binary_as",
         "mode",
         "input",
         "output",

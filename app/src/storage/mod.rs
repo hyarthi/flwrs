@@ -192,6 +192,13 @@ pub(crate) trait MainStore: Send + Sync {
     /// in cluster mode's change feed.
     async fn conn_on(&self, topic: Topic) -> Result<Box<dyn Ops>, StoreError>;
 
+    /// A connection for a short read, which callers may already hold a
+    /// connection for: it comes from a reserve, so they never wait for each
+    /// other. While it's held, no other connection is asked for.
+    async fn lookup(&self) -> Result<Box<dyn Ops>, StoreError> {
+        self.conn().await
+    }
+
     /// Checks that the database answers (readiness).
     async fn ping(&self) -> Result<(), StoreError>;
 
@@ -207,7 +214,7 @@ pub(crate) trait MainStore: Send + Sync {
 pub(crate) enum Raw<'a> {
     Sqlite(&'a flwrs_core::sqlite::Pool),
     #[cfg(feature = "postgres")]
-    Postgres(&'a flwrs_core::postgres::deadpool_postgres::Pool),
+    Postgres(&'a flwrs_core::postgres::Pool),
     #[cfg(feature = "mysql")]
     Mysql(&'a flwrs_core::mysql::Pool),
 }
@@ -235,20 +242,19 @@ impl<'a> Raw<'a> {
             Raw::Sqlite(pool) => Ok(pool.execute(sql.to_string(), params).await? as u64),
             #[cfg(feature = "postgres")]
             Raw::Postgres(pool) => {
-                let (sql, params) = postgres_form(sql, params);
+                use flwrs_core::postgres::GenericClient;
+                let (sql, params) = postgres_form(&marked(sql), params);
                 let refs: Vec<&(dyn flwrs_core::postgres::tokio_postgres::types::ToSql + Sync)> =
                     params.iter().map(|p| p.as_ref() as _).collect();
                 Ok(pool.get().await?.execute(&sql, &refs).await?)
             }
             #[cfg(feature = "mysql")]
             Raw::Mysql(pool) => {
-                use flwrs_core::mysql::mysql_async::prelude::Queryable;
-                let (sql, params) = mysql_form(sql, params);
+                use flwrs_core::mysql::Queryable;
+                let (sql, params) = mysql_form(&marked(sql), params);
                 let mut c = pool.get().await?;
-                let result = c.exec_iter(sql, params).await?;
-                let n = result.affected_rows();
-                result.drop_result().await?;
-                Ok(n)
+                c.exec_drop(sql, params).await?;
+                Ok(c.affected_rows())
             }
         }
     }
@@ -263,20 +269,39 @@ impl<'a> Raw<'a> {
             Raw::Sqlite(pool) => Ok(pool.query_one(sql.to_string(), params).await?),
             #[cfg(feature = "postgres")]
             Raw::Postgres(pool) => {
-                let (sql, params) = postgres_form(sql, params);
+                use flwrs_core::postgres::GenericClient;
+                let (sql, params) = postgres_form(&marked(sql), params);
                 let refs: Vec<&(dyn flwrs_core::postgres::tokio_postgres::types::ToSql + Sync)> =
                     params.iter().map(|p| p.as_ref() as _).collect();
                 Ok(pool.get().await?.query_one(&sql, &refs).await?.try_get(0)?)
             }
             #[cfg(feature = "mysql")]
             Raw::Mysql(pool) => {
-                use flwrs_core::mysql::mysql_async::prelude::Queryable;
-                let (sql, params) = mysql_form(sql, params);
-                let n: Option<i64> = pool.get().await?.exec_first(sql, params).await?;
+                use flwrs_core::mysql::Queryable;
+                let (sql, params) = mysql_form(&marked(sql), params);
+                let mut c = pool.get().await?;
+                let n: Option<i64> = c.exec_first(sql, params).await?;
                 n.ok_or(StoreError::NotFound)
             }
         }
     }
+}
+
+/// Statements shared with SQLite name their tables plainly: marked here, as
+/// the database backends' own SQL is.
+#[cfg(all(test, any(feature = "postgres", feature = "mysql")))]
+fn marked(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len() + 8);
+    let mut after = false;
+    for word in sql.split_inclusive(char::is_whitespace) {
+        if after && word.starts_with(|c: char| c.is_ascii_lowercase()) {
+            out.push_str(flwrs_core::pools::SCHEMA_MARK);
+        }
+        after = matches!(word.trim_end(), "FROM" | "INTO" | "UPDATE" | "JOIN")
+            || word.trim().is_empty() && after;
+        out.push_str(word);
+    }
+    out
 }
 
 /// `?N` → `?`, with the values in the order they're used.
@@ -461,10 +486,31 @@ impl Topic {
     allow(dead_code, reason = "the shared backends run it")
 )]
 pub(crate) struct Feed {
-    /// The bump for a topic's transactions.
-    pub bump: fn(Topic) -> &'static str,
+    /// The statements counting a topic's transaction, which touched these
+    /// scenes (in order).
+    pub bump: fn(Topic, &Touched) -> Vec<String>,
     pub committed: fn(),
 }
+
+/// What a write transaction of a shared main database touched, for the
+/// change feed: scenes by id, or something no scene names (`unknown`: the
+/// others read everything of the topic again).
+#[derive(Debug, Default, Clone)]
+#[cfg_attr(
+    not(feature = "cluster"),
+    allow(dead_code, reason = "cluster mode's change log")
+)]
+pub(crate) struct Touched {
+    pub scenes: std::collections::BTreeSet<String>,
+    pub unknown: bool,
+}
+
+/// A transaction's [`Touched`], shared with its savepoints.
+#[cfg_attr(
+    not(any(feature = "postgres", feature = "mysql")),
+    allow(dead_code, reason = "the shared backends track it")
+)]
+pub(crate) type TouchedSet = std::sync::Arc<parking_lot::Mutex<Touched>>;
 
 static FEED: OnceLock<Feed> = OnceLock::new();
 
@@ -1068,10 +1114,16 @@ pub(crate) trait CheckOps: Send {
     async fn mark_checks_stale(&mut self, scene_ids: &[String]) -> Result<(), StoreError>;
     async fn put_check(&mut self, row: &CheckRow) -> Result<(), StoreError>;
 
-    async fn put_state(&mut self, row: &StateRow) -> Result<(), StoreError>;
+    /// Writes the scene's state (nothing if the scene is gone) unless
+    /// another instance's row is there and that instance is in `alive`
+    /// (`None`: written whoever's it is). Whether it was written.
+    async fn put_state(&mut self, row: &StateRow, alive: Alive) -> Result<bool, StoreError>;
 
     /// Removes the scene's state if `instance_id` wrote it.
     async fn delete_state(&mut self, scene_id: &str, instance_id: &str) -> Result<(), StoreError>;
+
+    /// The states `instance_id` wrote (`""` on a single server).
+    async fn states_of(&mut self, instance_id: &str) -> Result<Vec<StateRow>, StoreError>;
 
     /// Removes the instance's states (`None`: every one).
     async fn clear_states(&mut self, instance_id: Option<&str>) -> Result<(), StoreError>;

@@ -74,6 +74,8 @@ pub(super) fn expected(node_id: &str, plugin_type: PluginType) -> ExpectedNode {
         slots: None,
         filter_key: Default::default(),
         replicated: false,
+        blob_fallback: false,
+        local: true,
     }
 }
 
@@ -2534,4 +2536,192 @@ async fn slots_are_offered_only_to_nodes_of_scenes_holding_them() {
     )
     .await;
     assert!(!response.capabilities.contains(&(Capability::Slots as i32)));
+}
+
+// --- blobs (BLOB_REF) ---
+
+#[tokio::test]
+async fn blobs_are_written_sent_as_events_and_read_back() {
+    use flwrs_plugin::schema::payload::{BlobRef, blob_ref::Access};
+    use flwrs_plugin::schema::protocol::{
+        BlobCreate, BlobCreated, BlobData, BlobRead, BlobWrite, BlobWritten,
+    };
+    let _store = crate::modules::blobs::testing::store();
+    let hub = start_hub(config()).await;
+    let mut node = expected("src", PluginType::Source);
+    node.max_event_bytes = Some(64);
+    node.blob_fallback = true;
+    let mut link = hub.hub.expect(node);
+    let (mut plugin, _, response) = connected(
+        &hub.hub,
+        &mut link,
+        with_caps(
+            init(PbPluginType::Source, "src", TOKEN),
+            &[Capability::Acks, Capability::BlobRef],
+        ),
+    )
+    .await;
+    // The plugin learns its limit and that it may fall back to blobs.
+    assert!(
+        response
+            .capabilities
+            .contains(&(Capability::BlobRef as i32))
+    );
+    assert_eq!(
+        (response.max_event_bytes, response.blob_fallback),
+        (64, true)
+    );
+
+    // An event too large to send whole, written to a blob through the hub.
+    let body = Event {
+        payload: Some(text_payload(&"x".repeat(500))),
+    }
+    .encode_to_vec();
+    plugin
+        .send(&BlobCreate {
+            request_id: 7,
+            size: body.len() as u64,
+            ..Default::default()
+        })
+        .await;
+    let created: BlobCreated = plugin.recv_msg().await;
+    assert_eq!((created.request_id, created.error.as_str()), (7, ""));
+    let blob = created.blob.unwrap();
+    for (i, part) in body.chunks(200).enumerate() {
+        plugin
+            .send(&BlobWrite {
+                blob_id: blob.id.clone(),
+                offset: (i * 200) as u64,
+                data: part.to_vec(),
+                last: (i + 1) * 200 >= body.len(),
+            })
+            .await;
+    }
+    let written: BlobWritten = plugin.recv_msg().await;
+    assert_eq!(written.error, "");
+
+    let header = |seq| FrameHeader {
+        code: MsgCode::Event as i32,
+        seq,
+        blob: true,
+        ..Default::default()
+    };
+    plugin.send_raw(&header(1), &blob.encode_to_vec()).await;
+    let event = match next(&mut link).await {
+        HubEvent::Event { event, size, .. } => {
+            assert!(event.blob);
+            assert_eq!(size, event.body.len(), "counted as the reference");
+            event
+        }
+        other => panic!("expected the blob event, got {other:?}"),
+    };
+    assert_eq!(
+        event.payload_of().await.unwrap(),
+        text_payload(&"x".repeat(500))
+    );
+    // A reference to no blob is refused for good.
+    let missing = BlobRef {
+        id: "20200101-01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+        size: 3,
+        ..Default::default()
+    };
+    plugin.send_raw(&header(2), &missing.encode_to_vec()).await;
+    let nack: Nack = plugin.recv_msg().await;
+    assert_eq!((nack.seq, nack.retry), (2, false));
+    // So is the one it just sent, named again (a blob is sent once), and a
+    // blob another connection made.
+    plugin.send_raw(&header(3), &blob.encode_to_vec()).await;
+    let nack: Nack = plugin.recv_msg().await;
+    assert_eq!((nack.seq, nack.retry), (3, false));
+    assert!(nack.reason.contains("didn't create"), "{}", nack.reason);
+    let other = crate::modules::blobs::get()
+        .unwrap()
+        .put(b"abc".to_vec(), "")
+        .await
+        .unwrap();
+    plugin.send_raw(&header(4), &other.encode_to_vec()).await;
+    let nack: Nack = plugin.recv_msg().await;
+    assert_eq!((nack.seq, nack.retry), (4, false));
+    crate::modules::blobs::get()
+        .unwrap()
+        .delete(&other.id)
+        .await;
+
+    // A sink without BLOB_REF can't take it: the deliverer dead-letters it.
+    let mut sink_link = hub.hub.expect(expected("sink", PluginType::Sink));
+    let (sink, _) = connected_sink(&hub.hub, &mut sink_link).await;
+    let sender = sink_link.sender();
+    assert!(matches!(
+        sender.send_event(&event).await,
+        Err(HubError::Invalid(e)) if e.contains("BLOB_REF")
+    ));
+    drop(sink);
+    assert!(matches!(
+        next(&mut sink_link).await,
+        HubEvent::Disconnected { .. }
+    ));
+
+    // One with it gets the reference, with a path (a local plugin), and can
+    // read it through the hub too.
+    let (mut sink, _, _) = connected(
+        &hub.hub,
+        &mut sink_link,
+        with_caps(sink_init("sink", TOKEN), &[Capability::BlobRef]),
+    )
+    .await;
+    sender.send_event(&event).await.unwrap();
+    let frame = sink.recv().await.unwrap();
+    assert!(frame.header.blob);
+    let got = BlobRef::decode(frame.body.clone()).unwrap();
+    assert_eq!(
+        (got.id.as_str(), got.size),
+        (blob.id.as_str(), body.len() as u64)
+    );
+    let Some(Access::Path(path)) = &got.access else {
+        panic!("{got:?}")
+    };
+    assert_eq!(std::fs::read(path).unwrap(), body);
+    sink.send(&BlobRead {
+        request_id: 1,
+        blob_id: got.id.clone(),
+        offset: 10,
+        max_bytes: 5,
+    })
+    .await;
+    let data: BlobData = sink.recv_msg().await;
+    assert_eq!((data.data.as_slice(), data.eof), (&body[10..15], false));
+
+    // Delivered: the blob goes.
+    crate::modules::blobs::get().unwrap().delete(&got.id).await;
+    sink.send(&BlobRead {
+        request_id: 2,
+        blob_id: got.id,
+        ..Default::default()
+    })
+    .await;
+    let data: BlobData = sink.recv_msg().await;
+    assert!(data.error.contains("gone"), "{}", data.error);
+}
+
+#[tokio::test]
+async fn blob_messages_need_the_capability() {
+    let _store = crate::modules::blobs::testing::store();
+    let hub = start_hub(config()).await;
+    let mut link = hub.hub.expect(expected("src", PluginType::Source));
+    let (mut plugin, _, response) = connected(
+        &hub.hub,
+        &mut link,
+        init(PbPluginType::Source, "src", TOKEN),
+    )
+    .await;
+    assert!(!response.blob_fallback);
+    plugin
+        .send(&flwrs_plugin::schema::protocol::BlobCreate {
+            request_id: 1,
+            size: 3,
+            ..Default::default()
+        })
+        .await;
+    // A protocol violation: closed.
+    plugin.expect_closed().await;
 }

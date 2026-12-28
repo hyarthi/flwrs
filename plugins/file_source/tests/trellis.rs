@@ -49,6 +49,18 @@ fn log_line(dir: &Path, n: u32) {
     writeln!(f, "line {n}").unwrap();
 }
 
+/// f<n>.bin: text, then bytes that aren't, then more than 16 bytes.
+fn blob_file(dir: &Path, n: u32) {
+    let data: Vec<u8> = match n {
+        1 => b"file 1".to_vec(),
+        2 => vec![0, 255],
+        _ => vec![b'x'; 32],
+    };
+    let tmp = dir.join(format!(".f{n}.tmp"));
+    std::fs::write(&tmp, data).unwrap();
+    std::fs::rename(tmp, dir.join(format!("f{n}.bin"))).unwrap();
+}
+
 async fn run(file: &str, write: fn(&Path, u32)) {
     run_on(target(), file, write).await
 }
@@ -129,11 +141,22 @@ async fn follows_a_growing_file() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn reads_contents_as_blobs() {
+    run("blob.test.toml", blob_file).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn configures() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/trellis");
-    for file in ["sample.configure.toml", "unknown.configure.toml"] {
+    for file in [
+        "sample.configure.toml",
+        "unknown.configure.toml",
+        "blob.configure.toml",
+    ] {
         // FLWRS_UPDATE=1 writes the expected values anew.
-        let mut tester = Tester::new(target()).update(std::env::var_os("FLWRS_UPDATE").is_some());
+        let mut tester = Tester::new(target())
+            .update(std::env::var_os("FLWRS_UPDATE").is_some())
+            .var("dir", "in");
         let result = tester.run_file(&dir.join(file)).await;
         assert_eq!(
             result.outcome,

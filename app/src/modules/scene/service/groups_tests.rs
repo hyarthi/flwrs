@@ -710,3 +710,75 @@ async fn settings_needing_an_accelerator_are_checked() {
     let check = f.service.check(&s.id).await.unwrap();
     assert!(!needs(&check.problems) && !needs(&check.warnings));
 }
+
+/// Placement needs are kept between rounds, and worked out again for a
+/// scene that changed since (its revision), or once it's disabled, dropped.
+#[tokio::test]
+async fn placement_needs_follow_their_scenes() {
+    let f = fixture().await;
+    register(&f).await;
+    let camera =
+        |device: &str| json!({"launch_args": {"input": {"type": "camera", "device": device}}});
+    let s = f.scene().await;
+    let node = f.node(&s.id, "test-camera", camera("cam0")).await;
+    let other = f.scene().await;
+    set_enabled_in_db(&f, &s.id).await;
+    set_enabled_in_db(&f, &other.id).await;
+    let devices = |needs: &[Needs], scene: &str| {
+        needs
+            .iter()
+            .find(|n| n.scene_id == scene)
+            .map(|n| n.devices.iter().map(|(_, d)| d.clone()).collect::<Vec<_>>())
+    };
+
+    let first = f.service.placement_needs().await.unwrap();
+    assert_eq!(devices(&first, &s.id), Some(vec!["cam0".to_string()]));
+    // Unchanged: the same answer (from the cache).
+    let again = f.service.placement_needs().await.unwrap();
+    assert_eq!(devices(&again, &s.id), Some(vec!["cam0".to_string()]));
+    assert_eq!(f.service.needs_cache.lock().len(), 2);
+
+    f.service
+        .update_node(&s.id, &node.id, node_input("test-camera", camera("cam1")))
+        .await
+        .unwrap();
+    let changed = f.service.placement_needs().await.unwrap();
+    assert_eq!(devices(&changed, &s.id), Some(vec!["cam1".to_string()]));
+    assert_eq!(devices(&changed, &other.id), Some(vec![]));
+
+    f.service.set_enabled(&other.id, false).await.unwrap();
+    let left = f.service.placement_needs().await.unwrap();
+    assert_eq!(devices(&left, &other.id), None);
+    assert_eq!(f.service.needs_cache.lock().len(), 1);
+
+    // A cool scene with error catches only has nothing to replicate: it's
+    // placed as a hot one (its catches run there); one with a plugin node
+    // has its replicas.
+    let cool = f
+        .service
+        .create_scene(&SceneInput {
+            name: "cool".into(),
+            defaults: serde_json::from_value(json!({"mode": "cool"})).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    f.node(&cool.id, crate::modules::catch::CATCH, json!({}))
+        .await;
+    set_enabled_in_db(&f, &cool.id).await;
+    let needs = f.service.placement_needs().await.unwrap();
+    let of = |needs: &[Needs]| {
+        needs
+            .iter()
+            .find(|n| n.scene_id == cool.id)
+            .unwrap()
+            .cool
+            .clone()
+    };
+    assert!(of(&needs).is_none(), "catches only: placed as a hot scene");
+    let camera = f.node(&cool.id, "test-camera", camera("cam2")).await;
+    let needs = f.service.placement_needs().await.unwrap();
+    let nodes = of(&needs).expect("a node to replicate");
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].node_id, camera.id);
+}

@@ -2458,6 +2458,7 @@ dependencies = [
  "krafka",
  "log",
  "mysql_async",
+ "parking_lot",
  "rusqlite",
  "rust-embed",
  "rustls",
@@ -2497,6 +2498,7 @@ dependencies = [
  "jsonschema",
  "log",
  "lz4_flex 0.14.2",
+ "parking_lot",
  "serde",
  "serde_json",
  "snap",
@@ -2561,6 +2563,7 @@ version = "0.0.1"
 dependencies = [
  "clap",
  "flwrs-plugin",
+ "flwrs-plugin-kit",
  "flwrs-trellis",
  "flwrs-types",
  "jiff",
@@ -2723,6 +2726,7 @@ dependencies = [
  "bytes",
  "clap",
  "flwrs-plugin",
+ "flwrs-plugin-kit",
  "flwrs-trellis",
  "log",
  "reqwest",
@@ -2843,6 +2847,7 @@ version = "0.0.1"
 dependencies = [
  "clap",
  "flwrs-plugin",
+ "flwrs-plugin-kit",
  "flwrs-trellis",
  "flwrs-types",
  "jsonschema",
@@ -2940,7 +2945,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-plugin"
-version = "0.0.15"
+version = "0.0.16"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3210,7 +3215,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-trellis"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3330,6 +3335,7 @@ version = "0.0.1"
 dependencies = [
  "clap",
  "flwrs-plugin",
+ "flwrs-plugin-kit",
  "flwrs-trellis",
  "flwrs-types",
  "futures-util",

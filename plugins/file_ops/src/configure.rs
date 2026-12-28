@@ -8,6 +8,7 @@ use crate::settings::{Form, OnError, Settings, StepOp};
 use flwrs_plugin::schema::payload::{
     FieldDefinition, SchemaDefinition, field_type::Enum as FieldType,
 };
+use flwrs_plugin_kit::binary::BinaryAs;
 use flwrs_plugin_kit::configurator::{Problem, schema_value};
 use flwrs_plugin_kit::storage::LocationConfig;
 use flwrs_plugin_kit::storage::args;
@@ -51,11 +52,11 @@ pub fn entry_fields() -> Vec<FieldDefinition> {
     ]
 }
 
-/// A step's output field.
-pub fn output_field(op: &StepOp, key: &str) -> FieldDefinition {
+/// A step's output field (a read's contents as `binary_as` says).
+pub fn output_field(op: &StepOp, key: &str, binary_as: BinaryAs) -> FieldDefinition {
     match op {
         StepOp::Read { as_text: true, .. } => field(key, FieldType::String),
-        StepOp::Read { .. } => field(key, FieldType::Bytes),
+        StepOp::Read { .. } => field(key, binary_as.field_type()),
         StepOp::Stat => FieldDefinition {
             object_fields: entry_fields(),
             ..field(key, FieldType::Object)
@@ -91,6 +92,7 @@ pub fn schemas(settings: &Settings) -> Result<(SchemaDefinition, SchemaDefinitio
                                 | FieldType::Array
                                 | FieldType::Map
                                 | FieldType::Bytes
+                                | FieldType::BlobRef
                         ) =>
                     {
                         problems.push(format!(
@@ -105,9 +107,13 @@ pub fn schemas(settings: &Settings) -> Result<(SchemaDefinition, SchemaDefinitio
         }
         if let StepOp::Write { from, .. } = &step.op {
             match from.resolve(&input) {
-                Ok(def) if matches!(def.r#type(), FieldType::Bytes | FieldType::String) => {}
+                Ok(def)
+                    if matches!(
+                        def.r#type(),
+                        FieldType::Bytes | FieldType::String | FieldType::BlobRef
+                    ) => {}
                 Ok(def) => problems.push(format!(
-                    "{at}.from: {from} is a {:?}, not BYTES or STRING",
+                    "{at}.from: {from} is a {:?}, not BYTES, STRING or BLOB_REF",
                     def.r#type()
                 )),
                 Err(e) => problems.push(format!("{at}.from: {from}: {e}")),
@@ -120,7 +126,7 @@ pub fn schemas(settings: &Settings) -> Result<(SchemaDefinition, SchemaDefinitio
                 ));
             }
             outputs.push(name);
-            let def = output_field(&step.op, name);
+            let def = output_field(&step.op, name, settings.binary_as);
             match output.fields.iter_mut().find(|f| &f.key == name) {
                 Some(f) => *f = def,
                 None => output.fields.push(def),
@@ -232,6 +238,31 @@ mod tests {
         ];
         assert_eq!(out, want.map(|(a, b)| (a.to_string(), b.to_string())));
         assert_eq!(values["reservations"], json!([]));
+    }
+
+    #[test]
+    fn reads_as_blobs() {
+        let mut a = args();
+        a["binary_as"] = json!("blob");
+        a["in_schema"]["fields"][1]["type"] = json!("BLOB_REF");
+        a["steps"] = json!([
+            {"op": "write", "path": "{name}", "from": "data"},
+            {"op": "read", "path": "{name}", "output": "blob"},
+            {"op": "read", "path": "{name}", "output": "text", "as_text": true}
+        ]);
+        let (values, _) = configure(&a).unwrap();
+        let types: Vec<&str> = values["schemas"]["out"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            types,
+            [
+                "STRING", "BLOB_REF", "OBJECT", "BLOB_REF", "STRING", "STRING"
+            ]
+        );
     }
 
     #[test]

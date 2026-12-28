@@ -515,6 +515,11 @@ pub(crate) struct SceneDefaults {
     /// A cool scene: its nodes' replicas unless they say (one).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replicas: Option<crate::modules::cool::Replicas>,
+    /// Events over the size limit (the hub's, a node's, a queue store's)
+    /// travel as blobs (to plugins with capability `BLOB_REF`) instead of
+    /// being refused. Unset: `[blobs] fallback`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_fallback: Option<bool>,
 }
 
 /// Why a scene tag isn't one: 1–64 lowercase letters, digits, `_` and `-`,

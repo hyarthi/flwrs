@@ -10,6 +10,7 @@ use clap::Parser;
 use flwrs_plugin::cli::{Bootstrap, read_json};
 use flwrs_plugin::schema::payload::{FieldDefinition, SchemaDefinition};
 use flwrs_plugin::schema::rules;
+use flwrs_plugin_kit::binary::BinaryAs;
 use flwrs_types::codec::{CsvOptions, Format, XmlOptions};
 use flwrs_types::path::Path as DotPath;
 use serde::Deserialize;
@@ -57,6 +58,10 @@ pub struct Args {
     /// The document is text (a STRING field), not bytes
     #[arg(long)]
     pub as_text: bool,
+    /// bytes or blob: how the document field is declared (and, encoding,
+    /// made)
+    #[arg(long)]
+    pub binary_as: Option<String>,
     /// JSON file: CSV options
     #[arg(long)]
     pub csv: Option<PathBuf>,
@@ -126,6 +131,7 @@ impl Args {
             ("output", &self.output),
             ("records_path", &self.records_path),
             ("error_field", &self.error_field),
+            ("binary_as", &self.binary_as),
         ] {
             if let Some(v) = value {
                 out.insert(key.into(), json!(v));
@@ -230,6 +236,7 @@ pub struct Form {
     records_path: Option<String>,
     #[serde(default)]
     as_text: bool,
+    binary_as: Option<BinaryAs>,
     #[serde(default)]
     csv: CsvOptions,
     #[serde(default)]
@@ -292,6 +299,8 @@ pub struct Settings {
     pub records: Records,
     pub records_path: Option<DotPath>,
     pub as_text: bool,
+    /// How the document field (not `as_text`) is declared and made.
+    pub binary_as: BinaryAs,
     /// The record's fields as declared (`record_schema`), if they are.
     pub record_fields: Option<Vec<FieldDefinition>>,
     pub sample: Option<String>,
@@ -450,6 +459,12 @@ impl Form {
                 problems.push("records_path is for decoding".into());
             }
         }
+        let binary_as = self.binary_as.unwrap_or_default();
+        if self.as_text && binary_as == BinaryAs::Blob {
+            problems.push(
+                "as_text and binary_as blob: a text document is a STRING field (pick one)".into(),
+            );
+        }
         if self.as_text && format.is_binary() {
             problems.push(format!(
                 "as_text: {} documents are binary",
@@ -512,6 +527,7 @@ impl Form {
             records: self.records,
             records_path,
             as_text: self.as_text,
+            binary_as,
             record_fields,
             sample: self.sample.filter(|s| !s.is_empty()),
             validate: self.validate,

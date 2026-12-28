@@ -3,8 +3,8 @@
 //! converts both ways with `PluginPayload`.
 
 use flwrs_plugin::schema::payload::{
-    ArrayValue, Field, FieldDefinition, FieldValue, MapValue, PackedF32, PackedF64, PackedI32,
-    PackedI64, PackedU32, PackedU64, PluginPayload, SchemaDefinition,
+    ArrayValue, BlobRef, Field, FieldDefinition, FieldValue, MapValue, PackedF32, PackedF64,
+    PackedI32, PackedI64, PackedU32, PackedU64, PluginPayload, SchemaDefinition,
     field_type::Enum as FieldType, field_value::Value as Pb,
 };
 use pbjson_types::Timestamp;
@@ -30,6 +30,8 @@ pub enum Value {
     Object(Vec<(String, Value)>),
     /// A packed numeric array (`PACKED_*`).
     Packed(Packed),
+    /// Bytes kept in the hub's blob store (`BLOB_REF`): the reference only.
+    Blob(BlobRef),
 }
 
 /// The packed numeric arrays (`PACKED_F32` …).
@@ -154,6 +156,7 @@ impl Value {
             Value::Map(_) => "MAP",
             Value::Object(_) => "OBJECT",
             Value::Packed(p) => p.field_type().as_str_name(),
+            Value::Blob(_) => "BLOB_REF",
         }
     }
 
@@ -217,6 +220,7 @@ pub fn from_field_value(value: Option<&FieldValue>) -> Value {
         Pb::PackedI64(p) => Value::Packed(Packed::I64(p.values.clone())),
         Pb::PackedU32(p) => Value::Packed(Packed::U32(p.values.clone())),
         Pb::PackedU64(p) => Value::Packed(Packed::U64(p.values.clone())),
+        Pb::BlobRef(r) => Value::Blob(r.clone()),
         Pb::Object(m) => {
             // Proto maps have no order: sort, so output is deterministic.
             let mut fields: Vec<(String, Value)> = m
@@ -235,6 +239,7 @@ pub fn from_field_value(value: Option<&FieldValue>) -> Value {
 pub fn into_field_value(value: Value) -> FieldValue {
     let value = match value {
         Value::Null => None,
+        Value::Blob(r) => Some(Pb::BlobRef(r)),
         Value::String(s) => Some(Pb::String(s)),
         Value::Bool(b) => Some(Pb::Bool(b)),
         Value::I32(n) => Some(Pb::I32(n)),
@@ -329,6 +334,7 @@ fn convert_json(
     let field_type = def.r#type();
     let mismatch = || format!("{json} can't be a {}", field_type.as_str_name());
     match field_type {
+        FieldType::BlobRef => blob_from_json(json).map(Value::Blob),
         FieldType::String => json
             .as_str()
             .map(|s| Value::String(s.into()))
@@ -468,6 +474,12 @@ pub fn coerce(value: Value, def: &FieldDefinition) -> Result<Value, String> {
             Value::Bytes(_) => Ok(value),
             other => Err(mismatch(&other)),
         },
+        // Only a reference fits: turning bytes into one (or back) takes the
+        // hub's blob store, which converts before this.
+        FieldType::BlobRef => match value {
+            Value::Blob(_) => Ok(value),
+            other => Err(mismatch(&other)),
+        },
         FieldType::I32 | FieldType::I64 | FieldType::U32 | FieldType::U64 => {
             let whole = whole_number(&value).ok_or_else(|| mismatch(&value))?;
             let out_of_range = || format!("{whole} doesn't fit {}", field_type.as_str_name());
@@ -586,6 +598,96 @@ fn coerce_fields(
     Ok(out)
 }
 
+/// What a blob store does for [`convert_blobs`].
+pub trait BlobIo {
+    /// A blob's bytes.
+    fn fetch(&self, blob: &BlobRef) -> Result<Vec<u8>, String>;
+    /// `data` as a new blob.
+    fn put(&self, data: Vec<u8>, content_type: &str) -> Result<BlobRef, String>;
+}
+
+/// Whether the schema has a `BLOB_REF` field anywhere.
+pub fn has_blob_fields(fields: &[FieldDefinition]) -> bool {
+    fields.iter().any(|f| {
+        f.r#type() == FieldType::BlobRef
+            || has_blob_fields(&f.object_fields)
+            || f.nested_type_definition
+                .as_deref()
+                .is_some_and(|n| has_blob_fields(std::slice::from_ref(n)))
+    })
+}
+
+/// Turns references into what the schema asks for there, and back, before
+/// [`coerce_payload`]: a `Blob` where the schema wants BYTES (its bytes) or
+/// STRING (its bytes as UTF-8), BYTES or STRING where it wants a BLOB_REF (a
+/// new blob). Everything else is left as it is.
+pub fn convert_blobs(
+    value: Value,
+    schema: &SchemaDefinition,
+    io: &dyn BlobIo,
+) -> Result<Value, String> {
+    match value {
+        Value::Object(fields) => convert_fields(fields, &schema.fields, io).map(Value::Object),
+        other => Ok(other),
+    }
+}
+
+fn convert_fields(
+    fields: Vec<(String, Value)>,
+    defs: &[FieldDefinition],
+    io: &dyn BlobIo,
+) -> Result<Vec<(String, Value)>, String> {
+    fields
+        .into_iter()
+        .map(|(key, value)| match defs.iter().find(|d| d.key == key) {
+            Some(def) => convert_blob(value, def, io)
+                .map(|v| (key.clone(), v))
+                .map_err(|e| format!("{key}: {e}")),
+            None => Ok((key, value)),
+        })
+        .collect()
+}
+
+fn convert_blob(value: Value, def: &FieldDefinition, io: &dyn BlobIo) -> Result<Value, String> {
+    Ok(match (def.r#type(), value) {
+        (FieldType::Bytes, Value::Blob(b)) => Value::Bytes(io.fetch(&b)?),
+        (FieldType::String, Value::Blob(b)) => Value::String(
+            String::from_utf8(io.fetch(&b)?).map_err(|_| "the blob's bytes aren't UTF-8 text")?,
+        ),
+        (FieldType::BlobRef, Value::Bytes(data)) => Value::Blob(io.put(data, &def.content_type)?),
+        (FieldType::BlobRef, Value::String(text)) => {
+            Value::Blob(io.put(text.into_bytes(), "text/plain; charset=utf-8")?)
+        }
+        (FieldType::Object, Value::Object(fields)) => {
+            Value::Object(convert_fields(fields, &def.object_fields, io)?)
+        }
+        (FieldType::Array, Value::Array(items)) => match def.nested_type_definition.as_deref() {
+            Some(element) => Value::Array(
+                items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| convert_blob(v, element, io).map_err(|e| format!("[{i}]: {e}")))
+                    .collect::<Result<_, _>>()?,
+            ),
+            None => Value::Array(items),
+        },
+        (FieldType::Map, Value::Map(entries)) => match def.nested_type_definition.as_deref() {
+            Some(element) => Value::Map(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| {
+                        convert_blob(v, element, io)
+                            .map(|v| (k.clone(), v))
+                            .map_err(|e| format!("[{k:?}]: {e}"))
+                    })
+                    .collect::<Result<_, _>>()?,
+            ),
+            None => Value::Map(entries),
+        },
+        (_, other) => other,
+    })
+}
+
 /// An integer, or a whole float, as i128 (holds every u64 and i64).
 fn whole_number(value: &Value) -> Option<i128> {
     match value {
@@ -605,11 +707,24 @@ fn whole_float(f: f64) -> Option<i128> {
 
 /// Whether a value of type `from` can (in principle) become a `to`, for
 /// config-time checks: some conversions still depend on the value (range).
+/// A blob reference in its JSON form (`flwrs_plugin::plugin::blob`).
+pub fn blob_from_json(json: &serde_json::Value) -> Result<BlobRef, String> {
+    flwrs_plugin::plugin::blob::from_json(json)
+}
+
+/// A blob reference as JSON (see [`blob_from_json`]).
+pub fn blob_json(r: &BlobRef) -> serde_json::Value {
+    flwrs_plugin::plugin::blob::to_json(r)
+}
+
 pub fn convertible(from: FieldType, to: FieldType) -> bool {
     use FieldType::*;
     let numeric = |t| matches!(t, I32 | I64 | U32 | U64 | F32 | F64);
     let sequence = |t: FieldType| t == Array || element_type(t).is_some();
     from == to
+        // Through the hub's blob store (fetched or written as needed).
+        || (from == BlobRef && matches!(to, Bytes | String))
+        || (matches!(from, Bytes | String) && to == BlobRef)
         || (numeric(from) && numeric(to))
         || (matches!(from, Map | Object) && matches!(to, Map | Object))
         // Element types are checked when the value is converted.
@@ -743,6 +858,88 @@ mod tests {
             map,
             Value::Map(BTreeMap::from([("k".into(), Value::I64(1))]))
         );
+    }
+
+    /// A blob store in memory: ids are the blob's index.
+    #[derive(Default)]
+    struct MemBlobs(std::cell::RefCell<Vec<Vec<u8>>>);
+
+    impl BlobIo for MemBlobs {
+        fn fetch(&self, blob: &BlobRef) -> Result<Vec<u8>, String> {
+            let i: usize = blob.id.parse().map_err(|_| "no such blob")?;
+            self.0.borrow().get(i).cloned().ok_or_else(|| "gone".into())
+        }
+        fn put(&self, data: Vec<u8>, content_type: &str) -> Result<BlobRef, String> {
+            let mut blobs = self.0.borrow_mut();
+            blobs.push(data);
+            Ok(BlobRef {
+                id: (blobs.len() - 1).to_string(),
+                size: blobs[blobs.len() - 1].len() as u64,
+                content_type: content_type.into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn references_become_bytes_and_bytes_references_by_schema() {
+        let io = MemBlobs::default();
+        let r = io.put(b"hello".to_vec(), "").unwrap();
+        let named = |k: &str, t: FieldType| FieldDefinition {
+            key: k.into(),
+            ..def(t)
+        };
+        let schema = SchemaDefinition {
+            fields: vec![
+                named("bytes", FieldType::Bytes),
+                named("text", FieldType::String),
+                named("kept", FieldType::BlobRef),
+                named("made", FieldType::BlobRef),
+                FieldDefinition {
+                    nested_type_definition: Some(Box::new(def(FieldType::Bytes))),
+                    ..named("list", FieldType::Array)
+                },
+            ],
+        };
+        assert!(has_blob_fields(&schema.fields));
+        assert!(!has_blob_fields(&[named("x", FieldType::Bytes)]));
+        let value = Value::Object(vec![
+            ("bytes".into(), Value::Blob(r.clone())),
+            ("text".into(), Value::Blob(r.clone())),
+            ("kept".into(), Value::Blob(r.clone())),
+            ("made".into(), Value::Bytes(b"new".to_vec())),
+            ("list".into(), Value::Array(vec![Value::Blob(r.clone())])),
+            ("other".into(), Value::Blob(r.clone())),
+        ]);
+        let out = convert_blobs(value, &schema, &io).unwrap();
+        let Value::Object(fields) = out else { panic!() };
+        let get = |k: &str| fields.iter().find(|(n, _)| n == k).unwrap().1.clone();
+        assert_eq!(get("bytes"), Value::Bytes(b"hello".to_vec()));
+        assert_eq!(get("text"), Value::String("hello".into()));
+        assert_eq!(get("kept"), Value::Blob(r.clone()), "a reference stays one");
+        let Value::Blob(made) = get("made") else {
+            panic!()
+        };
+        assert_eq!(io.fetch(&made).unwrap(), b"new");
+        assert_eq!(
+            get("list"),
+            Value::Array(vec![Value::Bytes(b"hello".to_vec())])
+        );
+        assert_eq!(get("other"), Value::Blob(r), "undeclared: left alone");
+        // A blob that's gone names its field.
+        let err = convert_blobs(
+            Value::Object(vec![(
+                "bytes".into(),
+                Value::Blob(BlobRef {
+                    id: "9".into(),
+                    ..Default::default()
+                }),
+            )]),
+            &schema,
+            &io,
+        )
+        .unwrap_err();
+        assert!(err.starts_with("bytes:"), "{err}");
     }
 
     #[test]

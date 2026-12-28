@@ -1,26 +1,52 @@
-//! The cluster's merged status: each instance reports its director's
-//! overview to the cluster database every [`REPORT_EVERY`]; any instance
-//! answers the overview (and the scenes list's status) from every live
-//! instance's last report, its own taken fresh.
+//! The cluster's merged status. Each instance writes its director's
+//! overview to the cluster database every [`REPORT_EVERY`] ([`report`]),
+//! its scenes in rows of their own, only those whose figures changed since
+//! it last wrote them ([`split`]): what's idle costs nothing;
+//! the others read the rows ([`reports`]: a couple of seconds' worth shared
+//! by every reader here), so reading costs the
+//! same however many look. What's shown may be that much behind;
+//! [`refresh`] asks an instance over the internal channel to write its row
+//! at once (`POST /api/cluster/report`, answered only to a forwarded call).
+//! An instance that's gone keeps its last row until it's pruned, shown
+//! stale.
 
-use super::backbone::StatusReport;
+use super::backbone::{SceneReports, StatusReport};
 use super::runtime::{MemberState, Runtime};
 use crate::modules::director::handle::{InstanceOverview, Overview, SceneState, SceneSummary};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-/// How often an instance reports.
-pub(crate) const REPORT_EVERY: Duration = Duration::from_secs(2);
+/// How often an instance writes its overview.
+pub(crate) const REPORT_EVERY: Duration = Duration::from_secs(10);
 
-/// A report older than this is shown as stale.
+/// A report older than this (three missed writes) is shown as stale.
 pub(crate) const STALE_AFTER: Duration = Duration::from_secs(3 * REPORT_EVERY.as_secs());
 
-/// How long a report or the reports' read may take.
+/// How long a report's write or read, or a peer's answer, may take.
 const TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Reports this instance's overview every [`REPORT_EVERY`] while it's
-/// joined, until `shutdown`.
+/// The rows read are shared by every reader here for this long.
+const FRESH: Duration = Duration::from_secs(2);
+
+/// Where an instance writes its overview at once, for another.
+pub(crate) const REPORT_PATH: &str = "/api/cluster/report";
+
+/// An instance's answer at [`REPORT_PATH`]: written, at this time.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Answer {
+    pub incarnation: String,
+    /// When it was taken (Unix ms, its clock).
+    pub time_ms: i64,
+}
+
+/// Asks this instance's writer for a write now.
+static WRITE_NOW: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Writes this instance's overview to the cluster database while it's
+/// joined, until `shutdown`: every [`REPORT_EVERY`], and at once when
+/// [`write_now`] asks.
 pub(crate) fn report(rt: &'static Runtime, shutdown: CancellationToken) {
     tokio::spawn(async move {
         let mut every = tokio::time::interval(REPORT_EVERY);
@@ -29,60 +55,297 @@ pub(crate) fn report(rt: &'static Runtime, shutdown: CancellationToken) {
             tokio::select! {
                 _ = shutdown.cancelled() => return,
                 _ = every.tick() => {}
+                () = WRITE_NOW.notified() => {}
             }
-            let status = rt.status();
-            if !matches!(status.state, MemberState::Active | MemberState::Draining) {
-                continue;
-            }
-            let director = crate::modules::director::handle();
-            let Ok(Ok(overview)) = tokio::time::timeout(TIMEOUT, director.overview()).await else {
-                continue;
-            };
-            let Ok(report) = serde_json::to_value(&overview) else {
-                continue;
-            };
-            let me = &rt.settings().instance_id;
-            let write = rt
-                .backbone()
-                .report_status(me, &status.incarnation, &report);
-            match tokio::time::timeout(TIMEOUT, write).await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => log::debug!("Cluster mode: reporting the status failed: {err}"),
-                Err(_) => log::debug!("Cluster mode: reporting the status took too long"),
+            if let Err(err) = write(rt).await {
+                log::debug!("Cluster mode: writing the status report: {err}");
             }
         }
     });
 }
 
-/// The cluster's overview from this instance's `local` one: the other live
-/// instances' last reports merged in (when the cluster database answers in
-/// time; else `local` alone, with its instance listed).
-pub(crate) async fn merged(rt: &Runtime, local: Overview) -> Overview {
-    let reports = tokio::time::timeout(TIMEOUT, rt.backbone().status_reports()).await;
-    let reports = match reports {
-        Ok(Ok(reports)) => reports,
-        Ok(Err(err)) => {
-            log::debug!("Cluster mode: reading the status reports failed: {err}");
-            vec![]
+/// This instance's overview written now (a member only).
+async fn write(rt: &Runtime) -> Result<Answer, String> {
+    let mut written = WRITTEN.lock().await;
+    let status = rt.status();
+    if !matches!(status.state, MemberState::Active | MemberState::Draining) {
+        return Err("not an active member".into());
+    }
+    let director = crate::modules::director::handle();
+    let overview = tokio::time::timeout(TIMEOUT, director.overview())
+        .await
+        .map_err(|_| "the director didn't answer in time".to_string())?
+        .map_err(|e| format!("director: {e}"))?;
+    let me = &rt.settings().instance_id;
+    // Taken: a write that fails or is cut off leaves it unknown what's
+    // stored, so the next one is whole.
+    let mut before = written
+        .take()
+        .filter(|w| w.incarnation == status.incarnation)
+        .map(|w| w.scenes);
+    loop {
+        let (report, scenes) = split(&overview, before.as_ref());
+        let write = rt
+            .backbone()
+            .report_status(me, &status.incarnation, &report, &scenes);
+        let ours = tokio::time::timeout(TIMEOUT, write)
+            .await
+            .map_err(|_| "the write took too long".to_string())?
+            .map_err(|e| e.to_string())?;
+        if ours {
+            let mut stored = before.unwrap_or_default();
+            for id in &scenes.remove {
+                stored.remove(id);
+            }
+            let set: BTreeSet<&str> = scenes.set.iter().map(|(id, _)| id.as_str()).collect();
+            for s in &overview.scenes {
+                if set.contains(s.scene_id.as_str()) {
+                    stored.insert(s.scene_id.clone(), s.clone());
+                }
+            }
+            *written = Some(Written {
+                incarnation: status.incarnation.clone(),
+                scenes: stored,
+            });
+            break;
         }
-        Err(_) => vec![],
+        // Another incarnation's rows, or none: whole, once.
+        if before.take().is_none() {
+            return Err("the report wasn't taken".into());
+        }
+    }
+    Ok(Answer {
+        incarnation: status.incarnation,
+        time_ms: chrono::Utc::now().timestamp_millis(),
+    })
+}
+
+/// The scenes this instance has stored, as it wrote them (what the next
+/// report is compared with). `None`: not known, the next one is whole.
+struct Written {
+    incarnation: String,
+    scenes: BTreeMap<String, SceneSummary>,
+}
+
+/// Held for a whole write: reports go one at a time.
+static WRITTEN: tokio::sync::Mutex<Option<Written>> = tokio::sync::Mutex::const_new(None);
+
+/// How much a scene's CPU or memory must have moved (relatively) to be
+/// written for that alone: idle plugins' figures never quite stand still.
+const USAGE_MOVED: f64 = 0.1;
+
+/// Whether `now` is worth writing over `was`: anything differs, CPU and
+/// memory by more than [`USAGE_MOVED`] (or appearing or going).
+fn moved(was: &SceneSummary, now: &SceneSummary) -> bool {
+    let apart = |a: f64, b: f64, least: f64| {
+        let diff = (a - b).abs();
+        diff > least && diff > USAGE_MOVED * a.max(b)
     };
+    apart(was.cpu_cores, now.cpu_cores, 0.01)
+        || apart(was.memory_bytes as f64, now.memory_bytes as f64, 0.0)
+        || SceneSummary {
+            cpu_cores: was.cpu_cores,
+            memory_bytes: was.memory_bytes,
+            ..now.clone()
+        } != *was
+}
+
+/// An overview as it's stored: without its scenes, and what changed of
+/// them since `written` (`None`: all of them).
+pub(crate) fn split(
+    overview: &Overview,
+    written: Option<&BTreeMap<String, SceneSummary>>,
+) -> (serde_json::Value, SceneReports) {
+    let rest = Overview {
+        scenes: vec![],
+        ..overview.clone()
+    };
+    let changed = overview.scenes.iter().filter(|s| {
+        written
+            .and_then(|w| w.get(&s.scene_id))
+            .is_none_or(|was| moved(was, s))
+    });
+    let here: BTreeSet<&str> = overview
+        .scenes
+        .iter()
+        .map(|s| s.scene_id.as_str())
+        .collect();
+    let scenes = SceneReports {
+        whole: written.is_none(),
+        set: changed
+            .filter_map(|s| Some((s.scene_id.clone(), serde_json::to_value(s).ok()?)))
+            .collect(),
+        remove: written
+            .into_iter()
+            .flat_map(BTreeMap::keys)
+            .filter(|id| !here.contains(id.as_str()))
+            .cloned()
+            .collect(),
+    };
+    (serde_json::to_value(rest).unwrap_or_default(), scenes)
+}
+
+struct Cache {
+    taken: Option<tokio::time::Instant>,
+    rows: Vec<StatusReport>,
+}
+
+static CACHE: tokio::sync::Mutex<Cache> = tokio::sync::Mutex::const_new(Cache {
+    taken: None,
+    rows: vec![],
+});
+
+/// Every live instance's overview, as it last wrote it, this instance's
+/// own fresh: read from the cluster database, shared by every caller for
+/// [`FRESH`] (`age_ms`: stale past [`STALE_AFTER`]). One that never wrote
+/// is left out.
+pub(crate) async fn reports(rt: &Runtime) -> Vec<StatusReport> {
+    let live: BTreeSet<String> = rt.view().members.into_iter().map(|(id, _)| id).collect();
+    let me = rt.settings().instance_id.clone();
+    let mut out: Vec<StatusReport> = stored(rt)
+        .await
+        .into_iter()
+        .filter(|r| r.instance_id != me && live.contains(&r.instance_id))
+        .collect();
+    if let Some(own) = own(rt).await {
+        out.push(own);
+    }
+    out
+}
+
+/// Every row, as last read (gone instances' too).
+pub(crate) async fn stored(rt: &Runtime) -> Vec<StatusReport> {
+    let mut cache = CACHE.lock().await;
+    if cache.taken.is_none_or(|t| t.elapsed() >= FRESH) {
+        let read = tokio::time::timeout(TIMEOUT, rt.backbone().status_reports()).await;
+        match read {
+            Ok(Ok(rows)) => {
+                cache.rows = rows;
+                cache.taken = Some(tokio::time::Instant::now());
+            }
+            // The last rows, aging (their `age_ms` as they were read).
+            Ok(Err(err)) => log::debug!("Cluster mode: reading the status reports: {err}"),
+            Err(_) => log::debug!("Cluster mode: reading the status reports took too long"),
+        }
+    }
+    let since = cache.taken.map_or(0, |t| t.elapsed().as_millis() as i64);
+    cache
+        .rows
+        .iter()
+        .cloned()
+        .map(|mut r| {
+            r.age_ms += since;
+            r
+        })
+        .collect()
+}
+
+/// This instance's own overview, now.
+async fn own(rt: &Runtime) -> Option<StatusReport> {
+    let director = crate::modules::director::handle();
+    let overview = tokio::time::timeout(TIMEOUT, director.overview())
+        .await
+        .ok()?
+        .ok()?;
+    Some(StatusReport {
+        instance_id: rt.settings().instance_id.clone(),
+        incarnation: rt.status().incarnation,
+        report: serde_json::to_value(&overview).ok()?,
+        age_ms: 0,
+        time_ms: chrono::Utc::now().timestamp_millis(),
+    })
+}
+
+/// Has these instances write their overviews now (this one directly, the
+/// others over the internal channel, in parallel), then reads the rows
+/// again at the next [`reports`]. The instances that couldn't, with why.
+pub(crate) async fn refresh(rt: &Runtime, ids: &BTreeSet<String>) -> BTreeMap<String, String> {
+    let me = rt.settings().instance_id.clone();
+    let view = rt.view();
+    let asked = ids.iter().map(|id| {
+        let address = view
+            .addresses
+            .get(id)
+            .and_then(|a| a.get("internal"))
+            .and_then(|a| a.as_str())
+            .and_then(super::redirect::parse_address);
+        let me = &me;
+        async move {
+            if id == me {
+                return (id.clone(), write(rt).await.map(drop));
+            }
+            let Some(address) = address else {
+                return (id.clone(), Err("not a live instance".to_string()));
+            };
+            let peer = super::forward::Peer {
+                instance_id: id.clone(),
+                address,
+            };
+            let asked = tokio::time::timeout(
+                TIMEOUT * 2,
+                super::forward::call_json(&peer, axum::http::Method::POST, REPORT_PATH),
+            );
+            let result = match asked.await {
+                Ok(Ok((status, _))) if status.is_success() => Ok(()),
+                Ok(Ok((status, body))) => Err(format!(
+                    "{status}: {}",
+                    body.get("error")
+                        .and_then(|e| e.as_str())
+                        .unwrap_or("refused")
+                )),
+                Ok(Err(err)) => Err(err.to_string()),
+                Err(_) => Err("no answer in time".to_string()),
+            };
+            (id.clone(), result)
+        }
+    });
+    let results = futures_util::future::join_all(asked).await;
+    CACHE.lock().await.taken = None;
+    results
+        .into_iter()
+        .filter_map(|(id, r)| r.err().map(|e| (id, e)))
+        .collect()
+}
+
+/// `POST /api/cluster/report`: this instance's overview written now, for
+/// another instance of the cluster (403 to anyone else; not in the API's
+/// documentation).
+pub(crate) async fn answer(
+    forwarded: Option<axum::Extension<super::forward::Forwarded>>,
+) -> Result<axum::Json<Answer>, crate::modules::api_error::ApiError> {
+    use crate::modules::api_error::api_error;
+    use axum::http::StatusCode;
+    if forwarded.is_none() {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "only another instance of the cluster may ask for this",
+            vec![],
+        ));
+    }
+    let rt = super::runtime()
+        .ok_or_else(|| api_error(StatusCode::CONFLICT, "cluster mode is off", vec![]))?;
+    write(rt)
+        .await
+        .map(axum::Json)
+        .map_err(|e| api_error(StatusCode::SERVICE_UNAVAILABLE, e, vec![]))
+}
+
+/// The cluster's overview from this instance's `local` one: the other live
+/// instances' overviews merged in (as [`reports`] has them).
+pub(crate) async fn merged(rt: &Runtime, local: Overview) -> Overview {
+    let reports = reports(rt).await;
     let live: BTreeSet<String> = rt.view().members.into_iter().map(|(id, _)| id).collect();
     let now = chrono::Utc::now().timestamp_millis();
     merge(&rt.settings().instance_id, local, reports, &live, now)
 }
 
-/// A partitioned scene's slots on each live instance running it, as last
-/// reported (this instance's own report included: a few seconds old at
-/// most). Empty when the reports don't read.
+/// A partitioned scene's slots on each live instance running it, as
+/// [`reports`] has them.
 pub(crate) async fn scene_slots(
     rt: &Runtime,
     scene_id: &str,
 ) -> Vec<crate::modules::director::handle::SlotHost> {
-    let Ok(Ok(reports)) = tokio::time::timeout(TIMEOUT, rt.backbone().status_reports()).await
-    else {
-        return vec![];
-    };
+    let reports = reports(rt).await;
     let live: BTreeSet<String> = rt.view().members.into_iter().map(|(id, _)| id).collect();
     slot_hosts(scene_id, reports, &live)
 }
@@ -287,7 +550,7 @@ mod tests {
             "s1",
             vec![
                 report("b", 500, &overview("b:1", 0, vec![on(0, 2, vec![5, 6])])),
-                report("a", 9_000, &overview("a:1", 0, vec![on(2, 4, vec![1, 2])])),
+                report("a", 45_000, &overview("a:1", 0, vec![on(2, 4, vec![1, 2])])),
                 report("gone", 0, &overview("g:1", 0, vec![on(0, 4, vec![0; 4])])),
                 // Another scene, or one stopped there: not listed.
                 report(
@@ -319,6 +582,47 @@ mod tests {
     }
 
     #[test]
+    fn only_changed_scenes_are_written() {
+        let busy = |emitted, cpu_cores, memory_bytes| SceneSummary {
+            cpu_cores,
+            memory_bytes,
+            ..scene("busy", SceneState::Running, emitted)
+        };
+        let idle = scene("idle", SceneState::Running, 3);
+        let first = overview("a:1", 1, vec![busy(5, 0.5, 1_000), idle.clone()]);
+        let ids = |r: &SceneReports| r.set.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        let (rest, scenes) = split(&first, None);
+        assert!(scenes.whole);
+        assert_eq!(ids(&scenes), ["busy", "idle"]);
+        assert_eq!(rest["scenes"], json!([]));
+        assert_eq!(rest["hub_address"], "a:1");
+        let written: BTreeMap<String, SceneSummary> = first
+            .scenes
+            .iter()
+            .map(|s| (s.scene_id.clone(), s.clone()))
+            .collect();
+        let next = |scenes| split(&overview("a:1", 1, scenes), Some(&written)).1;
+        // Usage a little off isn't a change; a counter, or more of it, is.
+        let same = next(vec![busy(5, 0.52, 1_050), idle.clone()]);
+        assert_eq!(same, SceneReports::default());
+        assert_eq!(
+            ids(&next(vec![busy(6, 0.5, 1_000), idle.clone()])),
+            ["busy"]
+        );
+        assert_eq!(
+            ids(&next(vec![busy(5, 0.9, 1_000), idle.clone()])),
+            ["busy"]
+        );
+        assert_eq!(
+            ids(&next(vec![busy(5, 0.5, 2_000), idle.clone()])),
+            ["busy"]
+        );
+        let gone = next(vec![idle.clone(), scene("new", SceneState::Failed, 0)]);
+        assert_eq!(ids(&gone), ["new"]);
+        assert_eq!(gone.remove, ["busy"]);
+    }
+
+    #[test]
     fn instances_are_merged() {
         let local = overview("a:1", 1, vec![scene("s1", SceneState::Running, 5)]);
         let b = overview(
@@ -340,7 +644,7 @@ mod tests {
                 // Its own row is older than what it knows now.
                 report("a", 1500, &overview("a:1", 9, vec![])),
                 report("b", 1000, &b),
-                report("c", 30_000, &c),
+                report("c", 45_000, &c),
                 report("d", 0, &gone),
             ],
             &live,
@@ -367,7 +671,7 @@ mod tests {
             [
                 ("s1", "a", SceneState::Running, 100_000, false),
                 ("s2", "b", SceneState::Running, 99_000, false),
-                ("s3", "c", SceneState::Failed, 70_000, true),
+                ("s3", "c", SceneState::Failed, 55_000, true),
             ]
         );
         let instances = merged.instances.unwrap();
@@ -381,7 +685,7 @@ mod tests {
                 ("a", 0, false, 1),
                 // The stopped s1 isn't one it runs.
                 ("b", 1000, false, 1),
-                ("c", 30_000, true, 1)
+                ("c", 45_000, true, 1)
             ]
         );
     }

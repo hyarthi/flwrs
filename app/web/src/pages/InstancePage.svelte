@@ -20,7 +20,8 @@
   import UsageMeters from '../components/overview/UsageMeters.svelte';
   import { formatBytes } from '../components/node/uploads';
   import { api, ApiError } from '../lib/api';
-  import { age, capacityOf, stateOf, type InstanceView } from '../lib/cluster.svelte';
+  import RefreshButton from '../components/cluster/RefreshButton.svelte';
+  import { age, capacityOf, refreshInstance, stateOf, type InstanceView } from '../lib/cluster.svelte';
   import { DIMENSIONS, percent } from '../lib/load';
   import { History, type Sample } from '../lib/overview';
   import { RemotePaging } from '../lib/paging.svelte';
@@ -97,6 +98,10 @@
       {#if instance.assigner}<span class="badge" title="Holds the assigner lease: it places the scenes"><Crown size={12} strokeWidth={2} />assigner</span>{/if}
       {#each Object.entries(instance.labels) as [k, v] (k)}<span class="badge mono">{k}={v}</span>{/each}
       <span class="muted small" title={instance.heartbeat_time}>heartbeat {age(instance.heartbeat_age_ms)}</span>
+      {#if overview && instance.alive}
+        <span class="muted small" title="Instances write their figures and scenes' states every 10 s">figures from {age(overview.age_ms)}</span>
+        <RefreshButton label={`Refresh ${id}'s figures`} refresh={() => refreshInstance(id)} />
+      {/if}
       {#if instance.alive && (instance.state === 'active' || instance.state === 'draining')}
         {@const active = instance.state === 'active'}
         <button class="btn end" type="button" onclick={() => (draining = active)}>{active ? 'Drain' : 'Take back'}</button>

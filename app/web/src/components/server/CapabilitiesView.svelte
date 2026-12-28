@@ -360,9 +360,8 @@
     margin: 0;
   }
   .actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: var(--space-1);
+    text-align: right;
+    white-space: nowrap;
   }
   .danger-text {
     color: var(--danger);

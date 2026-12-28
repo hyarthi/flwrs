@@ -2,6 +2,7 @@
   "fields": [
     { "key": "topic", "description": "Topic to publish to (needs allowed_topics); empty: default_topic", "type": "STRING" },
     { "key": "payload", "description": "The message", "type": "BYTES" },
+    { "key": "payload_blob", "description": "The message as a blob, instead of payload (large messages)", "type": "BLOB_REF" },
     { "key": "qos", "description": "0, 1 or 2; empty: default_qos", "type": "U32" },
     { "key": "retain", "description": "Retain the message at the broker", "type": "BOOL" },
     { "key": "content_type", "description": "MQTT 5: the payload's content type", "type": "STRING" },

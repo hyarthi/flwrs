@@ -15,8 +15,44 @@ final-status-level = "slow"
 # Keep going after a failure, to see every one.
 fail-fast = false
 
-# The end-to-end test builds the server and four plugin packages (cargo, in
-# its own target folders): minutes on the first run, ~15 s once warm.
+# The end-to-end tests: each starts several servers, plugins and databases'
+# worth of work, so only a few run at once (one test per core is slower than 5
+# on 8 cores, and strains their timing), and they come last. How many is
+# this machine's to say, by the profile: `NEXTEST_PROFILE=e2e-2` (in a shell's
+# or a CI job's environment) or `--profile e2e-2`; without one, 5 (whole suite
+# on 8 cores: 16 min one at a time, 8 at 2, 6 at 3, 4 at 5). `e2e-1` runs
+# each alone, beside no other crate's test either. (`cargo test` reads the
+# same variable: `common::turn` in their code.)
+# They build the server and plugin packages (cargo, in their own target
+# folders): minutes on the first run.
+[test-groups]
+e2e-2 = { max-threads = 2 }
+e2e-3 = { max-threads = 3 }
+e2e-5 = { max-threads = 5 }
+e2e-8 = { max-threads = 8 }
+
 [[profile.default.overrides]]
 filter = "package(flwrs-e2e)"
+test-group = "e2e-5"
+priority = -100
 slow-timeout = { period = "60s", terminate-after = 5 }
+
+[[profile.e2e-1.overrides]]
+filter = "package(flwrs-e2e)"
+threads-required = "num-test-threads"
+
+[[profile.e2e-2.overrides]]
+filter = "package(flwrs-e2e)"
+test-group = "e2e-2"
+
+[[profile.e2e-3.overrides]]
+filter = "package(flwrs-e2e)"
+test-group = "e2e-3"
+
+[[profile.e2e-5.overrides]]
+filter = "package(flwrs-e2e)"
+test-group = "e2e-5"
+
+[[profile.e2e-8.overrides]]
+filter = "package(flwrs-e2e)"
+test-group = "e2e-8"

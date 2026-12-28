@@ -1,0 +1,7 @@
+name = "binary_as blob: the encoded document goes out as a blob"
+launch_args = "blob_encode.json"
+
+[[steps]]
+send = "payloads/reading_plain.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "data", eq = { blob_text = "{\"device\":\"d-1\",\"temp\":21.5}" } }, { count = 1 }]

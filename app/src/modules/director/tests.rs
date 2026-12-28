@@ -2,6 +2,7 @@
 //! plugin processes. The plugins are this test binary, re-run as children in
 //! a chosen mode, built on the Rust SDK.
 
+mod blobs;
 mod catch;
 mod drain;
 mod groups;
@@ -1411,7 +1412,6 @@ fn files_under(dir: &std::path::Path) -> usize {
     walk(dir).len()
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql"))]
 fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {

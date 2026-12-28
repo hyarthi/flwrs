@@ -1,0 +1,24 @@
+{
+  "schemas": {
+    "in": {
+      "fields": [
+        {
+          "key": "device",
+          "type": "STRING"
+        },
+        {
+          "key": "temp",
+          "type": "F64"
+        }
+      ]
+    },
+    "out": {
+      "fields": [
+        {
+          "key": "data",
+          "type": "BLOB_REF"
+        }
+      ]
+    }
+  }
+}

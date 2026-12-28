@@ -4,9 +4,11 @@
 //! event logs, node logs, pre-flight checks) is known only where it runs.
 //! Any instance takes such a request; when another instance runs the scene
 //! (holds its lease, or is assigned it while nobody holds it), the request
-//! goes there over the internal channel (`proxy.rs`, purpose `http`: one
-//! connection per request, HTTP/1.1 inside the sealed records) and its
-//! answer, streams included, comes back unchanged.
+//! goes there over the internal channel (`proxy.rs`, purpose `http`:
+//! HTTP/2 inside the sealed records, one connection per peer, opened when
+//! first needed and closed after [`IDLE`] without requests, each request a
+//! stream of its own) and its answer, streams included, comes back
+//! unchanged.
 //!
 //! The answering instance serves it with the same API routes, without the
 //! public auth guard: the asker proved it holds the cluster secret, and
@@ -28,9 +30,12 @@ use axum::http::{HeaderName, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use hyper_util::rt::TokioIo;
+use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::io;
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tower::ServiceExt;
 
@@ -84,6 +89,31 @@ fn answer_timeout() -> Duration {
         .unwrap_or_default();
     ANSWER_TIMEOUT.max(configure + Duration::from_secs(30))
 }
+
+/// A connection to a peer is closed after this long without a request.
+const IDLE: Duration = Duration::from_secs(60);
+/// How often idle connections are looked for.
+const IDLE_CHECK: Duration = Duration::from_secs(10);
+/// HTTP/2 flow-control windows: a stream's, and the connection's.
+const STREAM_WINDOW: u32 = 1024 * 1024;
+const CONNECTION_WINDOW: u32 = 8 * 1024 * 1024;
+
+/// A connection to a peer, shared by every request to it.
+struct Connection {
+    sender: hyper::client::conn::http2::SendRequest<Body>,
+    /// Requests whose answer isn't over yet.
+    in_flight: Arc<AtomicUsize>,
+    last_used: Arc<Mutex<Instant>>,
+}
+
+/// Who a connection is to, and as whom.
+type PeerKey = (String, String, u16, String);
+/// A peer's connection, opened under its lock.
+type Slot = Arc<tokio::sync::Mutex<Option<Connection>>>;
+
+/// The connections to peers, one each (opened under its slot's lock, so
+/// requests at once share the first).
+static CONNECTIONS: LazyLock<Mutex<HashMap<PeerKey, Slot>>> = LazyLock::new(Default::default);
 
 /// Request headers not passed on: credentials (the asker checked them) and
 /// those about one hop.
@@ -230,29 +260,12 @@ async fn call_as(
     request: Request,
     answer_within: Duration,
 ) -> io::Result<Response> {
-    let connect = proxy::connect(
-        (peer.address.0.as_str(), peer.address.1),
-        &peer.instance_id,
-        secret,
-        me,
-        &proxy::Purpose::Http,
-    );
-    let (stream, keys) = tokio::time::timeout(CONNECT_TIMEOUT, connect)
-        .await
-        .map_err(|_| io::Error::other("no answer in time"))??;
-    let (client_side, relay_side) = tokio::io::duplex(2 * MAX_PLAIN);
-    tokio::spawn(relay(relay_side, stream, keys));
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(client_side))
-        .await
-        .map_err(io::Error::other)?;
-    // Runs until the answer's body is read (or dropped) and `sender` is gone.
-    tokio::spawn(async move {
-        if let Err(err) = connection.await {
-            log::debug!("Cluster mode: a forwarded request's connection ended: {err}");
-        }
-    });
+    let (mut sender, in_flight, last_used) = connection(peer, secret, me).await?;
     let (mut parts, body) = request.into_parts();
+    // HTTP/2 names the scheme and authority: the peer's id.
     parts.uri = axum::http::Uri::builder()
+        .scheme("http")
+        .authority(peer.instance_id.as_str())
         .path_and_query(
             uri.path_and_query()
                 .map(|p| p.as_str())
@@ -276,12 +289,8 @@ async fn call_as(
     {
         parts.headers.insert(CLIENT_HEADER, value);
     }
-    parts.headers.insert(
-        header::HOST,
-        axum::http::HeaderValue::from_str(&peer.instance_id)
-            .unwrap_or_else(|_| axum::http::HeaderValue::from_static("flwrs")),
-    );
     parts.extensions = Default::default();
+    let guard = InFlight::new(in_flight, last_used);
     let response = tokio::time::timeout(
         answer_within,
         sender.send_request(Request::from_parts(parts, body)),
@@ -299,7 +308,124 @@ async fn call_as(
     for name in [header::CONNECTION, header::TRANSFER_ENCODING] {
         parts.headers.remove(name);
     }
-    Ok(Response::from_parts(parts, Body::new(body)))
+    // The request counts as in flight until its answer's body is over.
+    let body = Body::new(http_body_util::BodyExt::map_frame(body, move |frame| {
+        let _ = &guard;
+        frame
+    }));
+    Ok(Response::from_parts(parts, body))
+}
+
+/// A request in flight on a connection; done when dropped.
+struct InFlight {
+    count: Arc<AtomicUsize>,
+    last_used: Arc<Mutex<Instant>>,
+}
+
+impl InFlight {
+    fn new(count: Arc<AtomicUsize>, last_used: Arc<Mutex<Instant>>) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self { count, last_used }
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        *self.last_used.lock() = Instant::now();
+        self.count.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The connection to `peer` (opened now when there's none, or it closed):
+/// a sender of requests, its in-flight count and last use.
+async fn connection(
+    peer: &Peer,
+    secret: &[u8],
+    me: &str,
+) -> io::Result<(
+    hyper::client::conn::http2::SendRequest<Body>,
+    Arc<AtomicUsize>,
+    Arc<Mutex<Instant>>,
+)> {
+    let key: PeerKey = (
+        peer.instance_id.clone(),
+        peer.address.0.clone(),
+        peer.address.1,
+        me.to_string(),
+    );
+    let slot = CONNECTIONS.lock().entry(key.clone()).or_default().clone();
+    let mut held = slot.lock().await;
+    if let Some(c) = held.as_ref()
+        && !c.sender.is_closed()
+    {
+        *c.last_used.lock() = Instant::now();
+        return Ok((c.sender.clone(), c.in_flight.clone(), c.last_used.clone()));
+    }
+    let connect = proxy::connect(
+        (peer.address.0.as_str(), peer.address.1),
+        &peer.instance_id,
+        secret,
+        me,
+        &proxy::Purpose::Http,
+    );
+    let (stream, keys) = tokio::time::timeout(CONNECT_TIMEOUT, connect)
+        .await
+        .map_err(|_| io::Error::other("no answer in time"))??;
+    let (client_side, relay_side) = tokio::io::duplex(2 * MAX_PLAIN);
+    tokio::spawn(relay(relay_side, stream, keys));
+    let (sender, connection) =
+        hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+            .timer(hyper_util::rt::TokioTimer::new())
+            .initial_stream_window_size(STREAM_WINDOW)
+            .initial_connection_window_size(CONNECTION_WINDOW)
+            .keep_alive_interval(IDLE_CHECK)
+            .keep_alive_timeout(CONNECT_TIMEOUT)
+            .handshake(TokioIo::new(client_side))
+            .await
+            .map_err(io::Error::other)?;
+    // Runs until every sender is gone and its streams are over.
+    let instance = peer.instance_id.clone();
+    tokio::spawn(async move {
+        if let Err(err) = connection.await {
+            log::debug!("Cluster mode: the connection to {instance} ended: {err}");
+        }
+    });
+    let c = Connection {
+        sender: sender.clone(),
+        in_flight: Arc::new(AtomicUsize::new(0)),
+        last_used: Arc::new(Mutex::new(Instant::now())),
+    };
+    let found = (sender, c.in_flight.clone(), c.last_used.clone());
+    *held = Some(c);
+    drop(held);
+    tokio::spawn(close_when_idle(key, slot));
+    Ok(found)
+}
+
+/// Drops the connection in `slot` once it's had no request for [`IDLE`]
+/// (or it closed).
+async fn close_when_idle(key: PeerKey, slot: Slot) {
+    loop {
+        tokio::time::sleep(IDLE_CHECK).await;
+        let mut held = slot.lock().await;
+        let done = match held.as_ref() {
+            None => true,
+            Some(c) => {
+                c.sender.is_closed()
+                    || (c.in_flight.load(Ordering::Relaxed) == 0
+                        && c.last_used.lock().elapsed() >= IDLE)
+            }
+        };
+        if done {
+            *held = None;
+            drop(held);
+            let mut all = CONNECTIONS.lock();
+            if all.get(&key).is_some_and(|s| Arc::ptr_eq(s, &slot)) {
+                all.remove(&key);
+            }
+            return;
+        }
+    }
 }
 
 /// The largest JSON answer [`get_json`] reads.
@@ -310,8 +436,18 @@ pub(crate) async fn get_json(
     peer: &Peer,
     path: &str,
 ) -> io::Result<(StatusCode, serde_json::Value)> {
+    call_json(peer, axum::http::Method::GET, path).await
+}
+
+/// A bodiless call by `method` whose answer is JSON.
+pub(crate) async fn call_json(
+    peer: &Peer,
+    method: axum::http::Method,
+    path: &str,
+) -> io::Result<(StatusCode, serde_json::Value)> {
     let uri: axum::http::Uri = path.parse().map_err(io::Error::other)?;
     let request = Request::builder()
+        .method(method)
         .uri(uri.clone())
         .header(header::ACCEPT, "application/json")
         .body(Body::empty())
@@ -334,8 +470,8 @@ async fn relay(plain: tokio::io::DuplexStream, sealed: TcpStream, keys: Keys) {
     }
 }
 
-/// Serves one forwarded request that instance `them` sent over `stream`
-/// with the API routes.
+/// Serves the requests instance `them` sends over `stream` (HTTP/2, a
+/// stream each) with the API routes, until it closes the connection.
 pub(crate) async fn serve(stream: TcpStream, keys: Keys, them: &str) -> io::Result<()> {
     let router = ROUTER
         .get()
@@ -365,8 +501,9 @@ pub(crate) async fn serve(stream: TcpStream, keys: Keys, them: &str) -> io::Resu
             .insert(axum::extract::ConnectInfo(client));
         async move { router.oneshot(request).await }
     });
-    let serving = hyper::server::conn::http1::Builder::new()
-        .keep_alive(false)
+    let serving = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+        .initial_stream_window_size(STREAM_WINDOW)
+        .initial_connection_window_size(CONNECTION_WINDOW)
         .serve_connection(TokioIo::new(api_side), service);
     let (served, ()) = tokio::join!(serving, relay(relay_side, stream, keys));
     served.map_err(io::Error::other)
@@ -428,11 +565,19 @@ mod tests {
 
     /// Instance `b` answering internal connections with `ROUTER`.
     async fn answering() -> Peer {
+        answering_counted().await.0
+    }
+
+    /// [`answering`], counting the connections it takes.
+    async fn answering_counted() -> (Peer, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let taken = Arc::new(AtomicUsize::new(0));
+        let counted = taken.clone();
         tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
+                counted.fetch_add(1, Ordering::Relaxed);
                 tokio::spawn(async move {
                     let (mut keys, them) = proxy::answer_handshake(&mut stream, SECRET, "b")
                         .await
@@ -446,19 +591,22 @@ mod tests {
                 });
             }
         });
-        Peer {
-            instance_id: "b".into(),
-            address: ("127.0.0.1".into(), port),
-        }
+        (
+            Peer {
+                instance_id: "b".into(),
+                address: ("127.0.0.1".into(), port),
+            },
+            taken,
+        )
     }
 
-    /// Requests at once, each a stream of its own: every answer comes back
-    /// whole, on its own connection, never mixed with another's; the
-    /// answering side sees them forwarded, without credentials.
+    /// Requests at once, each a stream of its own on one connection: every
+    /// answer comes back whole, never mixed with another's; the answering
+    /// side sees them forwarded, without credentials.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_streams_stay_apart() {
         set_router(test_router());
-        let peer = answering().await;
+        let (peer, connections) = answering_counted().await;
         let calls = (0..20u32).map(|n| {
             let peer = peer.clone();
             async move {
@@ -482,6 +630,11 @@ mod tests {
             }
         });
         futures_util::future::join_all(calls).await;
+        assert_eq!(
+            connections.load(Ordering::Relaxed),
+            1,
+            "one connection, shared"
+        );
     }
 
     /// The caller's address goes along (a restart's key check counts it),

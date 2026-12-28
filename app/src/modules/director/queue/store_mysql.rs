@@ -34,9 +34,10 @@ use super::store::{
 use crate::modules::director::config::QueueTables;
 use crate::modules::hub::wire::DataEvent;
 use async_trait::async_trait;
+use flwrs_core::mysql::Conn;
 use flwrs_core::mysql::Pool;
-use flwrs_core::mysql::mysql_async::prelude::Queryable;
-use flwrs_core::mysql::mysql_async::{Conn, Value};
+use flwrs_core::mysql::Queryable;
+use flwrs_core::mysql::mysql_async::Value;
 use flwrs_core::store::{MysqlStore, StoreError};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,8 +45,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::OnceCell;
 
 /// The registry and the seq counter, whatever the layout.
-const REGISTRY: [&str; 7] = [
-    "CREATE TABLE IF NOT EXISTS queues (
+const REGISTRY: [&str; 8] = [
+    "CREATE TABLE IF NOT EXISTS ~.queues (
         id       BIGINT       NOT NULL AUTO_INCREMENT PRIMARY KEY,
         store    VARCHAR(255) NOT NULL,
         scene_id VARCHAR(255) NOT NULL,
@@ -55,12 +56,12 @@ const REGISTRY: [&str; 7] = [
         owner    VARCHAR(255) NULL,
         KEY queues__node_idx (store, scene_id, node_id)
     ) ENGINE = InnoDB",
-    "CREATE TABLE IF NOT EXISTS queue_seq (
+    "CREATE TABLE IF NOT EXISTS ~.queue_seq (
         id     TINYINT NOT NULL PRIMARY KEY,
         next   BIGINT  NOT NULL
     ) ENGINE = InnoDB",
-    "INSERT IGNORE INTO queue_seq (id, next) VALUES (1, 0)",
-    "CREATE TABLE IF NOT EXISTS pull_queues (
+    "INSERT IGNORE INTO ~.queue_seq (id, next) VALUES (1, 0)",
+    "CREATE TABLE IF NOT EXISTS ~.pull_queues (
         id       BIGINT       NOT NULL AUTO_INCREMENT PRIMARY KEY,
         store    VARCHAR(255) NOT NULL,
         scene_id VARCHAR(255) NOT NULL,
@@ -68,20 +69,26 @@ const REGISTRY: [&str; 7] = [
         layout   VARCHAR(16)  NOT NULL CHECK (layout IN ('shared', 'per_queue')),
         UNIQUE KEY pull_queues__node_idx (store, scene_id, node_id)
     ) ENGINE = InnoDB",
-    "CREATE TABLE IF NOT EXISTS pull_fences (
+    "CREATE TABLE IF NOT EXISTS ~.pull_fences (
         queue_id BIGINT NOT NULL,
         part     INT    NOT NULL,
         epoch    BIGINT NOT NULL,
         PRIMARY KEY (queue_id, part)
     ) ENGINE = InnoDB",
-    "CREATE TABLE IF NOT EXISTS pull_readers (
+    "CREATE TABLE IF NOT EXISTS ~.pull_readers (
         queue_id BIGINT       NOT NULL,
         reader      VARCHAR(255) NOT NULL,
         seq         BIGINT       NOT NULL,
         update_time DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
         PRIMARY KEY (queue_id, reader)
     ) ENGINE = InnoDB",
-    "CREATE TABLE IF NOT EXISTS slot_fences (
+    "CREATE TABLE IF NOT EXISTS ~.pull_depths (
+        queue_id   BIGINT      NOT NULL PRIMARY KEY,
+        events     BIGINT      NOT NULL DEFAULT 0,
+        bytes      BIGINT      NOT NULL DEFAULT 0,
+        count_time DATETIME(6) NOT NULL DEFAULT '1970-01-01 00:00:01'
+    ) ENGINE = InnoDB",
+    "CREATE TABLE IF NOT EXISTS ~.slot_fences (
         store    VARCHAR(255) NOT NULL,
         scene_id VARCHAR(255) NOT NULL,
         slot     INT          NOT NULL,
@@ -101,7 +108,7 @@ const ADDED_COLUMNS: [(&str, &str, &str); 3] = [
 /// The shared layout's tables: what a user without the right to create
 /// tables needs made for it beforehand (with [`REGISTRY`]).
 pub(crate) const SHARED_TABLES: [&str; 3] = [
-    "CREATE TABLE IF NOT EXISTS durable_events (
+    "CREATE TABLE IF NOT EXISTS ~.durable_events (
         queue_id     BIGINT   NOT NULL,
         seq          BIGINT   NOT NULL,
         enqueue_time BIGINT   NOT NULL,
@@ -110,9 +117,9 @@ pub(crate) const SHARED_TABLES: [&str; 3] = [
         event        LONGBLOB NOT NULL,
         slot         INT      NOT NULL DEFAULT 0,
         PRIMARY KEY (queue_id, seq),
-        CONSTRAINT durable_events__queue_fk FOREIGN KEY (queue_id) REFERENCES queues (id) ON DELETE CASCADE
+        CONSTRAINT durable_events__queue_fk FOREIGN KEY (queue_id) REFERENCES ~.queues (id) ON DELETE CASCADE
     ) ENGINE = InnoDB",
-    "CREATE TABLE IF NOT EXISTS spill_events (
+    "CREATE TABLE IF NOT EXISTS ~.spill_events (
         queue_id     BIGINT   NOT NULL,
         seq          BIGINT   NOT NULL,
         enqueue_time BIGINT   NOT NULL,
@@ -122,7 +129,7 @@ pub(crate) const SHARED_TABLES: [&str; 3] = [
         slot         INT      NOT NULL DEFAULT 0,
         PRIMARY KEY (queue_id, seq)
     ) ENGINE = InnoDB",
-    "CREATE TABLE IF NOT EXISTS pull_events (
+    "CREATE TABLE IF NOT EXISTS ~.pull_events (
         queue_id     BIGINT       NOT NULL,
         seq          BIGINT       NOT NULL,
         enqueue_time BIGINT       NOT NULL,
@@ -134,7 +141,7 @@ pub(crate) const SHARED_TABLES: [&str; 3] = [
         lease_token  VARCHAR(64)  NULL,
         part         INT          NOT NULL DEFAULT 0,
         PRIMARY KEY (queue_id, seq),
-        CONSTRAINT pull_events__queue_fk FOREIGN KEY (queue_id) REFERENCES pull_queues (id) ON DELETE CASCADE
+        CONSTRAINT pull_events__queue_fk FOREIGN KEY (queue_id) REFERENCES ~.pull_queues (id) ON DELETE CASCADE
     ) ENGINE = InnoDB",
 ];
 
@@ -155,15 +162,16 @@ pub(super) fn layout_name(tables: QueueTables) -> &'static str {
 
 /// Takes `n` seqs from the counter (in a statement of its own, so the
 /// counter's row isn't held while a batch is written); returns the first.
+/// The last one is in the statement's answer.
 pub(super) async fn take_seqs(c: &mut Conn, n: u64) -> Result<i64, StoreError> {
     c.exec_drop(
-        "UPDATE queue_seq SET next = LAST_INSERT_ID(next + ?) WHERE id = 1",
+        "UPDATE ~.queue_seq SET next = LAST_INSERT_ID(next + ?) WHERE id = 1",
         (n,),
     )
     .await?;
-    let last: i64 = c
-        .query_first("SELECT LAST_INSERT_ID()")
-        .await?
+    let last = c
+        .last_insert_id()
+        .and_then(|id| i64::try_from(id).ok())
         .ok_or_else(|| StoreError::other("queue_seq: no value"))?;
     Ok(last - i64::try_from(n).unwrap_or(i64::MAX) + 1)
 }
@@ -192,7 +200,7 @@ async fn has_column(c: &mut Conn, table: &str, column: &str) -> Result<bool, Sto
     let n: Option<u64> = c
         .exec_first(
             "SELECT COUNT(*) FROM information_schema.columns \
-             WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?",
+             WHERE table_schema = '~schema~' AND table_name = ? AND column_name = ?",
             (table, column),
         )
         .await?;
@@ -213,7 +221,7 @@ async fn claim(
         Fencing::Epoch(epoch) => {
             let mut slots: Vec<i32> = c
                 .exec(
-                    "SELECT slot FROM slot_fences WHERE store = ? AND scene_id = ?",
+                    "SELECT slot FROM ~.slot_fences WHERE store = ? AND scene_id = ?",
                     (store, scene),
                 )
                 .await?;
@@ -252,7 +260,7 @@ async fn claim_slots(
         }
         tx.exec_drop(
             format!(
-                "INSERT INTO slot_fences (store, scene_id, slot, epoch) VALUES {} \
+                "INSERT INTO ~.slot_fences (store, scene_id, slot, epoch) VALUES {} \
                  ON DUPLICATE KEY UPDATE epoch = GREATEST(epoch, VALUES(epoch))",
                 vec!["(?, ?, ?, ?)"; chunk.len()].join(", ")
             ),
@@ -281,7 +289,7 @@ async fn read_fences(
         let rows: Vec<(i32, i64)> = c
             .exec(
                 format!(
-                    "SELECT slot, epoch FROM slot_fences WHERE store = ? AND scene_id = ? \
+                    "SELECT slot, epoch FROM ~.slot_fences WHERE store = ? AND scene_id = ? \
                      AND slot IN ({}){}",
                     vec!["?"; chunk.len()].join(", "),
                     if share { " LOCK IN SHARE MODE" } else { "" }
@@ -327,7 +335,12 @@ struct Place {
 }
 
 impl Place {
+    /// Its table, as SQL names it (in the queues' schema).
     fn table(&self) -> String {
+        format!("~.{}", self.table_name())
+    }
+
+    fn table_name(&self) -> String {
         match (self.per_queue, self.durable) {
             (true, _) => format!("queue_{}", self.id),
             (false, true) => "durable_events".to_string(),
@@ -362,7 +375,7 @@ impl Place {
     /// A per-queue table made before rows carried their slot gets the
     /// column (every row then in slot 0, as such a queue's were).
     async fn ensure_slot(&self, c: &mut Conn) -> Result<(), StoreError> {
-        if self.per_queue && !has_column(c, &self.table(), "slot").await? {
+        if self.per_queue && !has_column(c, &self.table_name(), "slot").await? {
             c.query_drop(format!(
                 "ALTER TABLE {} ADD COLUMN slot INT NOT NULL DEFAULT 0",
                 self.table()
@@ -424,7 +437,7 @@ impl Place {
             if let Some(key) = fence {
                 check(&mut tx, key, &key.held_slots()).await?;
             }
-            tx.exec_drop("DELETE FROM queues WHERE id = ?", (self.id,))
+            tx.exec_drop("DELETE FROM ~.queues WHERE id = ?", (self.id,))
                 .await?;
             tx.commit().await?;
             c.query_drop(format!("DROP TABLE IF EXISTS {}", self.table()))
@@ -442,7 +455,7 @@ impl Place {
             ))
             .await?;
             let n = tx.affected_rows();
-            tx.exec_drop("DELETE FROM queues WHERE id = ?", (self.id,))
+            tx.exec_drop("DELETE FROM ~.queues WHERE id = ?", (self.id,))
                 .await?;
             tx.commit().await?;
             Ok(n)
@@ -481,7 +494,7 @@ impl MysqlQueues {
     async fn entries(&self, c: &mut Conn) -> Result<Vec<Entry>, StoreError> {
         let rows: Vec<(i64, String, String, bool, String, Option<String>)> = c
             .exec(
-                "SELECT id, scene_id, node_id, durable, layout, owner FROM queues \
+                "SELECT id, scene_id, node_id, durable, layout, owner FROM ~.queues \
                  WHERE store = ? ORDER BY id",
                 (&self.name,),
             )
@@ -519,7 +532,7 @@ impl MysqlQueues {
             .exec_first(
                 format!(
                     "SELECT COUNT(*) FROM information_schema.tables \
-                     WHERE table_schema = DATABASE() AND table_name IN ({})",
+                     WHERE table_schema = '~schema~' AND table_name IN ({})",
                     vec!["?"; tables.len()].join(", ")
                 ),
                 tables.to_vec(),
@@ -540,7 +553,9 @@ impl QueueBackend for MysqlQueues {
     }
 
     async fn init(&self) -> Result<(), StoreError> {
-        let mut c = self.pool().await?.get().await?;
+        self.pool().await?;
+        // A named lock is its session's: a connection of our own.
+        let mut c = flwrs_core::mysql::open_direct(&self.store, &self.database).await?;
         let lock = format!("flwrs-queues:{}", self.database);
         c.exec_drop("SELECT GET_LOCK(?, 60)", (&lock,)).await?;
         let result = async {
@@ -556,6 +571,7 @@ impl QueueBackend for MysqlQueues {
                 "pull_events",
                 "pull_fences",
                 "pull_readers",
+                "pull_depths",
             ];
             if self.existing(&mut c, &all).await? < all.len() {
                 let made = async {
@@ -576,32 +592,32 @@ impl QueueBackend for MysqlQueues {
             }
             for (table, column, definition) in ADDED_COLUMNS {
                 if !has_column(&mut c, table, column).await? {
-                    c.query_drop(format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"))
+                    c.query_drop(format!("ALTER TABLE ~.{table} ADD COLUMN {column} {definition}"))
                         .await?;
                 }
             }
             // Spill events whose queue is gone, and per-queue tables no
             // registry row names (a server stopped halfway through a drop).
             c.query_drop(
-                "DELETE FROM spill_events WHERE queue_id NOT IN (SELECT id FROM queues)",
+                "DELETE FROM ~.spill_events WHERE queue_id NOT IN (SELECT id FROM ~.queues)",
             )
             .await?;
             let orphans: Vec<String> = c
                 .query(
                     "SELECT table_name FROM information_schema.tables \
-                     WHERE table_schema = DATABASE() AND table_name LIKE 'queue\\_%' \
+                     WHERE table_schema = '~schema~' AND table_name LIKE 'queue\\_%' \
                      AND table_name <> 'queue_seq'",
                 )
                 .await?;
             let known: HashSet<i64> = c
-                .query::<i64, _>("SELECT id FROM queues")
+                .query::<i64>("SELECT id FROM ~.queues")
                 .await?
                 .into_iter()
                 .collect();
             for table in orphans {
                 let id = table["queue_".len()..].parse::<i64>();
                 if id.is_ok_and(|id| !known.contains(&id)) {
-                    c.query_drop(format!("DROP TABLE IF EXISTS {table}"))
+                    c.query_drop(format!("DROP TABLE IF EXISTS ~.{table}"))
                         .await?;
                 }
             }
@@ -609,19 +625,19 @@ impl QueueBackend for MysqlQueues {
             let orphans: Vec<String> = c
                 .query(
                     "SELECT table_name FROM information_schema.tables \
-                     WHERE table_schema = DATABASE() AND table_name LIKE 'pull\\_%' \
+                     WHERE table_schema = '~schema~' AND table_name LIKE 'pull\\_%' \
                      AND table_name NOT IN ('pull_queues', 'pull_events')",
                 )
                 .await?;
             let known: HashSet<i64> = c
-                .query::<i64, _>("SELECT id FROM pull_queues")
+                .query::<i64>("SELECT id FROM ~.pull_queues")
                 .await?
                 .into_iter()
                 .collect();
             for table in orphans {
                 let id = table["pull_".len()..].parse::<i64>();
                 if id.is_ok_and(|id| !known.contains(&id)) {
-                    c.query_drop(format!("DROP TABLE IF EXISTS {table}"))
+                    c.query_drop(format!("DROP TABLE IF EXISTS ~.{table}"))
                         .await?;
                 }
             }
@@ -656,13 +672,13 @@ impl QueueBackend for MysqlQueues {
             let mut c = self.pool().await?.get().await?;
             let scenes: Vec<String> = c
                 .exec(
-                    "SELECT DISTINCT scene_id FROM slot_fences WHERE store = ?",
+                    "SELECT DISTINCT scene_id FROM ~.slot_fences WHERE store = ?",
                     (&self.name,),
                 )
                 .await?;
             for scene in scenes.iter().filter(|s| !live.contains_key(*s)) {
                 c.exec_drop(
-                    "DELETE FROM slot_fences WHERE store = ? AND scene_id = ?",
+                    "DELETE FROM ~.slot_fences WHERE store = ? AND scene_id = ?",
                     (&self.name, scene),
                 )
                 .await?;
@@ -737,7 +753,7 @@ impl QueueBackend for MysqlQueues {
             Some((first, rest)) if first.per_queue == per_queue => (first.clone(), rest.to_vec()),
             _ => {
                 c.exec_drop(
-                    "INSERT INTO queues (store, scene_id, node_id, durable, layout, owner) \
+                    "INSERT INTO ~.queues (store, scene_id, node_id, durable, layout, owner) \
                      VALUES (?, ?, ?, ?, ?, ?)",
                     (
                         &self.name,
@@ -765,7 +781,7 @@ impl QueueBackend for MysqlQueues {
         };
         if let Err(err) = place.create(&mut c, &describe).await {
             let _ = c
-                .exec_drop("DELETE FROM queues WHERE id = ?", (place.id,))
+                .exec_drop("DELETE FROM ~.queues WHERE id = ?", (place.id,))
                 .await;
             return Err(StoreError::Unavailable(format!(
                 "store \"{}\": can't create queue table {} in database {} ({err}); \
@@ -875,7 +891,7 @@ impl QueueBackend for MysqlQueues {
         }
         let fences: Vec<(String, i32, i64)> = c
             .exec(
-                "SELECT scene_id, slot, epoch FROM slot_fences WHERE store = ? ORDER BY scene_id, slot",
+                "SELECT scene_id, slot, epoch FROM ~.slot_fences WHERE store = ? ORDER BY scene_id, slot",
                 (&self.name,),
             )
             .await?;
@@ -897,7 +913,7 @@ impl QueueBackend for MysqlQueues {
             let mut c = self.pool().await?.get().await?;
             for (scene, slot, epoch) in fences {
                 c.exec_drop(
-                    "DELETE FROM slot_fences WHERE store = ? AND scene_id = ? AND slot = ? AND epoch = ?",
+                    "DELETE FROM ~.slot_fences WHERE store = ? AND scene_id = ? AND slot = ? AND epoch = ?",
                     (&self.name, scene, slot, epoch),
                 )
                 .await?;
@@ -915,7 +931,7 @@ impl QueueBackend for MysqlQueues {
             self.drop_where(|e| e.scene == scene).await?;
             let mut c = self.pool().await?.get().await?;
             c.exec_drop(
-                "DELETE FROM slot_fences WHERE store = ? AND scene_id = ?",
+                "DELETE FROM ~.slot_fences WHERE store = ? AND scene_id = ?",
                 (&self.name, scene),
             )
             .await?;
@@ -1219,7 +1235,7 @@ impl QueueStore for MysqlQueue {
         let others: Vec<Place> = {
             let rows: Vec<(i64, String)> = c
                 .exec(
-                    "SELECT id, layout FROM queues \
+                    "SELECT id, layout FROM ~.queues \
                      WHERE store = ? AND scene_id = ? AND node_id = ? AND durable AND id <> ? ORDER BY id",
                     (&self.store_name, &self.scene, &self.node, self.place.id),
                 )
@@ -1346,9 +1362,9 @@ mod tests {
     async fn pull_tables(q: &MysqlQueues) -> Vec<String> {
         let mut c = q.pool().await.unwrap().get().await.unwrap();
         c.query(
-            "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() \
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = '~schema~' \
              AND table_name LIKE 'pull\\_%' \
-             AND table_name NOT IN ('pull_queues', 'pull_events', 'pull_fences', 'pull_readers')",
+             AND table_name NOT IN ('pull_queues', 'pull_events', 'pull_fences', 'pull_readers', 'pull_depths')",
         )
         .await
         .unwrap()
@@ -1358,7 +1374,7 @@ mod tests {
     async fn queue_tables(q: &MysqlQueues) -> Vec<String> {
         let mut c = q.pool().await.unwrap().get().await.unwrap();
         c.query(
-            "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() \
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = '~schema~' \
              AND table_name LIKE 'queue\\_%' AND table_name <> 'queue_seq' ORDER BY table_name",
         )
         .await
@@ -1587,11 +1603,14 @@ mod tests {
 
     #[tokio::test]
     async fn shared_tables_made_beforehand_need_no_ddl() {
-        use flwrs_core::mysql::mysql_async::{Conn, Opts};
+        use flwrs_core::mysql::mysql_async::prelude::Queryable as _;
         for var in SERVERS {
             let Some(store) = flwrs_core::mysql::test_store_from(var) else {
                 continue;
             };
+            if store.direct_url.is_some() {
+                continue; // a pooler doesn't know the user this test makes
+            }
             let database = fresh_database(var);
             let user = format!("u_{}", &database[5..]);
             // The README's script, as it's written there, run by an
@@ -1601,9 +1620,11 @@ mod tests {
                 .find("CREATE DATABASE flwrs_queues")
                 .expect("the README's script");
             let script = &readme[start..start + readme[start..].find("```").unwrap()];
-            let mut admin = Conn::new(Opts::from_url(&store.url).unwrap())
-                .await
-                .unwrap();
+            let mut admin = flwrs_core::mysql::mysql_async::Conn::new(
+                flwrs_core::mysql::mysql_async::Opts::from_url(&store.url).unwrap(),
+            )
+            .await
+            .unwrap();
             admin
                 .query_drop(format!("CREATE USER '{user}'@'%' IDENTIFIED BY 'pw'"))
                 .await
@@ -1673,7 +1694,7 @@ mod tests {
                 .unwrap();
             opened.store.close(false).await;
             let mut c = q.pool().await.unwrap().get().await.unwrap();
-            c.query_drop("DELETE FROM queues").await.unwrap();
+            c.query_drop("DELETE FROM ~.queues").await.unwrap();
             drop(c);
             assert_eq!(queue_tables(&q).await.len(), 1);
             q.init().await.unwrap();

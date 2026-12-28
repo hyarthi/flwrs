@@ -7,7 +7,9 @@
 //! the shared table `pull_events` (for a role that may not create tables).
 //!
 //! Producers append wherever they run (every instance routing to the node
-//! writes the same queue); each replica's core leases rows: picked with
+//! writes the same queue), and nudge the node's replicas on other instances
+//! (a datagram on the internal channel, [`nudged`]: at most one per queue
+//! every [`NUDGE_EVERY`]); each replica's core leases rows: picked with
 //! `FOR UPDATE SKIP LOCKED`, made invisible for [`VISIBILITY`] under a token
 //! of its own, and kept so while they're held (extended every
 //! [`EXTEND_EVERY`]). An ack deletes the row, a requeue makes it visible
@@ -17,10 +19,13 @@
 //! token, so a stale holder's does nothing.
 //!
 //! The same core serves a node whose replicas run elsewhere: it only
-//! appends (nothing leases until a consumer pops). Back-pressure comes from
-//! the queue's depth in the store (counted every [`DEPTH_EVERY`], more often
-//! while a push waits): `block` waits for room, the other policies drop the
-//! new event. Order between replicas isn't kept; one replica gets its
+//! appends (nothing leases until a consumer pops). An empty queue is polled
+//! from [`POLL_MIN`] up to [`POLL_MAX`]: the backstop for a lost nudge and
+//! for rows whose lease ran out. Back-pressure comes from the queue's depth
+//! in the store (counted every [`DEPTH_EVERY`], more often while a push
+//! waits; by one of the node's cores at a time, the others reading what it
+//! stored: [`PullBackend::shared_depth`]): `block` waits for room, the other
+//! policies drop the new event. Order between replicas isn't kept; one replica gets its
 //! leased rows oldest first.
 
 use super::{Counters, Hold, Next, Queued};
@@ -52,9 +57,13 @@ const BATCH_WINDOW: Duration = Duration::from_millis(5);
 /// How often the depth is counted, and while a push waits for room.
 const DEPTH_EVERY: Duration = Duration::from_secs(1);
 const DEPTH_BLOCKED: Duration = Duration::from_millis(200);
-/// An empty queue is polled after this, doubling up to the second.
+/// An empty queue is polled after this, doubling up to [`POLL_MAX`]
+/// (nudges bring it back to the start).
 const POLL_MIN: Duration = Duration::from_millis(20);
-const POLL_MAX: Duration = Duration::from_secs(1);
+const POLL_MAX: Duration = Duration::from_secs(5);
+/// Nudges of a queue's replicas elsewhere at most this often (a later
+/// change is nudged at the end of it).
+const NUDGE_EVERY: Duration = Duration::from_millis(50);
 /// A broadcast reader that's no longer one of the node's replicas goes
 /// once it hasn't read for this long.
 const READER_GRACE: Duration = Duration::from_secs(60);
@@ -121,8 +130,14 @@ pub(crate) struct PullPlace {
     allow(dead_code, reason = "read by the database stores' pull queues")
 )]
 impl PullPlace {
-    /// Its table (the id is ours, from the registry: a number spliced in).
+    /// Its table, as SQL names it (in the feature's schema).
     pub(crate) fn table(&self) -> String {
+        format!("~.{}", self.table_name())
+    }
+
+    /// Its table's name (the id is ours, from the registry: a number
+    /// spliced in).
+    pub(crate) fn table_name(&self) -> String {
         if self.per_queue {
             format!("pull_{}", self.id)
         } else {
@@ -236,6 +251,17 @@ pub(crate) trait PullBackend: Send + Sync {
     ) -> Result<(), StoreError>;
     /// Rows and bytes queued (leased ones too).
     async fn depth(&self, queue: PullPlace) -> Result<(u64, u64), StoreError>;
+    /// [`Self::depth`], counted by one core at a time: the core that finds
+    /// the stored count older than `every` counts (and stores it), the
+    /// others read the stored one, so a queue with many replicas is
+    /// counted once per interval. Default: counted each time.
+    async fn shared_depth(
+        &self,
+        queue: PullPlace,
+        _every: Duration,
+    ) -> Result<(u64, u64), StoreError> {
+        self.depth(queue).await
+    }
     /// Deletes every row; how many went.
     async fn purge(&self, queue: PullPlace) -> Result<u64, StoreError>;
     /// This store's pull queues.
@@ -326,6 +352,8 @@ struct State {
     releases: Vec<(i64, u32)>,
     /// A consumer pops: lease rows for it.
     wanted: bool,
+    /// Another instance nudged: lease now.
+    nudged: bool,
     /// The queue's rows and bytes, as last counted (appends since added).
     depth: (u64, u64),
     /// Counted at least once: pushes wait for that.
@@ -358,6 +386,12 @@ pub(super) struct PullStats {
 }
 
 impl PullCore {
+    /// Its store's limit on an event ([`super::store::QueueBackend::max_event_bytes`]).
+    #[cfg(any(feature = "nats", feature = "kafka"))]
+    pub(super) fn store_limit(&self) -> Option<usize> {
+        self.settings.store.max_event_bytes()
+    }
+
     pub(super) fn new(settings: PullSettings, counters: Arc<Counters>) -> Arc<Self> {
         Arc::new(Self {
             settings,
@@ -376,6 +410,13 @@ impl PullCore {
     }
 
     pub(super) fn start(self: &Arc<Self>) {
+        let key = (self.settings.scene.clone(), self.settings.node.clone());
+        {
+            let mut cores = CORES.lock();
+            let list = cores.entry(key).or_default();
+            list.retain(|c| c.strong_count() > 0);
+            list.push(Arc::downgrade(self));
+        }
         let task = tokio::spawn(run(self.clone()));
         *self.task.lock() = Some(task);
     }
@@ -654,6 +695,36 @@ impl PullCore {
     }
 }
 
+/// The running cores by scene and node, for nudges.
+type CoreKey = (String, String);
+static CORES: std::sync::LazyLock<Mutex<HashMap<CoreKey, Vec<std::sync::Weak<PullCore>>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Another instance nudged `node` of `scene`: its cores here lease now.
+#[cfg_attr(
+    not(feature = "cluster"),
+    allow(dead_code, reason = "called by cluster mode's internal channel")
+)]
+pub(crate) fn nudged(scene: &str, node: &str) {
+    let cores: Vec<Arc<PullCore>> = {
+        let mut all = CORES.lock();
+        let key = (scene.to_string(), node.to_string());
+        let Some(list) = all.get_mut(&key) else {
+            return;
+        };
+        list.retain(|c| c.strong_count() > 0);
+        let alive = list.iter().filter_map(std::sync::Weak::upgrade).collect();
+        if list.is_empty() {
+            all.remove(&key);
+        }
+        alive
+    };
+    for core in cores {
+        core.state.lock().nudged = true;
+        core.work.notify_one();
+    }
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -706,12 +777,20 @@ async fn run(core: Arc<PullCore>) {
     let mut next_extend = Instant::now() + EXTEND_EVERY;
     let mut next_depth = Instant::now();
     let mut closing_since: Option<Instant> = None;
+    // Nudges of the replicas elsewhere: one owed, and when the last went.
+    let clustered = crate::modules::cluster::enabled();
+    let mut nudge_owed = false;
+    let mut last_nudge: Option<Instant> = None;
     loop {
         let work = core.work.notified();
         tokio::pin!(work);
         work.as_mut().enable();
         let now = Instant::now();
         let mut busy = false;
+        if std::mem::take(&mut core.state.lock().nudged) {
+            poll = POLL_MIN;
+            next_poll = now;
+        }
 
         // A purge first: whatever is pending for the queue goes with it.
         let purge = core.state.lock().purge.take();
@@ -787,9 +866,10 @@ async fn run(core: Arc<PullCore>) {
                     drop(state);
                     core.counters.spilled.fetch_add(batch.len() as u64, Relaxed);
                     core.committed.send_replace(last);
-                    // Rows of our own to pull, maybe.
+                    // Rows of our own to pull, maybe, and others'.
                     poll = POLL_MIN;
                     next_poll = now;
+                    nudge_owed = clustered;
                 }
                 Err(err) => {
                     if errors.allow() {
@@ -855,10 +935,20 @@ async fn run(core: Arc<PullCore>) {
             {
                 log::warn!("{tag} couldn't give events back: {err}");
             }
-            // Ours again, maybe.
+            // Ours again, maybe, or another replica's.
             poll = POLL_MIN;
             next_poll = now;
+            nudge_owed = clustered;
             busy = true;
+        }
+
+        if nudge_owed && last_nudge.is_none_or(|t| t.elapsed() >= NUDGE_EVERY) {
+            nudge_owed = false;
+            last_nudge = Some(Instant::now());
+            let (scene, node) = (core.settings.scene.clone(), core.settings.node.clone());
+            tokio::spawn(async move {
+                crate::modules::cluster::nudge_replicas(&scene, &node).await;
+            });
         }
 
         let (closed, wanted, room_for) = {
@@ -1080,7 +1170,8 @@ async fn run(core: Arc<PullCore>) {
         let blocked = core.state.lock().blocked > 0;
         if now >= next_depth && !closed {
             next_depth = now + if blocked { DEPTH_BLOCKED } else { DEPTH_EVERY };
-            match backend.depth(id).await {
+            let every = if blocked { DEPTH_BLOCKED } else { DEPTH_EVERY };
+            match backend.shared_depth(id, every).await {
                 Ok(depth) => {
                     let mut state = core.state.lock();
                     state.depth = depth;
@@ -1151,6 +1242,9 @@ async fn run(core: Arc<PullCore>) {
         let mut deadline = next_extend.min(next_depth);
         if wanted && room_for > 0 {
             deadline = deadline.min(next_poll);
+        }
+        if nudge_owed && let Some(t) = last_nudge {
+            deadline = deadline.min(t + NUDGE_EVERY);
         }
         tokio::select! {
             _ = &mut work => {}
@@ -1582,6 +1676,42 @@ pub(crate) async fn check_pull(a: &dyn PullBackend, b: &dyn PullBackend, exact: 
     b.append(q, vec![row(7)]).await.unwrap();
     if exact {
         assert_eq!(a.depth(q).await.unwrap(), (7, 70));
+        // Counted by one of them per interval, the other reading that.
+        let hour = Duration::from_secs(3600);
+        assert_eq!(
+            a.shared_depth(q, hour).await.unwrap(),
+            (7, 70),
+            "first count"
+        );
+        b.append(q, vec![row(8)]).await.unwrap();
+        let shared = b.shared_depth(q, hour).await.unwrap();
+        assert!(
+            shared == (7, 70) || shared == (8, 80),
+            "a database store keeps the count ({shared:?}); the default counts"
+        );
+        assert_eq!(
+            b.shared_depth(q, Duration::ZERO).await.unwrap(),
+            (8, 80),
+            "counted again once it's older than asked"
+        );
+        // Back to 7 rows: the 8th leased and acked under its own token.
+        let eighth = b
+            .lease(q, Parts::All, 100, 1 << 20, long, "t8")
+            .await
+            .unwrap();
+        let last = eighth.iter().map(|r| r.seq).max().unwrap();
+        b.release(
+            q,
+            &eighth
+                .iter()
+                .filter(|r| r.seq != last)
+                .map(|r| (r.seq, 1))
+                .collect::<Vec<_>>(),
+            "t8",
+        )
+        .await
+        .unwrap();
+        b.ack(q, &[last], "t8").await.unwrap();
     } else {
         assert_eq!(a.depth(q).await.unwrap().0, 7);
     }
@@ -1797,13 +1927,21 @@ mod tests {
     use super::super::store::{Durability, Fence, LiveQueues, Opened, QueueBackend, QueueId};
     use super::super::{Budget, NodeQueue, Pushed, QueueSettings};
 
-    /// A queue store holding nothing but pull queues, in memory.
-    struct MemQueues(Arc<MemPull>);
+    /// A queue store holding nothing but pull queues, in memory; with a
+    /// limit on events, as a broker has.
+    #[cfg_attr(
+        not(any(feature = "nats", feature = "kafka")),
+        allow(dead_code, reason = "the limit is checked in broker builds")
+    )]
+    struct MemQueues(Arc<MemPull>, Option<usize>);
 
     #[async_trait]
     impl QueueBackend for MemQueues {
         fn name(&self) -> &str {
             "mem"
+        }
+        fn max_event_bytes(&self) -> Option<usize> {
+            self.1
         }
         fn pull(&self) -> Option<&dyn PullBackend> {
             Some(&*self.0)
@@ -1840,6 +1978,7 @@ mod tests {
             when_full,
             block_timeout: Duration::from_millis(300),
             max_evictions: None,
+            blob_over: None,
         }
     }
 
@@ -1849,12 +1988,54 @@ mod tests {
             settings(capacity, when_full),
             Budget::new(1 << 20),
             PullSettings {
-                store: Arc::new(MemQueues(store.clone())),
+                store: Arc::new(MemQueues(store.clone(), None)),
                 scene: "s".into(),
                 node: "n".into(),
                 mode: PullMode::Shared,
             },
         )
+    }
+
+    /// An event too large for its store is dropped at push, the others
+    /// queued as ever (nothing is written that the store would refuse).
+    #[cfg(any(feature = "nats", feature = "kafka"))]
+    #[tokio::test]
+    async fn events_too_large_for_the_store_are_dropped_at_push() {
+        use super::super::DropReason;
+        let store = Arc::new(MemPull::default());
+        let small = event(1);
+        let limit = super::super::broker::stored_len(&small) + 10;
+        let q = NodeQueue::new_shared(
+            settings(100, WhenFull::Block),
+            Budget::new(1 << 20),
+            PullSettings {
+                store: Arc::new(MemQueues(store.clone(), Some(limit))),
+                scene: "s".into(),
+                node: "n".into(),
+                mode: PullMode::Shared,
+            },
+        );
+        let big = DataEvent {
+            body: vec![b'x'; 64].into(),
+            attempt: 1,
+            ..Default::default()
+        };
+        let (pushed, ticket) = q.push_tracked(big, 64).await;
+        assert_eq!(
+            (pushed, ticket),
+            (Pushed::Dropped(DropReason::TooLargeForStore), None)
+        );
+        let (pushed, ticket) = q.push_tracked(small, 1).await;
+        assert_eq!(pushed, Pushed::Queued);
+        assert!(q.committed(ticket.unwrap()).await);
+        assert_eq!(body(&pop(&q).await), "1");
+        assert_eq!(
+            q.counters
+                .dropped_oversized
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        q.finish(false).await;
     }
 
     fn event(n: u32) -> DataEvent {
@@ -1918,6 +2099,58 @@ mod tests {
             }),
             0
         );
+    }
+
+    /// A replica idle long enough to poll seldom leases at once when
+    /// another instance nudges it about rows it appended.
+    #[tokio::test]
+    async fn a_nudge_wakes_an_idle_replica() {
+        let store = Arc::new(MemPull::default());
+        let replica = NodeQueue::new_shared(
+            settings(100, WhenFull::Block),
+            Budget::new(1 << 20),
+            PullSettings {
+                store: Arc::new(MemQueues(store.clone(), None)),
+                scene: "nudged-scene".into(),
+                node: "n".into(),
+                mode: PullMode::Shared,
+            },
+        );
+        let waiting = {
+            let replica = replica.clone();
+            tokio::spawn(async move { replica.pop().await })
+        };
+        // Its polls back off: after 3 s the next is 2 s away (at 5.1 s).
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        // Another instance's append: nothing local wakes it.
+        let place = store
+            .open_pull("nudged-scene", "n", &PullMode::Shared)
+            .await
+            .unwrap();
+        let e = event(1);
+        store
+            .append(
+                place,
+                vec![NewRow {
+                    enqueue_time: 0,
+                    size: 1,
+                    header: super::super::codec::encode_header(&e),
+                    event: e.body.to_vec(),
+                    attempt: 1,
+                    part: 0,
+                }],
+            )
+            .await
+            .unwrap();
+        nudged("nudged-scene", "n");
+        let got = tokio::time::timeout(Duration::from_millis(500), waiting)
+            .await
+            .expect("leased at once, not at the next poll")
+            .unwrap()
+            .expect("open");
+        assert_eq!(body(&got), "1");
+        replica.delivered(got);
+        replica.finish(false).await;
     }
 
     #[tokio::test]

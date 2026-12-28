@@ -11,6 +11,7 @@ export const FIELD_TYPES = [
   'STRING', 'BOOL', 'I32', 'I64', 'U32', 'U64', 'F32', 'F64', 'DATETIME', 'BYTES',
   'OBJECT', 'ARRAY', 'MAP',
   'PACKED_F32', 'PACKED_F64', 'PACKED_I32', 'PACKED_I64', 'PACKED_U32', 'PACKED_U64',
+  'BLOB_REF',
 ] as const;
 export type FieldType = (typeof FIELD_TYPES)[number];
 

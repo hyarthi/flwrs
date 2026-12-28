@@ -9,7 +9,7 @@ pub mod codec;
 
 use super::columns::Column;
 use super::params::{self, ParamRef, Placeholders};
-use super::{Credentials, Described, PostgresConfig, SqlError, TlsMode};
+use super::{Credentials, Described, PostgresConfig, SqlError, TlsMode, bounded};
 use codec::{Param, check_param, field_of};
 use deadpool_postgres::{
     GenericClient, Manager, ManagerConfig, Object, Pool, RecyclingMethod, Runtime,
@@ -35,13 +35,25 @@ pub fn error(e: &tokio_postgres::Error) -> SqlError {
         return SqlError::retryable(format!("the connection: {e}"));
     };
     let code = db.code().code();
-    let retryable = retryable_code(code);
+    // Not a passing problem: a pooler that doesn't take what we send at
+    // start-up won't take it next time.
+    let refused_option = code == "08P01" && db.message().contains("unsupported startup parameter");
+    let retryable = retryable_code(code) && !refused_option;
     let mut message = format!("{} ({code})", db.message());
     if let Some(detail) = db.detail() {
         message.push_str(&format!(": {detail}"));
     }
     if let Some(hint) = db.hint() {
         message.push_str(&format!(" (hint: {hint})"));
+    }
+    if refused_option {
+        message.push_str(
+            ": a pooler such as PgBouncer: turn on the connection's pooler setting (and leave start-up options it doesn't know out of the URL)",
+        );
+    } else if matches!(code, "26000" | "42P05") {
+        message.push_str(
+            ": behind PgBouncer, prepared statements need version 1.21 or newer and max_prepared_statements above 0",
+        );
     }
     SqlError { message, retryable }
 }
@@ -66,15 +78,46 @@ fn pool_error(e: deadpool_postgres::PoolError) -> SqlError {
     }
 }
 
+fn connect_timeout(config: &PostgresConfig) -> Duration {
+    Duration::from_millis(config.connect_timeout_ms.unwrap_or(10_000))
+}
+
+/// In ms; 0: none.
+fn statement_timeout(config: &PostgresConfig) -> u64 {
+    config.statement_timeout_ms.unwrap_or(30_000)
+}
+
 /// A pool of connections to one server.
 pub struct Postgres {
     pool: Pool,
     label: String,
-    /// What a connection of its own (LISTEN) is opened with.
-    direct: (
-        tokio_postgres::Config,
-        Option<tokio_postgres_rustls::MakeRustlsConnect>,
-    ),
+    /// What a connection of its own (LISTEN) is opened with (`None`: only
+    /// a pooler is known).
+    direct: Option<Opener>,
+    /// Behind a pooler: the statement timeout, kept here.
+    own_timeout: Option<Duration>,
+    tls: Option<tokio_postgres_rustls::MakeRustlsConnect>,
+}
+
+/// What a connection is opened with.
+type Opener = (
+    tokio_postgres::Config,
+    Option<tokio_postgres_rustls::MakeRustlsConnect>,
+);
+
+/// Stops the statement a connection runs ([`Postgres::watch`]).
+pub(crate) struct Watch {
+    token: tokio_postgres::CancelToken,
+    tls: Option<tokio_postgres_rustls::MakeRustlsConnect>,
+}
+
+impl Watch {
+    pub(crate) async fn stop(self) {
+        let _ = match self.tls {
+            None => self.token.cancel_query(tokio_postgres::NoTls).await,
+            Some(tls) => self.token.cancel_query(tls).await,
+        };
+    }
 }
 
 impl Postgres {
@@ -92,23 +135,12 @@ impl Postgres {
     /// The pool, connecting when a connection is first asked for (a
     /// plugin starts while its database is down; its events wait).
     pub fn new(config: &PostgresConfig, credentials: &Credentials) -> Result<Self, SqlError> {
-        let mut pg: tokio_postgres::Config = config
-            .url
-            .parse()
-            .map_err(|e| SqlError::permanent(format!("connection.url: {e}")))?;
-        if let Some(password) = &credentials.password {
-            pg.password(password);
-        }
-        let connect_timeout = Duration::from_millis(config.connect_timeout_ms.unwrap_or(10_000));
-        pg.connect_timeout(connect_timeout)
-            .application_name(config.application_name.as_deref().unwrap_or("flwrs"));
-        let statement_timeout = config.statement_timeout_ms.unwrap_or(30_000);
-        // After the URL's own options (a search path, say), not instead.
-        let own = pg
-            .get_options()
-            .map(|o| format!("{o} "))
-            .unwrap_or_default();
-        pg.options(format!("{own}-c statement_timeout={statement_timeout}"));
+        let (pg, tls) = Self::opener(config, credentials)?;
+        let direct = match config.direct() {
+            Some(direct) if config.pooler => Some(Self::opener(&direct, credentials)?),
+            Some(_) => Some((pg.clone(), tls.clone())),
+            None => None,
+        };
         let hosts: Vec<String> = pg
             .get_hosts()
             .iter()
@@ -126,35 +158,66 @@ impl Postgres {
         let manager_config = ManagerConfig {
             recycling_method: RecyclingMethod::Fast,
         };
-        let (manager, direct) = match config.tls {
-            TlsMode::Disable => {
-                pg.ssl_mode(tokio_postgres::config::SslMode::Disable);
-                (
-                    Manager::from_config(pg.clone(), tokio_postgres::NoTls, manager_config),
-                    (pg, None),
-                )
-            }
-            TlsMode::VerifyFull => {
-                pg.ssl_mode(tokio_postgres::config::SslMode::Require);
-                let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config(credentials)?);
-                (
-                    Manager::from_config(pg.clone(), tls.clone(), manager_config),
-                    (pg, Some(tls)),
-                )
-            }
+        let manager = match &tls {
+            None => Manager::from_config(pg, tokio_postgres::NoTls, manager_config),
+            Some(tls) => Manager::from_config(pg, tls.clone(), manager_config),
         };
         let pool = Pool::builder(manager)
             .max_size(config.max_connections.unwrap_or(4).max(1))
             .wait_timeout(Some(WAIT_TIMEOUT))
-            .create_timeout(Some(connect_timeout))
+            .create_timeout(Some(connect_timeout(config)))
             .runtime(Runtime::Tokio1)
             .build()
             .map_err(|e| SqlError::permanent(e.to_string()))?;
+        let own_timeout = Some(statement_timeout(config))
+            .filter(|ms| config.pooler && *ms > 0)
+            .map(Duration::from_millis);
         Ok(Postgres {
             pool,
             label,
             direct,
+            own_timeout,
+            tls,
         })
+    }
+
+    /// What `config`'s connections are opened with.
+    fn opener(config: &PostgresConfig, credentials: &Credentials) -> Result<Opener, SqlError> {
+        let mut pg: tokio_postgres::Config = config
+            .url
+            .parse()
+            .map_err(|e| SqlError::permanent(format!("connection.url: {e}")))?;
+        if let Some(password) = &credentials.password {
+            pg.password(password);
+        }
+        pg.connect_timeout(connect_timeout(config))
+            .application_name(config.application_name.as_deref().unwrap_or("flwrs"));
+        // A pooler refuses it (its server connections are shared): kept
+        // here then.
+        if !config.pooler {
+            // After the URL's own options (a search path, say), not instead.
+            let own = pg
+                .get_options()
+                .map(|o| format!("{o} "))
+                .unwrap_or_default();
+            pg.options(format!(
+                "{own}-c statement_timeout={}",
+                statement_timeout(config)
+            ));
+        }
+        let tls = match config.tls {
+            TlsMode::Disable => {
+                pg.ssl_mode(tokio_postgres::config::SslMode::Disable);
+                None
+            }
+            TlsMode::VerifyFull => {
+                pg.ssl_mode(tokio_postgres::config::SslMode::Require);
+                Some(tokio_postgres_rustls::MakeRustlsConnect::new(tls_config(
+                    credentials,
+                )?))
+            }
+        };
+        Ok((pg, tls))
     }
 
     /// Where it connects to, for logs.
@@ -166,7 +229,9 @@ impl Postgres {
     /// (`LISTEN`): their notifications, in order, until it breaks.
     pub async fn listen(&self, channels: &[String]) -> Result<Listener, SqlError> {
         let (tx, rx) = tokio::sync::mpsc::channel(LISTEN_BUFFER);
-        let (config, tls) = &self.direct;
+        let Some((config, tls)) = &self.direct else {
+            return Err(SqlError::permanent(super::needs_direct("LISTEN")));
+        };
         let client = match tls {
             None => {
                 let (client, conn) = config
@@ -192,7 +257,51 @@ impl Postgres {
         })
     }
 
-    /// A pooled connection.
+    /// The statement timeout, when it's kept here.
+    pub(crate) fn own_timeout(&self) -> Option<Duration> {
+        self.own_timeout
+    }
+
+    pub(crate) fn watch(&self, client: &Object) -> Watch {
+        Watch {
+            token: client.cancel_token(),
+            tls: self.tls.clone(),
+        }
+    }
+
+    /// Closes a connection instead of giving it back to the pool.
+    pub(crate) async fn close(&self, client: Object) {
+        drop(Object::take(client));
+    }
+
+    pub(crate) async fn lease(&self) -> Result<Object, SqlError> {
+        self.client().await
+    }
+
+    /// Rows of `sql` with `params` ([`query`]), within the statement
+    /// timeout.
+    pub async fn query(&self, sql: &str, params: &[Param]) -> Result<Vec<Vec<Value>>, SqlError> {
+        bounded!(self, 1, |c| query(&c, sql, params))
+    }
+
+    /// `sql` with `params`: the rows it changed ([`execute`]).
+    pub async fn execute(&self, sql: &str, params: &[Param]) -> Result<u64, SqlError> {
+        bounded!(self, 1, |c| execute(&c, sql, params))
+    }
+
+    /// `sql` once per parameter list, in one transaction.
+    pub async fn execute_all(&self, sql: &str, batch: Vec<Vec<Param>>) -> Result<(), SqlError> {
+        bounded!(self, batch.len() + 2, |c| async {
+            let tx = c.transaction().await.map_err(|e| error(&e))?;
+            for params in &batch {
+                execute(&tx, sql, params).await?;
+            }
+            tx.commit().await.map_err(|e| error(&e))
+        })
+    }
+
+    /// A pooled connection (behind a pooler, what runs on it has no
+    /// statement timeout).
     pub async fn client(&self) -> Result<Object, SqlError> {
         self.pool.get().await.map_err(pool_error)
     }
@@ -507,10 +616,12 @@ pub fn drop_later(config: &PostgresConfig, name: &str) -> super::testing::Cleanu
     })
 }
 
-/// Tests: the server `FLWRS_TEST_POSTGRES` names (plain TCP unless the URL
+/// Tests: the server `FLWRS_TEST_POSTGRES` names, through a pooler when
+/// `FLWRS_TEST_POSTGRES_DIRECT` names the server itself (plain TCP unless the URL
 /// says `sslmode=require`), if set.
 pub fn test_config() -> Option<PostgresConfig> {
     let url = std::env::var("FLWRS_TEST_POSTGRES").ok()?;
+    let direct_url = std::env::var("FLWRS_TEST_POSTGRES_DIRECT").ok();
     Some(PostgresConfig {
         tls: if url.contains("sslmode=require") {
             TlsMode::VerifyFull
@@ -522,6 +633,8 @@ pub fn test_config() -> Option<PostgresConfig> {
         connect_timeout_ms: Some(5_000),
         statement_timeout_ms: None,
         application_name: None,
+        pooler: direct_url.is_some(),
+        direct_url,
     })
 }
 

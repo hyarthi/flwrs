@@ -1,0 +1,5 @@
+{
+  "dir": "${dir}",
+  "keep_blobs": false,
+  "in_schema": { "fields": [{ "key": "file", "type": "BLOB_REF" }, { "key": "n", "type": "I32" }] }
+}

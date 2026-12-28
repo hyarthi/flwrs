@@ -32,6 +32,15 @@
       "type": "boolean",
       "x-flwrs-order": 40
     },
+    "binary_as": {
+      "default": "bytes",
+      "description": "How the node's binary fields (file contents, bodies, documents) are declared and made: bytes inside the event, or a blob: a reference to the bytes in the server's blob store, read only where they're used. Large values travel better as blobs. Either is taken as input.",
+      "enum": ["bytes", "blob"],
+      "title": "Binary values as",
+      "type": "string",
+      "x-flwrs-group": "Advanced",
+      "x-flwrs-order": 42
+    },
     "bucket": {
       "description": "kv, object: the KV bucket or object store written to.",
       "minLength": 1,

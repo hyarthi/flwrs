@@ -123,10 +123,7 @@ impl Database {
         let _ = columns;
         match self {
             #[cfg(feature = "sql-postgres")]
-            Database::Postgres(pg) => {
-                let client = pg.client().await?;
-                postgres::query(&client, sql, &into_params(params)).await
-            }
+            Database::Postgres(pg) => pg.query(sql, &into_params(params)).await,
             #[cfg(feature = "sql-sqlite")]
             Database::Sqlite(lite) => lite.query(sql, params, columns.clone()).await,
             #[cfg(feature = "sql-mysql")]
@@ -138,10 +135,7 @@ impl Database {
     pub async fn execute(&self, sql: &str, params: Vec<Value>) -> Result<u64, SqlError> {
         match self {
             #[cfg(feature = "sql-postgres")]
-            Database::Postgres(pg) => {
-                let client = pg.client().await?;
-                postgres::execute(&client, sql, &into_params(params)).await
-            }
+            Database::Postgres(pg) => pg.execute(sql, &into_params(params)).await,
             #[cfg(feature = "sql-sqlite")]
             Database::Sqlite(lite) => lite.execute(sql, params).await,
             #[cfg(feature = "sql-mysql")]
@@ -155,15 +149,8 @@ impl Database {
         match self {
             #[cfg(feature = "sql-postgres")]
             Database::Postgres(pg) => {
-                let mut client = pg.client().await?;
-                let tx = client
-                    .transaction()
+                pg.execute_all(sql, batch.into_iter().map(into_params).collect())
                     .await
-                    .map_err(|e| postgres::error(&e))?;
-                for params in batch {
-                    postgres::execute(&tx, sql, &into_params(params)).await?;
-                }
-                tx.commit().await.map_err(|e| postgres::error(&e))
             }
             #[cfg(feature = "sql-sqlite")]
             Database::Sqlite(lite) => lite.execute_all(sql, batch).await,

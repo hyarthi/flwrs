@@ -36,7 +36,8 @@ struct Db {
 
 impl Db {
     async fn new() -> Option<Db> {
-        let Some(config) = test_config() else {
+        // (The test files name no pooler.)
+        let Some(config) = test_config().and_then(|c| c.direct()) else {
             eprintln!("FLWRS_TEST_POSTGRES isn't set: skipped");
             return None;
         };
@@ -287,6 +288,8 @@ async fn behaves_with_mysql() {
             max_connections: None,
             connect_timeout_ms: None,
             statement_timeout_ms: None,
+            pooler: false,
+            direct_url: None,
         };
         let db = flwrs_plugin_kit::sql::mysql::Mysql::connect(
             &config,

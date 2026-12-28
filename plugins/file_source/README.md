@@ -67,12 +67,21 @@ state](../../docs/plugins.md#where-a-node-keeps-its-state)).
 | `read` | One event per | Fields |
 |---|---|---|
 | `metadata` | file | the common fields |
-| `content` (default) | file | `content`: BYTES, or STRING with `as_text`; files over `max_content_bytes` (8 MiB) are errors |
+| `content` (default) | file | `content`: BYTES (a BLOB_REF with `binary_as: blob`), or STRING with `as_text`; files over `max_content_bytes` (8 MiB) are errors |
 | `lines` | line | `line` (without `\n` / `\r\n`), `line_number` (from 1) |
 | `records` | record | `record` (an object, typed by the out schema), `record_index` (from 0) |
 
 Every event has `event_type` (`file`, `line`, `record`, `error`, `run_end`),
 `path` (below the root), `name`, `size`, `modify_time`, and the run's fields.
+
+**Content as blobs**: with `binary_as: blob` the content goes into the
+server's blob store and the event carries a reference to it (`BLOB_REF`),
+which the nodes after it read only where they use the bytes, so a large file
+doesn't travel in the event (or wait in queues) on the way. A local file goes
+into the store straight from the file, never whole in the plugin's memory;
+an object store's file is read as with `bytes`, then stored. Either way
+`max_content_bytes` applies (raise it for large files: with blobs the hub's
+event size limit doesn't). `as_text` keeps STRING content (no `binary_as`).
 
 **Lines** follow files as they grow: each look reads what was added since.
 A file that was replaced (its first bytes differ) or cut short is read from
@@ -125,7 +134,9 @@ large) is logged and passed over (`skip`, the default), or named in an event
 with `event_type: error` and `error` (`emit`). Either way it's tried again
 once it changes. With `emit`, a record that doesn't fit the record schema is
 an error event too (else it's logged and passed over). Errors that may pass
-(a full disk, an I/O error) end the run instead, and it's tried again.
+(a full disk, an I/O error, a blob that can't be stored because of the
+connection to the server) end the run instead, and it's tried again; a blob
+the server refuses (too large, no store) is an error of the file.
 
 Delivery is **at least once**: up to `max_in_flight` (256) events are in
 flight, and how far a file was read is recorded (about once a second) up to

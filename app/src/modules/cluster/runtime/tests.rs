@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicBool;
 struct Fake {
     /// Another live incarnation holds the id.
     held_by: Mutex<Option<String>>,
-    /// Renewals (and acquisitions) never answer.
+    /// Heartbeats (which keep the leases) and acquisitions never answer.
     hang_renew: AtomicBool,
     /// Heartbeats say the id was taken.
     replaced: AtomicBool,
@@ -32,8 +32,17 @@ struct Fake {
     assignments: Mutex<Vec<Assignment>>,
     /// Leases held elsewhere (acquisitions refused).
     taken: Mutex<BTreeSet<String>>,
+    /// Members other than the one tested.
+    others: Mutex<Vec<MemberRow>>,
+    /// Whom leases were handed to.
+    handed: Mutex<Vec<String>>,
     /// Leases released, in order.
     released: Mutex<Vec<String>>,
+    /// A change log (`None`: none, so every read finds a gap).
+    log: Mutex<Option<Vec<super::super::backbone::ChangeRow>>>,
+    /// Whole reads of the assignments, and reads of some.
+    assignment_reads: AtomicU64,
+    some_assignment_reads: AtomicU64,
     /// Where the test opens and closes conditions.
     conditions_tx: Mutex<Option<tokio::sync::watch::Sender<BTreeMap<String, String>>>>,
 }
@@ -58,6 +67,60 @@ impl Fake {
 
 #[async_trait::async_trait]
 impl Backbone for Fake {
+    // No log: every read finds a gap, so everything is read each time.
+    async fn changes_since(
+        &self,
+        after: i64,
+        limit: u32,
+    ) -> Result<super::super::backbone::ChangeTail, StoreError> {
+        self.check()?;
+        let version = self.version.load(Ordering::SeqCst) as i64;
+        let Some(log) = &*self.log.lock() else {
+            return Ok(super::super::backbone::ChangeTail {
+                rows: vec![],
+                floor: None,
+                version,
+            });
+        };
+        Ok(super::super::backbone::ChangeTail {
+            rows: log
+                .iter()
+                .filter(|r| r.version > after && r.version <= after + limit as i64)
+                .cloned()
+                .collect(),
+            floor: log.first().map(|r| r.version),
+            version,
+        })
+    }
+    async fn note(&self, _: &[super::super::backbone::Logged<'_>]) -> Result<i64, StoreError> {
+        self.check()?;
+        Ok(self.bump())
+    }
+    async fn prune_changes(&self, _: Duration) -> Result<u64, StoreError> {
+        Ok(0)
+    }
+    async fn members_of(
+        &self,
+        ids: &[String],
+        ttl: Duration,
+    ) -> Result<Vec<MemberRow>, StoreError> {
+        Ok(self
+            .members(ttl)
+            .await?
+            .into_iter()
+            .filter(|m| ids.contains(&m.id))
+            .collect())
+    }
+    async fn assignments_of(&self, ids: &[String]) -> Result<Vec<Assignment>, StoreError> {
+        self.some_assignment_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(self
+            .assignments
+            .lock()
+            .clone()
+            .into_iter()
+            .filter(|a| ids.contains(&a.scene_id))
+            .collect())
+    }
     async fn join(&self, m: &Member, _: Duration) -> Result<Joined, StoreError> {
         self.check()?;
         if let Some(incarnation) = self.held_by.lock().clone() {
@@ -71,7 +134,10 @@ impl Backbone for Fake {
             version: self.bump(),
         })
     }
-    async fn heartbeat(&self, _: &str, _: &str) -> Result<bool, StoreError> {
+    async fn heartbeat(&self, _: &str, _: &str, _: Duration) -> Result<bool, StoreError> {
+        if self.hang_renew.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         self.check()?;
         Ok(!self.replaced.swap(false, Ordering::SeqCst))
     }
@@ -99,22 +165,28 @@ impl Backbone for Fake {
         self.check()?;
         // Its own row once a test drains it (none before: nothing else
         // here reads them).
-        let Some(&draining) = self.drains.lock().last() else {
+        let others = self.others.lock().clone();
+        let draining = self.drains.lock().last().copied();
+        if draining.is_none() && others.is_empty() {
             return Ok(vec![]);
-        };
+        }
+        let draining = draining.unwrap_or_default();
         let incarnation = self.joins.lock().last().cloned().unwrap_or_default();
-        Ok(vec![MemberRow {
+        let capabilities = self.capabilities.lock().last().cloned();
+        let mut members = vec![MemberRow {
             id: "me".into(),
             incarnation,
             state: if draining { "draining" } else { "active" }.into(),
             alive: true,
             addresses: serde_json::json!({}),
             labels: serde_json::json!({}),
-            capabilities: serde_json::json!({}),
+            capabilities: capabilities.unwrap_or_else(|| serde_json::json!({})),
             join_time: String::new(),
             heartbeat_time: String::new(),
             heartbeat_age_ms: 0,
-        }])
+        }];
+        members.extend(others);
+        Ok(members)
     }
     async fn version(&self) -> Result<i64, StoreError> {
         self.check()?;
@@ -142,20 +214,6 @@ impl Backbone for Fake {
             epoch: 1,
             version: Some(self.bump()),
         }))
-    }
-    async fn renew(
-        &self,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: i64,
-        _: Duration,
-    ) -> Result<bool, StoreError> {
-        if self.hang_renew.load(Ordering::SeqCst) {
-            std::future::pending::<()>().await;
-        }
-        self.check()?;
-        Ok(true)
     }
     async fn acquire_slots(
         &self,
@@ -202,6 +260,7 @@ impl Backbone for Fake {
         Ok(0)
     }
     async fn assignments(&self) -> Result<Vec<Assignment>, StoreError> {
+        self.assignment_reads.fetch_add(1, Ordering::SeqCst);
         self.check()?;
         Ok(self.assignments.lock().clone())
     }
@@ -225,6 +284,19 @@ impl Backbone for Fake {
     async fn holder(&self, _: &str) -> Result<Option<Holder>, StoreError> {
         self.check()?;
         Ok(None)
+    }
+    async fn hand_over(
+        &self,
+        resource: &str,
+        _: &str,
+        _: &str,
+        _: i64,
+        to: &str,
+    ) -> Result<Option<i64>, StoreError> {
+        self.check()?;
+        self.taken.lock().insert(resource.into());
+        self.handed.lock().push(to.into());
+        Ok(Some(self.bump()))
     }
     async fn report(&self, _: &str, _: &str, kind: &str, message: &str) -> Result<(), StoreError> {
         self.check()?;
@@ -270,8 +342,9 @@ impl Backbone for Fake {
         _: &str,
         _: &str,
         _: &serde_json::Value,
-    ) -> Result<(), StoreError> {
-        Ok(())
+        _: &super::super::backbone::SceneReports,
+    ) -> Result<bool, StoreError> {
+        Ok(true)
     }
     async fn status_reports(
         &self,
@@ -348,10 +421,19 @@ impl Backbone for Fake {
 const TTL: Duration = Duration::from_secs(15);
 
 async fn start(fake: Arc<Fake>) -> (Arc<Runtime>, CancellationToken, tokio::task::JoinHandle<()>) {
+    start_as(fake, AssignerRole::Allow).await
+}
+
+async fn start_as(
+    fake: Arc<Fake>,
+    assigner: AssignerRole,
+) -> (Arc<Runtime>, CancellationToken, tokio::task::JoinHandle<()>) {
     let settings = ClusterSettings {
         instance_id: "me".into(),
         secret: b"0123456789abcdef".to_vec(),
         labels: BTreeMap::new(),
+        env_labels: BTreeMap::new(),
+        labels_file: None,
         taints: vec![],
         lease_ttl: TTL,
         renew_every: Duration::from_secs(5),
@@ -370,6 +452,8 @@ async fn start(fake: Arc<Fake>) -> (Arc<Runtime>, CancellationToken, tokio::task
             max_upload_cache_bytes: None,
         },
         remote_plugins: Default::default(),
+        assigner,
+        assigner_reserve: 0.0,
         capacity: Default::default(),
         rebalance: super::super::config::RebalanceConfig::default()
             .resolve(&mut vec![])
@@ -427,6 +511,66 @@ async fn joins_takes_the_assigner_role_and_leaves() {
     assert_eq!(*fake.left.lock(), vec![rt.status().incarnation]);
     // Drained before leaving.
     assert_eq!(*fake.drains.lock(), vec![true]);
+}
+
+fn other(id: &str, capabilities: serde_json::Value) -> MemberRow {
+    MemberRow {
+        id: id.into(),
+        incarnation: format!("{id}1"),
+        state: "active".into(),
+        alive: true,
+        addresses: serde_json::json!({}),
+        labels: serde_json::json!({}),
+        capabilities,
+        join_time: String::new(),
+        heartbeat_time: String::new(),
+        heartbeat_age_ms: 0,
+    }
+}
+
+/// The role goes to a plainer instance once that has been live for five
+/// minutes, and not before.
+#[tokio::test(start_paused = true)]
+async fn the_role_is_handed_to_a_plainer_instance() {
+    let fake = Arc::new(Fake::default());
+    let (rt, stop, task) = start(fake.clone()).await;
+    until("assigner", || rt.status().assigner).await;
+    let gpu = serde_json::json!({"os": "linux", "arch": "x86_64", "accelerators": {"cuda": "12"}});
+    let caps = fake.caps_tx.lock().clone().unwrap();
+    caps.send(gpu).unwrap();
+    let plain = serde_json::json!({"os": "linux", "arch": "x86_64"});
+    fake.others.lock().push(other("plain", plain));
+    tokio::time::sleep(Duration::from_secs(280)).await;
+    assert!(rt.status().assigner, "not live long enough");
+    until("handed over", || !rt.status().assigner).await;
+    assert_eq!(*fake.handed.lock(), vec!["plain".to_string()]);
+    assert_eq!(rt.counters.leases_lost.load(Ordering::Relaxed), 0);
+    stop.cancel();
+    task.await.unwrap();
+}
+
+/// `avoid` leaves a free role to an instance that allows it, and takes it
+/// when there's none; `never` never does.
+#[tokio::test(start_paused = true)]
+async fn the_role_is_avoided_or_refused() {
+    let plain = serde_json::json!({"os": "linux", "arch": "x86_64"});
+    let fake = Arc::new(Fake::default());
+    fake.others.lock().push(other("plain", plain));
+    let (rt, stop, task) = start_as(fake.clone(), AssignerRole::Avoid).await;
+    until("active", || rt.ready()).await;
+    tokio::time::sleep(TTL * 2).await;
+    assert!(!rt.status().assigner);
+    fake.others.lock()[0].alive = false;
+    until("assigner", || rt.status().assigner).await;
+    stop.cancel();
+    task.await.unwrap();
+
+    let (rt, stop, task) = start_as(Arc::new(Fake::default()), AssignerRole::Never).await;
+    until("active", || rt.ready()).await;
+    tokio::time::sleep(TTL * 2).await;
+    assert!(!rt.status().assigner);
+    stop.cancel();
+    task.await.unwrap();
 }
 
 /// Its row drained (by any instance's API) and undrained: its status
@@ -629,23 +773,47 @@ async fn an_outage_is_recorded_once_the_database_is_back() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_feed_is_read_and_a_local_commit_reads_it_at_once() {
+async fn a_local_commit_reads_only_what_the_log_names_at_once() {
     let fake = Arc::new(Fake::default());
-    fake.feed.lock().insert("scenes".into(), 1);
+    // Not the assigner (which reads everything every time).
+    fake.taken.lock().insert(ASSIGNER.into());
+    *fake.log.lock() = Some(vec![]);
+    assign_to(&fake, &[("s1", "other"), ("s2", "other")]);
     let (rt, stop, task) = start(fake.clone()).await;
-    let mut feed = rt.feed();
     until("active", || rt.ready()).await;
-    until("read", || feed.borrow().get("scenes") == Some(&1)).await;
-    // A commit here: read again well before the next check.
-    fake.feed.lock().insert("scenes".into(), 2);
-    fake.bump();
-    feed.borrow_and_update();
+    until("read", || rt.assignments().len() == 2).await;
+    let whole = fake.assignment_reads.load(Ordering::SeqCst);
+    // A change logged: s1 moves here.
+    assign_to(&fake, &[("s1", "me"), ("s2", "other")]);
+    let version = fake.bump();
+    fake.log
+        .lock()
+        .as_mut()
+        .unwrap()
+        .push(super::super::backbone::ChangeRow {
+            version,
+            topic: "assignment".into(),
+            item: Some("s1".into()),
+        });
+    let mut assignments = rt.assignments_watch();
+    assignments.borrow_and_update();
     rt.committed();
-    tokio::time::timeout(Duration::from_secs(1), feed.changed())
+    tokio::time::timeout(Duration::from_secs(1), assignments.changed())
         .await
         .expect("read at once")
         .unwrap();
-    assert_eq!(feed.borrow().get("scenes"), Some(&2));
+    let s1 = rt
+        .assignments()
+        .into_iter()
+        .find(|a| a.scene_id == "s1")
+        .unwrap();
+    assert_eq!(s1.instance_id.as_deref(), Some("me"));
+    assert_eq!(
+        fake.assignment_reads.load(Ordering::SeqCst),
+        whole,
+        "only the logged scene is read"
+    );
+    assert!(fake.some_assignment_reads.load(Ordering::SeqCst) >= 1);
     stop.cancel();
     task.await.unwrap();
 }
@@ -789,4 +957,35 @@ async fn at_shutdown_every_scene_lease_goes_once_the_director_has_stopped() {
     released.sort();
     assert_eq!(released, ["scene/s1/0-1", "scene/s2/0-1"]);
     assert_eq!(fake.left.lock().len(), 1);
+}
+
+/// Leases and assignments are looked up by name: in whatever order the
+/// database lists them, and never another scene's whose id starts alike.
+#[tokio::test(start_paused = true)]
+async fn scenes_with_similar_ids_are_told_apart() {
+    let fake = Arc::new(Fake::default());
+    assign_to(&fake, &[("s2", "other"), ("s10", "me"), ("s1", "me")]);
+    // s1's lease is still another's; s10's isn't.
+    fake.taken.lock().insert("scene/s1/0-1".into());
+    let (rt, stop, task) = start(fake.clone()).await;
+    let owned = rt.owned();
+    let ids = || owned.borrow().keys().cloned().collect::<Vec<_>>();
+    until("s10 owned", || ids() == ["s10"]).await;
+    let host = |id: &str| rt.assignment_of(id).and_then(|a| a.instance_id);
+    assert_eq!(host("s1").as_deref(), Some("me"));
+    assert_eq!(host("s10").as_deref(), Some("me"));
+    assert_eq!(host("s2").as_deref(), Some("other"));
+    assert_eq!(host("s"), None);
+    fake.taken.lock().clear();
+    until("both owned", || ids() == ["s1", "s10"]).await;
+    // One stopping leaves the other's lease alone.
+    assign_to(&fake, &[("s2", "other"), ("s10", "me"), ("s1", "other")]);
+    rt.committed();
+    until("s1 given up", || ids() == ["s10"]).await;
+    rt.stopped("s1");
+    until("s1 released", || *fake.released.lock() == ["scene/s1/0-1"]).await;
+    assert_eq!(ids(), ["s10"]);
+    stop.cancel();
+    rt.stopped(super::ALL_STOPPED);
+    task.await.unwrap();
 }

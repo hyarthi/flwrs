@@ -1,0 +1,7 @@
+name = "binary_as blob: a blob read, compressed into a new blob, decompressed from memory into another"
+launch_args = "blob.json"
+
+[[steps]]
+send = "payloads/blob.json"
+expect_ack = "ack"
+expect_outputs = [{ payload = "expected/blob.json", match = "subset" }]

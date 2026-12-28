@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 flwrs-plugin = { workspace = true, features = ["cli", "tls"] } # bootstrap args; TLS for remote use
+flwrs-plugin-kit = { workspace = true, features = ["binary"] } # bodies as bytes or blob references
 tokio.workspace = true
 clap.workspace = true
 log.workspace = true

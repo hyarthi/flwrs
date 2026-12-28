@@ -134,6 +134,12 @@ pub(super) enum Push {
 }
 
 impl DurableCore {
+    /// Its store's limit on an event ([`super::store::QueueBackend::max_event_bytes`]).
+    #[cfg(any(feature = "nats", feature = "kafka"))]
+    pub(super) fn store_limit(&self) -> Option<usize> {
+        self.settings.store.max_event_bytes()
+    }
+
     pub(super) fn backend(&self) -> Arc<dyn super::store::QueueBackend> {
         self.settings.store.clone()
     }
@@ -1001,6 +1007,7 @@ mod tests {
                 when_full: WhenFull::DropNewest,
                 block_timeout: Duration::from_millis(200),
                 max_evictions: None,
+                blob_over: None,
             },
             Budget::new(1 << 30),
             DurableSettings {
@@ -1244,6 +1251,7 @@ mod tests {
                 when_full: WhenFull::DropNewest,
                 block_timeout: Duration::from_millis(100),
                 max_evictions: None,
+                blob_over: None,
             },
             Budget::new(1 << 30),
             DurableSettings {
@@ -1346,6 +1354,7 @@ mod tests {
                 when_full: WhenFull::DropOldest,
                 block_timeout: Duration::from_millis(100),
                 max_evictions,
+                blob_over: None,
             },
             Budget::new(1 << 30),
             DurableSettings {
@@ -1576,6 +1585,7 @@ mod tests {
                 when_full: WhenFull::Block,
                 block_timeout: WAIT,
                 max_evictions: None,
+                blob_over: None,
             },
             Budget::new(1 << 30),
             DurableSettings {

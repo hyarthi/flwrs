@@ -77,6 +77,8 @@ export interface Instance {
   scenes_running: number;
   /** What it runs against its capacity (null: gone, or it advertises none). */
   load: InstanceLoad | null;
+  /** How old its last status report is (ms; instances write one every 10 s); absent before its first. */
+  report_age_ms?: number;
   /** Its taints in effect, and whether they were set through the API or come from its config. */
   taints: Taint[];
   taints_from: 'set' | 'config';
@@ -265,6 +267,23 @@ export const setTaints = (id: string, taints: Taint[] | null) =>
   api<Tainted>(`/cluster/instances/by-id/${encodeURIComponent(id)}/taints`, taints === null ? { method: 'DELETE' } : { method: 'PUT', json: { taints } });
 
 /** Closes an open issue (someone dealt with it); its kind's next occurrence opens a new one. */
+/** A refresh's outcome: the instances asked, and those that couldn't with why. */
+export interface Refreshed {
+  asked: string[];
+  failed: Record<string, string>;
+}
+
+/**
+ * Has an instance write its status now (instances write it every 10 s, and
+ * what's shown of the others is read from the cluster database).
+ */
+export const refreshInstance = (id: string) =>
+  api<Refreshed>(`/cluster/instances/by-id/${encodeURIComponent(id)}/refresh`, { method: 'POST' });
+
+/** The same for every instance running a scene. */
+export const refreshScene = (id: string) =>
+  api<Refreshed>(`/cluster/scenes/by-id/${encodeURIComponent(id)}/refresh`, { method: 'POST' });
+
 export const closeIssue = (id: number) =>
   api<{ id: number }>(`/cluster/issues/by-id/${id}/close`, { method: 'POST' });
 

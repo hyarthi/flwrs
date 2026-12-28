@@ -25,7 +25,8 @@
   import { fitRows } from '../lib/fitRows';
   import { RemotePaging } from '../lib/paging.svelte';
   import { openStream } from '../lib/stream.svelte';
-  import { age, capacityOf, cluster, getRebalance, instancePath, loadCluster, stateOf, type Instance, type Instances, type Issues, type Placements, type RebalanceView } from '../lib/cluster.svelte';
+  import RefreshButton from '../components/cluster/RefreshButton.svelte';
+  import { age, capacityOf, cluster, getRebalance, refreshInstance, instancePath, loadCluster, stateOf, type Instance, type Instances, type Issues, type Placements, type RebalanceView } from '../lib/cluster.svelte';
 
   let { tab }: { tab: 'instances' | 'scenes' | 'issues' | 'rebalance' } = $props();
 
@@ -148,7 +149,7 @@
         </div>
         <table class="table">
           <thead>
-            <tr><th>Instance</th><th>State</th><th>Labels and taints</th><th>Heartbeat</th><th>Scenes</th><th>Load</th><th><span class="sr-only">Actions</span></th></tr>
+            <tr><th>Instance</th><th>State</th><th>Labels and taints</th><th>Heartbeat</th><th title="Instances write their figures and scenes' states every 10 s">Last updated</th><th>Scenes</th><th>Load</th><th><span class="sr-only">Actions</span></th></tr>
           </thead>
           <tbody>
             {#each data.instances as i (i.id)}
@@ -175,6 +176,14 @@
                 </td>
                 <td class="small muted" title={i.heartbeat_time}>{age(i.heartbeat_age_ms)}</td>
                 <td class="small">
+                  {#if i.alive}
+                    <span class="reported">
+                      <span class="muted">{i.report_age_ms === undefined ? '—' : age(i.report_age_ms)}</span>
+                      <RefreshButton label={`Refresh ${i.id}'s figures`} refresh={() => refreshInstance(i.id)} />
+                    </span>
+                  {:else}<span class="muted">—</span>{/if}
+                </td>
+                <td class="small">
                   {i.scenes_running} running
                   {#if i.scenes_assigned !== i.scenes_running}<span class="muted">· {i.scenes_assigned} assigned</span>{/if}
                 </td>
@@ -191,7 +200,7 @@
                 </td>
               </tr>
             {:else}
-              <tr><td colspan="7" class="muted">No instance matches.</td></tr>
+              <tr><td colspan="8" class="muted">No instance matches.</td></tr>
             {/each}
           </tbody>
         </table>
@@ -291,6 +300,11 @@
 {/if}
 
 <style>
+  .reported {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+  }
   .rebalance {
     padding: var(--space-4);
   }

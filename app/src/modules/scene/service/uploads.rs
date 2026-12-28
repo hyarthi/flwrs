@@ -114,9 +114,7 @@ impl Service {
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
         let scene = conn.get_scene(scene_id).await.map_err(not_found("scene"))?;
-        if store == Store::Draft {
-            self.ensure_draft(&mut *conn, &scene).await?;
-        }
+        let (_, groups) = self.settings_of(&mut *conn, store, &scene).await?;
         let node: Node = conn
             .get_node(store, scene_id, node_id)
             .await
@@ -127,7 +125,7 @@ impl Service {
         // plugin has one): it runs on the new file first, and a failure
         // refuses the upload.
         let reconfigured = self
-            .configure_for_upload(&mut *conn, store, &node, name, incoming)
+            .configure_for_upload(&mut *conn, store, &node, name, incoming, &groups)
             .await?;
         let stored = self.files.files_dir.join(stored_name(name, &sha256));
         if !stored.exists() {
@@ -185,6 +183,7 @@ impl Service {
         node: &Node,
         name: &str,
         incoming: &Path,
+        groups: &[Group],
     ) -> Result<Option<PreparedNode>, ServiceError> {
         let remote = match node.config.launch {
             crate::modules::node_config::LaunchMode::Local => None,
@@ -231,6 +230,7 @@ impl Service {
                 &node.config.launch_args,
                 uploads,
                 remote.as_ref(),
+                groups,
             )
             .await;
         let configured = match ran {

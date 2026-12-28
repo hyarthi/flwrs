@@ -1,0 +1,6 @@
+{
+  "bootstrap": "${bootstrap}",
+  "allowed_topics": ["${topic}"],
+  "key_as_text": true,
+  "binary_as": "blob"
+}

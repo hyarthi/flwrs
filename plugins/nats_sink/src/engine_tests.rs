@@ -85,6 +85,46 @@ async fn subjects_named_by_events_must_be_allowed() {
     assert!(later.retry, "{later:?}");
 }
 
+#[tokio::test]
+async fn blobs_are_read_before_sending() {
+    let settings = Form::parse(&json!({
+        "url": "nats://127.0.0.1:1", "mode": "object", "bucket": "b", "binary_as": "blob"
+    }))
+    .unwrap()
+    .check()
+    .unwrap();
+    let client = settings
+        .connection
+        .connect(
+            std::path::Path::new("."),
+            &Secrets::default(),
+            "test",
+            kit::Start::Background,
+        )
+        .await
+        .unwrap();
+    let e = Engine::new(settings, client, None);
+    let blob = Value::Object(vec![
+        ("name".into(), Value::String("o".into())),
+        (
+            "data".into(),
+            Value::Blob(BlobRef {
+                id: "b1".into(),
+                size: 3,
+                ..Default::default()
+            }),
+        ),
+    ])
+    .into_payload()
+    .unwrap();
+    // No hub to read it from (the plugin stopping): refused, never sent empty.
+    let refused = e.deliver("1", &blob).await.unwrap_err();
+    assert!(
+        refused.message.starts_with("data: blob:") && !refused.retry,
+        "{refused:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn failures_are_sorted() {
     let Some(url) = kit::test_url() else { return };

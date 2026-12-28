@@ -170,6 +170,8 @@ async fn requests_are_answered_and_survive_a_reconnect() {
         max_unacked: 16,
         fence: 7,
         max_unacked_bytes: 0,
+        max_event_bytes: 0,
+        blob_fallback: false,
     })
     .await;
     assert_eq!(within(fence.changed(0)).await.unwrap(), 7);

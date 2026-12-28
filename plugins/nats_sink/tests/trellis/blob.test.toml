@@ -1,0 +1,8 @@
+# Data declared as blobs (`binary_as: blob`): read from the hub's store and
+# published (tests/trellis.rs checks what a subscriber received).
+name = "publishes blobs"
+launch_args = "blob.json"
+
+[[steps]]
+send = "payloads/blob.json"
+expect_ack = "ack"

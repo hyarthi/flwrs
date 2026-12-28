@@ -145,6 +145,14 @@ mod package_tests {
         );
     }
 
+    /// `binary_as` is the kit's setting.
+    #[test]
+    fn binary_as_is_the_kits() {
+        let mut ours = json("schema/launch_args.json")["properties"]["binary_as"].clone();
+        ours.as_object_mut().unwrap().remove("x-flwrs-order");
+        assert_eq!(ours, flwrs_plugin_kit::binary::BinaryAs::schema_property());
+    }
+
     #[test]
     fn launch_args_schema_matches_the_cli() {
         let manifest: Manifest = serde_json::from_value(json("manifest.json")).unwrap();

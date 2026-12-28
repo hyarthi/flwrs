@@ -1,0 +1,22 @@
+{
+  "steps": [
+    {
+      "op": "compress",
+      "input": "data",
+      "output": "packed",
+      "algorithm": "gzip"
+    },
+    {
+      "op": "decompress",
+      "input": "packed",
+      "output": "unpacked",
+      "algorithm": "gzip"
+    },
+    {
+      "op": "hash",
+      "input": "data",
+      "output": "sha"
+    }
+  ],
+  "binary_as": "blob"
+}

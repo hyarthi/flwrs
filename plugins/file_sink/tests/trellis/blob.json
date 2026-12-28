@@ -1,0 +1,5 @@
+{
+  "location": { "type": "local", "root": "${dir}" },
+  "path": "{name}",
+  "binary_as": "blob"
+}

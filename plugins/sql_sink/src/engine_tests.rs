@@ -22,9 +22,11 @@ fn row(id: i64, name: Option<&str>) -> Value {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_event_fails_alone() {
     let Some(config) = test_config() else { return };
-    let table = format!("pg_temp.batch_{}", std::process::id());
+    let schema = flwrs_plugin_kit::sql::testing::test_name();
+    let _cleanup = pg::drop_later(&config, &schema);
+    let table = format!("{schema}.batch");
     let args = json!({
-        "connection": {"type": "postgres", "url": config.url, "tls": "disable", "max_connections": 1},
+        "connection": config.test_json(),
         "statement": format!("INSERT INTO {table} VALUES (:id, :name)"),
         "in_schema": {"fields": [{"key": "id", "type": "I64"}, {"key": "name", "type": "STRING"}]},
     });
@@ -32,22 +34,17 @@ async fn a_refused_event_fails_alone() {
     let ConnectionConfig::Postgres(pg_config) = &settings.connection.connection else {
         unreachable!()
     };
-    // One connection, so the temporary table is there for every statement.
     let pg = Postgres::connect(pg_config, &Credentials::default())
         .await
         .unwrap();
     {
         let client = pg.client().await.unwrap();
-        pg::execute(
-            &client,
-            &format!(
-                "CREATE TEMPORARY TABLE {} (id int8 PRIMARY KEY, name text NOT NULL)",
-                &table[8..]
-            ),
-            &[],
-        )
-        .await
-        .unwrap();
+        for sql in [
+            format!("CREATE SCHEMA {schema}"),
+            format!("CREATE TABLE {table} (id int8 PRIMARY KEY, name text NOT NULL)"),
+        ] {
+            pg::execute(&client, &sql, &[]).await.unwrap();
+        }
     }
     let sql = match &settings.target {
         crate::settings::Target::Statement(s) => s.clone(),
@@ -82,7 +79,7 @@ async fn a_refused_event_fails_alone_in_sqlite() {
 async fn a_refused_event_fails_alone_in_mysql() {
     for (server, config, _drop) in flwrs_plugin_kit::sql::mysql::test_configs().await {
         let args = json!({
-            "connection": {"type": "mysql", "url": config.url, "tls": "disable"},
+            "connection": config.test_json(),
             "statement": "INSERT INTO batch VALUES (:id, :name)",
             "in_schema": {"fields": [{"key": "id", "type": "I64"}, {"key": "name", "type": "STRING"}]},
         });

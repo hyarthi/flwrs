@@ -981,6 +981,7 @@ mod tests {
                     ..Default::default()
                 }),
                 attempt: 1,
+                blob: false,
             },
             size: body.len(),
             edge_id: "e1".into(),

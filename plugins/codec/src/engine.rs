@@ -1,13 +1,16 @@
 //! One event in, its outputs out: decoding a document into records shaped to
 //! the node's out schema, or encoding a value into a document.
 
+use crate::blobs::{BlobStore, NoStore};
 use crate::formats::Failure;
 use crate::settings::{Mode, OnError, Place, Records, Settings};
 use flwrs_plugin::schema::payload::FieldDefinition;
 use flwrs_plugin::schema::payload::field_type::Enum as FieldType;
 use flwrs_plugin::schema::payload::{PluginPayload, SchemaDefinition};
+use flwrs_plugin_kit::binary::{BinaryAs, BinaryError};
 use flwrs_types::codec::{Shaping, shape::shape_payload};
 use flwrs_types::value::Value;
+use std::borrow::Cow;
 
 /// What an event led to.
 #[derive(Debug, Default)]
@@ -24,6 +27,17 @@ pub struct Engine {
     validator: Option<jsonschema::Validator>,
     /// Encoding: a record's declared fields (spreadsheet and Parquet columns).
     record: Vec<FieldDefinition>,
+    /// Where BLOB_REF documents are read and (`binary_as: blob`) made.
+    blobs: Box<dyn BlobStore>,
+}
+
+/// A blob that couldn't be read or made: retried when the hub may manage
+/// later, else for `on_error`.
+fn blob_failure(e: BinaryError) -> Failure {
+    Failure {
+        message: e.message,
+        retry: e.retryable,
+    }
 }
 
 impl Engine {
@@ -62,7 +76,13 @@ impl Engine {
             shaping,
             validator,
             record,
+            blobs: Box::new(NoStore),
         })
+    }
+
+    /// Where blob references are read and made (the plugin's: the hub's).
+    pub fn set_blobs(&mut self, blobs: Box<dyn BlobStore>) {
+        self.blobs = blobs;
     }
 
     /// An event's outputs, or (`on_error: nack`, or a failure worth a
@@ -106,9 +126,10 @@ impl Engine {
     /// The document's records, as the format has them (not shaped yet).
     fn decode(&self, fields: &[(String, Value)]) -> Result<Vec<Value>, Failure> {
         let name = self.settings.input.field().unwrap_or_default();
-        let document = match fields.iter().find(|(k, _)| k == name).map(|(_, v)| v) {
-            Some(Value::Bytes(b)) => b.as_slice(),
-            Some(Value::String(s)) => s.as_bytes(),
+        let document: Cow<[u8]> = match fields.iter().find(|(k, _)| k == name).map(|(_, v)| v) {
+            Some(Value::Bytes(b)) => Cow::Borrowed(b),
+            Some(Value::String(s)) => Cow::Borrowed(s.as_bytes()),
+            Some(Value::Blob(r)) => Cow::Owned(self.blobs.read(r).map_err(blob_failure)?),
             Some(Value::Null) | None => {
                 return Err(format!("the input field {name:?} is empty").into());
             }
@@ -120,7 +141,7 @@ impl Engine {
                 .into());
             }
         };
-        records_of(&self.settings, document)
+        records_of(&self.settings, &document)
     }
 
     fn decoded_output(
@@ -182,6 +203,9 @@ impl Engine {
         let bytes = self.settings.format.encode(&value, &self.record)?;
         let document = if self.settings.as_text {
             Value::String(String::from_utf8(bytes).map_err(|_| "the document isn't UTF-8 text")?)
+        } else if self.settings.binary_as == BinaryAs::Blob {
+            let media = self.settings.format.media_type();
+            Value::Blob(self.blobs.create(bytes, media).map_err(blob_failure)?)
         } else {
             Value::Bytes(bytes)
         };
@@ -499,6 +523,54 @@ mod tests {
             plain(&out),
             [json!({"data": "<r id=\"4\"><name>&lt;n&gt;</name></r>"})]
         );
+    }
+
+    #[test]
+    fn documents_as_blobs() {
+        let record = json!({"fields": [{"key": "n", "type": "I64"}]});
+        let store = crate::blobs::Memory::default();
+        let mut encode = engine(
+            json!({"format": "json", "mode": "encode", "binary_as": "blob",
+                                       "record_schema": record}),
+        );
+        encode.set_blobs(Box::new(store.share()));
+        let out = encode.process(&event(vec![("n", Value::I64(7))])).unwrap();
+        let Value::Object(fields) = Value::from_payload(&out.outputs[0]) else {
+            panic!()
+        };
+        let [(_, Value::Blob(doc))] = fields.as_slice() else {
+            panic!("{fields:?}")
+        };
+        assert_eq!(
+            store.get(&doc.id),
+            (br#"{"n":7}"#.to_vec(), "application/json".into())
+        );
+        // Decoded from the blob, or from bytes where a blob is declared.
+        let mut decode =
+            engine(json!({"format": "json", "binary_as": "blob", "record_schema": record}));
+        decode.set_blobs(Box::new(store.share()));
+        for document in [Value::Blob(doc.clone()), bytes(r#"{"n": 7}"#)] {
+            let out = decode.process(&event(vec![("data", document)])).unwrap();
+            assert_eq!(plain(&out), [json!({"n": 7})]);
+        }
+        // A blob the hub can't read now is retried, whatever on_error says;
+        // one it can't read at all goes by on_error.
+        let mut dropping = engine(json!({"format": "json", "binary_as": "blob",
+                                         "record_schema": record, "on_error": "drop"}));
+        for retryable in [true, false] {
+            dropping.set_blobs(Box::new(crate::blobs::Memory {
+                fail: Some(BinaryError {
+                    message: "blob: no".into(),
+                    retryable,
+                }),
+                ..Default::default()
+            }));
+            let result = dropping.process(&event(vec![("data", Value::Blob(doc.clone()))]));
+            match retryable {
+                true => assert_eq!(result.unwrap_err(), Failure::retryable("blob: no")),
+                false => assert_eq!(result.unwrap().dropped, ["blob: no"]),
+            }
+        }
     }
 }
 

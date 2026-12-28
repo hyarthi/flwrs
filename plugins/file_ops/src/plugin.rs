@@ -26,11 +26,14 @@ impl Transform for FileOps {
         _: LogLevel,
         _: LocalSink,
     ) -> Result<InitializeRequest, InitializeError> {
-        Ok(InitializeRequest::new()
+        let request = InitializeRequest::new()
             .with_id(plugin_id)
             .with_version(VERSION.to_string())
             .with_in_schema(self.input.clone().into())
-            .with_out_schema(self.output.clone().into()))
+            .with_out_schema(self.output.clone().into());
+        // Blobs: `write` from a BLOB_REF, `read` with `binary_as: blob`.
+        self.engine.set_blobs(request.blobs());
+        Ok(request)
     }
 
     fn shutdown(&mut self) -> Result<(), ShutdownError> {

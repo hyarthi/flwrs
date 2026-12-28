@@ -1,0 +1,10 @@
+{
+  "format": "json",
+  "binary_as": "blob",
+  "record_schema": {
+    "fields": [
+      { "key": "device", "type": "STRING" },
+      { "key": "temp", "type": "F64" }
+    ]
+  }
+}

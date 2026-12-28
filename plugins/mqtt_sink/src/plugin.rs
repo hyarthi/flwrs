@@ -1,14 +1,18 @@
 //! The SDK's `Sink`: each event becomes one MQTT message, acknowledged to the
-//! hub once the broker has it (QoS 1 / 2) or it's written (QoS 0).
+//! hub once the broker has it (QoS 1 / 2) or it's written (QoS 0). The
+//! message's bytes may come as a blob (`payload_blob`, or a reference in
+//! `payload`): read from the hub's store first.
 
 use crate::config::{ProtocolVersion, Settings};
 use crate::conn::{Connection, Failure, Message, Properties};
 use crate::topic::{check_topic, matches};
+use flwrs_plugin::plugin::blob::Blobs;
 use flwrs_plugin::plugin::core::{InboundEvent, InitializeRequest, SchemaDefinition};
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, SinkError};
-use flwrs_plugin::schema::payload::PluginPayload;
+use flwrs_plugin::schema::payload::{Field, FieldValue, PluginPayload, field_value};
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
 use flwrs_plugin::sink::plugin::Sink;
+use flwrs_plugin_kit::binary;
 use flwrs_types::value::Value;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,7 +32,12 @@ pub struct MqttSink {
     connection: Option<Connection>,
     /// MQTT 5 properties on a 3.1.1 connection: logged once.
     warned_v311: AtomicBool,
+    /// Reads the blobs messages come in.
+    blobs: Blobs,
 }
+
+/// The field a message's bytes may come in as a blob, instead of `payload`.
+pub const PAYLOAD_BLOB: &str = "payload_blob";
 
 impl MqttSink {
     pub fn new(settings: Settings) -> Self {
@@ -36,7 +45,73 @@ impl MqttSink {
             settings: Arc::new(settings),
             connection: None,
             warned_v311: AtomicBool::new(false),
+            blobs: Blobs::new(),
         }
+    }
+
+    /// The payload with the message's bytes in `payload`: `payload_blob`
+    /// (or a blob reference in `payload`) read from the hub's store. Both
+    /// set is refused, as is a blob too large to be sent (before it's read).
+    pub async fn with_blob_read(
+        &self,
+        mut payload: PluginPayload,
+    ) -> Result<PluginPayload, SinkError> {
+        let set = |f: &Field| f.value.as_ref().is_some_and(|v| v.value.is_some());
+        let find = |payload: &PluginPayload, key: &str| {
+            payload.fields.iter().position(|f| f.key == key && set(f))
+        };
+        let at = match (find(&payload, PAYLOAD_BLOB), find(&payload, "payload")) {
+            (Some(_), Some(_)) => {
+                return Err(SinkError::new(
+                    "payload and payload_blob are both set (a message has one of them)",
+                ));
+            }
+            (Some(at), None) | (None, Some(at)) => at,
+            (None, None) => return Ok(payload),
+        };
+        let value = payload.fields[at].value.take().unwrap_or_default();
+        let mut content_type = None;
+        if let Some(field_value::Value::BlobRef(blob)) = &value.value {
+            let max = u64::from(self.settings.max_packet_bytes);
+            if blob.size > max {
+                return Err(SinkError::new(format!(
+                    "the message is too large: its blob holds {} bytes, max_packet_bytes is {max}",
+                    blob.size
+                )));
+            }
+            if !blob.content_type.is_empty() {
+                content_type = Some(blob.content_type.clone());
+            }
+        }
+        let data = binary::read(&value, &self.blobs).await.map_err(|e| {
+            let message = format!("{}: {}", payload.fields[at].key, e.message);
+            match e.retryable {
+                true => SinkError::retryable(message),
+                false => SinkError::new(message),
+            }
+        })?;
+        payload.fields.remove(at);
+        payload.fields.push(Field {
+            key: "payload".into(),
+            value: Some(FieldValue {
+                value: data.map(field_value::Value::Bytes),
+            }),
+        });
+        // A blob's media type, as the message's content type when the event
+        // names none (MQTT 5 only: 3.1.1 has no properties).
+        if let Some(t) = content_type
+            && self.settings.version == ProtocolVersion::V5
+            && find(&payload, "content_type").is_none()
+        {
+            payload.fields.retain(|f| f.key != "content_type");
+            payload.fields.push(Field {
+                key: "content_type".into(),
+                value: Some(FieldValue {
+                    value: Some(field_value::Value::String(t)),
+                }),
+            });
+        }
+        Ok(payload)
     }
 
     /// The message for an event, or why it can never be published.
@@ -162,10 +237,12 @@ impl Sink for MqttSink {
         if self.connection.is_none() {
             self.connection = Some(Connection::start(self.settings.clone()));
         }
-        Ok(InitializeRequest::new()
+        let request = InitializeRequest::new()
             .with_id(plugin_id)
             .with_version(VERSION.to_string())
-            .with_in_schema(in_schema()))
+            .with_in_schema(in_schema());
+        self.blobs = request.blobs();
+        Ok(request)
     }
 
     fn shutdown(&mut self) -> Result<(), ShutdownError> {
@@ -180,7 +257,8 @@ impl Sink for MqttSink {
     }
 
     async fn consume_event(&self, event: InboundEvent) -> Result<(), SinkError> {
-        let message = self.message(&event.payload).map_err(SinkError::new)?;
+        let payload = self.with_blob_read(event.payload).await?;
+        let message = self.message(&payload).map_err(SinkError::new)?;
         let connection = self
             .connection
             .as_ref()
@@ -335,5 +413,53 @@ mod tests {
             )]))
             .unwrap();
         assert!(m.properties.is_empty());
+    }
+
+    #[test]
+    fn messages_may_come_as_blobs() {
+        use flwrs_plugin::schema::payload::BlobRef;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let s = sink(&["--default-topic", "d", "--max-packet-bytes", "200"]);
+        let blob = |size| {
+            Value::Blob(BlobRef {
+                id: "b1".into(),
+                size,
+                content_type: "text/plain".into(),
+                ..Default::default()
+            })
+        };
+        rt.block_on(async {
+            // Bytes in payload_blob (a producer of bytes, unmapped): sent as payload.
+            let p = s
+                .with_blob_read(payload(vec![(PAYLOAD_BLOB, Value::Bytes(b"hi".to_vec()))]))
+                .await
+                .unwrap();
+            let m = s.message(&p).unwrap();
+            assert_eq!(m.payload, b"hi");
+            // Both set: refused for good.
+            let both = payload(vec![
+                ("payload", Value::String("a".into())),
+                (PAYLOAD_BLOB, blob(1)),
+            ]);
+            let e = s.with_blob_read(both).await.unwrap_err();
+            assert!(!e.retry && e.to_string().contains("both set"), "{e}");
+            // Too large: refused before it's read.
+            let e = s
+                .with_blob_read(payload(vec![(PAYLOAD_BLOB, blob(300))]))
+                .await
+                .unwrap_err();
+            assert!(!e.retry && e.to_string().contains("too large"), "{e}");
+            // A blob reference in payload is read too (without a hub: refused).
+            let e = s
+                .with_blob_read(payload(vec![("payload", blob(3))]))
+                .await
+                .unwrap_err();
+            assert!(e.to_string().starts_with("payload: blob:"), "{e}");
+            // Nothing to read: as it was.
+            let none = payload(vec![("qos", Value::U32(1))]);
+            assert_eq!(s.with_blob_read(none.clone()).await.unwrap(), none);
+        });
     }
 }

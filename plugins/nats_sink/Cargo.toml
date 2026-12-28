@@ -27,7 +27,7 @@ path = "src/bin/config.rs"
 
 [dependencies]
 flwrs-plugin = { workspace = true, features = ["cli", "tls"] } # bootstrap args; TLS for remote use
-flwrs-plugin-kit = { workspace = true, features = ["nats"] }
+flwrs-plugin-kit = { workspace = true, features = ["nats", "binary"] } # binary: data given as blobs
 flwrs-codec = { workspace = true, features = ["avro", "protobuf", "registry"] } # the optional `codec` setting
 flwrs-types.workspace = true # payloads as value trees
 tokio.workspace = true

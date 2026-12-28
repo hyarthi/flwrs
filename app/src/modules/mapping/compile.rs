@@ -37,6 +37,70 @@ pub(crate) trait Mapping: Send + Sync + std::fmt::Debug {
         input: &PluginPayload,
         meta: Option<&EventMetadata>,
     ) -> Result<Option<PluginPayload>, String>;
+
+    /// Its schemas have `BLOB_REF` fields: references may have to become
+    /// bytes or text, or bytes references ([`Mapping::apply_with_blobs`]).
+    fn uses_blobs(&self) -> bool {
+        false
+    }
+
+    /// [`Mapping::apply`], turning references into what the target wants
+    /// with `io` (blocking: call it off the runtime's workers).
+    fn apply_with_blobs(
+        &self,
+        input: &PluginPayload,
+        meta: Option<&EventMetadata>,
+        io: &dyn value::BlobIo,
+    ) -> Result<Option<PluginPayload>, String> {
+        let _ = io;
+        self.apply(input, meta)
+    }
+}
+
+/// An edge without a mapping whose source declares `BLOB_REF` fields its
+/// target declares otherwise (`BYTES`, `STRING`): the references are turned
+/// into what the target declares, so a plugin sees references only where
+/// its schema has them. Nothing else changes. `None`: nothing to convert.
+pub(crate) fn blob_pass(schemas: Schemas<'_>) -> Option<Arc<dyn Mapping>> {
+    let (source, target) = (schemas.source?, schemas.target?);
+    if !value::has_blob_fields(&source.fields)
+        || flwrs_plugin::schema::rules::diff(source, target).is_empty()
+    {
+        return None;
+    }
+    Some(Arc::new(BlobPass {
+        target: target.clone(),
+    }))
+}
+
+#[derive(Debug)]
+struct BlobPass {
+    target: SchemaDefinition,
+}
+
+impl Mapping for BlobPass {
+    fn apply(
+        &self,
+        input: &PluginPayload,
+        _: Option<&EventMetadata>,
+    ) -> Result<Option<PluginPayload>, String> {
+        Ok(Some(input.clone()))
+    }
+
+    fn uses_blobs(&self) -> bool {
+        true
+    }
+
+    fn apply_with_blobs(
+        &self,
+        input: &PluginPayload,
+        _: Option<&EventMetadata>,
+        io: &dyn value::BlobIo,
+    ) -> Result<Option<PluginPayload>, String> {
+        value::convert_blobs(Value::from_payload(input), &self.target, io)?
+            .into_payload()
+            .map(Some)
+    }
 }
 
 /// The payload schemas around an edge, when they're known (a plugin may not
@@ -206,6 +270,12 @@ pub(crate) fn compile(
         mode: spec.mode.unwrap_or_default(),
         rules,
         target_schema: schemas.target.cloned(),
+        uses_blobs: schemas
+            .source
+            .is_some_and(|s| value::has_blob_fields(&s.fields))
+            || schemas
+                .target
+                .is_some_and(|s| value::has_blob_fields(&s.fields)),
         lua,
         templates,
     }))
@@ -563,6 +633,8 @@ struct DotMapping {
     rules: Vec<Rule>,
     /// The output is shaped to it (lossless conversions; undeclared fields dropped).
     target_schema: Option<SchemaDefinition>,
+    /// Either schema has BLOB_REF fields.
+    uses_blobs: bool,
     lua: LuaParts,
     templates: super::template::Templates,
 }
@@ -572,6 +644,45 @@ impl Mapping for DotMapping {
         &self,
         input: &PluginPayload,
         meta: Option<&EventMetadata>,
+    ) -> Result<Option<PluginPayload>, String> {
+        self.run(input, meta, None)
+    }
+
+    fn uses_blobs(&self) -> bool {
+        self.uses_blobs
+    }
+
+    fn apply_with_blobs(
+        &self,
+        input: &PluginPayload,
+        meta: Option<&EventMetadata>,
+        io: &dyn value::BlobIo,
+    ) -> Result<Option<PluginPayload>, String> {
+        self.run(input, meta, Some(io))
+    }
+}
+
+impl DotMapping {
+    /// The output shaped to the target's schema (references converted first,
+    /// given `io`).
+    fn shape(&self, out: Value, io: Option<&dyn value::BlobIo>) -> Result<Value, String> {
+        match &self.target_schema {
+            Some(schema) => {
+                let out = match io {
+                    Some(io) => value::convert_blobs(out, schema, io)?,
+                    None => out,
+                };
+                value::coerce_payload(out, schema)
+            }
+            None => Ok(out),
+        }
+    }
+
+    fn run(
+        &self,
+        input: &PluginPayload,
+        meta: Option<&EventMetadata>,
+        io: Option<&dyn value::BlobIo>,
     ) -> Result<Option<PluginPayload>, String> {
         let input = Value::from_payload(input);
         if let Some(when) = &self.when
@@ -586,11 +697,7 @@ impl Mapping for DotMapping {
             let Some(out) = scripted? else {
                 return Ok(None); // `return nil` drops the event on this edge
             };
-            let out = match &self.target_schema {
-                Some(schema) => value::coerce_payload(out, schema)?,
-                None => out,
-            };
-            return out.into_payload().map(Some);
+            return self.shape(out, io)?.into_payload().map(Some);
         }
         let mut out = match self.mode {
             MappingMode::Merge => input.clone(),
@@ -719,11 +826,7 @@ impl Mapping for DotMapping {
                 }
             }
         }
-        let out = match &self.target_schema {
-            Some(schema) => value::coerce_payload(out, schema)?,
-            None => out,
-        };
-        out.into_payload().map(Some)
+        self.shape(out, io)?.into_payload().map(Some)
     }
 }
 
@@ -902,6 +1005,71 @@ mod tests {
     use flwrs_plugin::schema::payload::{Field, FieldValue, field_value::Value as Pb};
     use flwrs_plugin::schema::rules::parse_json;
     use serde_json::json;
+
+    /// One blob, `hello`, read by any id; writes refused.
+    struct OneBlob;
+
+    impl value::BlobIo for OneBlob {
+        fn fetch(&self, _: &flwrs_plugin::schema::payload::BlobRef) -> Result<Vec<u8>, String> {
+            Ok(b"hello".to_vec())
+        }
+        fn put(
+            &self,
+            _: Vec<u8>,
+            _: &str,
+        ) -> Result<flwrs_plugin::schema::payload::BlobRef, String> {
+            Err("no writes".into())
+        }
+    }
+
+    #[test]
+    fn unmapped_edges_turn_references_into_what_the_target_declares() {
+        let source = parse_json(
+            r#"{"fields": [{"key": "doc", "type": "BLOB_REF"}, {"key": "n", "type": "I32"}]}"#,
+        )
+        .unwrap();
+        let bytes = parse_json(
+            r#"{"fields": [{"key": "doc", "type": "BYTES"}, {"key": "n", "type": "I32"}]}"#,
+        )
+        .unwrap();
+        let plain = parse_json(r#"{"fields": [{"key": "n", "type": "I32"}]}"#).unwrap();
+        let pass = |source, target| {
+            blob_pass(Schemas {
+                source: Some(source),
+                target: Some(target),
+            })
+        };
+        // Nothing to do: the same schema, no references, or unknown schemas.
+        assert!(pass(&source, &source).is_none());
+        assert!(pass(&plain, &bytes).is_none());
+        assert!(blob_pass(Schemas::default()).is_none());
+        let pass = pass(&source, &bytes).unwrap();
+        assert!(pass.uses_blobs());
+        let input = PluginPayload {
+            fields: vec![
+                field(
+                    "doc",
+                    Pb::BlobRef(flwrs_plugin::schema::payload::BlobRef {
+                        id: "a".into(),
+                        size: 5,
+                        ..Default::default()
+                    }),
+                ),
+                field("n", Pb::I32(7)),
+            ],
+        };
+        let out = pass
+            .apply_with_blobs(&input, None, &OneBlob)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            out.fields[0].value,
+            Some(FieldValue {
+                value: Some(Pb::Bytes(b"hello".to_vec()))
+            })
+        );
+        assert_eq!(out.fields[1], input.fields[1]);
+    }
 
     fn spec(json: serde_json::Value) -> MappingSpec {
         MappingSpec::parse(&json).unwrap().unwrap()

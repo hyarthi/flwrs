@@ -259,7 +259,8 @@ impl Service {
         scene_id: &str,
         config: &mut NodeConfig,
     ) -> Result<(), ServiceError> {
-        let mut conn = self.conn().await?;
+        // The save holds a connection meanwhile.
+        let mut conn = self.db.lookup().await?;
         let name = match conn.get_scene(scene_id).await {
             Ok(scene) => scene.name,
             Err(_) => String::new(),
@@ -399,18 +400,25 @@ impl Service {
     }
 
     /// Keeps the tunnel sources in step with their sinks: a sync after each
-    /// change to the scenes (and once at start).
+    /// change to the scenes (and once at start), where the stored checks are
+    /// written (a single server, or the cluster's assigner: one instance
+    /// writes the copies, the others hear of them).
     pub(crate) fn watch_tunnels(&'static self) {
         let mut changes = self.changes();
         tokio::spawn(async move {
+            let mut role = crate::modules::cluster::role_watch();
             loop {
-                if let Err(e) = self.sync_tunnels().await {
+                if super::checks::may_check()
+                    && let Err(e) = self.sync_tunnels().await
+                {
                     log::warn!("Scene tunnels: couldn't update the sources' schemas: {e}");
                 }
                 // The sync's own change wakes this once more; it finds nothing.
                 changes.borrow_and_update();
-                if changes.changed().await.is_err() {
-                    return;
+                tokio::select! {
+                    changed = changes.changed() => if changed.is_err() { return },
+                    // Becoming the assigner: a sync of everything.
+                    Some(()) = role.changed() => {}
                 }
             }
         });

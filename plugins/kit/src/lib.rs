@@ -9,6 +9,8 @@
 //! ([`storage`]). Feature `sql`: relational databases ([`sql`]). Always: a configurator's `main`
 //! ([`configurator`]).
 
+#[cfg(feature = "binary")]
+pub mod binary;
 #[cfg(feature = "http")]
 pub mod broadcast;
 pub mod configurator;

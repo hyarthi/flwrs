@@ -357,7 +357,7 @@ mod compat_tests {
         assert!(matches!(refused, DbError::Incompatible { .. }), "{refused}");
     }
 
-    const OLD_TABLE: &str = "CREATE TABLE migrations (id BIGINT NOT NULL PRIMARY KEY, \
+    const OLD_TABLE: &str = "CREATE TABLE ~.migrations (id BIGINT NOT NULL PRIMARY KEY, \
          version_major BIGINT NOT NULL, version_minor BIGINT NOT NULL, \
          version_patch BIGINT NOT NULL, build_number BIGINT NOT NULL, \
          file_name VARCHAR(255) NOT NULL, file_hash VARCHAR(255) NOT NULL, \
@@ -369,6 +369,7 @@ mod compat_tests {
         let Some(store) = crate::postgres::test_store() else {
             return;
         };
+        use crate::postgres::GenericClient;
         let (schema, _cleanup) = crate::postgres::test_schema(&store);
         scenario(|m| build_db_in_postgres("compat", &store, &schema, m, None)).await;
 
@@ -396,7 +397,7 @@ mod compat_tests {
     #[cfg(feature = "mysql")]
     #[tokio::test]
     async fn the_floor_holds_on_mysql_and_mariadb() {
-        use crate::mysql::mysql_async::prelude::Queryable;
+        use crate::mysql::Queryable;
         for var in ["FLWRS_TEST_MYSQL", "FLWRS_TEST_MARIADB"] {
             let Some(store) = crate::mysql::test_store_from(var) else {
                 continue;

@@ -3,7 +3,7 @@
 
 use super::ledger::{Claim, LedgerQueue, PartRow, QueueLedger, ReaderRow};
 use async_trait::async_trait;
-use flwrs_core::postgres::deadpool_postgres::{GenericClient, Pool};
+use flwrs_core::postgres::{GenericClient, Pool};
 use flwrs_core::store::StoreError;
 
 pub(crate) struct PostgresLedger {
@@ -24,14 +24,14 @@ async fn part_row(
     part: i64,
 ) -> Result<PartRow, StoreError> {
     c.execute(
-        "INSERT INTO queue_ledger_parts (store, queue_key, part) VALUES ($1, $2, $3) \
+        "INSERT INTO ~.queue_ledger_parts (store, queue_key, part) VALUES ($1, $2, $3) \
          ON CONFLICT DO NOTHING",
         &[&s, &k, &part],
     )
     .await?;
     let r = c
         .query_one(
-            "SELECT part, epoch, mark, committed FROM queue_ledger_parts \
+            "SELECT part, epoch, mark, committed FROM ~.queue_ledger_parts \
              WHERE store = $1 AND queue_key = $2 AND part = $3 FOR UPDATE",
             &[&s, &k, &part],
         )
@@ -51,7 +51,7 @@ impl QueueLedger for PostgresLedger {
             .get()
             .await?
             .execute(
-                "INSERT INTO queue_ledger_queues (store, queue_key, scene_id, node_id, kind, owner) \
+                "INSERT INTO ~.queue_ledger_queues (store, queue_key, scene_id, node_id, kind, owner) \
                  VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
                 &[&q.store, &q.key, &q.scene, &q.node, &q.kind, &q.owner],
             )
@@ -65,7 +65,7 @@ impl QueueLedger for PostgresLedger {
             .get()
             .await?
             .query(
-                "SELECT store, queue_key, scene_id, node_id, kind, owner FROM queue_ledger_queues \
+                "SELECT store, queue_key, scene_id, node_id, kind, owner FROM ~.queue_ledger_queues \
                  WHERE store = $1 ORDER BY queue_key",
                 &[&store],
             )
@@ -93,7 +93,7 @@ impl QueueLedger for PostgresLedger {
             "queue_ledger_queues",
         ] {
             tx.execute(
-                &format!("DELETE FROM {table} WHERE store = $1 AND queue_key = ANY($2)"),
+                &format!("DELETE FROM ~.{table} WHERE store = $1 AND queue_key = ANY($2)"),
                 &[&store, &keys],
             )
             .await?;
@@ -118,7 +118,7 @@ impl QueueLedger for PostgresLedger {
         }
         if row.epoch < epoch {
             tx.execute(
-                "UPDATE queue_ledger_parts SET epoch = $4, mark = $5 \
+                "UPDATE ~.queue_ledger_parts SET epoch = $4, mark = $5 \
                  WHERE store = $1 AND queue_key = $2 AND part = $3",
                 &[&store, &key, &part, &epoch, &mark],
             )
@@ -136,7 +136,7 @@ impl QueueLedger for PostgresLedger {
             .get()
             .await?
             .query(
-                "SELECT part, epoch, mark, committed FROM queue_ledger_parts \
+                "SELECT part, epoch, mark, committed FROM ~.queue_ledger_parts \
                  WHERE store = $1 AND queue_key = $2 ORDER BY part",
                 &[&store, &key],
             )
@@ -174,7 +174,7 @@ impl QueueLedger for PostgresLedger {
         }
         let committed = row.committed.max(committed);
         tx.execute(
-            "UPDATE queue_ledger_parts SET committed = $4 \
+            "UPDATE ~.queue_ledger_parts SET committed = $4 \
              WHERE store = $1 AND queue_key = $2 AND part = $3",
             &[&store, &key, &part, &committed],
         )
@@ -182,14 +182,14 @@ impl QueueLedger for PostgresLedger {
         let acked: Vec<i64> = acked.iter().copied().filter(|s| *s >= committed).collect();
         if !acked.is_empty() {
             tx.execute(
-                "INSERT INTO queue_ledger_acks (store, queue_key, part, seq) \
+                "INSERT INTO ~.queue_ledger_acks (store, queue_key, part, seq) \
                  SELECT $1, $2, $3, unnest($4::BIGINT[]) ON CONFLICT DO NOTHING",
                 &[&store, &key, &part, &acked],
             )
             .await?;
         }
         tx.execute(
-            "DELETE FROM queue_ledger_acks \
+            "DELETE FROM ~.queue_ledger_acks \
              WHERE store = $1 AND queue_key = $2 AND part = $3 AND seq < $4",
             &[&store, &key, &part, &committed],
         )
@@ -204,7 +204,7 @@ impl QueueLedger for PostgresLedger {
             .get()
             .await?
             .query(
-                "SELECT seq FROM queue_ledger_acks \
+                "SELECT seq FROM ~.queue_ledger_acks \
                  WHERE store = $1 AND queue_key = $2 AND part = $3 ORDER BY seq",
                 &[&store, &key, &part],
             )
@@ -221,14 +221,14 @@ impl QueueLedger for PostgresLedger {
     ) -> Result<i64, StoreError> {
         let c = self.pool.get().await?;
         c.execute(
-            "INSERT INTO queue_ledger_readers (store, queue_key, reader, place) \
+            "INSERT INTO ~.queue_ledger_readers (store, queue_key, reader, place) \
              VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
             &[&store, &key, &reader, &start],
         )
         .await?;
         let r = c
             .query_one(
-                "SELECT place FROM queue_ledger_readers \
+                "SELECT place FROM ~.queue_ledger_readers \
                  WHERE store = $1 AND queue_key = $2 AND reader = $3",
                 &[&store, &key, &reader],
             )
@@ -247,7 +247,7 @@ impl QueueLedger for PostgresLedger {
             .get()
             .await?
             .execute(
-                "INSERT INTO queue_ledger_readers (store, queue_key, reader, place) \
+                "INSERT INTO ~.queue_ledger_readers (store, queue_key, reader, place) \
                  VALUES ($1, $2, $3, $4) \
                  ON CONFLICT (store, queue_key, reader) DO UPDATE SET \
                  place = GREATEST(queue_ledger_readers.place, EXCLUDED.place), update_time = now()",
@@ -265,7 +265,7 @@ impl QueueLedger for PostgresLedger {
             .query(
                 "SELECT reader, place, \
                  (EXTRACT(EPOCH FROM (now() - update_time)) * 1000)::BIGINT \
-                 FROM queue_ledger_readers WHERE store = $1 AND queue_key = $2 ORDER BY reader",
+                 FROM ~.queue_ledger_readers WHERE store = $1 AND queue_key = $2 ORDER BY reader",
                 &[&store, &key],
             )
             .await?;
@@ -289,7 +289,7 @@ impl QueueLedger for PostgresLedger {
             .get()
             .await?
             .execute(
-                "DELETE FROM queue_ledger_readers \
+                "DELETE FROM ~.queue_ledger_readers \
                  WHERE store = $1 AND queue_key = $2 AND reader = ANY($3)",
                 &[&store, &key, &readers],
             )

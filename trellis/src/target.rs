@@ -246,11 +246,11 @@ impl Target {
     /// [`Target::with_machines`], or this machine.
     fn machines(&self) -> Vec<configure::Machine> {
         self.machines.clone().unwrap_or_else(|| {
-            vec![configure::Machine {
-                instance: None,
-                here: true,
-                capabilities: flwrs_plugin::package::detect(),
-            }]
+            vec![configure::Machine::new(
+                None,
+                true,
+                flwrs_plugin::package::detect(),
+            )]
         })
     }
 

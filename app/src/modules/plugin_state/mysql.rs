@@ -9,9 +9,9 @@ use super::{
     valid_prefix,
 };
 use async_trait::async_trait;
+use flwrs_core::mysql::Conn;
 use flwrs_core::mysql::Pool;
-use flwrs_core::mysql::mysql_async::Conn;
-use flwrs_core::mysql::mysql_async::prelude::Queryable;
+use flwrs_core::mysql::Queryable;
 use flwrs_core::store::{MysqlStore, StoreError};
 use flwrs_plugin_kit::state::mysql as ops;
 use std::collections::HashSet;
@@ -86,7 +86,7 @@ impl MysqlState {
         let mut c = self.conn().await?;
         let mut nodes = self.nodes.lock().await;
         if !nodes.contains(node) {
-            ops::ensure(&mut c, &tables, false, &node.scene_id, &node.node_id).await?;
+            ops::ensure(c.raw(), &tables, false, &node.scene_id, &node.node_id).await?;
             c.exec_drop(
                 format!(
                     "INSERT IGNORE INTO `{db}`.nodes (scene_id, node_id, prefix) VALUES (?, ?, ?)"
@@ -108,13 +108,13 @@ impl StateStore for MysqlState {
 
     async fn claim_slots(&self, node: &NodeKey, slots: &[(u32, i64)]) -> Result<(), StoreError> {
         let (t, mut c) = self.node(node).await?;
-        let now = ops::claim_slots(&mut c, &t, slots).await?;
+        let now = ops::claim_slots(c.raw(), &t, slots).await?;
         super::slots_claimed(&node.scene_id, slots, &now)
     }
 
     async fn claim(&self, node: &NodeKey, epoch: i64) -> Result<(), StoreError> {
         let (t, mut c) = self.node(node).await?;
-        let now = ops::claim(&mut c, &t, epoch).await?;
+        let now = ops::claim(c.raw(), &t, epoch).await?;
         if now == epoch {
             Ok(())
         } else {
@@ -129,7 +129,7 @@ impl StateStore for MysqlState {
         now: i64,
     ) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
         let (t, mut c) = self.node(node).await?;
-        Ok(ops::get(&mut c, &t, keys, now).await?)
+        Ok(ops::get(c.raw(), &t, keys, now).await?)
     }
 
     async fn scan(
@@ -141,7 +141,7 @@ impl StateStore for MysqlState {
         now: i64,
     ) -> Result<Page, StoreError> {
         let (t, mut c) = self.node(node).await?;
-        Ok(ops::scan(&mut c, &t, from, to, limit, now).await?)
+        Ok(ops::scan(c.raw(), &t, from, to, limit, now).await?)
     }
 
     async fn outbox(
@@ -151,7 +151,7 @@ impl StateStore for MysqlState {
         oldest: i64,
     ) -> Result<Option<Vec<u8>>, StoreError> {
         let (t, mut c) = self.node(node).await?;
-        Ok(ops::outbox(&mut c, &t, id, oldest).await?)
+        Ok(ops::outbox(c.raw(), &t, id, oldest).await?)
     }
 
     async fn commit(
@@ -163,7 +163,7 @@ impl StateStore for MysqlState {
         now: i64,
     ) -> Result<Committed, StoreError> {
         let (t, mut c) = self.node(node).await?;
-        Ok(ops::commit(&mut c, &t, fence, commit, rules, now).await?)
+        Ok(ops::commit(c.raw(), &t, fence, commit, rules, now).await?)
     }
 
     async fn plugins(&self) -> Result<Vec<String>, StoreError> {
@@ -204,7 +204,7 @@ impl StateStore for MysqlState {
                 node_id: node.clone(),
             };
             self.nodes.lock().await.remove(&key);
-            ops::drop(&mut c, &Self::tables(&db, &key)?).await?;
+            ops::drop(c.raw(), &Self::tables(&db, &key)?).await?;
             c.exec_drop(
                 format!("DELETE FROM `{db}`.nodes WHERE scene_id = ? AND node_id = ?"),
                 (scene, node),
@@ -223,7 +223,7 @@ impl StateStore for MysqlState {
                 node_id: node,
             };
             let (t, mut c) = self.node(&key).await?;
-            gone += ops::sweep(&mut c, &t, now).await?;
+            gone += ops::sweep(c.raw(), &t, now).await?;
         }
         Ok(gone)
     }

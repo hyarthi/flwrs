@@ -800,12 +800,21 @@ impl CheckOps for Handle<'_> {
         run!(self, checks::put_check, (&row))
     }
 
-    async fn put_state(&mut self, row: &StateRow) -> Result<(), StoreError> {
-        run!(self, checks::put_state, (&row))
+    async fn put_state(&mut self, row: &StateRow, alive: Alive) -> Result<bool, StoreError> {
+        let json: Option<String> = match alive {
+            Some(ids) => Some(serde_json::to_string(&ids).map_err(StoreError::other)?),
+            None => None,
+        };
+        let alive = json.as_deref();
+        run!(self, checks::put_state, (&row, ?alive))
     }
 
     async fn delete_state(&mut self, scene_id: &str, instance_id: &str) -> Result<(), StoreError> {
         run!(self, checks::delete_state, (&scene_id, &instance_id))
+    }
+
+    async fn states_of(&mut self, instance_id: &str) -> Result<Vec<StateRow>, StoreError> {
+        run!(self, checks::states_of, (&instance_id))
     }
 
     async fn clear_states(&mut self, instance_id: Option<&str>) -> Result<(), StoreError> {

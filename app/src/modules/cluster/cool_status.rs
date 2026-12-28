@@ -16,10 +16,7 @@ const ASK_TIMEOUT: Duration = Duration::from_secs(2);
 async fn others(scene_id: &str) -> Option<Vec<(String, super::forward::Peer)>> {
     let rt = super::RUNTIME.get()?;
     let me = rt.settings().instance_id.clone();
-    let a = rt
-        .assignments()
-        .into_iter()
-        .find(|a| a.scene_id == scene_id && a.is_cool())?;
+    let a = rt.assignment_of(scene_id).filter(|a| a.is_cool())?;
     let mut ids: Vec<String> = a
         .replicas
         .iter()
@@ -72,11 +69,7 @@ pub(crate) async fn merged(scene_id: &str, local: Value) -> Value {
 fn wanted(scene_id: &str) -> std::collections::BTreeMap<String, usize> {
     super::RUNTIME
         .get()
-        .and_then(|rt| {
-            rt.assignments()
-                .into_iter()
-                .find(|a| a.scene_id == scene_id)
-        })
+        .and_then(|rt| rt.assignment_of(scene_id))
         .map(|a| {
             a.replicas
                 .iter()

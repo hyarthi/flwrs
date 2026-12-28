@@ -36,7 +36,7 @@ use flwrs_plugin::schema::protocol::{
 };
 use flwrs_plugin::schema::rules;
 use parking_lot::Mutex;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -104,6 +104,12 @@ pub(crate) struct ExpectedNode {
     /// plugin is connected as it, another one is sent to a replica that has
     /// none (`Redirector::locate_replica`) instead of replacing it.
     pub replicated: bool,
+    /// Its scene's `defaults.blob_fallback` (else `[blobs] fallback`): an
+    /// event over the size limit travels as a blob instead of being refused.
+    pub blob_fallback: bool,
+    /// The plugin runs on this machine (a local node): blobs may be handed
+    /// to it as file paths.
+    pub local: bool,
 }
 
 /// A node's flow limits (`runtime.credit_window`, `credit_bytes`,
@@ -741,6 +747,25 @@ impl LinkSender {
         if conn.shared.plugin_type == PluginType::Source {
             return Err(HubError::Invalid("a source doesn't receive events".into()));
         }
+        // A blob event: its reference, with where this plugin may read it.
+        let blob_body = if event.blob {
+            if !conn.negotiated.blobs {
+                return Err(HubError::Invalid(
+                    "the event is in a blob, and the plugin doesn't take them (capability BLOB_REF)"
+                        .into(),
+                ));
+            }
+            let mut blob = event
+                .blob_ref()
+                .ok_or_else(|| HubError::Invalid("a blob event without a reference".into()))?;
+            let local = self.with_entry(|e| e.expected.local).unwrap_or(false);
+            if let Some(blobs) = crate::modules::blobs::get() {
+                blob.access = blobs.access(&blob, local).await;
+            }
+            Some(prost::Message::encode_to_vec(&blob))
+        } else {
+            None
+        };
         let mut seqs = conn.shared.seqs.lock().await;
         let Some(seq) = seqs.peek() else {
             // Used every seq this connection has: close it. The plugin
@@ -773,9 +798,10 @@ impl LinkSender {
             attempt: event.attempt.max(1),
             slot,
             slot_epoch,
+            blob: event.blob,
             ..Default::default()
         };
-        let frame = encode_frame(&header, &event.body);
+        let frame = encode_frame(&header, blob_body.as_deref().unwrap_or(&event.body));
         if let (Some(memory), Some(metadata)) = (&conn.shared.memory, &event.metadata) {
             memory
                 .lock()
@@ -917,6 +943,14 @@ enum Verdict {
     },
 }
 
+/// The largest event body taken from the node's plugin: the lower of the
+/// node's own limit and the hub's.
+fn event_limit(config: &HubConfig, expected: &ExpectedNode) -> usize {
+    expected
+        .max_event_bytes
+        .map_or(config.max_event_bytes, |n| n.min(config.max_event_bytes))
+}
+
 /// What the hub enables for a plugin of `plugin_type` that offered `init`.
 fn negotiate(
     config: &HubConfig,
@@ -963,6 +997,9 @@ fn negotiate(
         reservations: init.capabilities.contains(&Capability::Reservations),
         state: false,
         slots: false,
+        // Only with a blob store to keep them in.
+        blobs: init.capabilities.contains(&Capability::BlobRef)
+            && crate::modules::blobs::get().is_some(),
     }
 }
 
@@ -1470,6 +1507,8 @@ async fn serve_connection(
         fence: crate::modules::cluster::fence(&expected.scene_id)
             .and_then(|e| u64::try_from(e).ok())
             .unwrap_or(0),
+        max_event_bytes: event_limit(&inner.config, &expected) as u64,
+        blob_fallback: conn.negotiated.blobs && expected.blob_fallback,
     });
     if let Some(credit) = &conn.shared.credit {
         accept.extend(encode_message(&Credit {
@@ -1530,11 +1569,7 @@ async fn serve_connection(
         .await;
 
     // --- running ---
-    let max_event_bytes = expected
-        .max_event_bytes
-        .map_or(inner.config.max_event_bytes, |n| {
-            n.min(inner.config.max_event_bytes)
-        });
+    let max_event_bytes = event_limit(&inner.config, &expected);
     let mut session = Running {
         tag: tag.clone(),
         node_id: expected.node_id.clone(),
@@ -1552,6 +1587,14 @@ async fn serve_connection(
         live_drop_log: RateLimit::new(LIVE_DROP_LOG_INTERVAL),
         state_options: init.state_options,
         state_requests: Arc::new(AtomicUsize::new(0)),
+        created_blobs: Default::default(),
+    };
+    // Blob parts (BLOB_WRITE) may be larger than an event may: frames are
+    // read up to the larger, and events checked against theirs.
+    let read_limit = if conn.negotiated.blobs {
+        max_event_bytes.max(crate::modules::blobs::CHUNK + 4096)
+    } else {
+        max_event_bytes
     };
     let lost = loop {
         // Only time spent waiting to read counts as silence; time spent
@@ -1560,13 +1603,13 @@ async fn serve_connection(
             match heartbeat {
                 Some(interval) => {
                     let limit = interval * MISSED_HEARTBEATS;
-                    tokio::time::timeout(limit, read_frame_limited(&mut reader, max_event_bytes))
+                    tokio::time::timeout(limit, read_frame_limited(&mut reader, read_limit))
                         .await
                         .map_err(|_| {
                             format!("nothing from the plugin for {} ms", limit.as_millis())
                         })
                 }
-                None => Ok(read_frame_limited(&mut reader, max_event_bytes).await),
+                None => Ok(read_frame_limited(&mut reader, read_limit).await),
             }
         };
         let read = tokio::select! {
@@ -1584,6 +1627,10 @@ async fn serve_connection(
             Ok(Err(err)) => break Some((Lost::IoError, format!("read error: {err}"))),
         };
         let handled = match frame {
+            Ok(frame) if frame.code() == MsgCode::Event && frame.body.len() > max_event_bytes => {
+                let len = frame.body.len();
+                session.oversized(frame.header, len).await
+            }
             Ok(frame) => session.handle(frame).await,
             Err((header, body_len)) => session.oversized(header, body_len).await,
         };
@@ -1650,6 +1697,46 @@ struct Running {
     state_options: flwrs_plugin::schema::protocol::StateOptions,
     /// State requests being answered.
     state_requests: Arc<AtomicUsize>,
+    /// Blobs this connection created and hasn't named in an event yet: the
+    /// only ones it may write or send (`BLOB_REF`), so a blob is never
+    /// owned twice (a reference echoed back) and an id can't be guessed.
+    created_blobs: Arc<parking_lot::Mutex<CreatedBlobs>>,
+}
+
+/// The blobs a connection created and hasn't sent as an event, the newest
+/// [`MAX_OPEN_BLOBS`]: blobs for payload fields are never sent as events,
+/// so the oldest are forgotten rather than refused.
+#[derive(Default)]
+struct CreatedBlobs {
+    ids: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+const MAX_OPEN_BLOBS: usize = 4096;
+
+impl CreatedBlobs {
+    fn insert(&mut self, id: String) {
+        while self.order.len() >= MAX_OPEN_BLOBS {
+            if let Some(old) = self.order.pop_front() {
+                self.ids.remove(&old);
+            }
+        }
+        self.ids.insert(id.clone());
+        self.order.push_back(id);
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.ids.contains(id)
+    }
+
+    /// Taken for an event: it can't be sent again.
+    fn remove(&mut self, id: &str) -> bool {
+        let found = self.ids.remove(id);
+        if found {
+            self.order.retain(|o| o != id);
+        }
+        found
+    }
 }
 
 impl Running {
@@ -1700,14 +1787,39 @@ impl Running {
                     }
                     (_, _, metadata) => metadata,
                 };
-                let size = frame.body.len();
+                // A blob event: its reference, checked to name a blob that's
+                // there (the producer wrote it), access fields dropped.
+                let body = if frame.header.blob {
+                    if !self.conn.negotiated.blobs {
+                        return Err("a blob event without BLOB_REF".into());
+                    }
+                    match self.blob_event(&frame.body).await {
+                        Ok(body) => body,
+                        Err(reason) => {
+                            send_routed(
+                                &self.conn,
+                                seq,
+                                Routed::Rejected {
+                                    reason,
+                                    retry: false,
+                                },
+                            )
+                            .await;
+                            return Ok(true);
+                        }
+                    }
+                } else {
+                    frame.body
+                };
+                let size = body.len();
                 HubEvent::Event {
                     conn_id: self.conn.id,
                     seq,
                     event: DataEvent {
-                        body: frame.body,
+                        body,
                         metadata,
                         attempt: 0,
+                        blob: frame.header.blob,
                     },
                     size,
                     input_seq: frame.header.input_seq,
@@ -1772,6 +1884,18 @@ impl Running {
             | MsgCode::StateOutbox
             | MsgCode::StateCommit => {
                 self.state_request(code, &frame)?;
+                return Ok(true);
+            }
+            MsgCode::BlobCreate => {
+                self.blob_create(&frame)?;
+                return Ok(true);
+            }
+            MsgCode::BlobWrite => {
+                self.blob_write(&frame).await?;
+                return Ok(true);
+            }
+            MsgCode::BlobRead => {
+                self.blob_read(&frame)?;
                 return Ok(true);
             }
             MsgCode::Reserve => {
@@ -2027,6 +2151,131 @@ impl Running {
             }
             let _ = out.send(frames).await;
             count.fetch_sub(1, Ordering::SeqCst);
+        });
+        Ok(())
+    }
+
+    /// A producer's blob event: its `BlobRef`, re-encoded without access
+    /// fields, once its blob is found with the size it declares.
+    async fn blob_event(&self, body: &[u8]) -> Result<bytes::Bytes, String> {
+        use prost::Message;
+        let mut blob = flwrs_plugin::schema::payload::BlobRef::decode(body)
+            .map_err(|e| format!("a blob event whose reference doesn't decode: {e}"))?;
+        blob.access = None;
+        if !self.created_blobs.lock().remove(&blob.id) {
+            return Err(format!(
+                "a blob event naming blob {}, which this connection didn't create (or sent already)",
+                blob.id
+            ));
+        }
+        let blobs = crate::modules::blobs::get().ok_or("no blob store")?;
+        blobs.check(&blob).await?;
+        Ok(blob.encode_to_vec().into())
+    }
+
+    fn require_blobs(&self, what: &str) -> Result<(), String> {
+        if self.conn.negotiated.blobs {
+            Ok(())
+        } else {
+            Err(format!("{what} without the BLOB_REF capability"))
+        }
+    }
+
+    /// `BLOB_CREATE`: a blob made for the plugin to fill (answered at once
+    /// or on a task: making it may touch the store).
+    fn blob_create(&self, frame: &Frame) -> Result<(), String> {
+        use flwrs_plugin::schema::protocol::{BlobCreate, BlobCreated, blob_created::Target};
+        self.require_blobs("BlobCreate")?;
+        let request: BlobCreate = decode(frame)?;
+        let (out, local) = (self.conn.out.clone(), self.expected.local);
+        let created = self.created_blobs.clone();
+        tokio::spawn(async move {
+            let blobs = crate::modules::blobs::get().expect("negotiated with a store");
+            let answer = match blobs
+                .create(
+                    request.size,
+                    request.sha256,
+                    &request.content_type,
+                    request.direct,
+                    local,
+                )
+                .await
+            {
+                Ok((blob, target)) => {
+                    created.lock().insert(blob.id.clone());
+                    BlobCreated {
+                        request_id: request.request_id,
+                        blob: Some(blob),
+                        target: target.map(|t| match t {
+                            crate::modules::blobs::Target::Path(p) => Target::Path(p),
+                            crate::modules::blobs::Target::Url(u) => Target::Url(u),
+                        }),
+                        error: String::new(),
+                    }
+                }
+                Err(error) => BlobCreated {
+                    request_id: request.request_id,
+                    error,
+                    ..Default::default()
+                },
+            };
+            let _ = out.send(encode_message(&answer)).await;
+        });
+        Ok(())
+    }
+
+    /// `BLOB_WRITE`: written in place, in order (the next part waits).
+    async fn blob_write(&self, frame: &Frame) -> Result<(), String> {
+        use flwrs_plugin::schema::protocol::{BlobWrite, BlobWritten};
+        self.require_blobs("BlobWrite")?;
+        let part: BlobWrite = decode(frame)?;
+        let blobs = crate::modules::blobs::get().expect("negotiated with a store");
+        let result = if self.created_blobs.lock().contains(&part.blob_id) {
+            blobs
+                .write(&part.blob_id, part.offset, &part.data, part.last)
+                .await
+        } else {
+            Err(format!(
+                "blob {} wasn't created on this connection",
+                part.blob_id
+            ))
+        };
+        // Answered after the last part, or at the first failure.
+        if part.last || result.is_err() {
+            let answer = BlobWritten {
+                blob_id: part.blob_id,
+                error: result.err().unwrap_or_default(),
+            };
+            let _ = self.conn.out.send(encode_message(&answer)).await;
+        }
+        Ok(())
+    }
+
+    /// `BLOB_READ`: answered on a task of its own.
+    fn blob_read(&self, frame: &Frame) -> Result<(), String> {
+        use flwrs_plugin::schema::protocol::{BlobData, BlobRead};
+        self.require_blobs("BlobRead")?;
+        let request: BlobRead = decode(frame)?;
+        let out = self.conn.out.clone();
+        tokio::spawn(async move {
+            let blobs = crate::modules::blobs::get().expect("negotiated with a store");
+            let max = usize::try_from(request.max_bytes).unwrap_or(usize::MAX);
+            let answer = match blobs.read(&request.blob_id, request.offset, max).await {
+                Ok((data, eof)) => BlobData {
+                    request_id: request.request_id,
+                    offset: request.offset,
+                    data,
+                    eof,
+                    error: String::new(),
+                },
+                Err(error) => BlobData {
+                    request_id: request.request_id,
+                    offset: request.offset,
+                    error,
+                    ..Default::default()
+                },
+            };
+            let _ = out.send(encode_message(&answer)).await;
         });
         Ok(())
     }

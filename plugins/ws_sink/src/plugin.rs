@@ -4,11 +4,14 @@
 use crate::config::{MessageType, Settings, within};
 use crate::conn::{Failure, Pool, new_id};
 use crate::json_path;
+use flwrs_plugin::plugin::blob::Blobs;
 use flwrs_plugin::plugin::core::{InboundEvent, InitializeRequest, SchemaDefinition};
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, SinkError};
-use flwrs_plugin::schema::payload::PluginPayload;
+use flwrs_plugin::schema::payload::field_value::Value as Pb;
+use flwrs_plugin::schema::payload::{FieldValue, PluginPayload};
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
 use flwrs_plugin::sink::plugin::Sink;
+use flwrs_plugin_kit::binary::{self, BinaryError};
 use flwrs_types::value::Value;
 use std::sync::Arc;
 use tokio_tungstenite::tungstenite::Message;
@@ -35,6 +38,54 @@ pub struct Outgoing {
 pub struct WsSink {
     settings: Arc<Settings>,
     pool: Option<Arc<Pool>>,
+    blobs: Blobs,
+}
+
+/// The event with its message's bytes in `data`: `data` (bytes or text; a
+/// blob reference too, from an unmapped edge) or `data_blob` (a blob
+/// reference, or bytes from a producer of bytes), blobs read from the hub's
+/// store. An event setting both is refused for good.
+pub async fn with_data(
+    payload: &PluginPayload,
+    blobs: &Blobs,
+) -> Result<PluginPayload, BinaryError> {
+    let set = |key: &str| {
+        payload
+            .fields
+            .iter()
+            .position(|f| f.key == key && f.value.as_ref().is_some_and(|v| v.value.is_some()))
+    };
+    let (data, blob) = (set("data"), set("data_blob"));
+    let at = match (data, blob) {
+        (Some(_), Some(_)) => {
+            return Err(BinaryError {
+                message: "both data and data_blob are set: send one".into(),
+                retryable: false,
+            });
+        }
+        (Some(i), None) | (None, Some(i)) => i,
+        (None, None) => return Ok(payload.clone()),
+    };
+    let value = payload.fields[at].value.as_ref().expect("set");
+    let mut out = payload.clone();
+    if blob.is_none() && !binary::is_blob(value) {
+        return Ok(out);
+    }
+    if !matches!(
+        value.value,
+        Some(Pb::Bytes(_) | Pb::String(_) | Pb::BlobRef(_))
+    ) {
+        return Err(BinaryError {
+            message: "data_blob must be a blob reference (or bytes)".into(),
+            retryable: false,
+        });
+    }
+    let bytes = binary::read(value, blobs).await?.unwrap_or_default();
+    out.fields[at].key = "data".into();
+    out.fields[at].value = Some(FieldValue {
+        value: Some(Pb::Bytes(bytes)),
+    });
+    Ok(out)
 }
 
 impl WsSink {
@@ -42,6 +93,7 @@ impl WsSink {
         Self {
             settings: Arc::new(settings),
             pool: None,
+            blobs: Blobs::new(),
         }
     }
 
@@ -156,10 +208,12 @@ impl Sink for WsSink {
         if self.pool.is_none() {
             self.pool = Some(Pool::start(self.settings.clone()));
         }
-        Ok(InitializeRequest::new()
+        let request = InitializeRequest::new()
             .with_id(plugin_id)
             .with_version(VERSION.to_string())
-            .with_in_schema(in_schema()))
+            .with_in_schema(in_schema());
+        self.blobs = request.blobs();
+        Ok(request)
     }
 
     fn shutdown(&mut self) -> Result<(), ShutdownError> {
@@ -181,7 +235,13 @@ impl Sink for WsSink {
                 SinkError::new(message)
             }
         };
-        let outgoing = self.outgoing(&event.payload).map_err(SinkError::new)?;
+        let payload = with_data(&event.payload, &self.blobs).await.map_err(|e| {
+            failure(Failure {
+                message: format!("reading the data: {e}"),
+                retryable: e.retryable,
+            })
+        })?;
+        let outgoing = self.outgoing(&payload).map_err(SinkError::new)?;
         let pool = self
             .pool
             .as_ref()
@@ -308,5 +368,44 @@ mod tests {
                 .unwrap_err()
                 .contains("correlation_id")
         );
+    }
+
+    #[tokio::test]
+    async fn data_from_either_field_but_not_both() {
+        let blobs = Blobs::new();
+        let blob = || {
+            Value::Blob(flwrs_plugin::schema::payload::BlobRef {
+                id: "b1".into(),
+                size: 2,
+                ..Default::default()
+            })
+        };
+        // Bytes in data_blob (from a producer of bytes) become data.
+        let p = with_data(
+            &payload(vec![("data_blob", Value::Bytes(b"hi".to_vec()))]),
+            &blobs,
+        )
+        .await
+        .unwrap();
+        let o = sink(&[]).outgoing(&p).unwrap();
+        assert_eq!(o.message, Message::Text("hi".into()));
+        // Plain data passes as it is.
+        let plain = payload(vec![("data", Value::String("x".into()))]);
+        assert_eq!(with_data(&plain, &blobs).await.unwrap(), plain);
+        // Both: refused for good.
+        let both = payload(vec![
+            ("data", Value::String("x".into())),
+            ("data_blob", blob()),
+        ]);
+        assert!(!with_data(&both, &blobs).await.unwrap_err().retryable);
+        // A blob is read through the hub (none here), in either field.
+        for key in ["data", "data_blob"] {
+            let e = with_data(&payload(vec![(key, blob())]), &blobs)
+                .await
+                .unwrap_err();
+            assert!(e.message.starts_with("blob:"), "{e}");
+        }
+        let wrong = payload(vec![("data_blob", Value::Bool(true))]);
+        assert!(!with_data(&wrong, &blobs).await.unwrap_err().retryable);
     }
 }

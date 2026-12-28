@@ -46,7 +46,7 @@ use super::launch::{
 use super::manifest::{Fit, Manifest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -98,18 +98,89 @@ pub struct Request {
     pub machines: Option<Vec<Machine>>,
 }
 
-/// A machine a node may run on, as a configurator is told of it (manifest
-/// `configurator.machines`).
+/// A machine a node may run on, or several alike, as a configurator is told
+/// of them (manifest `configurator.machines`).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Machine {
-    /// In a cluster: the instance's id.
+    /// In a cluster: the instance's id (of several alike, the one the
+    /// configurator runs on, else the first).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance: Option<String>,
-    /// The configurator runs on it.
+    /// How many machines alike it stands for (left out: 1).
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub count: u32,
+    /// Of several alike: every instance's id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instances: Vec<String>,
+    /// The configurator runs on it (of several alike, on one of them).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub here: bool,
+    /// What it offers. Of several alike, the labels are those they share.
     pub capabilities: super::targets::Capabilities,
+}
+
+fn one() -> u32 {
+    1
+}
+
+fn is_one(n: &u32) -> bool {
+    *n == 1
+}
+
+impl Machine {
+    /// One machine.
+    pub fn new(
+        instance: Option<String>,
+        here: bool,
+        capabilities: super::targets::Capabilities,
+    ) -> Self {
+        Self {
+            instance,
+            count: 1,
+            instances: vec![],
+            here,
+            capabilities,
+        }
+    }
+
+    /// Machines alike told once: the same capabilities apart from labels
+    /// (which often name the machine), in the order first met. An entry for
+    /// several has their `count`, their `instances` and the labels they all
+    /// share.
+    pub fn merged(machines: impl IntoIterator<Item = Machine>) -> Vec<Machine> {
+        let mut out: Vec<Machine> = vec![];
+        let mut index: HashMap<String, usize> = HashMap::new();
+        for m in machines {
+            let mut key = m.capabilities.clone();
+            key.labels.clear();
+            let key = serde_json::to_string(&key).expect("capabilities serialize");
+            let Some(&at) = index.get(&key) else {
+                index.insert(key, out.len());
+                out.push(m);
+                continue;
+            };
+            let entry = &mut out[at];
+            if entry.instances.is_empty() {
+                entry.instances.extend(entry.instance.clone());
+            }
+            if m.instances.is_empty() {
+                entry.instances.extend(m.instance.clone());
+            } else {
+                entry.instances.extend(m.instances);
+            }
+            entry.count += m.count;
+            entry
+                .capabilities
+                .labels
+                .retain(|k, v| m.capabilities.labels.get(k) == Some(v));
+            if m.here && !entry.here {
+                entry.here = true;
+                entry.instance = m.instance;
+            }
+        }
+        out
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -1392,16 +1463,57 @@ mod tests {
         assert!(report.is_permanent());
     }
 
+    #[test]
+    fn machines_alike_are_told_once() {
+        use super::super::targets::Capabilities;
+        let machine = |id: &str, here, cores, rack: &str| {
+            let mut caps = Capabilities::of_platform("linux", "x86_64");
+            caps.cores = cores;
+            caps.labels = BTreeMap::from([
+                ("pod".to_string(), id.to_string()),
+                ("rack".to_string(), rack.to_string()),
+            ]);
+            Machine::new(Some(id.into()), here, caps)
+        };
+        let merged = Machine::merged([
+            machine("a", false, 8, "r1"),
+            machine("b", false, 4, "r1"),
+            machine("c", true, 8, "r1"),
+            machine("d", false, 8, "r1"),
+        ]);
+        assert_eq!(
+            serde_json::to_value(&merged).unwrap(),
+            json!([
+                {"instance": "c", "count": 3, "instances": ["a", "c", "d"], "here": true,
+                 "capabilities": {"os": "linux", "arch": "x86_64", "cores": 8,
+                                  "labels": {"rack": "r1"}}},
+                // One alone reads as it always did.
+                {"instance": "b",
+                 "capabilities": {"os": "linux", "arch": "x86_64", "cores": 4,
+                                  "labels": {"pod": "b", "rack": "r1"}}}
+            ])
+        );
+        // As it was written before `count`: one machine.
+        let old: Machine = serde_json::from_value(
+            json!({"instance": "b", "capabilities": {"os": "linux", "arch": "x86_64"}}),
+        )
+        .unwrap();
+        assert_eq!(old.count, 1);
+        // Another rack: only what they share stays.
+        let merged = Machine::merged([machine("a", false, 8, "r1"), machine("b", false, 8, "r2")]);
+        assert!(merged[0].capabilities.labels.is_empty());
+    }
+
     /// A configurator declaring `machines` gets them in every mode; one that
     /// doesn't, never.
     #[cfg(unix)]
     #[test]
     fn machines_go_only_to_configurators_declaring_them() {
-        let machines = [Machine {
-            instance: Some("flwrs-0".into()),
-            here: true,
-            capabilities: super::super::targets::Capabilities::of_platform("linux", "aarch64"),
-        }];
+        let machines = [Machine::new(
+            Some("flwrs-0".into()),
+            true,
+            super::super::targets::Capabilities::of_platform("linux", "aarch64"),
+        )];
         let script = r#"if grep -q '"machines"' request.json; then
                  grep -q '"instance": "flwrs-0"' request.json || exit 8
                  grep -q '"arch": "aarch64"' request.json || exit 7

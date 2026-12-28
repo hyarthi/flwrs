@@ -244,8 +244,21 @@ impl Form {
         let own = self.own;
         let mut problems = vec![];
         let server = match &self.connection.connection {
-            ConnectionConfig::Postgres(pg) => Some(Server::Postgres(pg.clone())),
-            ConnectionConfig::Mysql(my) => Some(Server::Mysql(my.clone())),
+            // The stream, and what's asked around it, on the server itself.
+            ConnectionConfig::Postgres(pg) => Some(Server::Postgres(match pg.direct() {
+                Some(direct) => direct,
+                None => {
+                    problems.push(flwrs_plugin_kit::sql::needs_direct("the change stream"));
+                    pg.clone()
+                }
+            })),
+            ConnectionConfig::Mysql(my) => Some(Server::Mysql(match my.direct() {
+                Some(direct) => direct,
+                None => {
+                    problems.push(flwrs_plugin_kit::sql::needs_direct("the change stream"));
+                    my.clone()
+                }
+            })),
             other => {
                 problems.push(format!(
                     "connection: changes stream from PostgreSQL, MySQL or MariaDB, not {}",
@@ -391,6 +404,22 @@ mod tests {
         assert_eq!(s.slot, None);
         assert!(s.tables.is_empty());
         assert_eq!(s.max_in_flight, MAX_IN_FLIGHT);
+    }
+
+    /// Behind a pooler, everything goes to the server itself.
+    #[test]
+    fn behind_a_pooler() {
+        let mut a = base();
+        a["connection"]["pooler"] = json!(true);
+        let all = Form::parse(&a).unwrap().check().unwrap_err().join("\n");
+        assert!(all.contains("direct_url"), "{all}");
+        a["connection"]["direct_url"] = json!("postgres://flwrs@server/app");
+        let s = Form::parse(&a).unwrap().check().unwrap();
+        let Server::Postgres(pg) = s.server else {
+            panic!()
+        };
+        assert_eq!(pg.url, "postgres://flwrs@server/app");
+        assert!(!pg.pooler);
     }
 
     #[test]

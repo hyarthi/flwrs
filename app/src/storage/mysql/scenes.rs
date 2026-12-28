@@ -4,8 +4,8 @@ use crate::storage::{EdgeValues, NodeValues, SceneNameRow, ScenePageRow, Store, 
 
 use super::rows::{self, at, col};
 use super::{Result, TableNames, all, exec, json_text, now, one, opt, v};
+use flwrs_core::mysql::Conn;
 use flwrs_core::mysql::mysql_async;
-use flwrs_core::mysql::mysql_async::Conn;
 use flwrs_core::store::StoreError;
 use flwrs_types::groups::Group;
 
@@ -112,9 +112,9 @@ pub(super) async fn delete_upload(
 pub(super) async fn stored_files(c: &mut Conn) -> Result<Vec<(String, String)>> {
     all(
         c,
-        "SELECT \"name\", sha256 FROM scene_node_uploads \
-         UNION SELECT \"name\", sha256 FROM scene_draft_node_uploads \
-         UNION SELECT \"name\", sha256 FROM scene_draft_history_uploads",
+        "SELECT \"name\", sha256 FROM ~.scene_node_uploads \
+         UNION SELECT \"name\", sha256 FROM ~.scene_draft_node_uploads \
+         UNION SELECT \"name\", sha256 FROM ~.scene_draft_history_uploads",
         vec![],
         |r| Ok((at(r, 0)?, at(r, 1)?)),
     )
@@ -126,7 +126,7 @@ pub(super) async fn stored_files(c: &mut Conn) -> Result<Vec<(String, String)>> 
 pub(super) async fn get_scene(c: &mut Conn, id: &str) -> Result<Scene> {
     one(
         c,
-        "SELECT * FROM scenes WHERE id = ?",
+        "SELECT * FROM ~.scenes WHERE id = ?",
         vec![v(id)],
         rows::scene,
     )
@@ -144,7 +144,7 @@ pub(super) async fn create_scene(
     let t = now();
     exec(
         c,
-        "INSERT INTO scenes (id, \"name\", max_hops, defaults, \"groups\", create_time, update_time) \
+        "INSERT INTO ~.scenes (id, \"name\", max_hops, defaults, \"groups\", create_time, update_time) \
          VALUES (?, ?, ?, ?, ?, ?, ?)",
         vec![
             v(id),
@@ -178,7 +178,7 @@ pub(super) async fn update_scene(
 ) -> Result<Scene> {
     found(
         c,
-        "UPDATE scenes SET \"name\" = ?, max_hops = ?, defaults = ?, \"groups\" = ?, update_time = ? \
+        "UPDATE ~.scenes SET \"name\" = ?, max_hops = ?, defaults = ?, \"groups\" = ?, update_time = ? \
          WHERE id = ?",
         vec![
             v(name),
@@ -197,7 +197,7 @@ pub(super) async fn update_scene(
 pub(super) async fn bump_revision(c: &mut Conn, scene_id: &str) -> Result<()> {
     exec(
         c,
-        "UPDATE scenes SET revision = revision + 1 WHERE id = ?",
+        "UPDATE ~.scenes SET revision = revision + 1 WHERE id = ?",
         vec![v(scene_id)],
     )
     .await?;
@@ -207,7 +207,7 @@ pub(super) async fn bump_revision(c: &mut Conn, scene_id: &str) -> Result<()> {
 pub(super) async fn set_scene_enabled(c: &mut Conn, id: &str, enabled: bool) -> Result<Scene> {
     found(
         c,
-        "UPDATE scenes SET enabled = ?, update_time = ? WHERE id = ?",
+        "UPDATE ~.scenes SET enabled = ?, update_time = ? WHERE id = ?",
         vec![v(enabled), now(), v(id)],
     )
     .await?;
@@ -215,14 +215,14 @@ pub(super) async fn set_scene_enabled(c: &mut Conn, id: &str, enabled: bool) -> 
 }
 
 pub(super) async fn delete_scene(c: &mut Conn, id: &str) -> Result<u64> {
-    exec(c, "DELETE FROM scenes WHERE id = ?", vec![v(id)]).await
+    exec(c, "DELETE FROM ~.scenes WHERE id = ?", vec![v(id)]).await
 }
 
 /// Every scene, newest first.
 pub(super) async fn all_scenes(c: &mut Conn) -> Result<Vec<Scene>> {
     all(
         c,
-        "SELECT * FROM scenes ORDER BY create_time DESC, id DESC",
+        "SELECT * FROM ~.scenes ORDER BY create_time DESC, id DESC",
         vec![],
         rows::scene,
     )
@@ -244,10 +244,10 @@ pub(super) async fn scene_page(c: &mut Conn, filters: &ListFilters) -> Result<Ve
     let (cond, mut values) = search_where(filters);
     let sql = format!(
         "SELECT s.*, \
-             (SELECT COUNT(*) FROM scene_nodes n WHERE n.scene_id = s.id) AS node_count, \
-             (SELECT COUNT(*) FROM scene_edges e WHERE e.scene_id = s.id) AS edge_count, \
+             (SELECT COUNT(*) FROM ~.scene_nodes n WHERE n.scene_id = s.id) AS node_count, \
+             (SELECT COUNT(*) FROM ~.scene_edges e WHERE e.scene_id = s.id) AS edge_count, \
              c.problems AS check_problems, c.warnings AS check_warnings \
-         FROM scenes s LEFT JOIN scene_checks c ON c.scene_id = s.id \
+         FROM ~.scenes s LEFT JOIN ~.scene_checks c ON c.scene_id = s.id \
          WHERE {cond} ORDER BY s.create_time DESC, s.id DESC LIMIT ? OFFSET ?"
     );
     values.push(v(filters.limit));
@@ -267,8 +267,8 @@ pub(super) async fn scene_names(c: &mut Conn, ids: &[String]) -> Result<Vec<Scen
     let mut out = vec![];
     for chunk in ids.chunks(500) {
         let sql = format!(
-            "SELECT s.id, s.\"name\", k.mobility, s.defaults FROM scenes s \
-             LEFT JOIN scene_checks k ON k.scene_id = s.id WHERE s.id IN ({})",
+            "SELECT s.id, s.\"name\", k.mobility, s.defaults FROM ~.scenes s \
+             LEFT JOIN ~.scene_checks k ON k.scene_id = s.id WHERE s.id IN ({})",
             vec!["?"; chunk.len()].join(", ")
         );
         let values = chunk.iter().map(|id| v(id.clone())).collect();
@@ -291,7 +291,7 @@ pub(super) async fn count_scenes(c: &mut Conn, filters: &ListFilters) -> Result<
     let (cond, values) = search_where(filters);
     one(
         c,
-        &format!("SELECT COUNT(*) FROM scenes s WHERE {cond}"),
+        &format!("SELECT COUNT(*) FROM ~.scenes s WHERE {cond}"),
         values,
         |r| at(r, 0),
     )
@@ -301,7 +301,7 @@ pub(super) async fn count_scenes(c: &mut Conn, filters: &ListFilters) -> Result<
 pub(super) async fn enabled_scene_ids(c: &mut Conn) -> Result<Vec<String>> {
     all(
         c,
-        "SELECT id FROM scenes WHERE enabled = TRUE ORDER BY create_time, id",
+        "SELECT id FROM ~.scenes WHERE enabled = TRUE ORDER BY create_time, id",
         vec![],
         |r| at(r, 0),
     )
@@ -617,11 +617,11 @@ pub(super) async fn plugin_usage(c: &mut Conn, plugin_ids: &[String]) -> Result<
         &format!(
             "SELECT n.plugin_id, n.scene_id, s.\"name\" AS scene_name, n.id AS node_id, n.\"name\" AS node_name, \
                  FALSE AS draft_only \
-             FROM scene_nodes n JOIN scenes s ON s.id = n.scene_id WHERE {live} \
+             FROM ~.scene_nodes n JOIN ~.scenes s ON s.id = n.scene_id WHERE {live} \
              UNION ALL \
              SELECT d.plugin_id, d.scene_id, s.\"name\", d.id, d.\"name\", TRUE \
-             FROM scene_draft_nodes d JOIN scenes s ON s.id = d.scene_id \
-             WHERE d.removed = FALSE AND NOT EXISTS (SELECT 1 FROM scene_nodes n WHERE n.id = d.id) AND {draft} \
+             FROM ~.scene_draft_nodes d JOIN ~.scenes s ON s.id = d.scene_id \
+             WHERE d.removed = FALSE AND NOT EXISTS (SELECT 1 FROM ~.scene_nodes n WHERE n.id = d.id) AND {draft} \
              ORDER BY 3, 2, 5, 4"
         ),
         values,
@@ -635,7 +635,7 @@ pub(super) async fn tunnel_nodes(c: &mut Conn) -> Result<Vec<TunnelNodeRow>> {
         c,
         "SELECT n.scene_id, s.\"name\" AS scene_name, s.enabled AS scene_enabled, n.id AS node_id, \
              n.\"name\" AS node_name, n.plugin_id, n.config \
-         FROM scene_nodes n JOIN scenes s ON s.id = n.scene_id \
+         FROM ~.scene_nodes n JOIN ~.scenes s ON s.id = n.scene_id \
          WHERE n.plugin_id IN (?, ?) \
          ORDER BY s.\"name\", s.id, n.\"name\", n.id",
         vec![

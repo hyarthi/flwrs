@@ -64,7 +64,7 @@ struct Db {
 
 impl Db {
     async fn new() -> Option<Db> {
-        let config = test_config()?;
+        let config = test_config()?.direct().unwrap();
         let pg = Postgres::connect(&config, &Credentials::default())
             .await
             .unwrap();
@@ -249,7 +249,7 @@ async fn mysql_engine_on(
         .unwrap();
     }
     let mut args = json!({
-        "connection": {"type": "mysql", "url": config.url, "tls": "disable"},
+        "connection": config.test_json(),
         "tables": ["t"],
     });
     for (k, v) in extra.as_object().unwrap() {
@@ -258,7 +258,8 @@ async fn mysql_engine_on(
     let settings = Form::parse(&args).unwrap().check().unwrap();
     let out = out_schema(&settings).await.unwrap().schema;
     let source = Source::Mysql {
-        my: Mysql::new(config, &Credentials::default()).unwrap(),
+        // As the plugin: the stream on the server itself.
+        my: Mysql::new(&config.direct().unwrap(), &Credentials::default()).unwrap(),
         server_id: 200_000 + (std::process::id() % 100_000),
         state: dir.join(STATE_FILE).into(),
     };

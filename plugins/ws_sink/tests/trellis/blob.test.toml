@@ -1,0 +1,13 @@
+# Messages by blob reference (data_blob): read from the hub's blob store and
+# sent; an event setting data too is never sent. `${ws}` is the port of the
+# server tests/trellis.rs starts.
+name = "messages from blobs"
+launch_args = "write.json"
+
+[[steps]]
+send = "payloads/blob.json"
+expect_ack = "ack"
+
+[[steps]]
+send = "payloads/blob_and_data.json"
+expect_ack = { nack = { retryable = false } }

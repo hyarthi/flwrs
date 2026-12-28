@@ -33,6 +33,8 @@ use tokio::sync::OnceCell;
 
 /// How long a read waits for records that should be there.
 const POLL: Duration = Duration::from_millis(200);
+/// How long a new topic may take until its brokers answer for it.
+const MADE_WITHIN: Duration = Duration::from_secs(5);
 /// How long a scan may go without getting further before it gives up.
 const SCAN_STUCK: Duration = Duration::from_secs(15);
 
@@ -42,6 +44,8 @@ pub(crate) struct KafkaQueues {
     pub(super) config: KafkaStore,
     pub(super) ledger: Ledger,
     kafka: Arc<OnceCell<Kafka>>,
+    /// The topics' `max.message.bytes`, once one is made.
+    limit: Arc<super::broker::Limit>,
     /// Pull queues this instance uses (`pull_kafka`).
     pub(super) pulls: super::pull_kafka::KafkaPulls,
 }
@@ -87,6 +91,7 @@ impl KafkaQueues {
             config,
             ledger,
             kafka: Arc::default(),
+            limit: Arc::default(),
             pulls: super::pull_kafka::KafkaPulls::default(),
         }
     }
@@ -97,6 +102,7 @@ impl KafkaQueues {
             config: self.config.clone(),
             ledger: self.ledger.clone(),
             kafka: self.kafka.clone(),
+            limit: self.limit.clone(),
             pulls: super::pull_kafka::KafkaPulls::default(),
         }
     }
@@ -130,7 +136,7 @@ impl KafkaQueues {
             .map_err(|e| unavailable(&self.name, e))?;
         for (_, result) in created {
             match result {
-                Ok(_) => {}
+                Ok(_) => self.wait_made(key, partitions).await,
                 Err(KrafkaError::Broker {
                     code: krafka::error::ErrorCode::TopicAlreadyExists,
                     ..
@@ -138,7 +144,70 @@ impl KafkaQueues {
                 Err(e) => return Err(unavailable(&self.name, e)),
             }
         }
+        if self.limit.get().is_none() {
+            self.learn_limit(key).await;
+        }
         Ok(())
+    }
+
+    /// Waits until a topic just made answers: the controller confirms it a
+    /// moment before the partitions' brokers know it, and until then they
+    /// refuse what's asked of it ("unknown topic"). After `MADE_WITHIN` it
+    /// goes on anyway: what's asked next reports what's wrong.
+    async fn wait_made(&self, key: &str, partitions: i32) {
+        let started = Instant::now();
+        loop {
+            let ends =
+                futures_util::future::join_all((0..partitions).map(|p| self.end_of(key, p))).await;
+            let Some(Err(e)) = ends.into_iter().find(Result::is_err) else {
+                return;
+            };
+            if started.elapsed() >= MADE_WITHIN {
+                log::warn!("Kafka store \"{}\": new topic {key}: {e}", self.name);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The topic's `max.message.bytes` (its own, else the broker's), as
+    /// the store's limit. A topic just made may not be described yet: asked
+    /// a few times; left unknown (the next topic made asks again) when it
+    /// can't be read.
+    async fn learn_limit(&self, key: &str) {
+        let Ok(kafka) = self.kafka().await else {
+            return;
+        };
+        let resource = krafka::admin::ConfigResource::topic(key);
+        for _ in 0..10 {
+            let described = kafka
+                .admin()
+                .describe_configs(
+                    [resource.clone()],
+                    krafka::admin::DescribeConfigsOptions::default()
+                        .config_names(vec!["max.message.bytes".into()]),
+                )
+                .await;
+            let value = match described {
+                Ok(mut by) => by
+                    .remove(&resource)
+                    .and_then(Result::ok)
+                    .into_iter()
+                    .flatten()
+                    .find(|e| e.name == "max.message.bytes")
+                    .and_then(|e| e.value)
+                    .and_then(|v| v.parse::<usize>().ok()),
+                Err(e) => {
+                    log::debug!("Kafka store \"{}\": topic {key}'s limit: {e}", self.name);
+                    None
+                }
+            };
+            if let Some(limit) = value {
+                self.limit.known(&self.name, limit);
+                return;
+            }
+            tokio::time::sleep(POLL).await;
+        }
     }
 
     /// The end of partition `part` of `key`, uncommitted records and
@@ -349,6 +418,10 @@ impl QueueBackend for KafkaQueues {
 
     fn is_broker(&self) -> bool {
         true
+    }
+
+    fn max_event_bytes(&self) -> Option<usize> {
+        self.limit.get()
     }
 
     fn pull(&self) -> Option<&dyn super::pull::PullBackend> {
@@ -797,6 +870,42 @@ pub(crate) mod tests {
             owner: None,
             spread: false,
         }
+    }
+
+    /// The broker's limit is known once connected, an event within it (as
+    /// the push check measures it) is stored, and one over it is refused by
+    /// the broker: the push check keeps such events away from its writes.
+    #[tokio::test]
+    async fn the_brokers_limit_is_known_and_kept() {
+        let Some((q, _, _dropped)) = pair() else {
+            return;
+        };
+        q.init().await.unwrap();
+        let opened = q
+            .open(&id("big"), Durability::Durable, false)
+            .await
+            .unwrap();
+        let limit = q.max_event_bytes().expect("known once connected");
+        assert!(limit >= 64 * 1024, "{limit}");
+        let sized = |stored: usize| {
+            let empty = DataEvent {
+                attempt: 1,
+                ..Default::default()
+            };
+            let body = stored - broker::stored_len(&empty);
+            DataEvent {
+                body: vec![b'x'; body].into(),
+                attempt: 1,
+                ..Default::default()
+            }
+        };
+        let fits = sized(limit);
+        assert_eq!(broker::stored_len(&fits), limit);
+        opened.store.append(&[(&fits, fits.size())]).await.unwrap();
+        // Its payload alone over the broker's limit.
+        let over = sized(limit + broker::MESSAGE_OVERHEAD + 1);
+        assert!(opened.store.append(&[(&over, over.size())]).await.is_err());
+        opened.store.close(true).await;
     }
 
     #[tokio::test]

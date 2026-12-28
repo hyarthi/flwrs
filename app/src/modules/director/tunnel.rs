@@ -325,7 +325,19 @@ pub(super) async fn publish(p: Publisher) {
         } else {
             let mut tickets = vec![];
             for (queue, held) in subscribers {
-                let (pushed, ticket) = queue.push_tracked(item.event.clone(), item.size).await;
+                // Each subscriber's queue owns its event's blob (the sink's
+                // own goes when it's delivered below).
+                let event = match crate::modules::blobs::own_copy(&item.event).await {
+                    Ok(event) => event,
+                    Err(e) => {
+                        log::warn!(
+                            "{} a blob event couldn't be copied for a subscriber, dropped: {e}",
+                            p.tag
+                        );
+                        continue;
+                    }
+                };
+                let (pushed, ticket) = queue.push_tracked(event, item.size).await;
                 if let Some(ticket) = ticket {
                     tickets.push((queue, ticket));
                 }
@@ -561,7 +573,19 @@ pub(super) async fn log_publish(p: LogPublisher) {
             }
         }
         p.queue.set_in_flight(batch.len());
-        let events: Vec<_> = batch.iter().map(|q| (q.event.clone(), q.size)).collect();
+        // The log keeps its own copy of a blob event's blob (the queue's goes
+        // when it's delivered): readers read it later, so it lives until the
+        // blob store's TTL, not the log's retention.
+        let mut events = Vec::with_capacity(batch.len());
+        for q in &batch {
+            match crate::modules::blobs::own_copy(&q.event).await {
+                Ok(event) => events.push((event, q.size)),
+                Err(e) => log::warn!(
+                    "{} a blob event couldn't be copied into the log, dropped: {e}",
+                    p.tag
+                ),
+            }
+        }
         match log.append(&events, now_ms(), p.fence).await {
             Ok(last) => {
                 p.last_seq.store(last, Ordering::Relaxed);

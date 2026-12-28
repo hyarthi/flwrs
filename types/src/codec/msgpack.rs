@@ -128,6 +128,10 @@ mod imp {
             Value::F32(n) => M::F32(*n),
             Value::F64(n) => M::F64(*n),
             Value::Bytes(b) => M::Binary(b.clone()),
+            Value::Blob(r) => to_msgpack(
+                &crate::json::decode(crate::value::blob_json(r).to_string().as_bytes(), None)?,
+                depth + 1,
+            )?,
             Value::DateTime(t) => {
                 let nanos = t.nanos.max(0) as u32;
                 let data = if (0..1 << 34).contains(&t.seconds) {

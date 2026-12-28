@@ -12,7 +12,8 @@ An HTTP server that turns requests into events. Routes, parameters and bodies co
 | `enqueue_timeout_ms` | `5000` | How long a request waits for the workflow to take its event (backpressure); then 503 with `Retry-After: 1`. |
 | `hide_error_details` | `false` | Answer 400s without the validation messages. |
 | `swagger_ui` | off | `{"enabled": true, "path": "/docs", "public": false}`: Swagger UI for the document (and the document at `<path>/openapi.json`), behind the node's auth unless `public`. "Try it out" sends real requests, which become real events. |
-| `out_schema` | (derived) | The node's out schema, set by the plugin's configurator from `openapi`; read-only. |
+| `out_schema` | (derived) | The node's out schema, set by the plugin's configurator from `openapi` (and `binary_as`); read-only. |
+| `binary_as` | `"bytes"` | How the `body` field (the body as sent) is declared and made: `bytes` in the event, or `blob`: a reference (BLOB_REF) to the bytes in the server's blob store, with the request's `Content-Type` as its media type, read only where something uses them. For large uploads. Typed bodies under `paths` stay typed. A blob the server can't take answers 503 when the connection to it is the cause, else 500. |
 | `listen`, `auth`, `tls_*`, `limits`, … | | The server core's settings (shared with flwrs' other HTTP plugins): see below. |
 
 **Template:** in the web UI, an empty `openapi` starts with a sample document ([`templates/openapi.yaml`](templates/openapi.yaml): one `POST` route with a path parameter, a query parameter and a JSON body). It works as it is; edit it into your API.
@@ -43,7 +44,7 @@ Not connected to the hub: 503 at once. The hub refusing the event for good (e.g.
 
 ## Events
 
-Every event has the common fields `method`, `path` (the matched template, `/devices/{id}`), `uri` (path and query as sent), `headers` (a map of string arrays, lowercase names), `content_type`, `body` (the raw bytes, also for typed bodies: e.g. to check a webhook's signature), `remote_addr`, `http_version`, `principal` and `receive_time`. Then, typed by the document:
+Every event has the common fields `method`, `path` (the matched template, `/devices/{id}`), `uri` (path and query as sent), `headers` (a map of string arrays, lowercase names), `content_type`, `body` (the raw bytes, also for typed bodies: e.g. to check a webhook's signature; a blob reference with `binary_as: blob`, none for an empty body), `remote_addr`, `http_version`, `principal` and `receive_time`. Then, typed by the document:
 
 ```
 paths["/devices/{id}"].post.path_params.id     string
@@ -100,4 +101,4 @@ Binary 22 MB (jsonschema, the OpenAPI parser and Swagger UI's assets), package 8
 
 ## Tests
 
-`cargo test -p flwrs-http-source`: reading documents (YAML, references, what can't be served), the conversion to flwrs types (and what's refused), the package files against the CLI, and `tests/trellis.rs`: the trellis audit (requests as its stimulus), requests becoming typed events and the ones refused (400, 415, 404) with their statuses, backpressure (503 without credit, then 201), Swagger UI's document and readiness, and the configurator (`*.configure.toml`: the out schema for a document, a YAML document, `oneOf` refused).
+`cargo test -p flwrs-http-source`: reading documents (YAML, references, what can't be served), the conversion to flwrs types (and what's refused), the package files against the CLI, and `tests/trellis.rs`: the trellis audit (requests as its stimulus), requests becoming typed events and the ones refused (400, 415, 404) with their statuses, backpressure (503 without credit, then 201), Swagger UI's document and readiness, bodies as blobs (`binary_as: blob`: bytes and JSON bodies as blobs, a GET without one), and the configurator (`*.configure.toml`: the out schema for a document, a YAML document, `oneOf` refused, the body as a blob).

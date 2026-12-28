@@ -15,7 +15,9 @@ use std::path::PathBuf;
 pub const REGISTRY_SECRET_ENV: &str = "CODEC_REGISTRY_SECRET";
 
 /// The codec's settings a plugin fills in itself.
-const FILLED: [&str; 9] = [
+/// (`binary_as`: an embedded codec works on the bytes the plugin hands it.)
+const FILLED: [&str; 10] = [
+    "binary_as",
     "mode",
     "input",
     "output",

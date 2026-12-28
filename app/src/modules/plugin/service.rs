@@ -4,11 +4,13 @@ use super::node_rules::NodeRules;
 use super::package::{self, Limits, Package, PackageError};
 use crate::modules::changes::ChangeLock;
 use crate::modules::director::DirectorHandle;
+use crate::modules::scene::placement::{self, Selector};
 use crate::modules::scene::service::Store;
 use crate::modules::shared_packages::Scope;
 use crate::storage::{MainStore, Ops, StoreError, Topic};
 use chrono::Local;
 use flwrs_plugin::package::merge;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use ulid::Ulid;
@@ -157,6 +159,10 @@ pub(crate) struct Service {
         Option<u32>,
         crate::modules::director::queue::picks::StorePicks,
     )>,
+    /// The registry as last read, by the change counter it was read at:
+    /// read again only once the counter moved (a change here, or one
+    /// elsewhere in a cluster).
+    listed: parking_lot::Mutex<Option<(u64, std::sync::Arc<Vec<Plugin>>)>>,
 }
 
 /// A node an upgrade re-configured: its new config, and the run (its files
@@ -213,6 +219,7 @@ impl Service {
             lock: ChangeLock::new(),
             configure_env: std::sync::OnceLock::new(),
             node_server_defaults: std::sync::OnceLock::new(),
+            listed: parking_lot::Mutex::new(None),
         }
     }
 
@@ -344,14 +351,26 @@ impl Service {
         if let Some(builtin) = crate::modules::builtin::builtin(id) {
             return Ok(builtin);
         }
-        let mut conn = self.conn().await?;
+        // Saves and checks look plugins up while they hold a connection.
+        let mut conn = self.db.lookup().await?;
         Ok(conn.get_plugin(id).await?)
     }
 
+    /// Every plugin (the built-in node types last), read from the database
+    /// only when the registry changed since the last read.
     pub(crate) async fn list(&self) -> Result<Vec<Plugin>, ServiceError> {
+        // The counter before the read: a change committed meanwhile bumps
+        // it after, so it's never taken as seen.
+        let version = *self.lock.subscribe().borrow();
+        if let Some((seen, plugins)) = &*self.listed.lock()
+            && *seen == version
+        {
+            return Ok(plugins.as_ref().clone());
+        }
         let mut conn = self.conn().await?;
         let mut plugins = conn.list_plugins().await?;
         plugins.extend(crate::modules::builtin::builtins());
+        *self.listed.lock() = Some((version, std::sync::Arc::new(plugins.clone())));
         Ok(plugins)
     }
 
@@ -1115,6 +1134,30 @@ impl Service {
                 registered: None,
             }
         });
+        // Where each node may run, for a configurator asking for machines.
+        let mut selectors = HashMap::new();
+        if package
+            .manifest
+            .configurator
+            .as_ref()
+            .is_some_and(|c| c.machines)
+            && crate::modules::cluster::enabled()
+        {
+            let mut scenes: HashMap<String, Vec<Selector>> = HashMap::new();
+            for used in conn
+                .plugin_usage(std::slice::from_ref(&package.manifest.id))
+                .await?
+            {
+                if used.draft_only {
+                    continue;
+                }
+                if !scenes.contains_key(&used.scene_id) {
+                    let scene = conn.get_scene(&used.scene_id).await?;
+                    scenes.insert(used.scene_id.clone(), placement::selectors(&scene.groups));
+                }
+                selectors.insert(used.node_id, scenes[&used.scene_id].clone());
+            }
+        }
         let mut reconfigured = vec![];
         let rules = NodeRules::from_parts(
             package.manifest.clone(),
@@ -1182,6 +1225,7 @@ impl Service {
                             &node_id,
                             uploads,
                             &env.limits,
+                            selectors.get(&node_id).map_or(&[], Vec::as_slice),
                         )
                         .await
                     }

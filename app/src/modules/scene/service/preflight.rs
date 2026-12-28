@@ -173,6 +173,7 @@ impl Service {
             node_id,
             uploads,
             &self.configure_limits(),
+            &crate::modules::scene::placement::selectors(&snapshot.scene.groups),
         )
         .await
         .map_err(ServiceError::Invalid)

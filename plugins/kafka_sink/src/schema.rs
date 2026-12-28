@@ -5,6 +5,7 @@ use crate::settings::Settings;
 use flwrs_plugin::schema::payload::{
     FieldDefinition, SchemaDefinition, field_type::Enum as FieldType,
 };
+use flwrs_plugin_kit::binary::BinaryAs;
 use flwrs_plugin_kit::kafka::{headers_of, krafka};
 use flwrs_types::value::Value;
 use std::path::Path;
@@ -76,14 +77,14 @@ pub fn metadata_fields(with_topic: bool, key_as_text: bool) -> Vec<FieldDefiniti
     fields
 }
 
-/// The value's field without a codec.
-pub fn value_field(as_text: bool) -> FieldDefinition {
+/// The value's field without a codec: bytes, text or (`binary_as`
+/// `blob`) a blob reference.
+pub fn value_field(as_text: bool, binary_as: BinaryAs) -> FieldDefinition {
     typed(
         "value",
-        if as_text {
-            FieldType::String
-        } else {
-            FieldType::Bytes
+        match (as_text, binary_as) {
+            (true, _) => FieldType::String,
+            (false, b) => b.field_type(),
         },
         "The record's value; null: a tombstone.",
     )
@@ -99,7 +100,7 @@ pub fn in_schema(
         Some(codec) => crate::codec::schemas(codec, dir, warnings).map(|(input, _)| input),
         None => {
             let mut fields = metadata_fields(settings.topic.is_none(), settings.key_as_text);
-            fields.push(value_field(settings.value_as_text));
+            fields.push(value_field(settings.value_as_text, settings.binary_as));
             Ok(SchemaDefinition { fields })
         }
     }
@@ -110,6 +111,7 @@ fn bytes_of(what: &str, v: Option<&Value>) -> Result<Option<bytes::Bytes>, Strin
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bytes(b)) => Ok(Some(bytes::Bytes::from(b.clone()))),
         Some(Value::String(s)) => Ok(Some(bytes::Bytes::from(s.clone().into_bytes()))),
+        Some(Value::Blob(_)) => Err(format!("{what}: a blob reference that wasn't read")),
         Some(other) => Err(format!(
             "{what}: bytes or text, not a {}",
             other.type_name()
@@ -165,7 +167,7 @@ mod tests {
         let file = rules::parse_json(DEFAULT_IN_SCHEMA).unwrap();
         assert!(rules::check_well_formed(&file).is_empty());
         let mut fields = metadata_fields(true, false);
-        fields.push(value_field(false));
+        fields.push(value_field(false, BinaryAs::Bytes));
         let built = SchemaDefinition { fields };
         assert!(
             rules::diff(&file, &built).is_empty(),

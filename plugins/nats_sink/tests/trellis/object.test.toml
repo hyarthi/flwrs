@@ -1,0 +1,12 @@
+# Object store puts of blobs (tests/trellis.rs reads the objects back).
+name = "puts blobs into an object store"
+launch_args = "object.json"
+
+[[steps]]
+send = "payloads/object.json"
+expect_ack = "ack"
+
+# No name, and the node has none: refused for good.
+[[steps]]
+send = "payloads/object_unnamed.json"
+expect_ack = { nack = { retryable = false } }

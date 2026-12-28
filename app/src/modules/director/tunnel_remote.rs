@@ -9,9 +9,15 @@
 //! single server). A **sender** per outbound queue takes its events to the
 //! subscriber wherever it runs: into its subscription queue when it runs
 //! here, else to the instance holding its scene's lease, over the internal
-//! channel (`POST /api/tunnels/by-id/{id}/deliver`, answered only to another
-//! instance), which stores them in the source's subscription queue before
-//! it answers. A subscriber that runs nowhere now (moving, restarting) has
+//! channel (purpose `tunnel`: one connection per peer, shared by every
+//! sender to it, opened when first needed and closed after [`LINK_IDLE`]
+//! idle), which stores them in the source's subscription queue before it
+//! answers. A sender keeps up to [`WINDOW`] batches waiting for their
+//! answers, which come in order. Once the other side refuses a batch for a
+//! source (it doesn't run there now), it refuses every later one for that
+//! source on the connection until the sender starts over (`fresh`): the
+//! sender puts every batch waiting back into its queue, in order, so its
+//! events never overtake each other. A subscriber that runs nowhere now (moving, restarting) has
 //! its events held, within its queue's limits; one that stops being a
 //! subscriber (disabled, placed nowhere, removed) loses its queue.
 //!
@@ -34,18 +40,23 @@ use tokio_util::sync::CancellationToken;
 
 /// Outbound queues' scene ids start with this.
 pub(crate) const SCENE_PREFIX: &str = "~";
-
-/// How often the subscribers are read again (scene changes and placement
-/// changes wake it sooner).
-const REFRESH_EVERY: Duration = Duration::from_secs(2);
 /// Before a sender tries again a subscriber that didn't take its events.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// At most this many events per delivery.
 const BATCH: usize = 256;
 /// At most this many bytes per delivery.
 const BATCH_BYTES: usize = 4 * 1024 * 1024;
-/// How long a delivery to another instance may take.
+/// How long a batch sent to another instance may wait for its answer.
 const DELIVER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Batches a sender keeps waiting for their answers.
+const WINDOW: usize = 8;
+/// While batches wait for answers, how often the sender checks that the
+/// source still runs where they went (a stalled instance whose scene moved
+/// would keep them until [`DELIVER_TIMEOUT`]).
+const RECHECK_EVERY: Duration = Duration::from_secs(1);
+/// A link to a peer is closed after this long with nothing to send or
+/// wait for.
+const LINK_IDLE: Duration = Duration::from_secs(60);
 
 /// The scene id of a sink node's outbound queues.
 pub(crate) fn queue_scene(sink_scene: &str, sink_node: &str) -> String {
@@ -174,7 +185,9 @@ async fn subscribers(broadcast_id: &str) -> Option<HashSet<SubscriberKey>> {
 }
 
 /// Runs until `stop`: subscribers' queues opened as they come and dropped
-/// as they go; at the end every sender stops and every queue is finished
+/// as they go, read again on scene changes (this instance's, and others'
+/// from the change log: the assigner tells this instance when a scene
+/// sharing the tunnel gains or loses it, or moves) and placement changes; at the end every sender stops and every queue is finished
 /// (kept, for a durable one).
 pub(super) async fn manage(m: Manager) {
     let mut changes = crate::modules::scene::service().changes();
@@ -197,7 +210,6 @@ pub(super) async fn manage(m: Manager) {
                     None => std::future::pending().await,
                 }
             } => {}
-            _ = tokio::time::sleep(REFRESH_EVERY) => {}
         }
     }
     let entries = std::mem::take(&mut *m.outbound.entries.lock());
@@ -307,55 +319,61 @@ enum Target {
 
 async fn send(s: Sender) {
     let warned = RateLimit::new(Duration::from_secs(60));
+    // Batches sent to a peer and waiting for their answers, oldest first.
+    let mut waiting: std::collections::VecDeque<(Vec<Queued>, Answering)> = Default::default();
+    // The peer they went to, and whether the next starts over there.
+    let mut sending_to: Option<crate::modules::cluster::forward::Peer> = None;
+    let mut fresh = true;
+    let mut recheck = tokio::time::interval(RECHECK_EVERY);
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        let first = tokio::select! {
-            _ = s.stop.cancelled() => return,
-            item = s.queue.pop() => item,
-        };
-        let Some(first) = first else {
-            return; // closed
-        };
-        let mut batch: Vec<Queued> = vec![first];
-        let mut bytes = batch[0].size;
-        while batch.len() < BATCH && bytes < BATCH_BYTES {
-            match tokio::time::timeout(Duration::ZERO, s.queue.pop()).await {
-                Ok(Some(item)) => {
-                    bytes += item.size;
-                    batch.push(item);
-                }
-                _ => break,
+        // A batch to send: waited for only while nothing waits for an
+        // answer (then the oldest answer is waited for at the same time).
+        let room = waiting.len() < WINDOW;
+        let next = tokio::select! {
+            biased;
+            _ = s.stop.cancelled() => {
+                give_back(&s, &mut waiting);
+                return;
             }
-        }
-        s.queue.set_in_flight(batch.len());
-        let target = match s.tunnels.local(&s.broadcast_id, &s.key) {
-            Some(queue) => Target::Here(queue),
-            None => match crate::modules::cluster::scene_peer(&s.key.0).await {
-                Some(peer) => Target::There(peer),
-                None => Target::Nowhere,
+            answer = async {
+                match waiting.front_mut() {
+                    Some((_, answering)) => answering.answer().await,
+                    None => std::future::pending().await,
+                }
+            } => Next::Answer(answer),
+            _ = recheck.tick(), if !waiting.is_empty() => {
+                let moved = match &sending_to {
+                    Some(to) => crate::modules::cluster::scene_peer(&s.key.0)
+                        .await
+                        .is_none_or(|now| now.instance_id != to.instance_id),
+                    None => false,
+                };
+                if moved {
+                    Next::Answer(Err(None))
+                } else {
+                    continue;
+                }
+            }
+            item = s.queue.pop(), if room => match item {
+                Some(item) => Next::Send(Box::new(item)),
+                None => {
+                    give_back(&s, &mut waiting);
+                    return; // closed
+                }
             },
         };
-        let outcome = match target {
-            Target::Here(queue) => {
-                *s.instance.lock() = crate::modules::cluster::instance_id().map(str::to_string);
-                let events: Vec<(DataEvent, usize)> =
-                    batch.iter().map(|q| (q.event.clone(), q.size)).collect();
-                store_in(&queue, events).await;
-                Ok(())
-            }
-            Target::There(peer) => {
-                *s.instance.lock() = Some(peer.instance_id.clone());
-                deliver(&peer, &s.broadcast_id, &s.key, &batch).await
-            }
-            Target::Nowhere => Err(None),
-        };
-        match outcome {
-            Ok(()) => {
+        match next {
+            Next::Answer(Ok(())) => {
+                let (batch, _) = waiting.pop_front().expect("answered");
                 s.sent.fetch_add(batch.len() as u64, Ordering::Relaxed);
                 for item in batch {
                     s.queue.delivered(item);
                 }
+                s.queue
+                    .set_in_flight(waiting.iter().map(|(b, _)| b.len()).sum());
             }
-            Err(why) => {
+            Next::Answer(Err(why)) => {
                 if let Some(why) = why
                     && warned.allow()
                 {
@@ -366,18 +384,99 @@ async fn send(s: Sender) {
                         s.key.1
                     );
                 }
-                for item in batch.into_iter().rev() {
-                    s.queue.requeue(item);
-                }
-                s.queue.set_in_flight(0);
+                give_back(&s, &mut waiting);
+                sending_to = None;
+                fresh = true;
                 tokio::select! {
                     _ = s.stop.cancelled() => return,
                     _ = tokio::time::sleep(RETRY_DELAY) => {}
                 }
             }
+            Next::Send(first) => {
+                let mut batch: Vec<Queued> = vec![*first];
+                let mut bytes = batch[0].size;
+                while batch.len() < BATCH && bytes < BATCH_BYTES {
+                    match tokio::time::timeout(Duration::ZERO, s.queue.pop()).await {
+                        Ok(Some(item)) => {
+                            bytes += item.size;
+                            batch.push(item);
+                        }
+                        _ => break,
+                    }
+                }
+                // Where to: decided while nothing waits for an answer (the
+                // batches waiting went to one peer, in order).
+                let target = match &sending_to {
+                    Some(peer) => Target::There(peer.clone()),
+                    None => match s.tunnels.local(&s.broadcast_id, &s.key) {
+                        Some(queue) => Target::Here(queue),
+                        None => match crate::modules::cluster::scene_peer(&s.key.0).await {
+                            Some(peer) => Target::There(peer),
+                            None => Target::Nowhere,
+                        },
+                    },
+                };
+                match target {
+                    Target::Here(queue) => {
+                        s.queue.set_in_flight(batch.len());
+                        *s.instance.lock() =
+                            crate::modules::cluster::instance_id().map(str::to_string);
+                        let events: Vec<(DataEvent, usize)> =
+                            batch.iter().map(|q| (q.event.clone(), q.size)).collect();
+                        store_in(&queue, events).await;
+                        s.sent.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                        for item in batch {
+                            s.queue.delivered(item);
+                        }
+                        s.queue.set_in_flight(0);
+                    }
+                    Target::There(peer) => {
+                        *s.instance.lock() = Some(peer.instance_id.clone());
+                        let answering = links::send(
+                            &peer,
+                            Request {
+                                fresh,
+                                broadcast_id: s.broadcast_id.clone(),
+                                key: s.key.clone(),
+                                events: encode_batch(batch.iter().map(|q| (&q.event, q.size))),
+                            },
+                        );
+                        fresh = false;
+                        sending_to = Some(peer);
+                        waiting.push_back((batch, answering));
+                        s.queue
+                            .set_in_flight(waiting.iter().map(|(b, _)| b.len()).sum());
+                    }
+                    Target::Nowhere => {
+                        waiting.push_back((batch, Answering::now(Err(None))));
+                    }
+                }
+            }
         }
-        s.queue.set_in_flight(0);
+        if waiting.is_empty() {
+            sending_to = None;
+        }
     }
+}
+
+/// What a sender does next.
+enum Next {
+    /// The oldest batch waiting was answered: taken, or not (why, `None`:
+    /// it doesn't run there now, held quietly).
+    Answer(Result<(), Option<String>>),
+    /// An event to send, with what follows it in its queue.
+    Send(Box<Queued>),
+}
+
+/// Every batch waiting for an answer back into the queue, in their order
+/// (each requeued in front: the newest first).
+fn give_back(s: &Sender, waiting: &mut std::collections::VecDeque<(Vec<Queued>, Answering)>) {
+    while let Some((batch, _)) = waiting.pop_back() {
+        for item in batch.into_iter().rev() {
+            s.queue.requeue(item);
+        }
+    }
+    s.queue.set_in_flight(0);
 }
 
 /// Puts events into a subscription queue (a full one drops them, by its
@@ -400,42 +499,262 @@ pub(crate) async fn store_in(queue: &NodeQueue, events: Vec<(DataEvent, usize)>)
     dropped
 }
 
-/// Sends a batch to the instance running the subscriber. `Err(None)`: it
-/// doesn't run it there now (held quietly).
-async fn deliver(
-    peer: &crate::modules::cluster::forward::Peer,
-    broadcast_id: &str,
-    key: &SubscriberKey,
-    batch: &[Queued],
-) -> Result<(), Option<String>> {
-    let body = encode_batch(batch.iter().map(|q| (&q.event, q.size)));
-    let query: String = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("scene_id", &key.0)
-        .append_pair("node_id", &key.1)
-        .finish();
-    let id: String = url::form_urlencoded::byte_serialize(broadcast_id.as_bytes()).collect();
-    let path = format!("/api/tunnels/by-id/{id}/deliver?{query}");
-    let uri: axum::http::Uri = path.parse().map_err(|e| Some(format!("{e}")))?;
-    let request = axum::http::Request::builder()
-        .method(axum::http::Method::POST)
-        .uri(uri.clone())
-        .header(axum::http::header::CONTENT_TYPE, "application/octet-stream")
-        .body(axum::body::Body::from(body))
-        .map_err(|e| Some(e.to_string()))?;
-    let call = crate::modules::cluster::forward::call(peer, uri, request);
-    let response = tokio::time::timeout(DELIVER_TIMEOUT, call)
-        .await
-        .map_err(|_| Some(format!("{} didn't answer in time", peer.instance_id)))?
-        .map_err(|e| Some(format!("{}: {e}", peer.instance_id)))?;
-    let status = response.status();
-    let _ = axum::body::to_bytes(response.into_body(), 64 * 1024).await;
-    if status.is_success() {
-        Ok(())
-    } else if status == axum::http::StatusCode::CONFLICT {
-        Err(None) // not running there now
-    } else {
-        Err(Some(format!("{} answered {status}", peer.instance_id)))
+/// A batch for one tunnel source on another instance.
+pub(crate) struct Request {
+    /// The sender starts over: refusals of this source before it no longer
+    /// hold on the connection.
+    pub fresh: bool,
+    pub broadcast_id: String,
+    pub key: SubscriberKey,
+    /// [`encode_batch`]'s.
+    pub events: Vec<u8>,
+}
+
+/// A batch's answer, once it comes: `Ok` stored, `Err(None)` the source
+/// doesn't run there now, `Err(Some(why))` it didn't get there.
+pub(crate) struct Answering(tokio::sync::oneshot::Receiver<Result<(), Option<String>>>);
+
+impl Answering {
+    fn now(answer: Result<(), Option<String>>) -> Self {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(answer);
+        Self(rx)
     }
+
+    async fn answer(&mut self) -> Result<(), Option<String>> {
+        match tokio::time::timeout(DELIVER_TIMEOUT, &mut self.0).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => Err(Some("the connection ended".into())),
+            Err(_) => Err(Some("no answer in time".into())),
+        }
+    }
+}
+
+/// A request on the wire: a flags byte (1: fresh), the broadcast id, scene
+/// and node ids (each a u16 BE length and its bytes), then the events.
+fn encode_request(r: &Request) -> Vec<u8> {
+    let mut out = Vec::with_capacity(r.events.len() + 64);
+    out.push(u8::from(r.fresh));
+    for part in [&r.broadcast_id, &r.key.0, &r.key.1] {
+        let bytes = part.as_bytes();
+        out.extend_from_slice(&u16::try_from(bytes.len()).unwrap_or(u16::MAX).to_be_bytes());
+        out.extend_from_slice(&bytes[..bytes.len().min(usize::from(u16::MAX))]);
+    }
+    out.extend_from_slice(&r.events);
+    out
+}
+
+fn decode_request(bytes: &[u8]) -> Option<(bool, String, SubscriberKey, &[u8])> {
+    let (&flags, mut rest) = bytes.split_first()?;
+    let mut parts = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let (len, tail) = rest.split_at_checked(2)?;
+        let len = usize::from(u16::from_be_bytes([len[0], len[1]]));
+        let (part, tail) = tail.split_at_checked(len)?;
+        parts.push(String::from_utf8(part.to_vec()).ok()?);
+        rest = tail;
+    }
+    let node = parts.pop()?;
+    let scene = parts.pop()?;
+    Some((flags & 1 == 1, parts.pop()?, (scene, node), rest))
+}
+
+/// An answer on the wire: one byte.
+const STORED: u8 = 0;
+const NOT_HERE: u8 = 1;
+const UNREADABLE: u8 = 2;
+
+/// The links to peers: one connection each, shared by every sender.
+mod links {
+    use super::{Answering, LINK_IDLE, NOT_HERE, Request, STORED, encode_request};
+    use crate::modules::cluster::forward::Peer;
+    use crate::modules::cluster::proxy::{Keys, Purpose, connect};
+    use crate::modules::director::partition::forward::{receive_message, send_message};
+    use parking_lot::Mutex;
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::{Arc, LazyLock};
+    use std::time::Duration;
+    use tokio::sync::{mpsc, oneshot};
+
+    type Reply = oneshot::Sender<Result<(), Option<String>>>;
+    type Key = (String, String, u16);
+    type Link = mpsc::UnboundedSender<(Request, Reply)>;
+
+    static LINKS: LazyLock<Mutex<HashMap<Key, Link>>> = LazyLock::new(Default::default);
+
+    /// Sends `request` to `peer` on its link (made when there's none).
+    pub(super) fn send(peer: &Peer, request: Request) -> Answering {
+        let (tx, rx) = oneshot::channel();
+        let key: Key = (
+            peer.instance_id.clone(),
+            peer.address.0.clone(),
+            peer.address.1,
+        );
+        let mut item = (request, tx);
+        let mut links = LINKS.lock();
+        if let Some(link) = links.get(&key) {
+            match link.send(item) {
+                Ok(()) => return Answering(rx),
+                Err(mpsc::error::SendError(back)) => item = back,
+            }
+        }
+        let (link, queue) = mpsc::unbounded_channel();
+        let _ = link.send(item);
+        links.insert(key.clone(), link.clone());
+        drop(links);
+        tokio::spawn(run(key, peer.clone(), queue, link));
+        Answering(rx)
+    }
+
+    /// One link: a connection made for the first request, closed after
+    /// [`LINK_IDLE`] with nothing to do or when it fails (what waits for an
+    /// answer then fails with it).
+    async fn run(
+        key: Key,
+        peer: Peer,
+        mut queue: mpsc::UnboundedReceiver<(Request, Reply)>,
+        me_link: Link,
+    ) {
+        let ended = match open(&peer).await {
+            Ok((stream, keys)) => serve_link(stream, keys, &mut queue).await,
+            Err(e) => format!("{}: {e}", peer.instance_id),
+        };
+        // Gone from the map first, so new requests make a new link; what
+        // was queued here fails (its senders try again).
+        {
+            let mut links = LINKS.lock();
+            if links.get(&key).is_some_and(|l| l.same_channel(&me_link)) {
+                links.remove(&key);
+            }
+        }
+        queue.close();
+        while let Some((_, reply)) = queue.recv().await {
+            let _ = reply.send(Err(Some(ended.clone())));
+        }
+    }
+
+    async fn open(peer: &Peer) -> std::io::Result<(tokio::net::TcpStream, Keys)> {
+        let (secret, me) = crate::modules::cluster::internal_identity()
+            .ok_or_else(|| std::io::Error::other("cluster mode isn't running"))?;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            connect(
+                (peer.address.0.as_str(), peer.address.1),
+                &peer.instance_id,
+                &secret,
+                &me,
+                &Purpose::Tunnel,
+            ),
+        )
+        .await
+        .map_err(|_| std::io::Error::other("no answer in time"))?
+    }
+
+    /// Requests sent as they come, answers matched in order; why it ended.
+    async fn serve_link(
+        stream: tokio::net::TcpStream,
+        keys: Keys,
+        queue: &mut mpsc::UnboundedReceiver<(Request, Reply)>,
+    ) -> String {
+        let (mut read, mut write) = stream.into_split();
+        let Keys {
+            mut seal, mut open, ..
+        } = keys;
+        let waiting: Arc<Mutex<VecDeque<Reply>>> = Arc::default();
+        let reader = {
+            let waiting = waiting.clone();
+            tokio::spawn(async move {
+                loop {
+                    let answer = match receive_message(&mut open, &mut read).await {
+                        Ok(Some(m)) => m,
+                        Ok(None) => return "the peer closed the connection".to_string(),
+                        Err(e) => return e.to_string(),
+                    };
+                    let Some(reply) = waiting.lock().pop_front() else {
+                        return "an answer nothing asked for".to_string();
+                    };
+                    let _ = reply.send(match answer.first() {
+                        Some(&STORED) => Ok(()),
+                        Some(&NOT_HERE) => Err(None),
+                        _ => Err(Some("the peer couldn't read the events".into())),
+                    });
+                }
+            })
+        };
+        let ended = loop {
+            let next = tokio::select! {
+                next = queue.recv() => next,
+                _ = tokio::time::sleep(LINK_IDLE) => {
+                    if waiting.lock().is_empty() { break "idle".to_string() } else { continue }
+                }
+            };
+            let Some((request, reply)) = next else {
+                break "closed".to_string();
+            };
+            if reader.is_finished() {
+                let _ = reply.send(Err(Some("the connection ended".into())));
+                break "the connection ended".to_string();
+            }
+            waiting.lock().push_back(reply);
+            if let Err(e) = send_message(&mut seal, &mut write, &encode_request(&request)).await {
+                break e.to_string();
+            }
+        };
+        reader.abort();
+        let why = reader.await.unwrap_or(ended);
+        for reply in waiting.lock().drain(..) {
+            let _ = reply.send(Err(Some(why.clone())));
+        }
+        why
+    }
+}
+
+/// The receiving side of a link: each request's events stored in its
+/// source's subscription queue here, in order, and answered in order. A
+/// source refused once stays refused on the connection until its sender
+/// starts over (`fresh`), so a later batch never gets in before an earlier
+/// one sent again.
+pub(crate) async fn serve(
+    stream: tokio::net::TcpStream,
+    keys: crate::modules::cluster::proxy::Keys,
+) -> std::io::Result<()> {
+    use crate::modules::director::partition::forward::{receive_message, send_message};
+    let (mut read, mut write) = stream.into_split();
+    let crate::modules::cluster::proxy::Keys {
+        mut seal, mut open, ..
+    } = keys;
+    let mut refused: HashSet<(String, SubscriberKey)> = HashSet::new();
+    while let Some(message) = receive_message(&mut open, &mut read).await? {
+        let answer = match decode_request(&message) {
+            None => UNREADABLE,
+            Some((fresh, broadcast_id, key, events)) => {
+                let id = (broadcast_id, key);
+                if fresh {
+                    refused.remove(&id);
+                }
+                let queue = if refused.contains(&id) {
+                    None
+                } else {
+                    crate::modules::scene::try_service()
+                        .and_then(|s| s.director_context())
+                        .and_then(|ctx| ctx.tunnels.local(&id.0, &id.1))
+                };
+                match (queue, decode_batch(events)) {
+                    (_, None) => UNREADABLE,
+                    (None, _) => {
+                        refused.insert(id);
+                        NOT_HERE
+                    }
+                    (Some(queue), Some(events)) => {
+                        store_in(&queue, events).await;
+                        STORED
+                    }
+                }
+            }
+        };
+        send_message(&mut seal, &mut write, &[answer]).await?;
+    }
+    Ok(())
 }
 
 /// Events as a delivery's body: per event `size` (u64 BE), the stored
@@ -511,6 +830,28 @@ mod tests {
         assert_eq!(outbound_is_live(&scene, "s2/n2", &live), Some(true));
         assert_eq!(outbound_is_live(&scene, "s2/gone", &live), Some(false));
         assert_eq!(outbound_is_live("s1", "n1", &live), None);
+    }
+
+    #[test]
+    fn requests_round_trip() {
+        let request = Request {
+            fresh: true,
+            broadcast_id: "readings".into(),
+            key: ("scene-1".into(), "node-2".into()),
+            events: vec![1, 2, 3],
+        };
+        let bytes = encode_request(&request);
+        let (fresh, id, key, events) = decode_request(&bytes).unwrap();
+        assert!(fresh);
+        assert_eq!(id, "readings");
+        assert_eq!(key, ("scene-1".to_string(), "node-2".to_string()));
+        assert_eq!(events, [1, 2, 3]);
+        assert!(decode_request(&bytes[..5]).is_none(), "cut short");
+        let later = Request {
+            fresh: false,
+            ..request
+        };
+        assert!(!decode_request(&encode_request(&later)).unwrap().0);
     }
 
     #[test]

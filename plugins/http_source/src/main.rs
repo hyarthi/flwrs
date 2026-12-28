@@ -43,7 +43,7 @@ async fn run(args: Args) -> ExitCode {
             Err(problems) => return fail(problems),
         },
     };
-    let out_schema = match convert::out_schema(api.as_ref()) {
+    let out_schema = match convert::out_schema_as(api.as_ref(), settings.binary_as) {
         Ok(s) => s,
         Err(problems) => return fail(problems),
     };
@@ -59,6 +59,7 @@ async fn run(args: Args) -> ExitCode {
         }
     }
     let sink = Arc::new(OnceLock::new());
+    let blobs = Arc::new(OnceLock::new());
     let app = Arc::new(App {
         sink: sink.clone(),
         out_schema: out_schema.clone(),
@@ -67,6 +68,8 @@ async fn run(args: Args) -> ExitCode {
         hide_error_details: settings.hide_error_details,
         headers: settings.server.headers.clone(),
         max_body_bytes: settings.server.limits.max_body_bytes,
+        binary_as: settings.binary_as,
+        blobs: blobs.clone(),
     });
     let mut protected = axum::Router::new();
     let mut public = axum::Router::new();
@@ -101,6 +104,7 @@ async fn run(args: Args) -> ExitCode {
         };
     let plugin = HttpSource {
         sink,
+        blobs,
         server: Some(server),
         out_schema,
     };
@@ -189,8 +193,10 @@ mod package_tests {
             "out_schema": {
                 "title": "Out schema (derived)", "x-flwrs-order": 7, "x-flwrs-advanced": true,
                 "description": "Set by the plugin's configurator from the document: the common request fields and paths[\"<template>\"].<method>.{path_params, query, body}.",
-                "type": "object", "readOnly": true, "x-flwrs-launch": { "via": "file" } }
+                "type": "object", "readOnly": true, "x-flwrs-launch": { "via": "file" } },
+            "binary_as": flwrs_plugin_kit::binary::BinaryAs::schema_property()
         });
+        props["binary_as"]["x-flwrs-order"] = 8.into();
         for (k, v) in flwrs_plugin_kit::server::schema_properties()
             .as_object()
             .unwrap()

@@ -2,11 +2,12 @@
 //! schemas. Each step's input is checked against the payload as the steps
 //! before it left it, and its output field is added (or retyped in place).
 
-use crate::ops::Encoding;
-use crate::settings::{Action, Form, Input, OnError, Part, Settings};
+use crate::ops::{Compression, Encoding};
+use crate::settings::{Action, Form, Input, OnError, Part, Settings, Step};
 use flwrs_plugin::schema::payload::{
     FieldDefinition, SchemaDefinition, field_type::Enum as FieldType,
 };
+use flwrs_plugin_kit::binary::BinaryAs;
 use flwrs_plugin_kit::configurator::schema_value;
 use serde_json::{Map, Value as Json, json};
 
@@ -25,8 +26,9 @@ pub fn configure(launch_args: &Json) -> Answer {
     Ok((values, warnings))
 }
 
-/// The type a step writes.
-pub fn output_type(step: &crate::settings::Step) -> FieldType {
+/// The type a step writes: its bytes as `binary_as` says (BYTES, or a
+/// BLOB_REF), text encodings as STRING.
+pub fn output_type(step: &Step, binary_as: BinaryAs) -> FieldType {
     match (&step.action, step.encoding) {
         (Action::Verify { .. }, _) => FieldType::Bool,
         (Action::Hash { algorithm }, Encoding::Number) => match algorithm.number_bits() {
@@ -38,11 +40,30 @@ pub fn output_type(step: &crate::settings::Step) -> FieldType {
             if step.as_text {
                 FieldType::String
             } else {
-                FieldType::Bytes
+                binary_as.field_type()
             }
         }
         (_, e) if e.is_text() => FieldType::String,
-        _ => FieldType::Bytes,
+        _ => binary_as.field_type(),
+    }
+}
+
+/// The media type of the bytes a step writes, for the blob holding them.
+pub fn content_type(step: &Step) -> &'static str {
+    match &step.action {
+        Action::Compress { algorithm, .. } => match algorithm {
+            Compression::Gzip => "application/gzip",
+            Compression::Zlib => "application/zlib",
+            Compression::Zstd => "application/zstd",
+            Compression::Brotli => "application/x-brotli",
+            Compression::Lz4 => "application/x-lz4",
+            Compression::Snappy => "application/x-snappy",
+            Compression::Deflate => "application/octet-stream",
+        },
+        Action::Decrypt { .. } | Action::Decompress { .. } | Action::Decode if step.as_text => {
+            "text/plain; charset=utf-8"
+        }
+        _ => "application/octet-stream",
     }
 }
 
@@ -62,9 +83,11 @@ pub fn out_schema(
                 Err(e) => problems.push(format!("{label}: {what}: {e}")),
                 Ok(def) => {
                     let t = def.r#type();
-                    if document && !matches!(t, FieldType::Bytes | FieldType::String) {
+                    if document
+                        && !matches!(t, FieldType::Bytes | FieldType::String | FieldType::BlobRef)
+                    {
                         problems.push(format!(
-                            "{label}: {what}: {path} is a {}; {} reads BYTES or STRING",
+                            "{label}: {what}: {path} is a {}; {} reads BYTES, STRING or BLOB_REF",
                             t.as_str_name(),
                             step.op.name()
                         ));
@@ -91,7 +114,7 @@ pub fn out_schema(
             _ => {}
         }
         if let Some(output) = &step.output {
-            set_field(&mut current, output, output_type(step));
+            set_field(&mut current, output, output_type(step, settings.binary_as));
         }
     }
     if settings.on_error == OnError::Emit {
@@ -179,6 +202,37 @@ mod tests {
     }
 
     #[test]
+    fn byte_outputs_follow_binary_as() {
+        let (values, _) = configure(&json!({
+            "steps": [
+                {"op": "compress", "input": "data", "output": "packed", "algorithm": "zstd"},
+                {"op": "hash", "input": "packed", "output": "sha", "encoding": "bytes"},
+                {"op": "hash", "input": "packed", "output": "hex"},
+                {"op": "decompress", "input": "packed", "output": "text", "algorithm": "zstd", "as_text": true},
+                {"op": "decompress", "input": "packed", "output": "raw", "algorithm": "zstd"}
+            ],
+            "binary_as": "blob"
+        }))
+        .unwrap();
+        assert_eq!(
+            types(&values, "in"),
+            [("data".to_string(), "BLOB_REF".to_string())]
+        );
+        assert_eq!(
+            types(&values, "out"),
+            [
+                ("data", "BLOB_REF"),
+                ("packed", "BLOB_REF"),
+                ("sha", "BLOB_REF"),
+                ("hex", "STRING"),
+                ("text", "STRING"),
+                ("raw", "BLOB_REF")
+            ]
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+        );
+    }
+
+    #[test]
     fn inputs_are_checked_against_the_payload_so_far() {
         let e = configure(&json!({
             "steps": [
@@ -193,7 +247,7 @@ mod tests {
             e,
             [
                 "steps[0] (hash): input: body: no field \"body\" in the schema",
-                "steps[2] (decode): input: n is a U64; decode reads BYTES or STRING",
+                "steps[2] (decode): input: n is a U64; decode reads BYTES, STRING or BLOB_REF",
                 "steps[3] (verify): signature: sig: no field \"sig\" in the schema",
             ]
         );

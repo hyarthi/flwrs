@@ -15,8 +15,9 @@ flwrs-core.workspace = true
 twox-hash.workspace = true # partition keys' hash (XXH3-64), as the protocol spec says
 flwrs-types.workspace = true # value tree, dot paths, Lua sandbox (feature lua via mapping-lua)
 flwrs-plugin-kit = { workspace = true, features = ["state-sqlite"] } # plugins' state on the server (its tables per node); cluster: shared files on its storage locations
-hyper = { workspace = true, optional = true, features = ["client"] } # cluster: API requests forwarded between instances (HTTP/1.1 over the internal channel)
+hyper = { workspace = true, optional = true, features = ["client"] } # cluster: API requests forwarded between instances (HTTP/2 over the internal channel)
 hyper-util = { workspace = true, optional = true } # cluster: the same (tokio I/O adapters)
+http-body-util = { workspace = true, optional = true } # cluster: a forwarded answer's body, counted while it streams
 tower = { workspace = true, optional = true } # cluster: forwarded requests served by the API routes
 flwrs-plugin = { workspace = true, features = ["package"] } # payload schema rules, wire framing and messages (shared with the hub); manifest + package checks
 chrono.workspace = true
@@ -85,6 +86,7 @@ full = ["cluster"]
 cluster = [
     "single", "flwrs-plugin-kit/storage-s3", "flwrs-plugin-kit/storage-gcs",
     "flwrs-plugin-kit/storage-azure", "dep:hyper", "dep:hyper-util", "dep:tower",
+    "dep:http-body-util",
 ]
 single = ["edge", "swagger-ui", "postgres", "mysql", "nats", "kafka"]
 edge = ["mapping-lua", "mapping-template", "mapping-formats", "otel", "telemetry-file", "remote", "web-ui"]

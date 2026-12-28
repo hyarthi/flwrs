@@ -19,7 +19,7 @@ pub(super) async fn clear_submit(c: &impl Client, scene_id: &str) -> Result<u64>
     exec(
         c,
         &format!(
-            "UPDATE scene_drafts SET {CLEAR_SUBMIT} WHERE scene_id = $1 AND submit_state IS NOT NULL"
+            "UPDATE ~.scene_drafts SET {CLEAR_SUBMIT} WHERE scene_id = $1 AND submit_state IS NOT NULL"
         ),
         &[&scene_id],
     )
@@ -29,7 +29,7 @@ pub(super) async fn clear_submit(c: &impl Client, scene_id: &str) -> Result<u64>
 pub(super) async fn mark_waiting(c: &impl Client, scene_id: &str, id: &str) -> Result<()> {
     exec(
         c,
-        "UPDATE scene_drafts SET submit_state = 'WAITING', submit_problems = '[]', \
+        "UPDATE ~.scene_drafts SET submit_state = 'WAITING', submit_problems = '[]', \
              submit_message = NULL, submit_time = $1, submit_id = $2 WHERE scene_id = $3",
         &[&Local::now(), &id, &scene_id],
     )
@@ -46,7 +46,7 @@ pub(super) async fn set_wait_problems(
 ) -> Result<()> {
     exec(
         c,
-        "UPDATE scene_drafts SET submit_problems = $1 WHERE scene_id = $2 AND submit_id = $3",
+        "UPDATE ~.scene_drafts SET submit_problems = $1 WHERE scene_id = $2 AND submit_id = $3",
         &[&JsonParam(problems), &scene_id, &id],
     )
     .await?;
@@ -63,7 +63,7 @@ pub(super) async fn mark_failed(
 ) -> Result<()> {
     exec(
         c,
-        "UPDATE scene_drafts SET submit_state = 'FAILED', submit_problems = $1, submit_message = $2, \
+        "UPDATE ~.scene_drafts SET submit_state = 'FAILED', submit_problems = $1, submit_message = $2, \
              submit_time = $3, submit_id = NULL WHERE scene_id = $4 AND submit_id = $5",
         &[&JsonParam(problems), &message, &Local::now(), &scene_id, &id],
     )
@@ -75,7 +75,7 @@ pub(super) async fn mark_failed(
 pub(super) async fn fail_all_waiting(c: &impl Client, message: &str) -> Result<u64> {
     exec(
         c,
-        "UPDATE scene_drafts SET submit_state = 'FAILED', submit_message = $1, submit_time = $2, \
+        "UPDATE ~.scene_drafts SET submit_state = 'FAILED', submit_message = $1, submit_time = $2, \
              submit_id = NULL WHERE submit_state = 'WAITING'",
         &[&message, &Local::now()],
     )
@@ -85,7 +85,7 @@ pub(super) async fn fail_all_waiting(c: &impl Client, message: &str) -> Result<u
 pub(super) async fn get(c: &impl Client, scene_id: &str) -> Result<Option<DraftRow>> {
     opt(
         c,
-        "SELECT * FROM scene_drafts WHERE scene_id = $1",
+        "SELECT * FROM ~.scene_drafts WHERE scene_id = $1",
         &[&scene_id],
         rows::draft,
     )
@@ -96,7 +96,7 @@ pub(super) async fn get(c: &impl Client, scene_id: &str) -> Result<Option<DraftR
 pub(super) async fn insert(c: &impl Client, scene: &Scene, base_hash: &str) -> Result<DraftRow> {
     one(
         c,
-        "INSERT INTO scene_drafts (scene_id, base_revision, \"name\", max_hops, defaults, \"groups\", base_hash) \
+        "INSERT INTO ~.scene_drafts (scene_id, base_revision, \"name\", max_hops, defaults, \"groups\", base_hash) \
          VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *",
         &[
             &scene.id,
@@ -116,7 +116,7 @@ pub(super) async fn insert(c: &impl Client, scene: &Scene, base_hash: &str) -> R
 pub(super) async fn touched(c: &impl Client, scene_id: &str) -> Result<()> {
     exec(
         c,
-        &format!("UPDATE scene_drafts SET update_time = $1, {CLEAR_SUBMIT} WHERE scene_id = $2"),
+        &format!("UPDATE ~.scene_drafts SET update_time = $1, {CLEAR_SUBMIT} WHERE scene_id = $2"),
         &[&Local::now(), &scene_id],
     )
     .await?;
@@ -134,7 +134,7 @@ pub(super) async fn set_settings(
     exec(
         c,
         &format!(
-            "UPDATE scene_drafts SET \"name\" = $1, max_hops = $2, defaults = $3, \"groups\" = $4, \
+            "UPDATE ~.scene_drafts SET \"name\" = $1, max_hops = $2, defaults = $3, \"groups\" = $4, \
                  update_time = $5, {CLEAR_SUBMIT} WHERE scene_id = $6"
         ),
         &[
@@ -159,7 +159,7 @@ pub(super) async fn set_settings_meta(
 ) -> Result<()> {
     exec(
         c,
-        "UPDATE scene_drafts SET base_hash = $1, conflict = $2 WHERE scene_id = $3",
+        "UPDATE ~.scene_drafts SET base_hash = $1, conflict = $2 WHERE scene_id = $3",
         &[&base_hash, &conflict, &scene_id],
     )
     .await?;
@@ -173,7 +173,7 @@ pub(super) async fn set_base_revision(
 ) -> Result<()> {
     exec(
         c,
-        "UPDATE scene_drafts SET base_revision = $1 WHERE scene_id = $2",
+        "UPDATE ~.scene_drafts SET base_revision = $1 WHERE scene_id = $2",
         &[&revision, &scene_id],
     )
     .await?;
@@ -184,7 +184,7 @@ pub(super) async fn set_base_revision(
 pub(super) async fn delete(c: &impl Client, scene_id: &str) -> Result<u64> {
     exec(
         c,
-        "DELETE FROM scene_drafts WHERE scene_id = $1",
+        "DELETE FROM ~.scene_drafts WHERE scene_id = $1",
         &[&scene_id],
     )
     .await
@@ -195,7 +195,7 @@ pub(super) async fn delete(c: &impl Client, scene_id: &str) -> Result<u64> {
 pub(super) async fn all_nodes(c: &impl Client, scene_id: &str) -> Result<Vec<(NodeRow, RowMeta)>> {
     all(
         c,
-        "SELECT * FROM scene_draft_nodes WHERE scene_id = $1 ORDER BY create_time, id",
+        "SELECT * FROM ~.scene_draft_nodes WHERE scene_id = $1 ORDER BY create_time, id",
         &[&scene_id],
         |r| Ok((rows::node(r)?, rows::row_meta(r)?)),
     )
@@ -205,7 +205,7 @@ pub(super) async fn all_nodes(c: &impl Client, scene_id: &str) -> Result<Vec<(No
 pub(super) async fn all_edges(c: &impl Client, scene_id: &str) -> Result<Vec<(EdgeRow, RowMeta)>> {
     all(
         c,
-        "SELECT * FROM scene_draft_edges WHERE scene_id = $1 ORDER BY create_time, id",
+        "SELECT * FROM ~.scene_draft_edges WHERE scene_id = $1 ORDER BY create_time, id",
         &[&scene_id],
         |r| Ok((rows::edge(r)?, rows::row_meta(r)?)),
     )
@@ -267,7 +267,7 @@ pub(super) async fn delete_row(c: &impl Client, kind: RowKind, id: &str) -> Resu
 pub(super) async fn put_node(c: &impl Client, row: &NodeRow, meta: &RowMeta) -> Result<()> {
     exec(
         c,
-        "INSERT INTO scene_draft_nodes (id, \"name\", scene_id, \"type\", plugin_id, plugin_version, config, \
+        "INSERT INTO ~.scene_draft_nodes (id, \"name\", scene_id, \"type\", plugin_id, plugin_version, config, \
              create_time, update_time, base_hash, removed, conflict, ui) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
          ON CONFLICT (id) DO UPDATE SET \"name\" = excluded.\"name\", \"type\" = excluded.\"type\", \
@@ -299,7 +299,7 @@ pub(super) async fn put_node(c: &impl Client, row: &NodeRow, meta: &RowMeta) -> 
 pub(super) async fn put_edge(c: &impl Client, row: &EdgeRow, meta: &RowMeta) -> Result<()> {
     exec(
         c,
-        "INSERT INTO scene_draft_edges (id, \"name\", scene_id, source_node_id, target_node_id, mapping, \
+        "INSERT INTO ~.scene_draft_edges (id, \"name\", scene_id, source_node_id, target_node_id, mapping, \
              create_time, update_time, base_hash, removed, conflict, ui) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
          ON CONFLICT (id) DO UPDATE SET \"name\" = excluded.\"name\", \
@@ -358,7 +358,7 @@ pub(super) async fn replace_uploads(
 pub(super) async fn all_uploads(c: &impl Client, scene_id: &str) -> Result<Vec<NodeUpload>> {
     all(
         c,
-        "SELECT u.* FROM scene_draft_node_uploads u JOIN scene_draft_nodes n ON n.id = u.node_id \
+        "SELECT u.* FROM ~.scene_draft_node_uploads u JOIN ~.scene_draft_nodes n ON n.id = u.node_id \
          WHERE n.scene_id = $1 ORDER BY u.node_id, u.\"name\"",
         &[&scene_id],
         rows::upload,

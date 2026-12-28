@@ -1,9 +1,10 @@
 //! One instance, from any instance: `GET /api/cluster/instances/by-id/{id}`
-//! and its live form (the web UI's instance page). Its row and load, its last
-//! status report (the director's overview: hub, memory, disk, its scenes'
-//! states and counters), a page of its scenes and the moves to and from it.
-//! Everything comes from the cluster database, not from the instance, so an
-//! instance that's stuck or gone is shown as it last reported.
+//! and its live form (the web UI's instance page). Its row and load, its
+//! overview (the director's: hub, memory, disk, its scenes' states and
+//! counters, as it last wrote it to the cluster database), a page of its scenes
+//! and the moves to and from it. An instance that doesn't answer is shown
+//! as it last did (stale), or, once gone, by its last row in the cluster
+//! database (stale).
 
 use super::api::{
     ClusterState, Instance, ListParams, Placement, Snapshot, instances_page, json_event, names_of,
@@ -72,6 +73,9 @@ pub(crate) struct InstanceScene {
     pub nodes: usize,
     /// Nodes whose plugin is connected.
     pub running_nodes: usize,
+    /// Its nodes' counters there, added up (since they last started).
+    pub emitted: u64,
+    pub received: u64,
 }
 
 /// The rates of one instance's reports (per stream).
@@ -101,10 +105,11 @@ async fn view(
     reports: &mut Reports,
 ) -> Result<InstanceView, ApiError> {
     let b = state.backbone()?;
-    let (snap, status, rebalance) = tokio::try_join!(
+    let (snap, stored, rebalance, live) = tokio::try_join!(
         snapshot(state),
         async { b.status_reports().await.map_err(unavailable) },
         async { b.rebalance_state().await.map_err(unavailable) },
+        async { Ok((state.reports)().await) },
     )?;
     let Some(instance) = find(&snap, id) else {
         return Err(api_error(
@@ -114,13 +119,19 @@ async fn view(
         ));
     };
     // One of its previous incarnation's isn't about this one.
-    let report = status
+    let ours = |r: &super::backbone::StatusReport| {
+        r.instance_id == id && r.incarnation == instance.member.incarnation
+    };
+    // Live, else (gone) its last row.
+    let report = live
         .into_iter()
-        .find(|r| r.instance_id == id && r.incarnation == instance.member.incarnation)
+        .find(ours)
+        .or_else(|| stored.into_iter().find(ours))
         .and_then(|r| {
             let overview: Overview = serde_json::from_value(r.report).ok()?;
             Some((r.age_ms.max(0), r.time_ms, overview))
         });
+    let alive = instance.member.alive;
     let mut counts = ReportedScenes::default();
     let mut states = HashMap::new();
     let mut rates = None;
@@ -146,6 +157,8 @@ async fn view(
                 state: reported.map(|s| s.state),
                 nodes: reported.map_or(0, |s| s.nodes),
                 running_nodes: reported.map_or(0, |s| s.running_nodes),
+                emitted: reported.map_or(0, |s| s.emitted),
+                received: reported.map_or(0, |s| s.received),
                 placement,
             }
         })
@@ -160,10 +173,14 @@ async fn view(
     Ok(InstanceView {
         time: report
             .as_ref()
-            .map_or_else(|| chrono::Utc::now().timestamp_millis(), |r| r.1),
-        overview: report
-            .as_ref()
-            .map(|(age_ms, _, overview)| instance_overview(id, *age_ms, overview)),
+            .map(|r| r.1)
+            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis()),
+        overview: report.as_ref().map(|(age_ms, _, overview)| {
+            let mut shown = instance_overview(id, *age_ms, overview);
+            // Gone: whatever its age, it won't be updated.
+            shown.stale |= !alive;
+            shown
+        }),
         counts,
         rates,
         scenes: InstanceScenes {
@@ -191,7 +208,7 @@ fn find(snap: &Snapshot, id: &str) -> Option<Instance> {
     path = "/instances/by-id/{id}",
     operation_id = "cluster-instance",
     summary = "One instance: its load, figures, scenes and moves",
-    description = "The instance as the list shows it, its last status report (every 2 s: hub connections, memory and disk use, its scenes by state), a page of its scenes (those placed on it and those it still runs; `offset`, `limit`, `q` as `GET /api/cluster/placements`) with their state and load, and the rebalancer's and operators' moves to and from it. Read from the cluster database, so an instance that's stuck or gone is answered as it last reported (`overview.stale`). No rates: those need two reports (the stream has them).",
+    description = "The instance as the list shows it, its figures (as it last wrote them to the cluster database, every 10 s: hub connections, memory and disk use, its scenes by state), a page of its scenes (those placed on it and those it still runs; `offset`, `limit`, `q` as `GET /api/cluster/placements`) with their state and load, and the rebalancer's and operators' moves to and from it. One that stopped writing, or is gone, is shown as it last wrote (`overview.stale`). No rates: those need two reports (the stream has them).",
     params(("id" = String, Path, description = "The instance's id"), ListParams),
     responses(
         (status = 200, description = "The instance", body = InstanceView),
@@ -288,6 +305,26 @@ pub(super) async fn stream(
 #[cfg(test)]
 mod tests {
     use super::super::api::{no_names, no_needs, router};
+    use super::super::backbone::StatusReport;
+
+    /// What `reports` answers in these tests.
+    static REPORTS: parking_lot::Mutex<Vec<StatusReport>> = parking_lot::Mutex::new(vec![]);
+
+    fn test_reports() -> futures_util::future::BoxFuture<'static, Vec<StatusReport>> {
+        let reports = REPORTS.lock().clone();
+        Box::pin(async move { reports })
+    }
+
+    /// `b` answers `report` (taken `time_ms`).
+    fn answers(report: Value, time_ms: i64) {
+        *REPORTS.lock() = vec![StatusReport {
+            instance_id: "b".into(),
+            incarnation: "b1".into(),
+            report,
+            age_ms: 0,
+            time_ms,
+        }];
+    }
     use super::super::assign::{Imbalance, MANUAL, REBALANCE};
     use super::super::backbone::tests::{TTL, backbones, member};
     use super::super::backbone::{Assignment, Backbone, Member};
@@ -325,6 +362,7 @@ mod tests {
             interval: Duration::from_millis(50),
             names: no_names,
             needs: no_needs,
+            reports: test_reports,
             threshold: 0.2,
             sustain: Duration::ZERO,
         }
@@ -369,6 +407,7 @@ mod tests {
     #[tokio::test]
     async fn an_instance_is_shown_as_it_last_reported() {
         for (label, b) in backbones().await {
+            REPORTS.lock().clear();
             b.join(&member("a", "a1"), TTL * 50).await.unwrap();
             let with_capacity = Member {
                 capabilities: json!({"capacity": {"cores": 4.0, "memory_bytes": 1000}}),
@@ -415,6 +454,7 @@ mod tests {
                 slots: vec![],
             };
             let rebalance = RebalanceState {
+                orchestration: None,
                 mode: super::super::config::RebalanceMode::Suggest,
                 threshold: 0.2,
                 sustain_ms: 0,
@@ -451,7 +491,20 @@ mod tests {
             assert_eq!(body["overview"], Value::Null, "{label}");
             assert_eq!(body["scenes"]["total"], 3, "{label}: {body}");
 
-            b.report_status("b", "b1", &overview(0)).await.unwrap();
+            // Only its row (as the live reports leave out a gone one).
+            REPORTS.lock().clear();
+            let read: Overview = serde_json::from_value(overview(0)).unwrap();
+            let (rest, scenes) = super::super::status::split(&read, None);
+            assert!(b.report_status("b", "b1", &rest, &scenes).await.unwrap());
+            let (_, body) = get("/cluster/instances/by-id/b").await;
+            assert_eq!(
+                body["counts"],
+                json!({"running": 1, "waiting": 0, "failed": 1}),
+                "{label}"
+            );
+            assert_eq!(body["overview"]["scenes"], 2, "{label}");
+
+            answers(overview(0), 1_000);
             let (_, body) = get("/cluster/instances/by-id/b").await;
             assert_eq!(body["overview"]["hub_address"], "b:7400", "{label}");
             assert_eq!(
@@ -507,7 +560,7 @@ mod tests {
                     }
                     if !reported {
                         reported = true;
-                        b.report_status("b", "b1", &overview(100)).await.unwrap();
+                        answers(overview(100), 3_000);
                     }
                 }
             })

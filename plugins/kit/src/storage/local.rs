@@ -434,6 +434,26 @@ impl Location for LocalLocation {
         }
     }
 
+    async fn copy(&self, from: &str, to: &str) -> Result<()> {
+        let source = self.path_of(from)?;
+        let target = self.path_of(to)?;
+        let (from, to) = (from.to_string(), to.to_string());
+        tokio::task::spawn_blocking(move || {
+            make_parent(&target, &to)?;
+            let temp = Self::temp_beside(&target);
+            // A hard link where the file system allows (same file, no copy).
+            if std::fs::hard_link(&source, &temp).is_err() {
+                std::fs::copy(&source, &temp).map_err(|e| StorageError::io(&from, &e))?;
+            }
+            std::fs::rename(&temp, &target).map_err(|e| {
+                let _ = std::fs::remove_file(&temp);
+                StorageError::io(&to, &e)
+            })
+        })
+        .await
+        .map_err(blocking_error)?
+    }
+
     async fn rename(&self, from: &str, to: &str, if_exists: IfExists) -> Result<Written> {
         let source = self.path_of(from)?;
         let target = self.path_of(to)?;

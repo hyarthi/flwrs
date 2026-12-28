@@ -247,4 +247,44 @@ mod tests {
             json!([{"path": "/temp", "message": "-51.0 is less than the minimum of -50"}])
         );
     }
+
+    /// A BLOB_REF field is checked as its reference's JSON form, never its
+    /// bytes (they stay in the blob store).
+    #[test]
+    fn blob_references_are_checked_as_references() {
+        let e = engine(json!({
+            "schema": {"type": "object", "properties": {"file": {
+                "type": "object", "required": ["blob"],
+                "properties": {"blob": {"type": "object", "required": ["id", "size"], "properties": {
+                    "size": {"type": "integer", "maximum": 1024},
+                    "content_type": {"const": "image/png"}
+                }}}
+            }}},
+            "payload_schema": {"fields": [{"key": "file", "type": "BLOB_REF"}]}
+        }));
+        let file = |size: u64, content_type: &str| {
+            Value::Object(vec![(
+                "file".into(),
+                Value::Blob(flwrs_plugin::schema::payload::BlobRef {
+                    id: "b-1".into(),
+                    size,
+                    content_type: content_type.into(),
+                    ..Default::default()
+                }),
+            )])
+            .into_payload()
+            .unwrap()
+        };
+        let small = file(100, "image/png");
+        assert_eq!(e.process(&small), Outcome::Out(small.clone()));
+        assert_eq!(
+            e.process(&file(2048, "image/png")),
+            Outcome::Refused(
+                "invalid: /file/blob/size: 2048 is greater than the maximum of 1024".into()
+            )
+        );
+        assert!(
+            matches!(e.process(&file(10, "image/jpeg")), Outcome::Refused(m) if m.contains("/file/blob/content_type")),
+        );
+    }
 }

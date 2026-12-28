@@ -41,7 +41,8 @@ struct Db {
 
 impl Db {
     async fn new(name: &str) -> Option<Db> {
-        let Some(config) = test_config() else {
+        // (The test files name no pooler.)
+        let Some(config) = test_config().and_then(|c| c.direct()) else {
             eprintln!("FLWRS_TEST_POSTGRES isn't set: skipped");
             return None;
         };
@@ -170,7 +171,8 @@ async fn mysql(name: &str) -> Vec<(String, String, flwrs_plugin_kit::sql::testin
     use flwrs_plugin_kit::sql::mysql::mysql_async::{Conn, Opts};
     let mut out = vec![];
     for var in ["FLWRS_TEST_MYSQL", "FLWRS_TEST_MARIADB"] {
-        let Ok(base) = std::env::var(var) else {
+        let Ok(base) = std::env::var(format!("{var}_DIRECT")).or_else(|_| std::env::var(var))
+        else {
             continue;
         };
         let mut conn = Conn::new(Opts::from_url(&base).unwrap()).await.unwrap();

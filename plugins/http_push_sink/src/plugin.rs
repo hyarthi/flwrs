@@ -3,6 +3,7 @@
 //! connection took it). The HTTP server runs on its own; the shutdown hint
 //! closes the core, so held events are refused (retryable) at once.
 
+use flwrs_plugin::plugin::blob::Blobs;
 use flwrs_plugin::plugin::core::{InboundEvent, InitializeRequest};
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, SinkError};
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
@@ -20,6 +21,8 @@ pub struct PushSink {
     pub broadcaster: Arc<Broadcaster>,
     pub ack_mode: AckMode,
     pub server: Option<Server>,
+    /// Reads data blobs (set by `initialize`).
+    pub blobs: Blobs,
 }
 
 impl Sink for PushSink {
@@ -28,10 +31,12 @@ impl Sink for PushSink {
         plugin_id: String,
         _: LogLevel,
     ) -> Result<InitializeRequest, InitializeError> {
-        Ok(InitializeRequest::new()
+        let request = InitializeRequest::new()
             .with_id(plugin_id)
             .with_version(VERSION.to_string())
-            .with_in_schema(in_schema().into()))
+            .with_in_schema(in_schema().into());
+        self.blobs = request.blobs();
+        Ok(request)
     }
 
     fn shutdown_started(&self) {
@@ -55,6 +60,6 @@ impl Sink for PushSink {
     }
 
     async fn consume_event(&self, event: InboundEvent) -> Result<(), SinkError> {
-        publish(&self.broadcaster, self.ack_mode, &event).await
+        publish(&self.broadcaster, self.ack_mode, &self.blobs, &event).await
     }
 }

@@ -31,6 +31,49 @@ pub(crate) fn payload(event: &DataEvent) -> Vec<u8> {
     out
 }
 
+/// What a broker's message limit is checked against for `event`: its
+/// stored payload ([`payload`]) and room for the message's own headers and
+/// framing ([`MESSAGE_OVERHEAD`]).
+pub(crate) fn stored_len(event: &DataEvent) -> usize {
+    4 + encode_header(event).len() + event.body.len() + MESSAGE_OVERHEAD
+}
+
+/// Room for a broker message's headers (`Flwrs-*`, NATS' or a Kafka
+/// record's) and framing beside its payload.
+pub(crate) const MESSAGE_OVERHEAD: usize = 1024;
+
+/// A broker's message limit, learnt once connected: `known` the smallest
+/// seen; a WARN once when it's below `[hub] max_event_bytes`.
+#[derive(Default)]
+pub(crate) struct Limit(std::sync::atomic::AtomicUsize);
+
+impl Limit {
+    pub(crate) fn get(&self) -> Option<usize> {
+        let n = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        (n > 0).then_some(n)
+    }
+
+    pub(crate) fn known(&self, store: &str, limit: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if limit == 0 {
+            return;
+        }
+        let before = self.0.load(Relaxed);
+        if before != 0 && before <= limit {
+            return;
+        }
+        self.0.store(limit, Relaxed);
+        let hub = crate::modules::hub::max_event_bytes();
+        if let Some(hub) = hub
+            && limit < hub + MESSAGE_OVERHEAD
+        {
+            log::warn!(
+                "Queue store \"{store}\" takes messages up to {limit} bytes, below [hub] max_event_bytes ({hub}): larger events for its queues are dropped as oversized (raise the broker's limit, or lower [hub] max_event_bytes or the nodes' runtime.queue.max_event_bytes)"
+            );
+        }
+    }
+}
+
 /// The event back from a payload (`None`: it can't be read).
 pub(crate) fn event_of(payload: &[u8]) -> Option<DataEvent> {
     let len = usize::try_from(u32::from_le_bytes(payload.get(..4)?.try_into().ok()?)).ok()?;

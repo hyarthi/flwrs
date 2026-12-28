@@ -1,0 +1,6 @@
+{
+  "url": "http://127.0.0.1:${mock}/body",
+  "method": "POST",
+  "body": "from the event",
+  "body_blob": { "blob_text": "from a blob" }
+}

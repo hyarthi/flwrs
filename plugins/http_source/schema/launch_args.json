@@ -66,6 +66,18 @@
       "type": "string",
       "x-flwrs-order": 2
     },
+    "binary_as": {
+      "default": "bytes",
+      "description": "How the node's binary fields (file contents, bodies, documents) are declared and made: bytes inside the event, or a blob: a reference to the bytes in the server's blob store, read only where they're used. Large values travel better as blobs. Either is taken as input.",
+      "enum": [
+        "bytes",
+        "blob"
+      ],
+      "title": "Binary values as",
+      "type": "string",
+      "x-flwrs-group": "Advanced",
+      "x-flwrs-order": 8
+    },
     "enqueue_timeout_ms": {
       "default": 5000,
       "description": "How long a request waits for the workflow to take its event; then 503 with Retry-After.",

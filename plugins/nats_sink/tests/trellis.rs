@@ -1,7 +1,8 @@
 //! The NATS sink checked with trellis: the protocol audit, events refused
 //! retryably without a server, and with the `FLWRS_TEST_NATS` server
 //! (skipped without): core publishes, JetStream deduplication by event id,
-//! KV writes, requests answered by a responder here, and a codec. Each test
+//! KV writes, data given as blobs (published, put into an object store),
+//! requests answered by a responder here, and a codec. Each test
 //! makes its own subjects, streams and buckets, deleted when it ends.
 
 use flwrs_plugin_kit::nats::async_nats::{self, HeaderMap, Message, jetstream};
@@ -154,6 +155,54 @@ async fn writes_a_kv_bucket() {
     )
     .await;
     assert_eq!(kv.get("config.a").await.unwrap().unwrap().as_ref(), b"3");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn publishes_blobs() {
+    let Some(url) = test_url() else { return };
+    let subject = test_name();
+    let client = client(&url).await;
+    let mut sub = client.subscribe(format!("{subject}.>")).await.unwrap();
+    client.flush().await.unwrap();
+    run(
+        "blob.test.toml",
+        Tester::new(target())
+            .var("url", &url)
+            .var("subject", &subject),
+    )
+    .await;
+    let got = next(&mut sub, 1).await;
+    assert_eq!(got[0].subject.as_str(), format!("{subject}.blob"));
+    assert_eq!(got[0].payload.as_ref(), b"from a blob");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn puts_blobs_into_an_object_store() {
+    use tokio::io::AsyncReadExt;
+    let Some(url) = test_url() else { return };
+    let bucket = test_name();
+    let mut cleanup = TestStreams::new(&url);
+    cleanup.add(format!("OBJ_{bucket}"));
+    let js = jetstream::new(client(&url).await);
+    let store = js
+        .create_object_store(jetstream::object_store::Config {
+            bucket: bucket.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    run(
+        "object.test.toml",
+        Tester::new(target())
+            .var("url", &url)
+            .var("bucket", &bucket),
+    )
+    .await;
+    let mut object = store.get("report.bin").await.unwrap();
+    let mut data = vec![];
+    object.read_to_end(&mut data).await.unwrap();
+    assert_eq!(data, [0, 1, 2, 254, 255]);
+    assert_eq!(object.info.description.as_deref(), Some("a report"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

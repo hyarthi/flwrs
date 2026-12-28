@@ -510,6 +510,7 @@ pub(super) mod tests {
                 when_full: limits.when_full,
                 block_timeout: Duration::from_millis(200),
                 max_evictions: limits.max_evictions,
+                blob_over: None,
             },
             Budget::new(1 << 30), // the hub-wide hard limit decides "too large"
             Some(SpillSettings {

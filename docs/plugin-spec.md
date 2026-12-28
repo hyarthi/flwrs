@@ -433,18 +433,20 @@ The limits are `[director] preflight_retry` (`max_attempts` 10, `max_wait` `5m`,
 
 **Describe.** A configurator may declare `"describe": true` next to `fields`: a read-only mode for editors, asking what its configured fields would say about the node's uploaded files while the other settings may still be incomplete (a model picked for a node that has no decoder yet). It runs as above with `--mode describe`, `"contract": 3`, `"mode": "describe"`, and only the node's upload settings in `launch_args`. It answers `{"values": {"<configured field>": …}}`, or `{"errors": […]}`; other fields and returned files are refused, and nothing is stored. Only plugins declaring it are run this way (`POST /api/scenes/by-id/{id}/nodes/by-id/{node_id}/describe`), and a remote plugin definition can't declare it.
 
-**Machines.** A configurator may declare `"machines": true` next to `fields`: then every request (each mode) also has `machines`, the machines the node may run on, each with the capabilities the server knows of it ([section 2.1](#21-targets-a-build-per-machine)): what it detects, what its configuration declares, what probes found.
+**Machines.** A configurator may declare `"machines": true` next to `fields`: then every request (each mode) also has `machines`, the machines the node may run on, with the capabilities the server knows of it ([section 2.1](#21-targets-a-build-per-machine)): what it detects, what its configuration declares, what probes found.
 
 ```json
 "machines": [
-  { "instance": "flwrs-0", "here": true,
+  { "instance": "flwrs-0", "count": 3, "instances": ["flwrs-0", "flwrs-2", "flwrs-3"], "here": true,
     "capabilities": { "os": "linux", "arch": "x86_64", "cores": 16, "accelerators": { "ort-gpu": "1" },
                       "devices": [{ "class": "camera", "name": "/dev/video0" }] } },
   { "instance": "flwrs-1", "capabilities": { "os": "linux", "arch": "aarch64", "cores": 4 } }
 ]
 ```
 
-To configure and describe, they're where scenes run: the server itself, or in a cluster every live instance (`instance`: its id). For a pre-flight check, only the machine the check runs on. `here` marks the machine the configurator runs on. **Configured values must not depend on them**: they're stored and the node may run elsewhere (a cluster moves scenes), so the same settings must configure the same way anywhere. Use them for warnings (a core count no machine has; a device this machine lacks that another declares, where the scene will go) and for pre-flight problems. A configurator that doesn't declare `machines` never gets them, so an older one that refuses unknown request fields keeps working; a remote node's endpoint never gets them, and a remote plugin definition can't declare them.
+To configure and describe, they're where scenes run: the server itself, or in a cluster the live instances the node could run on (`instance`: the id): those that fit one of the plugin's targets and have the labels the scene's `placement` groups require. The list is empty when no instance does (the scene's check says why). For a pre-flight check, only the machine the check runs on. `here` marks the machine the configurator runs on; in a cluster that one may not be in the list.
+
+Machines with the same capabilities, labels aside, are told once: `count` says how many there are (left out: 1), `instances` lists their ids, `here` is set if one of them is the machine the configurator runs on (`instance` is then its id, else the first one's), and `labels` holds only the labels they all share. **Configured values must not depend on them**: they're stored and the node may run elsewhere (a cluster moves scenes), so the same settings must configure the same way anywhere. Use them for warnings (a core count no machine has; a device this machine lacks that another declares, where the scene will go) and for pre-flight problems. A configurator that doesn't declare `machines` never gets them, so an older one that refuses unknown request fields keeps working; a remote node's endpoint never gets them, and a remote plugin definition can't declare them.
 
 **Saying where a problem is.** A configurator's error, warning or pre-flight message may start with `[at <JSON pointer>] `, the place in the launch args it's about (`[at /graph/nodes/det] the input isn't linked`). An editor marks that place and leaves the tag out; to everything else it's part of the text. For a graph setting, the pointers it understands are `/<setting>/nodes/<id>` and `/<setting>/links/<index>`.
 
@@ -553,6 +555,7 @@ These aren't requirements, but plugins that follow them are easier to run.
 - **Report bad settings early.** Settings the schema can't express (a regex that doesn't compile, a URL that doesn't resolve) are best checked at start: log the problem and exit with a non-zero status, which the server shows as a failed launch.
 - **Describe the settings well.** The launch-args schema is all a UI has to build a form: give properties a `title` and `description`, `default`s, `enum`s and ranges, and group them with `x-flwrs-group`.
 - **Keep secrets out of logs** and out of child processes' environments.
+- **Handle blobs.** Offer `BLOB_REF` ([protocol, section 25](protocol.md#25-blobs-capability-blob_ref)): scenes may send events too large for a node's queue as blobs, and a plugin without the capability can't take them (they're dead-lettered). The Rust SDK does it for its plugins. Declare `BLOB_REF` fields where the plugin takes or makes large binary values (files, images, documents), so they travel by reference.
 - **Test with trellis.** `flwrs-trellis audit` checks the protocol, `test` the plugin's behaviour, and `bench` its performance. They run the plugin the way the server does: in a node folder, with the settings delivered as described here (`[uploads]` in `trellis.toml` for uploaded files).
 
 ## 7. Versions

@@ -49,7 +49,10 @@ secret_file = "/run/secrets/flwrs-s3"
   more): instances sign the notices they send each other with it, and
   encrypt the plugin connections they pass through to each other.
 - **Instances reach each other** on `[cluster.internal]` (UDP and TCP, port
-  7402 by default) at the address they advertise.
+  7402 by default) at the address they advertise: UDP for change notices,
+  TCP for API calls passed on (one HTTP/2 connection per peer, closed
+  after a minute without calls), push tunnels' events (one connection per
+  peer, the same), partitioned scenes' events and plugins passed through.
 - **Shared files are required** (`[cluster.files]`): a folder every
   instance mounts (NFS, a cloud file share), or an S3, GCS or Azure
   bucket, set up as the file plugins' `location`. Files uploaded to nodes
@@ -96,7 +99,7 @@ away.
               │                          main DB, cluster DB, node queues,
               │                          plugin state, tunnel logs
               └───────────────────────▶  shared store ([cluster.files]: S3 / GCS / Azure / a mount):
-                                         uploads/, packages/
+                                         uploads/, packages/, blobs/
 ```
 
 **What's shared** (the cluster's state; back these up):
@@ -108,7 +111,7 @@ away.
 | Queue stores (`[director] queue_store`; per kind: `spill_queue_store`, `durable_queue_store`, `cool_queue_store`) | Spill and durable node queues, cool scenes' shared queues. Durable and shared ones may be on a message broker (NATS JetStream, Kafka), which keeps its bookkeeping (fences, out-of-order acks, readers' places) in the queue ledger beside the cluster database. |
 | State store (`[plugins] state_store`, the queue store's unless set) | The state of plugin nodes set to keep it on the server (`state.backend` `server`). |
 | Tunnel store (`[director] tunnel_store`, the queue store unless set) | The logs of tunnels with the `log` transport, and how far each source has read. |
-| Shared store (`[cluster.files]`) | `uploads/`: files uploaded to nodes, by content hash. `packages/`: plugin packages, each file once by hash (`packages/blobs/`) and a list of files per package version (`packages/index/`). |
+| Shared store (`[cluster.files]`) | `uploads/`: files uploaded to nodes, by content hash. `packages/`: plugin packages, each file once by hash (`packages/blobs/`) and a list of files per package version (`packages/index/`). `blobs/`: events too large for their queue and plugins' `BLOB_REF` values ([`[blobs]`](configuration.md#blobs)), by day; an event's blob goes once the event is delivered, every blob after `[blobs] ttl` at the latest (whole days swept by the assigner). Plugins on an instance read and write them through its hub, or by a short-lived signed URL from an object store. |
 
 **What each instance keeps on its own disk** (none of it needs a backup: it's
 fetched again or made again):
@@ -210,12 +213,17 @@ among themselves.
   a whole lease), it drops everything it held, records `replaced`, and
   joins again as a new incarnation.
 - **Leases.** Work that must run on one instance at a time is held by a
-  lease: a row naming its holder until an expiry on the *database's* clock,
-  renewed every `lease_renew_every`. Each new holder gets a higher *epoch*
-  (a fencing token). An instance takes a lease as gone a little before the
-  database does (a fifth of `lease_ttl`, at most 2 s, counted from when it
-  sent the renewal), so it stops before another can start; a renewal that
-  fails or doesn't answer in time loses the lease by that deadline.
+  lease: a row naming its holder (the instance and its incarnation). A
+  lease lives as long as its holder's heartbeat: each heartbeat extends
+  the instance's expiry (`lease_ttl` ahead, on the *database's* clock), and
+  every lease it holds with it, so an instance holding thousands of leases
+  writes one row per heartbeat, not one per lease. A lease whose holder
+  left, was replaced or let its expiry pass is free. Each new holder gets a
+  higher *epoch* (a fencing token). An instance takes its leases as gone a
+  little before the database does (a fifth of `lease_ttl`, at most 2 s,
+  counted from when it sent the heartbeat), so it stops before another can
+  start; a heartbeat that fails or doesn't answer in time loses them all by
+  that deadline.
 - **Locks of a stalled instance.** An instance that freezes, or loses its
   network, in the middle of a transaction would keep its database locks,
   and so block the others, for as long as its connection lasts. So in
@@ -231,24 +239,45 @@ among themselves.
   their user on the database server.
 - **The assigner.** One instance holds the `cluster/assigner` lease: it
   decides where scenes run ([Where scenes run](#where-scenes-run)). When it
-  dies, another takes the lease once it expires.
-- **Noticing changes.** Every change others should notice (a join, a leave,
-  a lease changing hands) bumps a change counter in the same transaction.
-  The instance that made it sends a signed UDP notice to every live member,
-  which then re-reads the tables. Notices are only triggers: one lost or
-  forged costs at most an extra read, and every instance reads the counter
-  every `check_every` anyway. No database notifications are used, so
-  connection poolers such as PgBouncer in front of the database are fine.
-- **The change feed.** Every write to the main database also bumps a
-  counter per topic in the cluster database, in the same transaction:
-  `scenes` (scenes, their graphs, drafts and uploads), `plugins` (the
-  registry) and `probes` (uploaded probes); the change counter moves with
-  it, and the instance announces it as above. Instances read the counters
-  with the members, and when one moved, what shows its topic is brought up
-  to date as it is for the instance's own changes: the web UI's live
-  scenes list and scene views, scenes' checks, tunnels' schemas, the probes
-  that run. That's why `[db.cluster]` must be in the main database's store
-  (the counters are written by the main database's transactions).
+  dies, whichever instance asks first takes the lease once it expires.
+  The role costs some CPU, so it's best on a plain instance: every 30 s
+  the assigner compares the active instances, and hands the role straight
+  to one that's clearly plainer than itself and has been live for 5
+  minutes. What counts against an instance: each class of device and each
+  accelerator it has, and labels and libraries few others have (a label
+  that's different on every instance, such as a pod's name, counts for
+  nothing). `[cluster] assigner` has the last word: `avoid` (it takes the
+  role only while no active instance allows it, and gives it back) or
+  `never`. A cluster whose live instances all say `never` places nothing.
+- **Noticing changes: the change log.** Every change others should notice
+  (a join, a leave, a lease changing hands, a scene placed, an order)
+  bumps a change counter in the same transaction and logs what it was
+  about in `change_log`: one row per thing (a member, a scene's
+  assignment, a lease, an order) at the counter's new version. Every
+  write to the main database does the same for what it changed: `scenes`
+  with the ids of the scenes it touched (their graphs, drafts, checks,
+  uploads; a write it can't name a scene for logs "any scene"),
+  `plugins` (the registry) and `probes` (uploaded probes). That's why
+  `[db.cluster]` must be in the main database's store (the main
+  database's transactions write the log).
+  Each instance keeps the version it has read up to and reads only the
+  log's rows since, a batch at a time: it re-reads the members and
+  scene assignments the rows name, and wakes only what follows the
+  scenes they name (the director's running scenes, the plugin redirector,
+  the web UI's live views). The assigner reads everything each round, as
+  it needs all of it. The log keeps an hour; an instance further behind
+  (or one just started) reads everything once. The instance that made a
+  change sends a signed UDP notice to the instances it concerns (the
+  scene's instances and the assigner, or everyone for a member or
+  registry change), which then read the log at once. Notices are only
+  triggers: one lost or forged costs at most an extra read, and every
+  instance reads the log every `check_every` anyway. No database
+  notifications are used, so [connection poolers](#poolers) in
+  front of the database are fine.
+- **What only the assigner does.** Work that needs every scene runs on
+  the assigner alone, as on a single server: scenes' stored checks, and
+  keeping tunnel sources' copies of their sinks' schemas up to date. The
+  other instances hear of what it writes through the log.
 - **Shared files.** A file uploaded to a node (or returned by a
   configurator, or brought by an imported scene) is written to
   `[cluster.files]` under `uploads/`, by its content's SHA-256, before the
@@ -537,7 +566,7 @@ a whole.
   behind the new owner's by then). On a single server all of this happens
   at start, as before.
 - **Changes.** A change to a scene made on any instance reloads it on the
-  instance that runs it (the change feed), as on a single server: only the
+  instance that runs it (the change log), as on a single server: only the
   nodes that changed restart.
 - **Stopping an instance.** A graceful stop (SIGTERM, Ctrl+C) stops its
   scenes, releasing each lease as its scene stops, so the others take them
@@ -569,7 +598,7 @@ run (and a keyed node's partitions).
 
 A node whose `replicas` has a `max` above its `min` (`{"min": 1, "max":
 4}`) scales between them by its **backlog**: the events waiting in its
-shared queue, as the instances running it report every 2 s. Its target is
+shared queue, as the instances running it report it. Its target is
 `replicas.target_backlog` events per replica (the node's, else the scene's
 `defaults.replicas`, else `[cluster.autoscale] target_backlog`, 100). Each
 round (every `check_every`) the assigner works out how many replicas the
@@ -646,9 +675,15 @@ A replica takes up to 64 events (4 MiB) at once
 under a lease of 30 s, extended while it works on them; acked events are
 deleted, refused ones go back with their attempt counted, and the events
 of a replica that's gone are taken by the others once their lease runs
-out (at least once). A full queue (`capacity`, `max_bytes`, counted
-across the cluster every second) pushes back like any other: `block`
-waits, other policies drop the new event (`drop_oldest` acts as
+out (at least once). An instance that appends events
+(or gives some back) nudges the instances running the node's replicas, a
+datagram on the internal channel (at most one per node every 50 ms), so
+an idle replica takes them at once; an empty queue is otherwise polled
+from every 20 ms up to every 5 s, which also picks up events whose lease
+ran out. A full queue (`capacity`, `max_bytes`, counted across the
+cluster every second; in a database store by one of the node's
+instances, the others reading that count, `pull_depths`) pushes back
+like any other: `block` waits, other policies drop the new event (`drop_oldest` acts as
 `drop_newest`). A node's shared queue stays when it leaves an instance;
 it's dropped once the node is gone from the scene (the assigner's
 housekeeping, or a single server's start).
@@ -696,8 +731,10 @@ preference (the default), weighed by its `weight` (1–100, default 1).
 Its rules:
 
 - `labels`: what the instance must (or should) have. An instance has the
-  labels of `[cluster] labels` and `[capabilities] labels` (and those its
-  probes find).
+  labels of `[cluster] labels`, its `[cluster] labels_file` (e.g. a pod's
+  labels, kept up to date by Kubernetes: a relabelled instance's scenes
+  are placed again by its new labels) and `FLWRS_LABELS`, each over the
+  one before, and `[capabilities] labels` (and those its probes find).
 - `tolerations`: the instances' taints the scene may run despite,
   `{key, value?, effect?}`; without a `value` any value of the key, without
   an `effect` every effect. Tolerations apply whether their group is
@@ -751,7 +788,8 @@ as measured, still decides among the instances where it does.
    settings' need with fallback met), its tunnel partners there, then the
    lowest load once it's added, the fewest scenes and nodes;
 3. takes the first. None left: it's placed nowhere, and its `placement`
-   says, per instance, why not.
+   says why not, each reason once with the first few instances it's
+   true of.
 
 Scenes are placed largest first; rebalancing moves a scene only to an
 instance that fits it and suits it at least as well, and operators'
@@ -793,6 +831,16 @@ say. The Cluster API lists each live instance's shares, its largest and
 the figures behind them (`load` in `GET /api/cluster/instances`; a scene
 not measured yet counts as one scene with no other cost).
 
+The assigner's own work is load too: the CPU time its rounds, checks and
+measurements take, smoothed like a scene's, counts on its instance beside
+the scenes, for placement, rebalancing and the shares shown
+(`orchestration` in `GET /api/cluster/rebalance`). To keep more room for
+it, set `[cluster] assigner_reserve`: at least that share of the
+instance's cores, memory and rates counts as used while it's the assigner
+(`1`: it counts as full, so scenes go elsewhere while others have room).
+It weighs, but doesn't forbid: a scene that fits nowhere else still runs
+there, and scenes' `requests` aren't held against it.
+
 ### Tunnels across instances
 
 A tunnel's sink and its sources may run on different instances. How
@@ -804,11 +852,13 @@ events cross is the sink's **transport** (`transport` in its settings):
   enabled scene that's placed somewhere, the sink's instance keeps a
   queue configured like the sink's own (memory, spill or durable, the
   same limits and store) and sends its events to the instance running the
-  source, over the internal channel; that instance stores them in the
-  source's subscription queue before it answers (at least once). While a
+  source, over the internal channel (batches of up to 256 events, up to 8
+  of them waiting for their answers); that instance stores them in the
+  source's subscription queue before it answers, and the source's events
+  stay in order (at least once). While a
   source runs nowhere (its scene moving, or restarting), its events wait
   in that queue, within its limits; a source whose scene is disabled, or
-  placed nowhere, gets nothing (its queue goes). A durable sink's held
+  placed nowhere, gets nothing (its queue goes). When the assigner places or moves a scene, or a scene gains or loses a tunnel source or sink (edited, enabled, disabled), the instances running scenes that share that tunnel are sent a notice too, so a sink learns at once of its sources and where they run. What the sink publishes before it knows of a new source doesn't reach that source. A durable sink's held
   events survive its own move; a memory one's go with it, as any memory
   queue's do (a drain-move waits for them).
 - **Log**: the sink appends its events to the tunnel's log in a store
@@ -965,12 +1015,17 @@ Every list below comes a page at a time (`offset`, `limit` up to 200,
   figures, the limits and where each limit comes from.
 - `GET /api/cluster/instances/by-id/{id}`, and `…/stream` (`instance` events
   every `[scenes] stream_interval_ms`): one instance, the web UI's instance
-  page (click its id): its load against its capacity, its last status report
-  (hub connections, queue budget, spill memory, spool disk, its scenes by
-  state), a page of its scenes with their state and load, the moves to and
-  from it, its open issues, and in the stream its event and byte rates. It's
-  read from the cluster database, so an instance that's stuck or down is
-  shown as it last reported (`overview.stale`).
+  page (click its id): its load against its capacity, its figures as it
+  last wrote them (hub connections, queue budget, spill memory, spool
+  disk, its scenes by state), a page of its scenes with their state and
+  load, the moves to and from it, its open issues, and in the stream its
+  event and byte rates. One that stopped writing, or is down, is shown as
+  it last wrote (`overview.stale`).
+- `POST /api/cluster/instances/by-id/{id}/refresh` and
+  `POST /api/cluster/scenes/by-id/{id}/refresh`: an instance (or every
+  instance running a scene) writes its status report now, asked over the
+  internal channel; what's shown next has it (the web UI's refresh
+  buttons beside "Last updated").
 - `PUT` / `DELETE /api/cluster/instances/by-id/{id}/taints`: an
   instance's taints set at run time, or dropped for its config's
   ([Placement rules](#placement-rules)); each instance in the list shows
@@ -1076,18 +1131,30 @@ running it.
   here. The scene view's status events come from the running instance
   too.
 - **Merged:** `GET /api/status` (and the overview's live stream) shows the
-  whole cluster: each instance writes its own figures to the cluster
-  database every 2 s, and the instance asked adds them up: queue budget,
-  spill memory and disk, hub connections; each running scene once, from the
-  instance running it (`instance_id`, `sample_time`; `stale` when that
-  instance's report is older than 6 s, e.g. while it's unreachable), and
-  each instance's own figures in `instances`. Event rates are taken per
-  scene from its own samples.
+  whole cluster. Every instance writes its status report (its figures and
+  its scenes' states and counters) to the cluster database every 10 s, of
+  the scenes only those whose figures changed since (CPU and memory: by
+  more than a tenth);
+  the instance asked reads the rows (at most every 2 s, shared by
+  everything asking there), uses its own figures as they are now, and
+  adds them up: queue budget, spill memory and disk, hub connections;
+  each running scene once, from the instance running it (`instance_id`,
+  `sample_time`; `stale` when that instance's report is older than 30 s:
+  it stopped writing), and each instance's own figures in `instances`.
+  Event rates are taken per scene from its own samples. So what's shown
+  of other instances may be up to 10 s behind, whoever looks and however
+  many; a refresh (above) has them write at once. The same rows feed
+  autoscaling's backlogs, the assigner's load measurements, the slot
+  strip of a spread scene and the plugin redirector's view of which
+  replicas have a plugin. The scene view's status comes from the running
+  instance itself, live.
 - **Stored checks and states:** the scenes list and the overview don't
   check scenes or ask every instance about every scene. The assigner keeps
   each scene's check in the main database, rechecking a scene when it, a
-  plugin it uses, the members or a scene sharing a port, a reservation or a
-  tunnel with it changes; each instance writes its own scenes' run states
+  plugin it uses, the kinds of machine in the cluster or a scene sharing a
+  port, a reservation or a tunnel with it changes (an instance that joins
+  or leaves beside others with the same capabilities rechecks nothing; of
+  its labels, only those scenes or plugins ask for count); each instance writes its own scenes' run states
   there (only changes, and every row again each 30 s). The overview counts
   and pages those rows; a scene whose instance is no longer live counts as
   not running and is listed as having no recent report. Enabling a scene
@@ -1109,7 +1176,7 @@ running it.
 - Cluster mode as a setting, with the checks above.
 - The cluster database, `[db.cluster]`: its own migrations (so a single
   server never gets its tables), run at start-up one instance at a time.
-- Membership, leases, the assigner role, change notices, the change feed
+- Membership, leases, the assigner role, change notices, the change log
   and issues, as above.
 - Scenes placed on instances, by what they need, and moved when an
   instance dies, leaves or stops fitting ([Where scenes run](#where-scenes-run)),
@@ -1388,7 +1455,8 @@ only an init reaps them (`podman run --init`).
 **Kubernetes:** [`deploy/kubernetes/`](../deploy/kubernetes/), applied with
 `kubectl apply -k`: a StatefulSet of three instances, each taking its id
 from its pod's name (`FLWRS_INSTANCE_ID`) and its address from its IP
-(`FLWRS_CLUSTER_ADVERTISE`); a headless service for the instances' own
+(`FLWRS_CLUSTER_ADVERTISE`), its labels from its pod's (a downward API
+file, `[cluster] labels_file`); a headless service for the instances' own
 channel, services for the API and the hub, the config as a ConfigMap and
 the secrets as files from a Secret; readiness, liveness and start-up probes;
 Postgres and the shared file store outside. Fill in `config.toml`,
@@ -1424,14 +1492,96 @@ MariaDB 11.4).
   through a locked row, which several primaries only check at commit (as
   deadlocks to retry), and migrations take a `GET_LOCK`, which isn't
   replicated between nodes.
-- **Poolers** (PgBouncer, ProxySQL) in session mode: a connection sets its
-  schema when it opens, and migrations hold a session lock.
-- **Load:** small. Each instance writes a heartbeat every
-  `lease_renew_every`, its status every 2 s and its scenes' leases, and
-  reads the counters every `check_every`; each change to scenes or plugins
-  is a few rows more. Each instance opens up to `max_connections` per
-  feature using the store (main database, cluster database, queues): 30 by
-  default.
+- **Load:** small. Each instance writes a heartbeat and renews its leases
+  (one statement for all of them) every `lease_renew_every`, its status
+  report every 10 s (one small row, and one per scene whose figures
+  changed), and reads the change log every
+  `check_every`; the assigner writes scenes' loads when they move
+  (or once a minute); each change to scenes or plugins is a few rows more.
+- **Connections:** each instance opens up to `max_connections` (20) to the
+  store, shared by everything it keeps there (main database, cluster
+  database, queues, tunnel logs, plugin state), and keeps them open while
+  idle (MySQL / MariaDB: up to a minute). Two of them are reserved for
+  heartbeats, leases and short lookups, so busy queues never cost an
+  instance its scenes. Size the server's connection limit for every
+  instance at once: Postgres' default (100) is enough for four, MySQL's
+  (151) for seven. SQL plugins and nodes keeping their state in a database
+  open connections of their own.
+
+### Poolers
+
+A database server has a cost per connection, so beyond some ten instances
+put a pooler in front of it: many client connections share a few server
+connections, each lent for one transaction at a time. With hundreds of
+instances it's a requirement. flwrs keeps nothing in its sessions, so it
+works with:
+
+- **PgBouncer** 1.21 or newer with `pool_mode = transaction` and
+  `max_prepared_statements` above 0 (say 200; flwrs uses prepared
+  statements).
+- **ProxySQL** for MySQL (tested) and MariaDB (not tested through it),
+  with one writer in the hostgroup and no read/write split.
+
+Point the store's `url` at the pooler and `direct_url` at the server itself,
+which migrations use at start-up: they hold a session's lock.
+
+```toml
+[stores.shared]
+backend = "postgres"
+url = "postgres://flwrs@pgbouncer.example.com:6432/flwrs"
+direct_url = "postgres://flwrs@db.example.com:5432/flwrs"
+password_file = "/run/secrets/flwrs-pg"
+```
+
+**Limit idle transactions yourself.** An instance that stalls inside a
+transaction holds its locks until its session ends. Connected directly,
+flwrs asks the server to end such sessions after `lease_ttl`; through a
+pooler it can't, since sessions are shared. Set the limit to `lease_ttl`:
+
+- Postgres: `ALTER ROLE flwrs SET idle_in_transaction_session_timeout = '15s'`
+  (flwrs logs a warning at start-up while the role has no such limit), or
+  PgBouncer's `idle_transaction_timeout = 15`.
+- ProxySQL: `mysql-max_transaction_idle_time = 15000` (milliseconds; its
+  default is four hours).
+
+Size the pooler's server connections by load (20 to 50 are plenty to start
+with: writers to the main and cluster databases take turns anyway), and its
+client limit for `max_connections` times the number of instances.
+
+### SQL nodes behind a pooler
+
+The SQL plugins, and plugins keeping their state in a database, connect on
+their own, not through a store. Each such node keeps up to 4 connections
+(`max_connections`), on every instance or replica it runs on. A pooler helps
+once nodes × instances × 4 nears what the server takes and the load can't be
+split over several servers. With a few nodes it doesn't: every statement
+takes a detour. (Measured on one laptop, 40 busy connections shared 20
+server ones through PgBouncer, and each statement took about three times as
+long, 0.15 → 0.45 ms with one client; the detour there is a long one.)
+
+So it's off unless the node's connection says so:
+
+```json
+{ "type": "postgres", "url": "postgres://app@pgbouncer:6432/app", "pooler": true }
+```
+
+- **Without it**, PgBouncer refuses the connection (the statement timeout is
+  a start-up option), and the error names the setting. ProxySQL works, but
+  the node logs a warning: it may not share the connection.
+- **The statement timeout** is then kept by the plugin: it has the server
+  cancel what runs longer (on MySQL every statement, not only `SELECT`s).
+- **`direct_url`**, the server's own URL, is needed for what keeps a session:
+  the SQL source's `listen` trigger and the change stream (`sql_cdc`).
+- **No `options` in a Postgres URL**: PgBouncer takes a search path, but its
+  other clients then see it too. Name tables with their schema, or set the
+  role's `search_path`.
+- **PgBouncer** 1.21 or newer, `pool_mode = transaction` and
+  `max_prepared_statements` above 0. Checked with 1.26.
+- **ProxySQL**, checked with 3.1 for MySQL and MariaDB. After an insert into
+  a table with an `AUTO_INCREMENT` column it keeps the connection to that
+  client for up to 10 s; the plugins don't need that:
+  `mysql-auto_increment_delay_multiplex = 0`, unless other clients read
+  `LAST_INSERT_ID()`.
 
 ## Sizing
 

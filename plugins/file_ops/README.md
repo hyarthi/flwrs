@@ -34,10 +34,10 @@ event with that name).
 
 | `op` | Does | `output` |
 |---|---|---|
-| `read` | Reads the file. `as_text` (STRING, UTF-8), `max_bytes` (16 MiB; larger fails), `required` (default true; false: a missing file gives null). | BYTES or STRING (needed) |
+| `read` | Reads the file. `as_text` (STRING, UTF-8), `max_bytes` (16 MiB; larger fails), `required` (default true; false: a missing file gives null). | BYTES (a BLOB_REF with `binary_as: blob`) or STRING (needed) |
 | `stat` | Looks the file up. | an object `{path, name, size, modify_time, etag}`, null when missing (needed) |
 | `list` | Lists the folder `path` (`""`: the root): `recursive`, `include` / `exclude` globs (relative to the folder), `max_entries` (1000; more fails). By path. | a list of `stat`'s objects (needed) |
-| `write` | Writes the field `from` (BYTES or STRING; a dot path) as the file, whole. `if_exists`: `overwrite` (default), `skip`, `fail`, `unique`. | the path written; null when skipped |
+| `write` | Writes the field `from` (BYTES, STRING or BLOB_REF; a dot path) as the file, whole. `if_exists`: `overwrite` (default), `skip`, `fail`, `unique`. | the path written; null when skipped |
 | `delete` | Deletes the file (a missing one is fine). | whether it was there |
 | `copy` | Copies the file to `to` (a template). `if_exists`. | the path written; null when skipped |
 | `move` | Moves the file to `to`. `if_exists`. | the path written; null when skipped |
@@ -45,7 +45,20 @@ event with that name).
 The node's input is `in_schema` (the fields the paths and writes read); its
 output is that plus the steps' outputs. The configurator works them out and
 checks that every field a template reads is text or a number, and that
-`write`'s `from` is BYTES or STRING.
+`write`'s `from` is BYTES, STRING or BLOB_REF.
+
+## Blobs
+
+`binary_as` (default `bytes`) says how a `read`'s contents are declared and
+made: `bytes` puts them in the event; `blob` puts them in the server's blob
+store and the event carries a reference (`BLOB_REF`), which the nodes after
+it read only where they use the bytes. Worth it for large files, which
+otherwise travel in every event (and every queue) on the way. `max_bytes`
+applies either way. A `read` with `as_text` stays a STRING.
+
+A `write` takes BYTES, STRING or a BLOB_REF in `from`, whatever its schema
+says (an unmapped edge passes values as their producer made them); a
+reference is read from the blob store before the file is written.
 
 On an object store, a copy goes through a file in the node's folder
 (`.flwrs-file-ops/`), and large files are uploaded in parts; a move is a copy
@@ -57,7 +70,9 @@ A step that fails stops the steps after it; the ones before it stay done. A
 failure that may pass (the network, a busy store, a full disk) is a retryable
 NACK, so the hub sends the event again and every step runs again. Any other
 (a missing file, a missing field, `if_exists: fail`, a file too large) goes
-by `on_error`:
+by `on_error`. A blob that can't be read or made because of the connection
+to the server is a retryable NACK too; one the server refuses (gone, too
+large) goes by `on_error`.
 
 | `on_error` | |
 |---|---|

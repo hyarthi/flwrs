@@ -26,7 +26,7 @@ path = "src/bin/config.rs"
 
 [dependencies]
 flwrs-plugin = { workspace = true, features = ["cli", "tls"] } # TLS for remote use
-flwrs-plugin-kit.workspace = true # the configurator's main
+flwrs-plugin-kit = { workspace = true, features = ["binary"] } # the configurator's main, binary_as
 flwrs-types.workspace = true # values, dot paths, the JSON codec
 clap.workspace = true
 log.workspace = true
@@ -42,10 +42,11 @@ zstd.workspace = true
 brotli.workspace = true
 lz4_flex.workspace = true
 snap.workspace = true
+tokio.workspace = true # blob reads and writes wait in place
 
 [dev-dependencies]
 flwrs-plugin = { workspace = true, features = ["package"] }
 flwrs-trellis.workspace = true # tests/trellis.rs: audit and behaviour tests
 jsonschema.workspace = true
+parking_lot.workspace = true # the in-memory blob store
 tempfile.workspace = true
-tokio.workspace = true

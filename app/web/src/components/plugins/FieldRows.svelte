@@ -10,7 +10,7 @@
 
   let { rows = $bindable(), depth = 0 }: { rows: FieldRow[]; depth?: number } = $props();
 
-  const label = (t: string) => t.replace('PACKED_', 'packed ').toLowerCase();
+  const label = (t: string) => (t === 'BLOB_REF' ? 'blob reference' : t.replace('PACKED_', 'packed ').toLowerCase());
 
   /** A type change keeps what still applies. */
   function retype(row: FieldRow, type: FieldType) {

@@ -51,6 +51,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     modules::auth::init()?;
     // Cluster mode before anything opens a store: it refuses SQLite ones.
     modules::cluster::init().await?;
+    // The blob store: in cluster mode on the shared files.
+    modules::blobs::init()?;
     // [capabilities]: a broken section stops the start too.
     modules::capabilities::settings();
     let hub = modules::hub::init().await?;

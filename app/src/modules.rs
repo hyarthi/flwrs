@@ -1,5 +1,6 @@
 pub(crate) mod api_error;
 pub(crate) mod auth;
+pub(crate) mod blobs;
 pub(crate) mod builtin;
 pub(crate) mod capabilities;
 pub(crate) mod catch;

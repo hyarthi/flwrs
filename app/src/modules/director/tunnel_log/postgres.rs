@@ -9,13 +9,13 @@ use crate::modules::director::queue::codec::encode_header;
 use crate::modules::hub::wire::DataEvent;
 use crate::modules::tunnel::StartFrom;
 use async_trait::async_trait;
-use flwrs_core::postgres::deadpool_postgres::{GenericClient, Pool};
+use flwrs_core::postgres::{GenericClient, Pool};
 use flwrs_core::store::{PostgresStore, StoreError};
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 
 const REGISTRY: &str = "
-CREATE TABLE IF NOT EXISTS tunnels (
+CREATE TABLE IF NOT EXISTS ~.tunnels (
     store        TEXT        NOT NULL,
     broadcast_id TEXT        NOT NULL,
     tag          TEXT        NOT NULL,
@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS tunnels (
 
 /// Serializes set-up across servers sharing the schema.
 const INIT_LOCK: &str =
-    "SELECT pg_advisory_xact_lock(hashtextextended('flwrs-tunnels:' || current_schema(), 0))";
+    "SELECT pg_advisory_xact_lock(hashtextextended('flwrs-tunnels:~schema~', 0))";
 
 fn pg(e: impl Into<StoreError>) -> StoreError {
     e.into()
@@ -81,14 +81,14 @@ impl TunnelLogBackend for PostgresLogs {
     async fn open(&self, broadcast_id: &str) -> Result<Arc<dyn TunnelLog>, StoreError> {
         let pool = self.pool().await?.clone();
         let tag = tag(&self.name, broadcast_id);
-        let events = format!("tunnel_{tag}");
-        let readers = format!("tunnel_{tag}_readers");
+        let events = format!("~.tunnel_{tag}");
+        let readers = format!("~.tunnel_{tag}_readers");
         {
             let mut client = pool.get().await.map_err(pg)?;
             let tx = client.transaction().await.map_err(pg)?;
             tx.batch_execute(INIT_LOCK).await.map_err(pg)?;
             tx.execute(
-                "INSERT INTO tunnels (store, broadcast_id, tag) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                "INSERT INTO ~.tunnels (store, broadcast_id, tag) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
                 &[&self.name, &broadcast_id, &tag],
             )
             .await
@@ -128,7 +128,7 @@ impl TunnelLogBackend for PostgresLogs {
         let client = self.pool().await?.get().await.map_err(pg)?;
         Ok(client
             .query(
-                "SELECT broadcast_id FROM tunnels WHERE store = $1 ORDER BY broadcast_id",
+                "SELECT broadcast_id FROM ~.tunnels WHERE store = $1 ORDER BY broadcast_id",
                 &[&self.name],
             )
             .await
@@ -144,12 +144,12 @@ impl TunnelLogBackend for PostgresLogs {
         let tx = client.transaction().await.map_err(pg)?;
         tx.batch_execute(INIT_LOCK).await.map_err(pg)?;
         tx.batch_execute(&format!(
-            "DROP TABLE IF EXISTS tunnel_{tag}; DROP TABLE IF EXISTS tunnel_{tag}_readers;"
+            "DROP TABLE IF EXISTS ~.tunnel_{tag}; DROP TABLE IF EXISTS ~.tunnel_{tag}_readers;"
         ))
         .await
         .map_err(pg)?;
         tx.execute(
-            "DELETE FROM tunnels WHERE store = $1 AND broadcast_id = $2",
+            "DELETE FROM ~.tunnels WHERE store = $1 AND broadcast_id = $2",
             &[&self.name, &broadcast_id],
         )
         .await
@@ -173,7 +173,7 @@ impl PostgresLog {
     async fn lock(&self, c: &impl GenericClient) -> Result<(i64, i64), StoreError> {
         let row = c
             .query_opt(
-                "SELECT last_seq, writer_epoch FROM tunnels WHERE store = $1 AND broadcast_id = $2 FOR UPDATE",
+                "SELECT last_seq, writer_epoch FROM ~.tunnels WHERE store = $1 AND broadcast_id = $2 FOR UPDATE",
                 &[&self.store, &self.broadcast_id],
             )
             .await
@@ -184,7 +184,7 @@ impl PostgresLog {
 
     async fn last_seq(&self, c: &impl GenericClient) -> Result<i64, StoreError> {
         Ok(c.query_opt(
-            "SELECT last_seq FROM tunnels WHERE store = $1 AND broadcast_id = $2",
+            "SELECT last_seq FROM ~.tunnels WHERE store = $1 AND broadcast_id = $2",
             &[&self.store, &self.broadcast_id],
         )
         .await
@@ -197,7 +197,7 @@ impl PostgresLog {
 #[async_trait]
 impl TunnelLog for PostgresLog {
     fn describe(&self) -> String {
-        format!("{}.{}", self.schema, self.events)
+        self.events.replace("~", &self.schema)
     }
 
     async fn claim_writer(&self, fence: Option<i64>) -> Result<(), StoreError> {
@@ -210,7 +210,7 @@ impl TunnelLog for PostgresLog {
         let client = self.pool.get().await.map_err(pg)?;
         let now: i64 = client
             .query_opt(
-                "UPDATE tunnels SET writer_epoch = GREATEST(writer_epoch, $3) \
+                "UPDATE ~.tunnels SET writer_epoch = GREATEST(writer_epoch, $3) \
                  WHERE store = $1 AND broadcast_id = $2 RETURNING writer_epoch",
                 &[&self.store, &self.broadcast_id, &fence],
             )
@@ -260,7 +260,7 @@ impl TunnelLog for PostgresLog {
         .map_err(pg)?;
         let bytes: i64 = sizes.iter().sum();
         tx.execute(
-            "UPDATE tunnels SET last_seq = $3, bytes = bytes + $4 WHERE store = $1 AND broadcast_id = $2",
+            "UPDATE ~.tunnels SET last_seq = $3, bytes = bytes + $4 WHERE store = $1 AND broadcast_id = $2",
             &[&self.store, &self.broadcast_id, &(last + n), &bytes],
         )
         .await
@@ -434,7 +434,7 @@ impl TunnelLog for PostgresLog {
         if dropped > 0 {
             tx.execute(
                 &format!(
-                    "UPDATE tunnels SET bytes = (SELECT COALESCE(SUM(size), 0)::bigint FROM {}) \
+                    "UPDATE ~.tunnels SET bytes = (SELECT COALESCE(SUM(size), 0)::bigint FROM {}) \
                      WHERE store = $1 AND broadcast_id = $2",
                     self.events
                 ),
@@ -451,7 +451,7 @@ impl TunnelLog for PostgresLog {
         let client = self.pool.get().await.map_err(pg)?;
         let row = client
             .query_opt(
-                "SELECT last_seq, bytes FROM tunnels WHERE store = $1 AND broadcast_id = $2",
+                "SELECT last_seq, bytes FROM ~.tunnels WHERE store = $1 AND broadcast_id = $2",
                 &[&self.store, &self.broadcast_id],
             )
             .await

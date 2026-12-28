@@ -46,10 +46,13 @@ impl Sink for FileSink {
                 }
             }));
         }
-        Ok(InitializeRequest::new()
+        let request = InitializeRequest::new()
             .with_id(plugin_id)
             .with_version(VERSION.to_string())
-            .with_in_schema(self.in_schema.clone().into()))
+            .with_in_schema(self.in_schema.clone().into());
+        // Content given as a blob reference is read through the hub.
+        self.engine.set_blobs(request.blobs());
+        Ok(request)
     }
 
     async fn drain(&mut self) {

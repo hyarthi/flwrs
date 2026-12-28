@@ -66,7 +66,7 @@ impl Db {
         Some(Db {
             db,
             _cleanup: flwrs_plugin_kit::sql::postgres::drop_later(&config, &schema),
-            connection: json!({"type": "postgres", "url": config.url, "tls": "disable"}),
+            connection: config.test_json(),
             schema: Some(schema),
             _dir: None,
         })
@@ -104,7 +104,7 @@ impl Db {
             exec(&db, "CREATE TABLE t (id BIGINT PRIMARY KEY, v TEXT)").await;
             out.push(Db {
                 db,
-                connection: json!({"type": "mysql", "url": config.url, "tls": "disable"}),
+                connection: config.test_json(),
                 schema: None,
                 _dir: None,
                 _cleanup: cleanup,

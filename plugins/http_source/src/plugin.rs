@@ -3,6 +3,7 @@
 //! through the sink `initialize` hands over. `run` only waits: a hub
 //! reconnect restarts it without touching the server.
 
+use flwrs_plugin::plugin::blob::Blobs;
 use flwrs_plugin::plugin::core::{InitializeRequest, SchemaDefinition as Schema};
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, SourceError};
 use flwrs_plugin::schema::payload::SchemaDefinition;
@@ -19,6 +20,8 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 pub struct HttpSource {
     pub sink: Arc<OnceLock<LocalSink>>,
+    /// The plugin's blobs, for bodies made as blobs (set by `initialize`).
+    pub blobs: Arc<OnceLock<Blobs>>,
     pub server: Option<Server>,
     pub out_schema: SchemaDefinition,
 }
@@ -32,10 +35,13 @@ impl Source for HttpSource {
     ) -> Result<InitializeRequest, InitializeError> {
         let _ = self.sink.set(sink);
         let out: Schema = self.out_schema.clone().into();
-        Ok(InitializeRequest::new()
+        let request = InitializeRequest::new()
             .with_id(plugin_id)
             .with_version(VERSION.to_string())
-            .with_out_schema(out))
+            .with_out_schema(out);
+        // The runner attaches it to its connection.
+        let _ = self.blobs.set(request.blobs());
+        Ok(request)
     }
 
     async fn drain(&mut self) {

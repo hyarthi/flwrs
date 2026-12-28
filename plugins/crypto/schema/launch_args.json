@@ -658,6 +658,18 @@
       "x-flwrs-order": 6,
       "x-flwrs-advanced": true
     },
+    "binary_as": {
+      "type": "string",
+      "title": "Binary values as",
+      "description": "How the node's binary fields (file contents, bodies, documents) are declared and made: bytes inside the event, or a blob: a reference to the bytes in the server's blob store, read only where they're used. Large values travel better as blobs. Either is taken as input.",
+      "enum": [
+        "bytes",
+        "blob"
+      ],
+      "default": "bytes",
+      "x-flwrs-group": "Advanced",
+      "x-flwrs-order": 7
+    },
     "schemas": {
       "title": "Payload schemas",
       "description": "Set by the configurator from the other settings.",

@@ -52,6 +52,7 @@ fn to_json_at(value: &Value, depth: usize) -> Result<J, String> {
             J::String(time.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
         }
         Value::Bytes(b) => J::String(BASE64.encode(b)),
+        Value::Blob(r) => crate::value::blob_json(r),
         Value::Array(items) => J::Array(
             items
                 .iter()

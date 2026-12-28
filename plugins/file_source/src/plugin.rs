@@ -43,6 +43,8 @@ impl Source for FileSource {
             .with_version(VERSION.to_string())
             .with_out_schema(self.engine.out_schema().clone().into())
             .with_slots(self.slots.clone());
+        // Content as blobs (`binary_as: blob`) is made through the hub.
+        self.engine.set_blobs(request.blobs());
         Ok(match &self.node {
             Some(node) => node.attach(request),
             None => request,

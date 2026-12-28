@@ -39,7 +39,7 @@ async fn behaves() {
         .filter(|p| p.to_string_lossy().ends_with(".test.toml"))
         .collect();
     files.sort();
-    assert_eq!(files.len(), 2);
+    assert_eq!(files.len(), 3);
     for path in files {
         let mut tester = Tester::new(target());
         let result = tester.run_file(&path).await;

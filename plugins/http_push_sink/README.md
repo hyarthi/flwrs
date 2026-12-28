@@ -8,8 +8,11 @@ An HTTP server that broadcasts events to subscribers: **Server-Sent Events** (`G
 |---|---|---|
 | `channel` | STRING | The channel (must match `allowed_channels`); empty: `default_channel`. |
 | `event` | STRING | The event type: SSE `event:`, the envelope's `event`. |
-| `data` | BYTES | The data. |
-| `content_type` | STRING | The data's media type, passed on in envelopes. |
+| `data` | BYTES | The data (a blob reference from an unmapped edge is read too). |
+| `data_blob` | BLOB_REF | The data as a reference to the server's blob store, used instead of `data` (an event setting both is refused for good): large data reaches the plugin without the server reading it into the event. |
+| `content_type` | STRING | The data's media type, passed on in envelopes; empty: a blob's own media type. |
+
+A blob that can't be read is refused, retryable when the connection to the server is the cause.
 
 ## Settings
 
@@ -73,4 +76,4 @@ Binary 7.7 MB, package 2.9 MB.
 
 ## Tests
 
-`cargo test -p flwrs-http-push-sink`: SSE text, the package files, and `tests/trellis.rs`: the audit (`buffered`), `delivered` (a held event refused after the timeout and gone from the ring, one acked once an SSE subscriber took it, one held until a late subscriber came, heartbeats), and `buffered` with a 3-event ring: auth, a stale cursor (gap + ring), resuming by cursor and by `Last-Event-ID`, a counted gap, an empty wait, binary data, an unknown channel (404), CORS headers and preflights.
+`cargo test -p flwrs-http-push-sink`: SSE text, the package files, and `tests/trellis.rs`: the audit (`buffered`), `delivered` (a held event refused after the timeout and gone from the ring, one acked once an SSE subscriber took it, one held until a late subscriber came, heartbeats), and `buffered` with a 3-event ring: auth, a stale cursor (gap + ring), resuming by cursor and by `Last-Event-ID`, a counted gap, an empty wait, binary data, an unknown channel (404), CORS headers and preflights; `blob.test.toml`: data from a blob, read back by a long poll, and an event with both `data` and `data_blob` refused.

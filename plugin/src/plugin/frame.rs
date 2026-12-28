@@ -11,10 +11,11 @@
 //! [`FrameHeader`]; its `code` says which message type the body holds.
 
 use crate::schema::protocol::{
-    Ack, Credit, ErrorEvent, Event, EventLogCancel, EventLogQuery, EventLogResult, Exit,
-    FrameHeader, Initialize, InitializeResponse, LiveFeed, LiveFeedControl, LogEvent, Nack, Ping,
-    Pong, Release, Reserve, ReserveResult, Shutdown, SlotClaim, SlotRelease, SlotReleased,
-    StateCommit, StateGet, StateOutbox, StateResult, StateScan, msg_code::Enum as MsgCode,
+    Ack, BlobCreate, BlobCreated, BlobData, BlobRead, BlobWrite, BlobWritten, Credit, ErrorEvent,
+    Event, EventLogCancel, EventLogQuery, EventLogResult, Exit, FrameHeader, Initialize,
+    InitializeResponse, LiveFeed, LiveFeedControl, LogEvent, Nack, Ping, Pong, Release, Reserve,
+    ReserveResult, Shutdown, SlotClaim, SlotRelease, SlotReleased, StateCommit, StateGet,
+    StateOutbox, StateResult, StateScan, msg_code::Enum as MsgCode,
 };
 use bytes::Bytes;
 use prost::Message;
@@ -170,6 +171,12 @@ wire_message! {
     SlotClaim => SlotClaim,
     SlotRelease => SlotRelease,
     SlotReleased => SlotReleased,
+    BlobCreate => BlobCreate,
+    BlobCreated => BlobCreated,
+    BlobWrite => BlobWrite,
+    BlobWritten => BlobWritten,
+    BlobRead => BlobRead,
+    BlobData => BlobData,
 }
 
 /// A header with only a code (every frame except data events).
@@ -396,6 +403,7 @@ mod tests {
             flags: 0,
             slot: Some(5),
             slot_epoch: 3,
+            blob: true,
         };
         write_frame(&mut a, &event_header, b"hello").await.unwrap();
         write_message(&mut a, &Shutdown::default()).await.unwrap();

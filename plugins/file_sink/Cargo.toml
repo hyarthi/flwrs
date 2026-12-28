@@ -27,7 +27,7 @@ path = "src/bin/config.rs"
 
 [dependencies]
 flwrs-plugin = { workspace = true, features = ["cli", "tls"] } # TLS for remote use
-flwrs-plugin-kit = { workspace = true, features = ["storage", "storage-s3", "storage-gcs", "storage-azure", "schedule"] }
+flwrs-plugin-kit = { workspace = true, features = ["storage", "storage-s3", "storage-gcs", "storage-azure", "schedule", "binary"] } # binary: content as bytes or blob references
 flwrs-codec = { workspace = true, features = ["spreadsheet", "parquet", "avro", "protobuf"] } # record encoding (`stream`); no schema registry
 flwrs-types.workspace = true # values, the spool's JSON
 tokio.workspace = true
@@ -35,6 +35,7 @@ jiff.workspace = true
 ulid.workspace = true # spool file names
 clap.workspace = true
 log.workspace = true
+parking_lot.workspace = true # the plugin's blobs, set at initialize
 serde.workspace = true
 serde_json.workspace = true
 
@@ -44,5 +45,4 @@ flwrs-plugin-kit = { workspace = true, features = ["s3-test-server"] } # an S3 s
 flwrs-plugin = { workspace = true, features = ["package"] }
 flwrs-trellis.workspace = true # tests/trellis.rs: audit and behaviour tests
 jsonschema.workspace = true # the launch-args schema against the settings
-parking_lot.workspace = true
 tempfile.workspace = true

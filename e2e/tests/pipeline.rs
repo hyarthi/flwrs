@@ -56,6 +56,7 @@ paths:
 
 #[tokio::test(flavor = "multi_thread")]
 async fn http_to_mqtt_to_sse() {
+    let _turn = common::turn().await;
     let work = tempfile::tempdir().unwrap();
     let packages = work.path().join("packages");
     let data = work.path().join("server");

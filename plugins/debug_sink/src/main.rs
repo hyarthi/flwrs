@@ -132,10 +132,16 @@ mod package_tests {
     #[test]
     fn launch_args_schema_matches_the_cli() {
         let schema = json("schema/launch_args.json");
+        // keep_blobs comes in an environment variable (a flag can't say false).
+        let keep = &schema["properties"]["keep_blobs"];
+        assert_eq!(keep["x-flwrs-launch"], serde_json::json!({"via": "env"}));
+        assert_eq!(keep["default"], true);
+        assert_eq!(crate::settings::KEEP_BLOBS_ENV, "KEEP_BLOBS");
         let from_schema: BTreeSet<String> = schema["properties"]
             .as_object()
             .unwrap()
             .keys()
+            .filter(|k| *k != "keep_blobs")
             .map(|k| k.replace('_', "-"))
             .collect();
         let from_cli: BTreeSet<String> = Args::command()

@@ -350,7 +350,8 @@ pub fn open_s3(config: &S3Config, secrets: &Secrets) -> Result<ObjectLocation> {
         config.url(""),
         config.conditional(),
     )
-    .with_multipart(store))
+    .with_multipart(store.clone())
+    .with_signer(store))
 }
 
 #[cfg(feature = "storage-gcs")]
@@ -369,7 +370,8 @@ pub fn open_gcs(config: &GcsConfig, secrets: &Secrets) -> Result<ObjectLocation>
     let store = Arc::new(b.build().map_err(config_error)?);
     Ok(
         ObjectLocation::new(store.clone(), &config.prefix, config.url(""), true)
-            .with_multipart(store),
+            .with_multipart(store.clone())
+            .with_signer(store),
     )
 }
 
@@ -421,7 +423,8 @@ pub fn open_azure(config: &AzureConfig, secrets: &Secrets) -> Result<ObjectLocat
     let store = Arc::new(b.build().map_err(config_error)?);
     Ok(
         ObjectLocation::new(store.clone(), &config.prefix, config.url(""), true)
-            .with_multipart(store),
+            .with_multipart(store.clone())
+            .with_signer(store),
     )
 }
 
@@ -527,6 +530,8 @@ pub struct ObjectLocation {
     conditional: bool,
     /// The same store's parts API, for uploads that resume.
     multipart: Option<Arc<dyn MultipartStore>>,
+    /// The same store's URL signer (S3, GCS, Azure).
+    signer: Option<Arc<dyn object_store::signer::Signer>>,
 }
 
 impl ObjectLocation {
@@ -537,7 +542,15 @@ impl ObjectLocation {
             url,
             conditional,
             multipart: None,
+            signer: None,
         }
+    }
+
+    /// Signed URLs ([`Location::signed_url`]) through `signer` (the same
+    /// store's).
+    pub fn with_signer(mut self, signer: Arc<dyn object_store::signer::Signer>) -> Self {
+        self.signer = Some(signer);
+        self
     }
 
     /// Uploads resume through `store` (the same store's parts API).
@@ -964,6 +977,34 @@ impl Location for ObjectLocation {
             .map_err(|e| error(from, e))?;
         self.delete(from).await?;
         Ok(Written::At(target))
+    }
+
+    async fn signed_url(
+        &self,
+        key: &str,
+        write: bool,
+        expires: std::time::Duration,
+    ) -> Result<Option<String>> {
+        let Some(signer) = &self.signer else {
+            return Ok(None);
+        };
+        let method = if write {
+            object_store::signer::Method::PUT
+        } else {
+            object_store::signer::Method::GET
+        };
+        let url = signer
+            .signed_url(method, &self.path(key)?, expires)
+            .await
+            .map_err(|e| error(key, e))?;
+        Ok(Some(url.to_string()))
+    }
+
+    async fn copy(&self, from: &str, to: &str) -> Result<()> {
+        self.store
+            .copy(&self.path(from)?, &self.path(to)?)
+            .await
+            .map_err(|e| error(from, e))
     }
 }
 

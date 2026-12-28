@@ -321,6 +321,12 @@ impl Form {
                         self.connection.connection.type_name()
                     ));
                 }
+                if let flwrs_plugin_kit::sql::ConnectionConfig::Postgres(pg) =
+                    &self.connection.connection
+                    && pg.direct().is_none()
+                {
+                    problems.push(flwrs_plugin_kit::sql::needs_direct("trigger listen"));
+                }
                 let channels = own.channels.clone().unwrap_or_default();
                 if channels.is_empty() {
                     problems.push("channels: at least one (trigger listen)".into());
@@ -464,6 +470,11 @@ mod tests {
             }
         );
         assert!(matches!(s.trigger, Trigger::Listen { every: None, .. }));
+        a["connection"]["pooler"] = json!(true);
+        let problems = Form::parse(&a).unwrap().check().unwrap_err().join("\n");
+        assert!(problems.contains("direct_url"), "{problems}");
+        a["connection"]["direct_url"] = json!("postgres://flwrs@db/app");
+        Form::parse(&a).unwrap().check().unwrap();
     }
 
     #[test]

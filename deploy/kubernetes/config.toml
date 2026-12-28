@@ -53,6 +53,7 @@ probes_dir = "/opt/flwrs/probes"
 enabled = true
 secret_file = "/etc/flwrs/secrets/cluster-secret"
 drain_timeout = "60s"          # keep terminationGracePeriodSeconds above it
+labels_file = "/etc/flwrs/podinfo/labels"   # the pod's labels (downward API)
 
 [cluster.internal]
 host = "0.0.0.0"

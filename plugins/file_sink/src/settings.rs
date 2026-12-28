@@ -7,6 +7,7 @@ use flwrs_codec::stream::{FileFormat, FormatForm, appends};
 use flwrs_plugin::cli::Bootstrap;
 use flwrs_plugin::schema::payload::SchemaDefinition;
 use flwrs_plugin::schema::rules;
+use flwrs_plugin_kit::binary::BinaryAs;
 use flwrs_plugin_kit::schedule::parse_duration;
 use flwrs_plugin_kit::storage::args::LocationArgs;
 use flwrs_plugin_kit::storage::template::Template;
@@ -44,6 +45,9 @@ pub struct Args {
     /// The field is text (STRING), not bytes
     #[arg(long)]
     pub as_text: bool,
+    /// bytes or blob: how the content field is declared (write content)
+    #[arg(long)]
+    pub binary_as: Option<String>,
     /// Text written after each event's content (append)
     #[arg(long)]
     pub separator: Option<String>,
@@ -118,6 +122,7 @@ impl Args {
             ("mode", &self.mode),
             ("write", &self.write),
             ("field", &self.field),
+            ("binary_as", &self.binary_as),
             ("separator", &self.separator),
             ("format", &self.format),
             ("if_exists", &self.if_exists),
@@ -202,8 +207,13 @@ pub enum WriteName {
 /// What an event becomes.
 #[derive(Debug, Clone)]
 pub enum Write {
-    /// A field's bytes (or text), as they are.
-    Content { field: String, as_text: bool },
+    /// A field's bytes (or text), as they are; declared as text with
+    /// `as_text`, else as `binary_as` says (BYTES or BLOB_REF).
+    Content {
+        field: String,
+        as_text: bool,
+        binary_as: BinaryAs,
+    },
     /// The event as a record in a format.
     Record { format: FileFormat },
 }
@@ -241,6 +251,7 @@ pub struct Form {
     pub field: Option<String>,
     #[serde(default)]
     pub as_text: bool,
+    pub binary_as: Option<BinaryAs>,
     pub separator: Option<String>,
     pub format: Option<Json>,
     #[serde(default)]
@@ -333,13 +344,21 @@ impl Form {
                 if field.is_empty() || field.contains(['.', '[', ']']) {
                     problems.push(format!("field: {field:?} isn't a top-level field name"));
                 }
+                if self.as_text && self.binary_as.is_some() {
+                    problems.push("binary_as: the content is text (as_text)".into());
+                }
                 Some(Write::Content {
                     field,
                     as_text: self.as_text,
+                    binary_as: self.binary_as.unwrap_or_default(),
                 })
             }
             WriteName::Record => {
-                for (key, set) in [("field", self.field.is_some()), ("as_text", self.as_text)] {
+                for (key, set) in [
+                    ("field", self.field.is_some()),
+                    ("as_text", self.as_text),
+                    ("binary_as", self.binary_as.is_some()),
+                ] {
                     if set {
                         problems.push(format!("{key}: for write content"));
                     }
@@ -502,7 +521,9 @@ mod tests {
             check(json!({"location": {"type": "local", "root": "out"}, "path": "{event_id}.bin"}))
                 .unwrap();
         assert_eq!((s.mode, s.if_exists), (Mode::PerEvent, IfExists::Overwrite));
-        assert!(matches!(&s.write, Write::Content { field, as_text: false } if field == "content"));
+        assert!(
+            matches!(&s.write, Write::Content { field, as_text: false, binary_as: BinaryAs::Bytes } if field == "content")
+        );
         assert_eq!(s.roll.max_age, Duration::from_secs(60));
 
         let e = check(
@@ -520,6 +541,18 @@ mod tests {
         ] {
             assert!(e.iter().any(|p| p.contains(wanted)), "{wanted}: {e:?}");
         }
+        let e = check(
+            json!({"location": {"type": "local"}, "path": "x", "as_text": true,
+                             "binary_as": "blob"}),
+        )
+        .unwrap_err();
+        assert_eq!(e, ["binary_as: the content is text (as_text)"]);
+        let e = check(
+            json!({"location": {"type": "local"}, "path": "x", "write": "record",
+                             "format": "json", "binary_as": "bytes"}),
+        )
+        .unwrap_err();
+        assert_eq!(e, ["binary_as: for write content"]);
         let e = check(json!({"location": {"type": "local"}, "path": "a.parquet", "mode": "append",
                              "write": "record", "format": "parquet", "if_exists": "unique", "max_age": "5m"}))
         .unwrap_err();

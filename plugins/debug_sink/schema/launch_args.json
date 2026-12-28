@@ -67,20 +67,29 @@
       "x-flwrs-group": "Contents",
       "x-flwrs-order": 7
     },
+    "keep_blobs": {
+      "title": "Keep blobs' contents",
+      "description": "Blob references in a payload are read and their contents kept with the event (shown next to the reference: {\"blob\": …, \"text\": …} or \"base64\"), within the largest payload kept. Off: only the reference, which points at nothing once the event is acknowledged.",
+      "type": "boolean",
+      "default": true,
+      "x-flwrs-launch": { "via": "env" },
+      "x-flwrs-group": "Contents",
+      "x-flwrs-order": 8
+    },
     "dir": {
       "title": "Folder",
       "description": "Where the files go, relative to the node's folder.",
       "type": "string",
       "minLength": 1,
       "default": "events",
-      "x-flwrs-order": 8,
+      "x-flwrs-order": 9,
       "x-flwrs-advanced": true
     },
     "in_schema": {
       "title": "Payload schema",
       "description": "Only matters on edges with a mapping: a mapping's output keeps the fields declared here. Events on edges without a mapping are kept as they are.",
       "type": "object",
-      "x-flwrs-order": 9,
+      "x-flwrs-order": 10,
       "x-flwrs-advanced": true
     }
   }

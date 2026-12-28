@@ -1,5 +1,6 @@
 //! The SDK's `Transform`, around the engine.
 
+use crate::blobs::Hub;
 use crate::engine::Engine;
 use flwrs_plugin::plugin::core::{InboundEvent, InitializeRequest};
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, TransformError};
@@ -23,11 +24,15 @@ impl Transform for Codec {
         _: LogLevel,
         _: LocalSink,
     ) -> Result<InitializeRequest, InitializeError> {
-        Ok(InitializeRequest::new()
+        let request = InitializeRequest::new()
             .with_id(plugin_id)
             .with_version(VERSION.to_string())
             .with_in_schema(self.input.clone().into())
-            .with_out_schema(self.output.clone().into()))
+            .with_out_schema(self.output.clone().into());
+        // Blob references are read and made through the hub, in place
+        // (`block_in_place`: the runtime has at least two threads).
+        self.engine.set_blobs(Box::new(Hub(request.blobs())));
+        Ok(request)
     }
 
     fn shutdown(&mut self) -> Result<(), ShutdownError> {

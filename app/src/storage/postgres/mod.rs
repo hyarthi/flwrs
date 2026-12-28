@@ -2,7 +2,7 @@
 //! (async functions on a client or a transaction, `$N` parameters), the row
 //! mappings, and [`Handle`], which implements the storage traits on a pooled
 //! connection or a transaction. The tables live in the database's schema
-//! (`[db.main] schema`), set as each connection's `search_path`.
+//! (`[db.main] schema`): `~.` in the SQL (`flwrs_core::pools`).
 
 mod checks;
 mod drafts;
@@ -14,9 +14,9 @@ mod rows;
 mod scenes;
 
 use super::*;
-use flwrs_core::postgres::deadpool_postgres::{GenericClient, Object, Pool, Transaction};
 use flwrs_core::postgres::tokio_postgres::Row;
 use flwrs_core::postgres::tokio_postgres::types::{IsNull, ToSql, Type, to_sql_checked};
+use flwrs_core::postgres::{Client as PooledClient, GenericClient, Pool, Transaction};
 use flwrs_core::postgres::{JsonParam, WRITE_LOCK};
 
 type Result<T, E = StoreError> = std::result::Result<T, E>;
@@ -129,6 +129,11 @@ impl MainStore for PostgresMain {
         Ok(Box::new(Handle::Conn(self.pool.get().await?, topic)))
     }
 
+    async fn lookup(&self) -> Result<Box<dyn Ops>> {
+        let c = self.pool.clone().reserved().get().await?;
+        Ok(Box::new(Handle::Conn(c, Topic::All)))
+    }
+
     async fn ping(&self) -> Result<()> {
         flwrs_core::postgres::ping(&self.pool).await
     }
@@ -142,8 +147,24 @@ impl MainStore for PostgresMain {
 /// A pooled connection, or a transaction on one (`Some`: the outermost, not
 /// a savepoint, with what it changes for the change feed).
 pub(crate) enum Handle<'c> {
-    Conn(Object, Topic),
-    Tx(Transaction<'c>, Option<Topic>),
+    Conn(PooledClient, Topic),
+    Tx(Transaction<'c>, Option<Topic>, super::TouchedSet),
+}
+
+impl Handle<'_> {
+    /// The transaction touched this scene (the change feed logs it).
+    fn touch(&self, scene_id: &str) {
+        if let Handle::Tx(_, _, touched) = self {
+            touched.lock().scenes.insert(scene_id.to_string());
+        }
+    }
+
+    /// The transaction touched something no scene names.
+    fn touch_all(&self) {
+        if let Handle::Tx(_, _, touched) = self {
+            touched.lock().unknown = true;
+        }
+    }
 }
 
 /// Runs a query function on the handle's connection or transaction.
@@ -151,7 +172,7 @@ macro_rules! pg {
     ($self:ident, $f:path $(, $arg:expr)* $(,)?) => {
         match $self {
             Handle::Conn(c, _) => $f(&*c $(, $arg)*).await,
-            Handle::Tx(t, _) => $f(&*t $(, $arg)*).await,
+            Handle::Tx(t, ..) => $f(&*t $(, $arg)*).await,
         }
     };
 }
@@ -166,9 +187,12 @@ impl Ops for Handle<'_> {
                 let topic = *topic;
                 let tx = c.transaction().await?;
                 tx.batch_execute(WRITE_LOCK).await?;
-                Ok(Box::new(Handle::Tx(tx, Some(topic))))
+                Ok(Box::new(Handle::Tx(tx, Some(topic), Default::default())))
             }
-            Handle::Tx(t, _) => Ok(Box::new(Handle::Tx(t.transaction().await?, None))),
+            Handle::Tx(t, _, touched) => {
+                let touched = touched.clone();
+                Ok(Box::new(Handle::Tx(t.transaction().await?, None, touched)))
+            }
         }
     }
 }
@@ -178,12 +202,15 @@ impl WriteTx for Handle<'_> {
     async fn commit(self: Box<Self>) -> Result<()> {
         match *self {
             Handle::Conn(..) => Ok(()),
-            Handle::Tx(t, None) => Ok(t.commit().await?),
-            Handle::Tx(t, Some(topic)) => {
+            Handle::Tx(t, None, _) => Ok(t.commit().await?),
+            Handle::Tx(t, Some(topic), touched) => {
                 let Some(feed) = super::feed() else {
                     return Ok(t.commit().await?);
                 };
-                t.batch_execute((feed.bump)(topic)).await?;
+                let touched = touched.lock().clone();
+                for statement in (feed.bump)(topic, &touched) {
+                    t.batch_execute(&statement).await?;
+                }
                 t.commit().await?;
                 (feed.committed)();
                 Ok(())
@@ -204,22 +231,22 @@ trait TableNames {
 impl TableNames for Store {
     fn nodes(self) -> &'static str {
         match self {
-            Store::Live => "scene_nodes",
-            Store::Draft => "scene_draft_nodes",
+            Store::Live => "~.scene_nodes",
+            Store::Draft => "~.scene_draft_nodes",
         }
     }
 
     fn edges(self) -> &'static str {
         match self {
-            Store::Live => "scene_edges",
-            Store::Draft => "scene_draft_edges",
+            Store::Live => "~.scene_edges",
+            Store::Draft => "~.scene_draft_edges",
         }
     }
 
     fn uploads(self) -> &'static str {
         match self {
-            Store::Live => "scene_node_uploads",
-            Store::Draft => "scene_draft_node_uploads",
+            Store::Live => "~.scene_node_uploads",
+            Store::Draft => "~.scene_draft_node_uploads",
         }
     }
 
@@ -239,8 +266,8 @@ impl DraftTable for RowKind {
     /// The draft table holding rows of this kind.
     fn table(self) -> &'static str {
         match self {
-            RowKind::Node => "scene_draft_nodes",
-            RowKind::Edge => "scene_draft_edges",
+            RowKind::Node => "~.scene_draft_nodes",
+            RowKind::Edge => "~.scene_draft_edges",
         }
     }
 }
@@ -259,6 +286,7 @@ impl SceneOps for Handle<'_> {
         defaults: &SceneDefaults,
         groups: &[Group],
     ) -> Result<Scene, StoreError> {
+        self.touch(id);
         pg!(
             self,
             scenes::create_scene,
@@ -278,6 +306,7 @@ impl SceneOps for Handle<'_> {
         defaults: &SceneDefaults,
         groups: &[Group],
     ) -> Result<Scene, StoreError> {
+        self.touch(id);
         pg!(
             self,
             scenes::update_scene,
@@ -290,14 +319,17 @@ impl SceneOps for Handle<'_> {
     }
 
     async fn bump_revision(&mut self, scene_id: &str) -> Result<(), StoreError> {
+        self.touch(scene_id);
         pg!(self, scenes::bump_revision, scene_id)
     }
 
     async fn set_scene_enabled(&mut self, id: &str, enabled: bool) -> Result<Scene, StoreError> {
+        self.touch(id);
         pg!(self, scenes::set_scene_enabled, id, enabled)
     }
 
     async fn delete_scene(&mut self, id: &str) -> Result<u64, StoreError> {
+        self.touch(id);
         pg!(self, scenes::delete_scene, id)
     }
 
@@ -356,6 +388,7 @@ impl GraphOps for Handle<'_> {
         id: &str,
         v: &NodeValues<'_>,
     ) -> Result<NodeRow, StoreError> {
+        self.touch(scene_id);
         pg!(self, scenes::insert_node, store, scene_id, id, v)
     }
 
@@ -366,6 +399,7 @@ impl GraphOps for Handle<'_> {
         id: &str,
         v: &NodeValues<'_>,
     ) -> Result<NodeRow, StoreError> {
+        self.touch(scene_id);
         pg!(self, scenes::update_node, store, scene_id, id, v)
     }
 
@@ -385,6 +419,7 @@ impl GraphOps for Handle<'_> {
         id: &str,
         ui: Option<&str>,
     ) -> Result<bool, StoreError> {
+        self.touch(scene_id);
         pg!(self, scenes::set_ui, store, scene_id, id, ui)
     }
 
@@ -395,6 +430,7 @@ impl GraphOps for Handle<'_> {
         id: &str,
         ui: Option<&str>,
     ) -> Result<bool, StoreError> {
+        self.touch(scene_id);
         pg!(self, scenes::set_edge_ui, store, scene_id, id, ui)
     }
 
@@ -404,6 +440,7 @@ impl GraphOps for Handle<'_> {
         scene_id: &str,
         id: &str,
     ) -> Result<u64, StoreError> {
+        self.touch(scene_id);
         pg!(self, scenes::delete_node, store, scene_id, id)
     }
 
@@ -431,6 +468,7 @@ impl GraphOps for Handle<'_> {
         id: &str,
         v: &EdgeValues<'_>,
     ) -> Result<EdgeRow, StoreError> {
+        self.touch(scene_id);
         pg!(self, scenes::insert_edge, store, scene_id, id, v)
     }
 
@@ -441,6 +479,7 @@ impl GraphOps for Handle<'_> {
         id: &str,
         v: &EdgeValues<'_>,
     ) -> Result<EdgeRow, StoreError> {
+        self.touch(scene_id);
         pg!(self, scenes::update_edge, store, scene_id, id, v)
     }
 
@@ -450,6 +489,7 @@ impl GraphOps for Handle<'_> {
         scene_id: &str,
         id: &str,
     ) -> Result<u64, StoreError> {
+        self.touch(scene_id);
         pg!(self, scenes::delete_edge, store, scene_id, id)
     }
 }
@@ -489,6 +529,7 @@ impl UploadOps for Handle<'_> {
         sha256: &str,
         size: i64,
     ) -> Result<NodeUpload, StoreError> {
+        self.touch_all();
         pg!(self, scenes::put_upload, store, node_id, name, sha256, size)
     }
 
@@ -498,6 +539,7 @@ impl UploadOps for Handle<'_> {
         node_id: &str,
         name: &str,
     ) -> Result<u64, StoreError> {
+        self.touch_all();
         pg!(self, scenes::delete_upload, store, node_id, name)
     }
 
@@ -511,6 +553,7 @@ impl UploadOps for Handle<'_> {
         node_id: &str,
         uploads: &[NodeUpload],
     ) -> Result<(), StoreError> {
+        self.touch_all();
         pg!(self, drafts::replace_uploads, store, node_id, uploads)
     }
 
@@ -522,10 +565,12 @@ impl UploadOps for Handle<'_> {
 #[async_trait]
 impl DraftOps for Handle<'_> {
     async fn clear_submit(&mut self, scene_id: &str) -> Result<u64, StoreError> {
+        self.touch(scene_id);
         pg!(self, drafts::clear_submit, scene_id)
     }
 
     async fn mark_waiting(&mut self, scene_id: &str, id: &str) -> Result<(), StoreError> {
+        self.touch(scene_id);
         pg!(self, drafts::mark_waiting, scene_id, id)
     }
 
@@ -535,6 +580,7 @@ impl DraftOps for Handle<'_> {
         id: &str,
         problems: &str,
     ) -> Result<(), StoreError> {
+        self.touch(scene_id);
         pg!(self, drafts::set_wait_problems, scene_id, id, problems)
     }
 
@@ -545,6 +591,7 @@ impl DraftOps for Handle<'_> {
         problems: &str,
         message: Option<&str>,
     ) -> Result<(), StoreError> {
+        self.touch(scene_id);
         pg!(self, drafts::mark_failed, scene_id, id, problems, message)
     }
 
@@ -561,10 +608,12 @@ impl DraftOps for Handle<'_> {
         scene: &Scene,
         base_hash: &str,
     ) -> Result<DraftRow, StoreError> {
+        self.touch(&scene.id);
         pg!(self, drafts::insert, scene, base_hash)
     }
 
     async fn draft_touched(&mut self, scene_id: &str) -> Result<(), StoreError> {
+        self.touch(scene_id);
         pg!(self, drafts::touched, scene_id)
     }
 
@@ -576,6 +625,7 @@ impl DraftOps for Handle<'_> {
         defaults: &SceneDefaults,
         groups: &[Group],
     ) -> Result<(), StoreError> {
+        self.touch(scene_id);
         pg!(
             self,
             drafts::set_settings,
@@ -593,6 +643,7 @@ impl DraftOps for Handle<'_> {
         base_hash: &str,
         conflict: Option<&str>,
     ) -> Result<(), StoreError> {
+        self.touch(scene_id);
         pg!(
             self,
             drafts::set_settings_meta,
@@ -607,10 +658,12 @@ impl DraftOps for Handle<'_> {
         scene_id: &str,
         revision: i64,
     ) -> Result<(), StoreError> {
+        self.touch(scene_id);
         pg!(self, drafts::set_base_revision, scene_id, revision)
     }
 
     async fn delete_draft(&mut self, scene_id: &str) -> Result<u64, StoreError> {
+        self.touch(scene_id);
         pg!(self, drafts::delete, scene_id)
     }
 
@@ -864,6 +917,7 @@ impl CheckOps for Handle<'_> {
     }
 
     async fn set_check_keys(&mut self, scene_id: &str, keys: &[String]) -> Result<()> {
+        self.touch(scene_id);
         pg!(self, checks::set_check_keys, scene_id, keys)
     }
 
@@ -885,19 +939,27 @@ impl CheckOps for Handle<'_> {
     }
 
     async fn mark_checks_stale(&mut self, scene_ids: &[String]) -> Result<()> {
+        for id in scene_ids {
+            self.touch(id);
+        }
         pg!(self, checks::mark_checks_stale, scene_ids)
     }
 
     async fn put_check(&mut self, row: &CheckRow) -> Result<()> {
+        self.touch(&row.scene_id);
         pg!(self, checks::put_check, row)
     }
 
-    async fn put_state(&mut self, row: &StateRow) -> Result<()> {
-        pg!(self, checks::put_state, row)
+    async fn put_state(&mut self, row: &StateRow, alive: Alive) -> Result<bool> {
+        pg!(self, checks::put_state, row, &alive)
     }
 
     async fn delete_state(&mut self, scene_id: &str, instance_id: &str) -> Result<()> {
         pg!(self, checks::delete_state, scene_id, instance_id)
+    }
+
+    async fn states_of(&mut self, instance_id: &str) -> Result<Vec<StateRow>> {
+        pg!(self, checks::states_of, instance_id)
     }
 
     async fn clear_states(&mut self, instance_id: Option<&str>) -> Result<()> {

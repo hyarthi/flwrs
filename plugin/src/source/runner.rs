@@ -78,6 +78,7 @@ impl<T: Source> SourceRunner<T> {
         if let Some(slots) = request.slots() {
             self.client.attach_slots(slots);
         }
+        self.client.attach_blobs(request.blobs());
         let mut init = request.into_initialize(PluginType::Source);
         init.token = self.connection.resolved_token();
 

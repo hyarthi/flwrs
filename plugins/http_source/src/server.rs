@@ -8,14 +8,16 @@
 use crate::config::AckMode;
 use crate::spec::{Api, Location, MediaKind, Operation, Param, resolve};
 use axum::Router;
-use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, Request};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodFilter, MethodRouter};
+use flwrs_plugin::plugin::blob::Blobs;
 use flwrs_plugin::plugin::core::Unconfirmed;
-use flwrs_plugin::schema::payload::{FieldDefinition, SchemaDefinition};
+use flwrs_plugin::schema::payload::field_value::Value as Pb;
+use flwrs_plugin::schema::payload::{FieldDefinition, FieldValue, SchemaDefinition};
 use flwrs_plugin::source::local_sink::LocalSink;
+use flwrs_plugin_kit::binary::{self, BinaryAs};
 use flwrs_plugin_kit::schema::validator;
 use flwrs_plugin_kit::server::{ConnInfo, HeaderPolicy, Principal, query_pairs};
 use flwrs_types::value::{Value as FValue, coerce_payload, from_json_base64};
@@ -27,6 +29,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// What every request handler shares.
 pub struct App {
     pub sink: Arc<OnceLock<LocalSink>>,
+    /// The plugin's blobs (bodies made as blobs; set once connected).
+    pub blobs: Arc<OnceLock<Blobs>>,
+    /// How the body (as sent) is made: bytes, or a blob.
+    pub binary_as: BinaryAs,
     pub out_schema: SchemaDefinition,
     pub ack_mode: AckMode,
     pub enqueue_timeout: Duration,
@@ -413,6 +419,44 @@ async fn handle(app: &App, rt: &OpRt, request: Request) -> Response {
         );
     }
 
+    // The body as sent: bytes, or a blob made from them (the request's
+    // media type as the blob's).
+    let raw = match app.binary_as {
+        BinaryAs::Bytes => FValue::Bytes(raw.to_vec()),
+        BinaryAs::Blob if raw.is_empty() => FValue::Null,
+        BinaryAs::Blob => {
+            let Some(blobs) = app
+                .blobs
+                .get()
+                .filter(|_| app.sink.get().is_some_and(|s| s.is_connected()))
+            else {
+                return not_connected(app);
+            };
+            match binary::make(raw.to_vec(), BinaryAs::Blob, &content_type, blobs).await {
+                Ok(FieldValue {
+                    value: Some(Pb::BlobRef(r)),
+                }) => FValue::Blob(r),
+                Ok(_) => unreachable!("a blob is made as a reference"),
+                Err(e) if e.retryable => {
+                    return problem(
+                        app,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "The body couldn't be stored for its workflow",
+                        vec![e.message],
+                    );
+                }
+                Err(e) => {
+                    return problem(
+                        app,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "The body couldn't be stored for its workflow",
+                        vec![e.message],
+                    );
+                }
+            }
+        }
+    };
+
     // The event.
     let payload = match event(
         app,
@@ -443,7 +487,7 @@ fn event(
     rt: &OpRt,
     parts: &axum::http::request::Parts,
     content_type: &str,
-    raw: Bytes,
+    raw: FValue,
     path_params: Map<String, Value>,
     query: Map<String, Value>,
     body: Option<Value>,
@@ -495,7 +539,7 @@ fn event(
                 FValue::String(content_type.into())
             },
         ),
-        ("body".into(), FValue::Bytes(raw.to_vec())),
+        ("body".into(), raw),
         (
             "remote_addr".into(),
             conn.map_or(FValue::Null, |c| FValue::String(c.remote_addr.to_string())),
@@ -543,6 +587,15 @@ fn event(
     coerce_payload(FValue::Object(fields), &app.out_schema)?.into_payload()
 }
 
+fn not_connected(app: &App) -> Response {
+    problem(
+        app,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Not connected to its workflow",
+        vec![],
+    )
+}
+
 async fn emit(
     app: &App,
     payload: flwrs_plugin::schema::payload::PluginPayload,
@@ -554,12 +607,7 @@ async fn emit(
             .into_response()
     };
     let Some(sink) = app.sink.get().filter(|s| s.is_connected()) else {
-        return problem(
-            app,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Not connected to its workflow",
-            vec![],
-        );
+        return not_connected(app);
     };
     let busy = || {
         problem(

@@ -11,6 +11,11 @@
         "nested_type_definition": { "type": "STRING" }
       }
     },
-    { "key": "body", "description": "HTTP body", "type": "BYTES" }
+    { "key": "body", "description": "HTTP body", "type": "BYTES" },
+    {
+      "key": "body_blob",
+      "description": "HTTP body as a blob reference, used instead of body (not with it)",
+      "type": "BLOB_REF"
+    }
   ]
 }

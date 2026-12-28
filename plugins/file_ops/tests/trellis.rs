@@ -63,6 +63,19 @@ async fn runs_steps_on_local_files() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn writes_and_reads_blobs() {
+    let tmp = tempfile::tempdir().unwrap();
+    run(
+        "blob.test.toml",
+        &[("dir", tmp.path().to_string_lossy().into_owned())],
+    )
+    .await;
+    let read = |p: &str| std::fs::read(tmp.path().join(p)).ok();
+    assert_eq!(read("in/a.txt").as_deref(), Some(&b"hello"[..]));
+    assert_eq!(read("in/b.bin").as_deref(), Some(&[0u8, 255][..]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn runs_steps_on_s3() {
     use flwrs_plugin_kit::storage::s3_test_server::{S3TestServer, SECRET_KEY};
     let tmp = tempfile::tempdir().unwrap();
@@ -85,4 +98,5 @@ async fn runs_steps_on_s3() {
 #[tokio::test(flavor = "multi_thread")]
 async fn configures() {
     run("ops.configure.toml", &[("dir", "files".into())]).await;
+    run("blob.configure.toml", &[("dir", "files".into())]).await;
 }

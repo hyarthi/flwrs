@@ -152,6 +152,15 @@ async fn acknowledges_once_written() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn sends_data_from_blobs() {
+    let (port, log) = server().await;
+    run("blob.test.toml", port).await;
+    let log = log.lock().clone();
+    let main = log.iter().find(|r| r.path == "/record").unwrap();
+    assert_eq!(main.messages, [Message::text(r#"{"from": "a blob"}"#)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn acknowledges_once_the_server_replied() {
     let (port, log) = server().await;
     run("reply.test.toml", port).await;

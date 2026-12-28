@@ -3,6 +3,8 @@
 //! calls. Each test file uses part of it.
 #![allow(dead_code, reason = "each test file uses part of the helpers")]
 
+pub mod cluster;
+
 use serde_json::Value;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -19,12 +21,27 @@ pub fn root() -> PathBuf {
         .to_path_buf()
 }
 
+/// A port nothing listens on at 127.0.0.1. The OS hands out a port free
+/// for the address asked, which may be one a service listens on for
+/// another (a container's forwarded port on `[::]` or `0.0.0.0`, such as
+/// the test databases'): binding it would take that service's local
+/// connections. So a port something answers on is skipped.
 pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    loop {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let taken = TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            Duration::from_millis(200),
+        )
+        .is_ok();
+        if !taken {
+            return port;
+        }
+    }
 }
 
 pub fn wait_for_port(port: u16, what: &str) {
@@ -52,6 +69,36 @@ pub fn target_dir(what: &str) -> PathBuf {
         .unwrap_or_else(|| root().join("target"))
         .join("e2e")
         .join(what)
+}
+
+/// How many of these tests run at once when `NEXTEST_PROFILE` doesn't say
+/// (as `.config/nextest.toml`'s default).
+const AT_ONCE: usize = 5;
+
+static TURNS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyLock::new(|| {
+    let at_once = std::env::var("NEXTEST_PROFILE")
+        .ok()
+        .and_then(|p| p.strip_prefix("e2e-")?.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(AT_ONCE);
+    tokio::sync::Semaphore::new(at_once)
+});
+
+/// Taken by every test for its whole run, first thing: `cargo test` runs a
+/// binary's tests as threads of one process, and too many of these at once
+/// overload the machine. `NEXTEST_PROFILE=e2e-<n>` says how many, as for
+/// nextest (which runs each in a process of its own and keeps count itself:
+/// `.config/nextest.toml`).
+pub async fn turn() -> tokio::sync::SemaphorePermit<'static> {
+    TURNS.acquire().await.expect("never closed")
+}
+
+/// [`turn`], for a test without a runtime.
+pub fn turn_blocking() -> tokio::sync::SemaphorePermit<'static> {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(turn())
 }
 
 /// The server binary, built like the rest of this test run (debug), with
@@ -298,9 +345,18 @@ pub fn package(plugin: &str, out: &Path) -> PathBuf {
         config: None,
         target_dir: Some(target_dir(plugin)),
     };
-    flwrs_trellis::package::package(&options)
+    // Tests run as processes of their own, several packaging the same plugin
+    // at once: one build per folder at a time (cargo's own lock doesn't
+    // cover the packing that reads its output).
+    let dir = target_dir(plugin);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = std::fs::File::create(dir.join(".e2e-package.lock")).unwrap();
+    lock.lock().unwrap();
+    let path = flwrs_trellis::package::package(&options)
         .unwrap_or_else(|e| panic!("packaging {plugin}: {e}"))
-        .path
+        .path;
+    drop(lock);
+    path
 }
 
 /// Installs a package (multipart upload, built by hand).

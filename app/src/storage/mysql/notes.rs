@@ -6,7 +6,7 @@ use crate::storage::{RunNotes, Store};
 
 use super::rows::{at, time};
 use super::{Result, TableNames, all, exec, json_text, now, opt, v};
-use flwrs_core::mysql::mysql_async::Conn;
+use flwrs_core::mysql::Conn;
 
 /// A node's uploads: name and content hash.
 pub(super) async fn upload_hashes(
@@ -30,7 +30,7 @@ pub(super) async fn upload_hashes(
 pub(super) async fn clear_run_notes(c: &mut Conn, node_id: &str, key: &str) -> Result<()> {
     exec(
         c,
-        "DELETE FROM scene_node_configure_warnings WHERE node_id = ? AND args_key = ?",
+        "DELETE FROM ~.scene_node_configure_warnings WHERE node_id = ? AND args_key = ?",
         vec![v(node_id), v(key)],
     )
     .await?;
@@ -46,7 +46,7 @@ pub(super) async fn put_run_warnings(
 ) -> Result<()> {
     exec(
         c,
-        "INSERT INTO scene_node_configure_warnings (node_id, args_key, warnings, run_time) \
+        "INSERT INTO ~.scene_node_configure_warnings (node_id, args_key, warnings, run_time) \
          VALUES (?, ?, ?, ?) \
          ON DUPLICATE KEY UPDATE warnings = VALUES(warnings), errors = '[]', run_time = VALUES(run_time)",
         vec![v(node_id), v(key), v(json_text(warnings)?), now()],
@@ -64,7 +64,7 @@ pub(super) async fn put_run_refusal(
 ) -> Result<()> {
     exec(
         c,
-        "INSERT INTO scene_node_configure_warnings (node_id, args_key, warnings, errors, run_time) \
+        "INSERT INTO ~.scene_node_configure_warnings (node_id, args_key, warnings, errors, run_time) \
          VALUES (?, ?, '[]', ?, ?) \
          ON DUPLICATE KEY UPDATE warnings = '[]', errors = VALUES(errors), run_time = VALUES(run_time)",
         vec![v(node_id), v(key), v(json_text(errors)?), now()],
@@ -79,8 +79,8 @@ pub(super) async fn put_run_refusal(
 pub(super) async fn keep_recent_runs(c: &mut Conn, node_id: &str, runs: i64) -> Result<()> {
     exec(
         c,
-        "DELETE FROM scene_node_configure_warnings WHERE node_id = ? AND args_key NOT IN \
-         (SELECT args_key FROM (SELECT args_key FROM scene_node_configure_warnings WHERE node_id = ? \
+        "DELETE FROM ~.scene_node_configure_warnings WHERE node_id = ? AND args_key NOT IN \
+         (SELECT args_key FROM (SELECT args_key FROM ~.scene_node_configure_warnings WHERE node_id = ? \
           ORDER BY run_time DESC LIMIT ?) AS kept)",
         vec![v(node_id), v(node_id), v(runs)],
     )
@@ -92,7 +92,7 @@ pub(super) async fn keep_recent_runs(c: &mut Conn, node_id: &str, runs: i64) -> 
 pub(super) async fn run_notes(c: &mut Conn, node_id: &str, key: &str) -> Result<Option<RunNotes>> {
     opt(
         c,
-        "SELECT warnings, errors, run_time FROM scene_node_configure_warnings \
+        "SELECT warnings, errors, run_time FROM ~.scene_node_configure_warnings \
          WHERE node_id = ? AND args_key = ?",
         vec![v(node_id), v(key)],
         |r| {
@@ -112,8 +112,8 @@ pub(super) async fn run_notes(c: &mut Conn, node_id: &str, key: &str) -> Result<
 pub(super) async fn forget_run_notes(c: &mut Conn) -> Result<()> {
     exec(
         c,
-        "DELETE FROM scene_node_configure_warnings WHERE node_id NOT IN \
-         (SELECT id FROM scene_nodes UNION SELECT id FROM scene_draft_nodes)",
+        "DELETE FROM ~.scene_node_configure_warnings WHERE node_id NOT IN \
+         (SELECT id FROM ~.scene_nodes UNION SELECT id FROM ~.scene_draft_nodes)",
         vec![],
     )
     .await?;

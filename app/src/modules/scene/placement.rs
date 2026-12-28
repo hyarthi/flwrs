@@ -11,8 +11,8 @@ use crate::modules::capabilities::fit_on;
 use crate::modules::plugin::manifest::Manifest;
 use crate::modules::reservations::Resource;
 use flwrs_plugin::package::{Capabilities, Needed};
-use flwrs_types::groups::{Taint, TaintEffect, Toleration};
-use std::collections::{BTreeMap, BTreeSet};
+use flwrs_types::groups::{Group, Policy, Taint, TaintEffect, Toleration};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// A `placement` group's selector.
@@ -57,8 +57,24 @@ pub(crate) struct SpreadRule {
     pub weight: u32,
 }
 
+/// The label selectors of the scene's `placement` groups.
+pub(crate) fn selectors(groups: &[Group]) -> Vec<Selector> {
+    groups
+        .iter()
+        .filter_map(|g| match &g.policy {
+            Policy::Placement(p) if !p.labels.is_empty() => Some(Selector {
+                group: g.id.clone(),
+                labels: p.labels.clone(),
+                required: p.required,
+                weight: p.weight.unwrap_or(1),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 impl Selector {
-    fn matches(&self, caps: &Capabilities) -> bool {
+    pub(crate) fn matches(&self, caps: &Capabilities) -> bool {
         self.labels
             .iter()
             .all(|(k, v)| caps.labels.get(k) == Some(v))
@@ -177,6 +193,22 @@ pub(crate) struct NodeNeeds {
 pub(crate) type Features = BTreeMap<String, BTreeSet<String>>;
 
 impl Needs {
+    /// The names of the labels that decide where it can run.
+    pub(crate) fn label_names(&self) -> BTreeSet<String> {
+        let groups = self.selectors.iter().map(|s| &s.labels);
+        let settings = self.settings.iter().flat_map(|(_, n)| &n.any_of);
+        let targets = self
+            .plugins
+            .values()
+            .flat_map(|m| m.targets.iter().flatten())
+            .map(|t| &t.requires);
+        groups
+            .chain(settings.chain(targets).map(|r| &r.labels))
+            .flat_map(BTreeMap::keys)
+            .cloned()
+            .collect()
+    }
+
     /// What `caps` lacks to run it; empty = it can. `devices`: whether
     /// claimed devices must be declared (in a cluster: that's how a scene
     /// finds its device's machine).
@@ -288,33 +320,67 @@ pub(crate) fn exclusive_clash(
     None
 }
 
-/// Why none of `members` can run it, in one line; `None` when one can.
-/// `features`: what each advertises (none: not checked).
-pub(crate) fn nowhere(
+/// Why none of `members` (id, capabilities, the build features it
+/// advertises; `None`: not checked) can run it, in one line; `None` when
+/// one can.
+pub(crate) fn nowhere<'a>(
     needs: &Needs,
-    members: &[(String, Capabilities)],
-    features: Option<&Features>,
+    members: impl IntoIterator<Item = (&'a str, &'a Capabilities, Option<&'a BTreeSet<String>>)>,
 ) -> Option<String> {
     let mut why = vec![];
-    for (id, caps) in members {
+    for (id, caps, features) in members {
         let mut unmet = needs.unmet(caps, true);
-        unmet.extend(needs.missing_features(features.map(|f| f.get(id).unwrap_or(&EMPTY))));
+        unmet.extend(needs.missing_features(features));
         if unmet.is_empty() {
             return None;
         }
-        why.push(format!("{id}: {}", unmet.join(", ")));
+        why.push((id, unmet.join(", ")));
     }
     Some(if why.is_empty() {
         "no live instance of the cluster to run it".into()
     } else {
         format!(
             "no live instance of the cluster can run it ({})",
-            why.join("; ")
+            by_reason(why)
         )
     })
 }
 
-static EMPTY: BTreeSet<String> = BTreeSet::new();
+/// How many instances a reason names before it counts the rest.
+const NAMED: usize = 3;
+/// How many reasons a message gives.
+const REASONS: usize = 10;
+
+/// Instances and why each can't, as `a, b: why; c: another why`: a reason
+/// several share is told once, naming the first few of them, so a large
+/// cluster's message stays short.
+pub(crate) fn by_reason<'a>(whys: impl IntoIterator<Item = (&'a str, String)>) -> String {
+    let mut order: Vec<(String, Vec<&str>)> = vec![];
+    let mut at: HashMap<String, usize> = HashMap::new();
+    for (id, why) in whys {
+        let i = *at.entry(why.clone()).or_insert_with(|| {
+            order.push((why, vec![]));
+            order.len() - 1
+        });
+        order[i].1.push(id);
+    }
+    let more = order.len().saturating_sub(REASONS);
+    let mut parts: Vec<String> = order
+        .iter()
+        .take(REASONS)
+        .map(|(why, ids)| {
+            let named = ids[..ids.len().min(NAMED)].join(", ");
+            match ids.len().saturating_sub(NAMED) {
+                0 => format!("{named}: {why}"),
+                rest => format!("{named} and {rest} more: {why}"),
+            }
+        })
+        .collect();
+    if more > 0 {
+        parts.push(format!("{more} more reasons"));
+    }
+    parts.join("; ")
+}
 
 #[cfg(test)]
 mod tests {
@@ -388,11 +454,29 @@ mod tests {
         // Devices needn't be declared where they aren't asked for.
         assert_eq!(needs.unmet(&bare, false).len(), 2);
         let members = vec![("a".to_string(), bare.clone()), ("b".to_string(), good)];
-        assert_eq!(nowhere(&needs, &members, None), None);
-        let why = nowhere(&needs, &members[..1], None).unwrap();
+        let of = |members: &'_ [(String, Capabilities)]| {
+            nowhere(
+                &needs,
+                members.iter().map(|(id, caps)| (id.as_str(), caps, None)),
+            )
+        };
+        assert_eq!(of(&members), None);
+        let why = of(&members[..1]).unwrap();
         assert!(
             why.starts_with("no live instance") && why.contains("a: plugin gpu"),
             "{why}"
         );
+    }
+
+    #[test]
+    fn reasons_are_told_once() {
+        let whys = |n: usize| (0..n).map(|i| (["a", "b", "c", "d", "e"][i], "no gpu".to_string()));
+        assert_eq!(by_reason(whys(2)), "a, b: no gpu");
+        assert_eq!(by_reason(whys(5)), "a, b, c and 2 more: no gpu");
+        let mixed = [("a", "x"), ("b", "y"), ("c", "x")].map(|(i, w)| (i, w.to_string()));
+        assert_eq!(by_reason(mixed), "a, c: x; b: y");
+        let ids: Vec<String> = (0..12).map(|i| format!("i{i}")).collect();
+        let many = by_reason(ids.iter().map(|i| (i.as_str(), format!("why {i}"))));
+        assert!(many.ends_with("i9: why i9; 2 more reasons"), "{many}");
     }
 }

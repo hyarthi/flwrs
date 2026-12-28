@@ -80,6 +80,9 @@ pub(crate) struct DataEvent {
     pub metadata: Option<EventMetadata>,
     /// Delivery attempt (1 for the first), for events the hub sends.
     pub attempt: u32,
+    /// `body` is a `BlobRef` naming a blob that holds the `Event` (capability
+    /// `BLOB_REF`; the frame header's `blob`).
+    pub blob: bool,
 }
 
 impl DataEvent {
@@ -92,14 +95,41 @@ impl DataEvent {
             .into(),
             metadata: None,
             attempt: 0,
+            blob: false,
         }
     }
 
-    /// Decodes the payload (for a mapping).
-    pub(crate) fn payload(&self) -> Result<PluginPayload, prost::DecodeError> {
-        Ok(Event::decode(self.body.clone())?
+    /// Decodes the payload (for a mapping). A blob event's is in its blob:
+    /// [`DataEvent::payload_of`] fetches it.
+    pub(crate) fn payload(&self) -> Result<PluginPayload, String> {
+        if self.blob {
+            return Err("the event is in a blob".into());
+        }
+        Ok(Event::decode(self.body.clone())
+            .map_err(|e| e.to_string())?
             .payload
             .unwrap_or_default())
+    }
+
+    /// The payload, a blob event's fetched from the blob store (up to
+    /// `[blobs] max_fetch_bytes`).
+    pub(crate) async fn payload_of(&self) -> Result<PluginPayload, String> {
+        if !self.blob {
+            return self.payload();
+        }
+        let body = crate::modules::blobs::fetch_event(self).await?;
+        Ok(Event::decode(body.as_slice())
+            .map_err(|e| format!("the blob's event doesn't decode: {e}"))?
+            .payload
+            .unwrap_or_default())
+    }
+
+    /// A blob event's reference.
+    pub(crate) fn blob_ref(&self) -> Option<flwrs_plugin::schema::payload::BlobRef> {
+        if !self.blob {
+            return None;
+        }
+        flwrs_plugin::schema::payload::BlobRef::decode(self.body.clone()).ok()
     }
 
     /// The body size, which queue limits count.
@@ -140,6 +170,8 @@ pub(crate) struct Negotiated {
     pub state: bool,
     /// The scene's slots claimed to and released by the plugin.
     pub slots: bool,
+    /// Blobs: events and fields as references, the BLOB_* messages.
+    pub blobs: bool,
 }
 
 impl Negotiated {
@@ -169,6 +201,9 @@ impl Negotiated {
         if self.slots {
             caps.push(Capability::Slots as i32);
         }
+        if self.blobs {
+            caps.push(Capability::BlobRef as i32);
+        }
         caps
     }
 }
@@ -190,7 +225,10 @@ pub(crate) fn plugin_may_send(plugin_type: PluginType, code: MsgCode) -> bool {
         | MsgCode::StateScan
         | MsgCode::StateOutbox
         | MsgCode::StateCommit
-        | MsgCode::SlotReleased => true,
+        | MsgCode::SlotReleased
+        | MsgCode::BlobCreate
+        | MsgCode::BlobWrite
+        | MsgCode::BlobRead => true,
         MsgCode::Event => plugin_type != PluginType::Sink,
         MsgCode::Ack | MsgCode::Nack => plugin_type != PluginType::Source,
         _ => false,

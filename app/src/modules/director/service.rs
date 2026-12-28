@@ -55,6 +55,9 @@ impl registry::Service for Service {
             tokio::spawn(async move { hub.run(token).await })
         };
         tokio::spawn(crate::modules::process_usage::run(shutdown_token.clone()));
+        if let Some(blobs) = crate::modules::blobs::get() {
+            tokio::spawn(blobs.sweep_now_and_then(shutdown_token.clone()));
+        }
         tokio::spawn(crate::modules::plugin_state::sweep_now_and_then(
             shutdown_token.clone(),
         ));

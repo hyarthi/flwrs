@@ -1,0 +1,7 @@
+name = "binary_as blob: a document in a blob is read and decoded"
+launch_args = "blob_decode.json"
+
+[[steps]]
+send = "payloads/reading_blob.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "temp", eq = 21.5 }, { count = 1 }]

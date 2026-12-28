@@ -49,6 +49,12 @@ message MsgCode {
     SLOT_CLAIM = 26;          // SlotClaim             hub -> plugin (capability SLOTS)
     SLOT_RELEASE = 27;        // SlotRelease           hub -> plugin (capability SLOTS)
     SLOT_RELEASED = 28;       // SlotReleased          plugin -> hub (capability SLOTS)
+    BLOB_CREATE = 29;         // BlobCreate            plugin -> hub (capability BLOB_REF)
+    BLOB_CREATED = 30;        // BlobCreated           hub -> plugin (capability BLOB_REF)
+    BLOB_WRITE = 31;          // BlobWrite             plugin -> hub (capability BLOB_REF)
+    BLOB_WRITTEN = 32;        // BlobWritten           hub -> plugin (capability BLOB_REF)
+    BLOB_READ = 33;           // BlobRead              plugin -> hub (capability BLOB_REF)
+    BLOB_DATA = 34;           // BlobData              hub -> plugin (capability BLOB_REF)
   }
 }
 
@@ -79,6 +85,10 @@ message FrameHeader {
   // EVENT from the hub, with SLOTS: the epoch the slot is held at here
   // (SlotClaim.epoch).
   uint64 slot_epoch = 8;
+  // EVENT, with BLOB_REF: the body is a flwrs.payload.BlobRef naming a blob
+  // that holds the encoded Event, instead of the Event itself (an event too
+  // large for the scene's limit or its queue's store).
+  bool blob = 9;
 }
 
 // Hub-managed metadata of a data event, carried in FrameHeader.metadata.
@@ -152,6 +162,11 @@ message Capability {
     // SLOT_RELEASED), and names each event's slot (FrameHeader.slot); state
     // requests (STATE) name their slot. For plugins keeping per-slot state.
     SLOTS = 9;
+    // Blobs: events too large for the scene carried as a reference to a blob
+    // holding their body (FrameHeader.blob), BLOB_REF payload fields, and
+    // the messages to create, write and read blobs (BLOB_CREATE, BLOB_WRITE,
+    // BLOB_READ and their answers).
+    BLOB_REF = 10;
   }
 }
 
@@ -227,6 +242,13 @@ message InitializeResponse {
   // With ACKS, for a consumer: the byte window the hub will use (at most the
   // plugin's max_unacked_bytes, unless that was 0). 0 = no byte limit.
   uint64 max_unacked_bytes = 6;
+  // The largest event body the hub takes from this plugin. 0 = not said
+  // (the hub's own limit applies, see docs/protocol.md).
+  uint64 max_event_bytes = 7;
+  // With BLOB_REF, for a producer: an event over max_event_bytes is to be
+  // sent as a blob (FrameHeader.blob) instead of failing. False: such an
+  // event is refused.
+  bool blob_fallback = 8;
 }
 
 // ---------------------------------------------------------------------------
@@ -679,4 +701,80 @@ message SlotRelease {
 // Plugin -> hub: the slots of a SlotRelease are let go.
 message SlotReleased {
   uint64 request_id = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Blobs (capability BLOB_REF)
+// ---------------------------------------------------------------------------
+
+// Plugin -> hub: a new blob to write, for a BLOB_REF field or an event sent
+// as a blob. Answered by BLOB_CREATED with the same request_id.
+message BlobCreate {
+  // The plugin's own number for the request, unique among its open ones.
+  uint64 request_id = 1;
+  // How many bytes it will hold.
+  uint64 size = 2;
+  // Their SHA-256, if known (32 bytes; empty: not said).
+  bytes sha256 = 3;
+  string content_type = 4;
+  // The plugin can write it itself (a file path or an upload URL) and would
+  // rather; false: it will send the bytes with BLOB_WRITE.
+  bool direct = 5;
+}
+
+// Hub -> plugin: the blob made for a BlobCreate, or why not.
+message BlobCreated {
+  uint64 request_id = 1;
+  // Set on success: the blob's id and what was declared. The blob counts
+  // as written once BLOB_WRITTEN says so (sent bytes) or, for a direct
+  // write, once the plugin names it in an event.
+  flwrs.payload.BlobRef blob = 2;
+  // With direct, when the hub can offer it: where to write the bytes. A
+  // file path is written whole and closed before the event names the blob;
+  // an upload URL takes one PUT of exactly size bytes. Neither: send them
+  // with BLOB_WRITE.
+  oneof target {
+    string path = 3;
+    string url = 4;
+  }
+  // Set on failure: the reason (no store, too large, not allowed).
+  string error = 5;
+}
+
+// Plugin -> hub: the next bytes of a blob being created, in order.
+message BlobWrite {
+  string blob_id = 1;
+  // Where data goes: the bytes written so far.
+  uint64 offset = 2;
+  bytes data = 3;
+  // The last part: the blob is complete (offset + data = its size).
+  bool last = 4;
+}
+
+// Hub -> plugin: after a BlobWrite with last set (or a failed write).
+message BlobWritten {
+  string blob_id = 1;
+  // Empty on success.
+  string error = 2;
+}
+
+// Plugin -> hub: part of a blob's bytes, for a blob it was handed (an
+// event's or a field's). Answered by BLOB_DATA with the same request_id.
+message BlobRead {
+  uint64 request_id = 1;
+  string blob_id = 2;
+  uint64 offset = 3;
+  // At most this many bytes; 0 = the hub's chunk size (at most 1 MiB).
+  uint64 max_bytes = 4;
+}
+
+// Hub -> plugin: the bytes asked for, or why not.
+message BlobData {
+  uint64 request_id = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+  // Nothing comes after data.
+  bool eof = 4;
+  // Set on failure (gone, expired, not this plugin's).
+  string error = 5;
 }

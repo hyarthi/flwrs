@@ -253,6 +253,10 @@ pub(crate) struct QueueSettings {
     /// new one. If it would take more, nothing is evicted and the new event
     /// is dropped (`Full`). `None` = no limit.
     pub max_evictions: Option<usize>,
+    /// With blob fallback (`defaults.blob_fallback`, `[blobs] fallback`):
+    /// an event body over this many bytes, or one its store or the budget
+    /// can't take, is kept in the blob store and queued as a reference.
+    pub blob_over: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +271,15 @@ pub(crate) enum DropReason {
     Budget,
     /// The queue was closed (scene stopping).
     Closed,
+    /// Larger than its store takes (a broker's message limit).
+    TooLargeForStore,
+}
+
+impl DropReason {
+    /// The event would never fit: sending it again can't help.
+    pub(crate) fn is_size(self) -> bool {
+        matches!(self, DropReason::Oversized | DropReason::TooLargeForStore)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -439,6 +452,15 @@ struct State {
     purge_disk: Option<tokio::sync::oneshot::Sender<u64>>,
     /// Bumped by every purge (see [`Queued`]).
     epoch: u64,
+}
+
+/// Deletes the blobs of events a queue let go of without delivering them
+/// (evicted, purged, closed). Events on disk that go unread (a spill file
+/// deleted, a durable purge) leave theirs to the store's TTL sweep.
+fn release_blobs<'a>(events: impl Iterator<Item = &'a DataEvent>) {
+    for event in events.filter(|e| e.blob) {
+        crate::modules::blobs::release(event);
+    }
 }
 
 /// What `drop_oldest` has to evict for a new event to fit: the oldest
@@ -744,9 +766,37 @@ impl NodeQueue {
         let settings = self.settings();
         let when_full = settings.when_full;
         let mut ticket = None;
+        let (event, size) = match settings.blob_over {
+            Some(limit)
+                if !event.blob
+                    && (size > limit
+                        || size > self.budget.total
+                        || self.too_large_for_store(&event)) =>
+            {
+                match crate::modules::blobs::to_blob(event).await {
+                    Ok(event) => {
+                        let size = event.size();
+                        (event, size)
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Queue: an event of {size} bytes couldn't be kept as a blob, dropped: {e}"
+                        );
+                        self.counters
+                            .dropped_oversized
+                            .fetch_add(1, Ordering::Relaxed);
+                        return (Pushed::Dropped(DropReason::Oversized), None);
+                    }
+                }
+            }
+            _ => (event, size),
+        };
+        // A dropped blob event's blob goes with it.
+        let blob = event.blob.then(|| event.clone());
         // Counted first: it may be delivered before the push returns.
         let counted = self.counters.tally.count(&event);
         let result = match (&self.durable, &self.spill) {
+            _ if self.too_large_for_store(&event) => Pushed::Dropped(DropReason::TooLargeForStore),
             _ if self.pull.is_some() => {
                 let core = self.pull.as_ref().expect("checked");
                 match core
@@ -807,9 +857,16 @@ impl NodeQueue {
         {
             self.counters.tally.uncount(slot);
         }
+        if result != Pushed::Queued
+            && let Some(event) = &blob
+        {
+            crate::modules::blobs::release(event);
+        }
         let counter = match result {
             Pushed::Queued => &self.counters.queued,
-            Pushed::Dropped(DropReason::Oversized) => &self.counters.dropped_oversized,
+            Pushed::Dropped(DropReason::Oversized | DropReason::TooLargeForStore) => {
+                &self.counters.dropped_oversized
+            }
             Pushed::Dropped(DropReason::Full) => &self.counters.dropped_full,
             Pushed::Dropped(DropReason::Timeout) => &self.counters.dropped_timeout,
             Pushed::Dropped(DropReason::Budget) => &self.counters.dropped_budget,
@@ -817,6 +874,26 @@ impl NodeQueue {
         };
         counter.fetch_add(1, Ordering::Relaxed);
         (result, ticket)
+    }
+
+    /// Whether `event` is larger than the queue's store takes (a broker's
+    /// limit, once known): it's dropped at push instead of failing the
+    /// write of the events batched with it.
+    fn too_large_for_store(&self, event: &DataEvent) -> bool {
+        #[cfg(any(feature = "nats", feature = "kafka"))]
+        {
+            let limit = match (&self.pull, &self.durable) {
+                (Some(core), _) => core.store_limit(),
+                (None, Some(core)) => core.store_limit(),
+                (None, None) => None,
+            };
+            limit.is_some_and(|limit| broker::stored_len(event) > limit)
+        }
+        #[cfg(not(any(feature = "nats", feature = "kafka")))]
+        {
+            let _ = event;
+            false
+        }
     }
 
     /// Waits until a durable push's event is committed to disk. `false` if
@@ -947,6 +1024,7 @@ impl NodeQueue {
                 return Pushed::Dropped(DropReason::Budget);
             };
             evicted = evict_oldest(&mut state.items, plan, &self.counters.evicted);
+            release_blobs(evicted.iter().map(|q| &q.event));
             state.bytes -= plan.bytes as usize;
             for old in &mut evicted {
                 if let Hold::Budget(p) = std::mem::replace(&mut old._hold, Hold::None) {
@@ -1085,6 +1163,7 @@ impl NodeQueue {
                             let (memory, on_disk) = plan.split(&state.items);
                             _evicted =
                                 evict_oldest(&mut state.items, memory, &self.counters.evicted);
+                            release_blobs(_evicted.iter().map(|q: &Queued| &q.event));
                             state.bytes -= memory.bytes as usize;
                             let rows = state.disk_index.drain_front(on_disk.events);
                             self.counters
@@ -1221,6 +1300,7 @@ impl NodeQueue {
     /// without ACKS). Dropping `item` releases what it holds.
     pub(crate) fn delivered(&self, item: Queued) {
         let item_size = item.size;
+        crate::modules::blobs::release(&item.event);
         if let Some(core) = &self.pull {
             core.remove(item);
         } else if let Some(core) = &self.durable {
@@ -1246,6 +1326,7 @@ impl NodeQueue {
     }
 
     pub(crate) fn dead_letter(&self, item: Queued) {
+        crate::modules::blobs::release(&item.event);
         if let Some(core) = &self.pull {
             core.remove(item);
         } else if let Some(core) = &self.durable {
@@ -1269,6 +1350,8 @@ impl NodeQueue {
         let (purged, disk) = {
             let mut state = self.state.lock();
             let purged = (state.items.len() + state.pending.len()) as u64;
+            release_blobs(state.items.iter().map(|q| &q.event));
+            release_blobs(state.pending.iter().map(|p| &p.event));
             state.epoch += 1;
             state.items.clear();
             state.bytes = 0;
@@ -1311,6 +1394,12 @@ impl NodeQueue {
             }
             _pending = std::mem::take(&mut state.pending);
             state.pending_bytes = 0;
+            // A durable queue's events stay stored for the next start (and a
+            // shared queue's for the other replicas): their blobs too.
+            if self.durable.is_none() && self.pull.is_none() {
+                release_blobs(_items.iter().map(|q| &q.event));
+                release_blobs(_pending.iter().map(|p| &p.event));
+            }
         }
         self.pushed.notify_waiters();
         self.popped.notify_waiters();
@@ -1448,6 +1537,7 @@ mod tests {
                 when_full,
                 block_timeout: Duration::from_millis(200),
                 max_evictions: None,
+                blob_over: None,
             },
             budget.clone(),
             None,
@@ -1496,6 +1586,7 @@ mod tests {
                 when_full: WhenFull::DropOldest,
                 block_timeout: Duration::from_millis(200),
                 max_evictions,
+                blob_over: None,
             },
             budget.clone(),
             None,
@@ -1552,6 +1643,7 @@ mod tests {
             when_full: WhenFull::DropOldest,
             block_timeout: Duration::from_millis(200),
             max_evictions,
+            blob_over: None,
         };
         let q = NodeQueue::new(settings(Some(1)), budget.clone(), None);
         for n in 0..4 {

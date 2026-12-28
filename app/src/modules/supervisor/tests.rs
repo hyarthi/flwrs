@@ -163,6 +163,7 @@ impl Env {
             slots: None,
             filter_key: Default::default(),
             replicated: false,
+            blob_fallback: false,
         }
     }
 

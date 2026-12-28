@@ -2,7 +2,7 @@
 //! modules (async functions on a connection, `?` parameters), the row
 //! mappings, and [`Handle`], which implements the storage traits on a pooled
 //! connection or a transaction. The tables live in the feature's database
-//! (`[db.main] schema`), each connection's default database.
+//! (`[db.main] schema`): `~.` in the SQL (`flwrs_core::pools`).
 //!
 //! MySQL has no nested transactions: a nested [`Ops::begin`] is a
 //! savepoint. A transaction or savepoint dropped without a commit queues its
@@ -19,8 +19,9 @@ mod rows;
 mod scenes;
 
 use super::*;
-use flwrs_core::mysql::mysql_async::prelude::Queryable;
-use flwrs_core::mysql::mysql_async::{Conn, Row, Value};
+use flwrs_core::mysql::Conn;
+use flwrs_core::mysql::Queryable;
+use flwrs_core::mysql::mysql_async::{Row, Value};
 use flwrs_core::mysql::{Pool, WRITE_LOCK, limit_idle, unlimit_idle};
 use std::sync::Arc;
 
@@ -79,10 +80,8 @@ async fn one<T>(
 
 /// Runs `sql`; the rows it matched.
 async fn exec(c: &mut Conn, sql: &str, params: Params) -> Result<u64> {
-    let result = c.exec_iter(sql, params).await?;
-    let n = result.affected_rows();
-    result.drop_result().await?;
-    Ok(n)
+    c.exec_drop(sql, params).await?;
+    Ok(c.affected_rows())
 }
 
 /// A value for a JSON column (kept as text, as the SQLite backend keeps it).
@@ -119,13 +118,12 @@ impl MysqlMain {
 #[async_trait]
 impl MainStore for MysqlMain {
     async fn conn_on(&self, topic: Topic) -> Result<Box<dyn Ops>> {
-        Ok(Box::new(Handle {
-            conn: Slot::Owned(self.pool.get().await?),
-            undo: Arc::default(),
-            topic,
-            depth: 0,
-            done: false,
-        }))
+        Ok(Box::new(Handle::owned(self.pool.get().await?, topic)))
+    }
+
+    async fn lookup(&self) -> Result<Box<dyn Ops>> {
+        let c = self.pool.clone().reserved().get().await?;
+        Ok(Box::new(Handle::owned(c, Topic::All)))
     }
 
     async fn ping(&self) -> Result<()> {
@@ -147,6 +145,8 @@ pub(crate) struct Handle<'c> {
     undo: Arc<parking_lot::Mutex<Vec<String>>>,
     /// What its write transactions change, for the change feed.
     topic: Topic,
+    /// What the transaction touched (shared with its savepoints).
+    touched: super::TouchedSet,
     depth: u32,
     done: bool,
 }
@@ -157,6 +157,31 @@ enum Slot<'c> {
 }
 
 impl Handle<'_> {
+    fn owned(conn: Conn, topic: Topic) -> Self {
+        Self {
+            conn: Slot::Owned(conn),
+            undo: Arc::default(),
+            topic,
+            touched: Arc::default(),
+            depth: 0,
+            done: false,
+        }
+    }
+
+    /// The transaction touched this scene (the change feed logs it).
+    fn touch(&self, scene_id: &str) {
+        if self.depth > 0 {
+            self.touched.lock().scenes.insert(scene_id.to_string());
+        }
+    }
+
+    /// The transaction touched something no scene names.
+    fn touch_all(&self) {
+        if self.depth > 0 {
+            self.touched.lock().unknown = true;
+        }
+    }
+
     /// The connection, once the queued rollbacks have run.
     async fn ready(&mut self) -> Result<&mut Conn> {
         let pending = std::mem::take(&mut *self.undo.lock());
@@ -208,6 +233,12 @@ impl Ops for Handle<'_> {
         let undo = self.undo.clone();
         let topic = self.topic;
         let depth = self.depth + 1;
+        // A new transaction starts with nothing touched; savepoints share it.
+        let touched = if depth == 1 {
+            Arc::default()
+        } else {
+            self.touched.clone()
+        };
         let c = self.ready().await?;
         if depth == 1 {
             limit_idle(c).await?;
@@ -223,6 +254,7 @@ impl Ops for Handle<'_> {
             conn: Slot::Borrowed(c),
             undo,
             topic,
+            touched,
             depth,
             done: false,
         }))
@@ -236,11 +268,14 @@ impl WriteTx for Handle<'_> {
         if depth == 0 {
             return Ok(());
         }
-        let c = self.ready().await?;
         let feed = (depth == 1).then(super::feed).flatten();
+        let touched = self.touched.lock().clone();
+        let c = self.ready().await?;
         if depth == 1 {
             if let Some(feed) = feed {
-                c.query_drop((feed.bump)(topic)).await?;
+                for statement in (feed.bump)(topic, &touched) {
+                    c.query_drop(statement).await?;
+                }
             }
             c.query_drop("COMMIT").await?;
             // Committed, whatever this says: a connection it fails on is
@@ -270,22 +305,22 @@ trait TableNames {
 impl TableNames for Store {
     fn nodes(self) -> &'static str {
         match self {
-            Store::Live => "scene_nodes",
-            Store::Draft => "scene_draft_nodes",
+            Store::Live => "~.scene_nodes",
+            Store::Draft => "~.scene_draft_nodes",
         }
     }
 
     fn edges(self) -> &'static str {
         match self {
-            Store::Live => "scene_edges",
-            Store::Draft => "scene_draft_edges",
+            Store::Live => "~.scene_edges",
+            Store::Draft => "~.scene_draft_edges",
         }
     }
 
     fn uploads(self) -> &'static str {
         match self {
-            Store::Live => "scene_node_uploads",
-            Store::Draft => "scene_draft_node_uploads",
+            Store::Live => "~.scene_node_uploads",
+            Store::Draft => "~.scene_draft_node_uploads",
         }
     }
 
@@ -305,8 +340,8 @@ impl DraftTable for RowKind {
     /// The draft table holding rows of this kind.
     fn table(self) -> &'static str {
         match self {
-            RowKind::Node => "scene_draft_nodes",
-            RowKind::Edge => "scene_draft_edges",
+            RowKind::Node => "~.scene_draft_nodes",
+            RowKind::Edge => "~.scene_draft_edges",
         }
     }
 }
@@ -325,6 +360,7 @@ impl SceneOps for Handle<'_> {
         defaults: &SceneDefaults,
         groups: &[Group],
     ) -> Result<Scene, StoreError> {
+        self.touch(id);
         my!(
             self,
             scenes::create_scene,
@@ -344,6 +380,7 @@ impl SceneOps for Handle<'_> {
         defaults: &SceneDefaults,
         groups: &[Group],
     ) -> Result<Scene, StoreError> {
+        self.touch(id);
         my!(
             self,
             scenes::update_scene,
@@ -356,14 +393,17 @@ impl SceneOps for Handle<'_> {
     }
 
     async fn bump_revision(&mut self, scene_id: &str) -> Result<(), StoreError> {
+        self.touch(scene_id);
         my!(self, scenes::bump_revision, scene_id)
     }
 
     async fn set_scene_enabled(&mut self, id: &str, enabled: bool) -> Result<Scene, StoreError> {
+        self.touch(id);
         my!(self, scenes::set_scene_enabled, id, enabled)
     }
 
     async fn delete_scene(&mut self, id: &str) -> Result<u64, StoreError> {
+        self.touch(id);
         my!(self, scenes::delete_scene, id)
     }
 
@@ -422,6 +462,7 @@ impl GraphOps for Handle<'_> {
         id: &str,
         v: &NodeValues<'_>,
     ) -> Result<NodeRow, StoreError> {
+        self.touch(scene_id);
         my!(self, scenes::insert_node, store, scene_id, id, v)
     }
 
@@ -432,6 +473,7 @@ impl GraphOps for Handle<'_> {
         id: &str,
         v: &NodeValues<'_>,
     ) -> Result<NodeRow, StoreError> {
+        self.touch(scene_id);
         my!(self, scenes::update_node, store, scene_id, id, v)
     }
 
@@ -451,6 +493,7 @@ impl GraphOps for Handle<'_> {
         id: &str,
         ui: Option<&str>,
     ) -> Result<bool, StoreError> {
+        self.touch(scene_id);
         my!(self, scenes::set_ui, store, scene_id, id, ui)
     }
 
@@ -461,6 +504,7 @@ impl GraphOps for Handle<'_> {
         id: &str,
         ui: Option<&str>,
     ) -> Result<bool, StoreError> {
+        self.touch(scene_id);
         my!(self, scenes::set_edge_ui, store, scene_id, id, ui)
     }
 
@@ -470,6 +514,7 @@ impl GraphOps for Handle<'_> {
         scene_id: &str,
         id: &str,
     ) -> Result<u64, StoreError> {
+        self.touch(scene_id);
         my!(self, scenes::delete_node, store, scene_id, id)
     }
 
@@ -497,6 +542,7 @@ impl GraphOps for Handle<'_> {
         id: &str,
         v: &EdgeValues<'_>,
     ) -> Result<EdgeRow, StoreError> {
+        self.touch(scene_id);
         my!(self, scenes::insert_edge, store, scene_id, id, v)
     }
 
@@ -507,6 +553,7 @@ impl GraphOps for Handle<'_> {
         id: &str,
         v: &EdgeValues<'_>,
     ) -> Result<EdgeRow, StoreError> {
+        self.touch(scene_id);
         my!(self, scenes::update_edge, store, scene_id, id, v)
     }
 
@@ -516,6 +563,7 @@ impl GraphOps for Handle<'_> {
         scene_id: &str,
         id: &str,
     ) -> Result<u64, StoreError> {
+        self.touch(scene_id);
         my!(self, scenes::delete_edge, store, scene_id, id)
     }
 }
@@ -555,6 +603,7 @@ impl UploadOps for Handle<'_> {
         sha256: &str,
         size: i64,
     ) -> Result<NodeUpload, StoreError> {
+        self.touch_all();
         my!(self, scenes::put_upload, store, node_id, name, sha256, size)
     }
 
@@ -564,6 +613,7 @@ impl UploadOps for Handle<'_> {
         node_id: &str,
         name: &str,
     ) -> Result<u64, StoreError> {
+        self.touch_all();
         my!(self, scenes::delete_upload, store, node_id, name)
     }
 
@@ -577,6 +627,7 @@ impl UploadOps for Handle<'_> {
         node_id: &str,
         uploads: &[NodeUpload],
     ) -> Result<(), StoreError> {
+        self.touch_all();
         my!(self, drafts::replace_uploads, store, node_id, uploads)
     }
 
@@ -588,10 +639,12 @@ impl UploadOps for Handle<'_> {
 #[async_trait]
 impl DraftOps for Handle<'_> {
     async fn clear_submit(&mut self, scene_id: &str) -> Result<u64, StoreError> {
+        self.touch(scene_id);
         my!(self, drafts::clear_submit, scene_id)
     }
 
     async fn mark_waiting(&mut self, scene_id: &str, id: &str) -> Result<(), StoreError> {
+        self.touch(scene_id);
         my!(self, drafts::mark_waiting, scene_id, id)
     }
 
@@ -601,6 +654,7 @@ impl DraftOps for Handle<'_> {
         id: &str,
         problems: &str,
     ) -> Result<(), StoreError> {
+        self.touch(scene_id);
         my!(self, drafts::set_wait_problems, scene_id, id, problems)
     }
 
@@ -611,6 +665,7 @@ impl DraftOps for Handle<'_> {
         problems: &str,
         message: Option<&str>,
     ) -> Result<(), StoreError> {
+        self.touch(scene_id);
         my!(self, drafts::mark_failed, scene_id, id, problems, message)
     }
 
@@ -627,10 +682,12 @@ impl DraftOps for Handle<'_> {
         scene: &Scene,
         base_hash: &str,
     ) -> Result<DraftRow, StoreError> {
+        self.touch(&scene.id);
         my!(self, drafts::insert, scene, base_hash)
     }
 
     async fn draft_touched(&mut self, scene_id: &str) -> Result<(), StoreError> {
+        self.touch(scene_id);
         my!(self, drafts::touched, scene_id)
     }
 
@@ -642,6 +699,7 @@ impl DraftOps for Handle<'_> {
         defaults: &SceneDefaults,
         groups: &[Group],
     ) -> Result<(), StoreError> {
+        self.touch(scene_id);
         my!(
             self,
             drafts::set_settings,
@@ -659,6 +717,7 @@ impl DraftOps for Handle<'_> {
         base_hash: &str,
         conflict: Option<&str>,
     ) -> Result<(), StoreError> {
+        self.touch(scene_id);
         my!(
             self,
             drafts::set_settings_meta,
@@ -673,10 +732,12 @@ impl DraftOps for Handle<'_> {
         scene_id: &str,
         revision: i64,
     ) -> Result<(), StoreError> {
+        self.touch(scene_id);
         my!(self, drafts::set_base_revision, scene_id, revision)
     }
 
     async fn delete_draft(&mut self, scene_id: &str) -> Result<u64, StoreError> {
+        self.touch(scene_id);
         my!(self, drafts::delete, scene_id)
     }
 
@@ -930,6 +991,7 @@ impl CheckOps for Handle<'_> {
     }
 
     async fn set_check_keys(&mut self, scene_id: &str, keys: &[String]) -> Result<()> {
+        self.touch(scene_id);
         my!(self, checks::set_check_keys, scene_id, keys)
     }
 
@@ -951,19 +1013,27 @@ impl CheckOps for Handle<'_> {
     }
 
     async fn mark_checks_stale(&mut self, scene_ids: &[String]) -> Result<()> {
+        for id in scene_ids {
+            self.touch(id);
+        }
         my!(self, checks::mark_checks_stale, scene_ids)
     }
 
     async fn put_check(&mut self, row: &CheckRow) -> Result<()> {
+        self.touch(&row.scene_id);
         my!(self, checks::put_check, row)
     }
 
-    async fn put_state(&mut self, row: &StateRow) -> Result<()> {
-        my!(self, checks::put_state, row)
+    async fn put_state(&mut self, row: &StateRow, alive: Alive) -> Result<bool> {
+        my!(self, checks::put_state, row, &alive)
     }
 
     async fn delete_state(&mut self, scene_id: &str, instance_id: &str) -> Result<()> {
         my!(self, checks::delete_state, scene_id, instance_id)
+    }
+
+    async fn states_of(&mut self, instance_id: &str) -> Result<Vec<StateRow>> {
+        my!(self, checks::states_of, instance_id)
     }
 
     async fn clear_states(&mut self, instance_id: Option<&str>) -> Result<()> {

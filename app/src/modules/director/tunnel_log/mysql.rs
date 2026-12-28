@@ -11,14 +11,14 @@ use crate::modules::hub::wire::DataEvent;
 use crate::modules::tunnel::StartFrom;
 use async_trait::async_trait;
 use flwrs_core::mysql::Pool;
+use flwrs_core::mysql::Queryable;
 use flwrs_core::mysql::mysql_async::Value;
-use flwrs_core::mysql::mysql_async::prelude::Queryable;
 use flwrs_core::store::{MysqlStore, StoreError};
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 
 const REGISTRY: &str = "
-CREATE TABLE IF NOT EXISTS tunnels (
+CREATE TABLE IF NOT EXISTS ~.tunnels (
     store        VARCHAR(191) NOT NULL,
     broadcast_id VARCHAR(191) NOT NULL,
     tag          VARCHAR(32)  NOT NULL,
@@ -76,12 +76,12 @@ impl TunnelLogBackend for MysqlLogs {
     async fn open(&self, broadcast_id: &str) -> Result<Arc<dyn TunnelLog>, StoreError> {
         let pool = self.pool().await?.clone();
         let tag = tag(&self.name, broadcast_id);
-        let events = format!("tunnel_{tag}");
-        let readers = format!("tunnel_{tag}_readers");
+        let events = format!("~.tunnel_{tag}");
+        let readers = format!("~.tunnel_{tag}_readers");
         {
             let mut c = pool.get().await?;
             c.exec_drop(
-                "INSERT IGNORE INTO tunnels (store, broadcast_id, tag) VALUES (?, ?, ?)",
+                "INSERT IGNORE INTO ~.tunnels (store, broadcast_id, tag) VALUES (?, ?, ?)",
                 (&self.name, broadcast_id, &tag),
             )
             .await?;
@@ -123,7 +123,7 @@ impl TunnelLogBackend for MysqlLogs {
     async fn tunnels(&self) -> Result<Vec<String>, StoreError> {
         let mut c = self.pool().await?.get().await?;
         Ok(c.exec(
-            "SELECT broadcast_id FROM tunnels WHERE store = ? ORDER BY broadcast_id",
+            "SELECT broadcast_id FROM ~.tunnels WHERE store = ? ORDER BY broadcast_id",
             (&self.name,),
         )
         .await?)
@@ -133,11 +133,11 @@ impl TunnelLogBackend for MysqlLogs {
         let tag = tag(&self.name, broadcast_id);
         let mut c = self.pool().await?.get().await?;
         c.query_drop(format!(
-            "DROP TABLE IF EXISTS tunnel_{tag}, tunnel_{tag}_readers"
+            "DROP TABLE IF EXISTS ~.tunnel_{tag}, ~.tunnel_{tag}_readers"
         ))
         .await?;
         c.exec_drop(
-            "DELETE FROM tunnels WHERE store = ? AND broadcast_id = ?",
+            "DELETE FROM ~.tunnels WHERE store = ? AND broadcast_id = ?",
             (&self.name, broadcast_id),
         )
         .await?;
@@ -158,7 +158,7 @@ struct MysqlLog {
 impl MysqlLog {
     async fn last_seq(&self, c: &mut impl Queryable) -> Result<i64, StoreError> {
         c.exec_first(
-            "SELECT last_seq FROM tunnels WHERE store = ? AND broadcast_id = ?",
+            "SELECT last_seq FROM ~.tunnels WHERE store = ? AND broadcast_id = ?",
             (&self.store, &self.broadcast_id),
         )
         .await?
@@ -169,7 +169,7 @@ impl MysqlLog {
 #[async_trait]
 impl TunnelLog for MysqlLog {
     fn describe(&self) -> String {
-        format!("{}.{}", self.database, self.events)
+        self.events.replace("~", &self.database)
     }
 
     async fn claim_writer(&self, fence: Option<i64>) -> Result<(), StoreError> {
@@ -182,13 +182,13 @@ impl TunnelLog for MysqlLog {
         let mut c = self.pool.get().await?;
         let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         tx.exec_drop(
-            "UPDATE tunnels SET writer_epoch = GREATEST(writer_epoch, ?) WHERE store = ? AND broadcast_id = ?",
+            "UPDATE ~.tunnels SET writer_epoch = GREATEST(writer_epoch, ?) WHERE store = ? AND broadcast_id = ?",
             (fence, &self.store, &self.broadcast_id),
         )
         .await?;
         let now: i64 = tx
             .exec_first(
-                "SELECT writer_epoch FROM tunnels WHERE store = ? AND broadcast_id = ?",
+                "SELECT writer_epoch FROM ~.tunnels WHERE store = ? AND broadcast_id = ?",
                 (&self.store, &self.broadcast_id),
             )
             .await?
@@ -211,7 +211,7 @@ impl TunnelLog for MysqlLog {
         let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         let (last, epoch): (i64, i64) = tx
             .exec_first(
-                "SELECT last_seq, writer_epoch FROM tunnels WHERE store = ? AND broadcast_id = ? FOR UPDATE",
+                "SELECT last_seq, writer_epoch FROM ~.tunnels WHERE store = ? AND broadcast_id = ? FOR UPDATE",
                 (&self.store, &self.broadcast_id),
             )
             .await?
@@ -257,7 +257,7 @@ impl TunnelLog for MysqlLog {
             .await?;
         }
         tx.exec_drop(
-            "UPDATE tunnels SET last_seq = ?, bytes = bytes + ? WHERE store = ? AND broadcast_id = ?",
+            "UPDATE ~.tunnels SET last_seq = ?, bytes = bytes + ? WHERE store = ? AND broadcast_id = ?",
             (seq, total, &self.store, &self.broadcast_id),
         )
         .await?;
@@ -389,7 +389,7 @@ impl TunnelLog for MysqlLog {
         let mut tx = flwrs_core::mysql::begin(&mut c).await?;
         let _: Option<i64> = tx
             .exec_first(
-                "SELECT last_seq FROM tunnels WHERE store = ? AND broadcast_id = ? FOR UPDATE",
+                "SELECT last_seq FROM ~.tunnels WHERE store = ? AND broadcast_id = ? FOR UPDATE",
                 (&self.store, &self.broadcast_id),
             )
             .await?;
@@ -420,7 +420,7 @@ impl TunnelLog for MysqlLog {
         if dropped > 0 {
             tx.exec_drop(
                 format!(
-                    "UPDATE tunnels SET bytes = (SELECT COALESCE(SUM(size), 0) FROM {}) \
+                    "UPDATE ~.tunnels SET bytes = (SELECT COALESCE(SUM(size), 0) FROM {}) \
                      WHERE store = ? AND broadcast_id = ?",
                     self.events
                 ),
@@ -436,7 +436,7 @@ impl TunnelLog for MysqlLog {
         let mut c = self.pool.get().await?;
         let (last_seq, bytes): (i64, i64) = c
             .exec_first(
-                "SELECT last_seq, bytes FROM tunnels WHERE store = ? AND broadcast_id = ?",
+                "SELECT last_seq, bytes FROM ~.tunnels WHERE store = ? AND broadcast_id = ?",
                 (&self.store, &self.broadcast_id),
             )
             .await?

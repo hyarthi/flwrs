@@ -1,11 +1,14 @@
 //! An event → a message, sent by the node's mode; the outcome sorted into
 //! done, worth trying again (the hub redelivers) and refused for good.
+//! Data given as a blob reference is read from the hub's store first.
 
 use crate::schema::DATA;
 use crate::settings::{Mode, Operation, Settings};
 use flwrs_codec::engine::Engine as Codec;
 use flwrs_codec::formats::Failure as CodecFailure;
-use flwrs_plugin::schema::payload::PluginPayload;
+use flwrs_plugin::plugin::blob::Blobs;
+use flwrs_plugin::schema::payload::{BlobRef, PluginPayload};
+use flwrs_plugin_kit::binary::BinaryError;
 use flwrs_plugin_kit::nats as kit;
 use flwrs_plugin_kit::nats::async_nats::{self, HeaderMap, jetstream};
 use flwrs_plugin_kit::nats::request::{self, Failure as RequestFailure};
@@ -48,6 +51,8 @@ struct Fields {
     subject: Option<String>,
     headers: Option<Value>,
     data: Vec<u8>,
+    /// The data as a blob, read before it's sent (into `data`).
+    blob: Option<BlobRef>,
     msg_id: Option<String>,
     expected_last_sequence: Option<u64>,
     key: Option<String>,
@@ -86,7 +91,8 @@ fn fields_of(payload: &PluginPayload) -> Result<Fields, String> {
             DATA => match value {
                 Value::Bytes(b) => f.data = b,
                 Value::String(s) => f.data = s.into_bytes(),
-                _ => return Err(wrong("bytes or a string")),
+                Value::Blob(b) => f.blob = Some(b),
+                _ => return Err(wrong("bytes, a string or a blob")),
             },
             "expected_last_sequence" | "revision" => {
                 let n = match value {
@@ -126,6 +132,8 @@ pub struct Engine {
     allowed: Allowed,
     kv: OnceCell<jetstream::kv::Store>,
     objects: OnceCell<jetstream::object_store::ObjectStore>,
+    /// Reads data given as blobs.
+    blobs: Blobs,
 }
 
 impl Engine {
@@ -142,7 +150,40 @@ impl Engine {
             allowed,
             kv: OnceCell::new(),
             objects: OnceCell::new(),
+            blobs: Blobs::new(),
         }
+    }
+
+    /// The plugin's blobs (from its `Initialize` request).
+    pub fn set_blobs(&mut self, blobs: Blobs) {
+        self.blobs = blobs;
+    }
+
+    /// The event's data read from the hub's store when it's a blob; a blob
+    /// larger than the server takes in a message (but for the object
+    /// store, which sends it in chunks) is refused before it's read.
+    async fn read_blob(&self, f: &mut Fields) -> Result<(), Failure> {
+        let Some(blob) = f.blob.take() else {
+            return Ok(());
+        };
+        if self.settings.mode != Mode::Object {
+            self.connected().await?;
+            let max = self.client.server_info().max_payload as u64;
+            if max > 0 && blob.size > max {
+                return Err(Failure::refused(format!(
+                    "data: the blob holds {} bytes, the server takes at most {max} in a message",
+                    blob.size
+                )));
+            }
+        }
+        f.data = self.blobs.read(&blob).await.map_err(|e| {
+            let BinaryError { message, retryable } = BinaryError::from(e);
+            Failure {
+                message: format!("data: {message}"),
+                retry: retryable,
+            }
+        })?;
+        Ok(())
     }
 
     /// Connected to the server, or (after a short wait: the first events
@@ -211,7 +252,8 @@ impl Engine {
     /// Sends one event (its id names a JetStream message).
     pub async fn deliver(&self, event_id: &str, payload: &PluginPayload) -> Result<(), Failure> {
         let payload = self.encoded(payload)?;
-        let f = fields_of(&payload).map_err(Failure::refused)?;
+        let mut f = fields_of(&payload).map_err(Failure::refused)?;
+        self.read_blob(&mut f).await?;
         match self.settings.mode {
             Mode::Publish => {
                 let subject = self.subject(f.subject.clone())?;

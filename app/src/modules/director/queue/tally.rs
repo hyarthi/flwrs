@@ -172,6 +172,7 @@ mod tests {
                 ..Default::default()
             }),
             attempt: 1,
+            blob: false,
         }
     }
 

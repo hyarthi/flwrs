@@ -17,7 +17,7 @@ struct Db {
 
 impl Db {
     async fn new() -> Option<Db> {
-        let config = test_config()?;
+        let config = test_config()?.direct().unwrap();
         let pg = Postgres::connect(&config, &Credentials::default())
             .await
             .unwrap();

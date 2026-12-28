@@ -3,11 +3,14 @@
 //! in schema and how an event becomes a [`Message`].
 
 use super::{AckMode, Config, Message, SlowPolicy, check_patterns};
+use crate::binary::{self, BinaryError};
 use clap::{Args, ValueEnum};
 use flwrs_plugin::cli::read_json;
+use flwrs_plugin::plugin::blob::Blobs;
+use flwrs_plugin::schema::payload::FieldValue;
 use flwrs_plugin::schema::payload::field_type::Enum as FieldType;
+use flwrs_plugin::schema::payload::field_value::Value;
 use flwrs_plugin::schema::payload::{FieldDefinition, PluginPayload, SchemaDefinition};
-use flwrs_types::value::Value;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -198,6 +201,11 @@ pub fn in_schema() -> SchemaDefinition {
             ),
             field("data", FieldType::Bytes, "The event's data"),
             field(
+                "data_blob",
+                FieldType::BlobRef,
+                "The event's data as a blob reference, used instead of data (not with it)",
+            ),
+            field(
                 "content_type",
                 FieldType::String,
                 "The data's media type (e.g. application/json)",
@@ -206,34 +214,139 @@ pub fn in_schema() -> SchemaDefinition {
     }
 }
 
-/// An event's channel (if it names one) and message.
-pub fn message_of(payload: &PluginPayload) -> (Option<String>, Message) {
+/// An event's channel (if it names one) and message. The data comes from
+/// `data` (bytes or text; a blob reference too: an unmapped edge passes a
+/// producer's blobs as they are) or `data_blob`, read from the hub's blob
+/// store; an event setting both is refused. A blob's media type fills an
+/// empty `content_type`.
+pub async fn message_of(
+    payload: &PluginPayload,
+    blobs: &Blobs,
+) -> Result<(Option<String>, Message), BinaryError> {
     let mut channel = None;
     let mut message = Message {
         event: None,
         content_type: None,
         data: vec![],
     };
-    if let Value::Object(fields) = Value::from_payload(payload) {
-        for (key, value) in fields {
-            let text = match &value {
-                Value::String(s) if !s.is_empty() => Some(s.clone()),
-                _ => None,
-            };
-            match key.as_str() {
-                "channel" => channel = text,
-                "event" => message.event = text,
-                "content_type" => message.content_type = text,
-                "data" => {
-                    message.data = match value {
-                        Value::Bytes(b) => b,
-                        Value::String(s) => s.into_bytes(),
-                        _ => vec![],
-                    }
-                }
-                _ => {}
-            }
+    let mut data: Option<&FieldValue> = None;
+    let mut data_blob: Option<&FieldValue> = None;
+    for f in &payload.fields {
+        let Some(value) = f.value.as_ref().filter(|v| v.value.is_some()) else {
+            continue;
+        };
+        let text = match &value.value {
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        };
+        match f.key.as_str() {
+            "channel" => channel = text,
+            "event" => message.event = text,
+            "content_type" => message.content_type = text,
+            "data" => data = Some(value),
+            "data_blob" => data_blob = Some(value),
+            _ => {}
         }
     }
-    (channel, message)
+    let data = match (data, data_blob) {
+        (Some(_), Some(_)) => {
+            return Err(BinaryError {
+                message: "both data and data_blob are set: send one".into(),
+                retryable: false,
+            });
+        }
+        (data, blob) => data.or(blob),
+    };
+    if let Some(value) = data {
+        if let Some(Value::BlobRef(r)) = &value.value
+            && message.content_type.is_none()
+            && !r.content_type.is_empty()
+        {
+            message.content_type = Some(r.content_type.clone());
+        }
+        // Other types carry no data: nothing to send.
+        if matches!(
+            &value.value,
+            Some(Value::Bytes(_) | Value::String(_) | Value::BlobRef(_))
+        ) {
+            message.data = binary::read(value, blobs).await?.unwrap_or_default();
+        }
+    }
+    Ok((channel, message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flwrs_plugin::schema::payload::{BlobRef, Field};
+
+    fn field(key: &str, value: Value) -> Field {
+        Field {
+            key: key.into(),
+            value: Some(FieldValue { value: Some(value) }),
+        }
+    }
+
+    fn blob(content_type: &str) -> Value {
+        Value::BlobRef(BlobRef {
+            id: "b1".into(),
+            size: 2,
+            content_type: content_type.into(),
+            ..Default::default()
+        })
+    }
+
+    async fn message(fields: Vec<Field>) -> Result<(Option<String>, Message), BinaryError> {
+        message_of(&PluginPayload { fields }, &Blobs::new()).await
+    }
+
+    #[test]
+    fn the_in_schema_offers_data_by_reference() {
+        let schema = in_schema();
+        let data_blob = schema.fields.iter().find(|f| f.key == "data_blob").unwrap();
+        assert_eq!(data_blob.r#type(), FieldType::BlobRef);
+    }
+
+    #[tokio::test]
+    async fn data_comes_from_either_field() {
+        let (channel, m) = message(vec![
+            field("channel", Value::String("c".into())),
+            field("event", Value::String(String::new())),
+            field("data", Value::String("text".into())),
+            field("content_type", Value::String("text/plain".into())),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(channel.as_deref(), Some("c"));
+        assert_eq!(m.event, None);
+        assert_eq!(m.data, b"text");
+        assert_eq!(m.content_type.as_deref(), Some("text/plain"));
+        // data_blob may carry bytes from a producer of bytes.
+        let (_, m) = message(vec![field("data_blob", Value::Bytes(vec![0, 255]))])
+            .await
+            .unwrap();
+        assert_eq!(m.data, [0, 255]);
+        // Other types carry nothing.
+        let (_, m) = message(vec![field("data", Value::I32(1))]).await.unwrap();
+        assert!(m.data.is_empty());
+    }
+
+    #[tokio::test]
+    async fn both_fields_are_refused_and_blobs_are_read() {
+        let both = message(vec![
+            field("data", Value::Bytes(b"a".to_vec())),
+            field("data_blob", blob("")),
+        ])
+        .await
+        .unwrap_err();
+        assert!(!both.retryable, "{both}");
+        assert!(both.message.contains("both"), "{both}");
+        // A blob is read through the hub: without one, it can't be.
+        let err = message(vec![field("data_blob", blob("image/png"))])
+            .await
+            .unwrap_err();
+        assert!(err.message.starts_with("blob:"), "{err}");
+        let err = message(vec![field("data", blob(""))]).await.unwrap_err();
+        assert!(err.message.starts_with("blob:"), "{err}");
+    }
 }

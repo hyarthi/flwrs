@@ -1,7 +1,7 @@
 //! The Kafka sink checked with trellis: the protocol audit, and with
 //! brokers (`FLWRS_TEST_KAFKA`, `host:port`; skipped otherwise) events
-//! written as records (read back here), in transactions, and encoded by the
-//! codec. Each test makes its own `test_<ulid>` topic, deleted when it ends.
+//! written as records (read back here), values given as blobs, in
+//! transactions, and encoded by the codec. Each test makes its own `test_<ulid>` topic, deleted when it ends.
 
 use flwrs_plugin_kit::kafka::test_bootstrap;
 use flwrs_plugin_kit::kafka::testing::{Topic, read};
@@ -98,6 +98,23 @@ async fn events_become_records() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn values_may_be_blobs() {
+    let Some(bootstrap) = test_bootstrap() else {
+        eprintln!("FLWRS_TEST_KAFKA isn't set: skipped");
+        return;
+    };
+    let topic = Topic::new(&bootstrap, 1).await;
+    run("blob.test.toml", &bootstrap, &topic).await;
+    let records = read(&bootstrap, &topic.name, 2, Duration::from_secs(20)).await;
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert_eq!(records[0].value.as_deref(), Some(&[0u8, 1, 254, 255][..]));
+    assert_eq!(
+        (text(&records[1].key), records[1].value.as_ref()),
+        (Some("b1"), None)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn transactions_commit_the_events() {
     let Some(bootstrap) = test_bootstrap() else {
         eprintln!("FLWRS_TEST_KAFKA isn't set: skipped");
@@ -126,7 +143,8 @@ async fn values_are_encoded() {
     assert_eq!(text(&records[0].key), Some("k"));
 }
 
-/// The configurator types the value by the codec's record schema, and
+/// The configurator types the value by the codec's record schema (or as a
+/// blob reference with `binary_as: blob`), and
 /// leaves the topic out when it's fixed; the pre-flight check finds a
 /// missing topic (permanent) and no brokers (retryable).
 #[tokio::test(flavor = "multi_thread")]
@@ -140,6 +158,11 @@ async fn the_configurator_types_and_checks() {
     assert!(fields.iter().all(|f| f["key"] != "topic"), "{fields:?}");
     let value = fields.iter().find(|f| f["key"] == "value").unwrap();
     assert_eq!(value["type"], "OBJECT", "{value}");
+    let blob = serde_json::json!({"bootstrap": "127.0.0.1:1", "binary_as": "blob"});
+    let values = target().configure(&blob).unwrap().values;
+    let fields = values["in_schema"]["fields"].as_array().unwrap();
+    let value = fields.iter().find(|f| f["key"] == "value").unwrap();
+    assert_eq!(value["type"], "BLOB_REF", "{value}");
     let unreachable = target().preflight(&codec).unwrap();
     assert!(
         !unreachable.problems.is_empty() && unreachable.problems.iter().all(|p| p.retryable),

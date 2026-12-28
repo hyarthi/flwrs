@@ -18,6 +18,10 @@ dev = "run --bin flwrs-app --target-dir target/dev -- --config config.dev.toml"
 # folder: `cargo cv-debug --settings node.json --files models/ --camera`.
 cv-debug = "run --package flwrs-cv-source --bin flwrs-cv-source --release --features debug-window --target-dir target/cv-debug -- debug"
 
+# The lint matrix's builds (see [profile.matrix]).
+clippy-matrix = "clippy --profile matrix"
+test-matrix = "test --profile matrix"
+
 # On macOS, debug info otherwise stays in object files beside the binaries:
 # they pile up in target/debug/deps (hundreds of thousands), and the OS's check
 # of a new executable takes time proportional to the files in its folder
@@ -25,3 +29,18 @@ cv-debug = "run --package flwrs-cv-source --bin flwrs-cv-source --release --feat
 # none. Targets that don't support a value ignore it.
 [profile.dev]
 split-debuginfo = "packed"
+# Line tables only, for the workspace's crates too (dependencies: Cargo.toml):
+# backtraces keep files and lines, test binaries and their .dSYMs stay small.
+# A debugger shows no local variables; raise it in a local build if needed.
+debug = "line-tables-only"
+
+# Builds of another feature set (the lint matrix, `--no-default-features`
+# tests): their own folder (`target/matrix`, a custom profile's), without
+# incremental state, which only helps the crate being edited. Each feature set
+# builds its own copy of every crate above the changed features; kept in the
+# main folder with their incremental state they grew it by hundreds of GB.
+# `cargo clippy-matrix -p flwrs-app --all-targets --no-default-features`;
+# the folder can be deleted at any time.
+[profile.matrix]
+inherits = "dev"
+incremental = false

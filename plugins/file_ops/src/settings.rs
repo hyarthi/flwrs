@@ -6,6 +6,7 @@ use clap::Parser;
 use flwrs_plugin::cli::Bootstrap;
 use flwrs_plugin::schema::payload::SchemaDefinition;
 use flwrs_plugin::schema::rules;
+use flwrs_plugin_kit::binary::BinaryAs;
 use flwrs_plugin_kit::storage::args::LocationArgs;
 use flwrs_plugin_kit::storage::template::Template;
 use flwrs_plugin_kit::storage::{Filter, IfExists, LocationConfig};
@@ -46,6 +47,9 @@ pub struct Args {
     /// The field emit writes why a step failed to
     #[arg(long)]
     pub error_field: Option<String>,
+    /// bytes or blob: how read steps' contents are declared and made
+    #[arg(long)]
+    pub binary_as: Option<String>,
     /// JSON file: the events' payload schema ({"fields": […]})
     #[arg(long)]
     pub in_schema: PathBuf,
@@ -63,6 +67,7 @@ impl Args {
             ("timezone", &self.timezone),
             ("on_error", &self.on_error),
             ("error_field", &self.error_field),
+            ("binary_as", &self.binary_as),
         ] {
             if let Some(v) = value {
                 out.insert(key.into(), json!(v));
@@ -128,7 +133,7 @@ struct StepForm {
     #[serde(default)]
     exclude: Vec<String>,
     max_entries: Option<u64>,
-    /// write: the field written (BYTES or STRING).
+    /// write: the field written (BYTES, STRING or BLOB_REF).
     from: Option<String>,
     if_exists: Option<IfExists>,
 }
@@ -191,6 +196,8 @@ pub struct Settings {
     pub tz: TimeZone,
     pub on_error: OnError,
     pub error_field: String,
+    /// How read steps' contents are declared and made (not `as_text`).
+    pub binary_as: BinaryAs,
     pub in_schema: SchemaDefinition,
     /// The configured payload schemas, if set.
     pub schemas: Option<(SchemaDefinition, SchemaDefinition)>,
@@ -211,6 +218,7 @@ pub struct Form {
     timezone: Option<String>,
     on_error: Option<OnError>,
     error_field: Option<String>,
+    binary_as: Option<BinaryAs>,
     in_schema: Json,
     schemas: Option<Json>,
 }
@@ -310,7 +318,9 @@ impl StepForm {
             "write" => {
                 let from = match self.from.as_deref() {
                     None => {
-                        problems.push(format!("{at}.from: the field written (BYTES or STRING)"));
+                        problems.push(format!(
+                            "{at}.from: the field written (BYTES, STRING or BLOB_REF)"
+                        ));
                         None
                     }
                     Some(f) => DotPath::parse(f)
@@ -409,6 +419,7 @@ impl Form {
             tz,
             on_error: self.on_error.unwrap_or_default(),
             error_field,
+            binary_as: self.binary_as.unwrap_or_default(),
             in_schema: in_schema.expect("checked"),
             schemas,
         })
@@ -461,6 +472,7 @@ mod tests {
         let s = Form::parse(&base()).unwrap().check().unwrap();
         assert_eq!(s.on_error, OnError::Nack);
         assert_eq!(s.error_field, "file_error");
+        assert_eq!(s.binary_as, BinaryAs::Bytes);
         let StepOp::Read {
             as_text,
             max_bytes,

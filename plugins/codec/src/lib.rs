@@ -4,6 +4,7 @@
 //! (`bin/config.rs`, the node's payload schemas). Also the record streaming
 //! the file plugins read and write files with ([`stream`]).
 
+pub mod blobs;
 pub mod configure;
 pub mod engine;
 pub mod formats;

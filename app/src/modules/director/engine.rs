@@ -172,7 +172,8 @@ fn reload(scene_id: String) -> DirectorCommand {
 struct Owner {
     owned: watch::Receiver<std::collections::BTreeMap<String, i64>>,
     held: std::collections::BTreeMap<String, i64>,
-    changes: watch::Receiver<u64>,
+    /// The scenes the change log says changed.
+    changes: tokio::sync::broadcast::Receiver<crate::modules::cluster::SceneChange>,
     scenes: &'static SceneService,
     /// Each scene's (revision, enabled), as last read.
     known: HashMap<String, (i64, bool)>,
@@ -196,7 +197,7 @@ impl Owner {
         let mut owner = Self {
             owned,
             held: Default::default(),
-            changes: scenes.changes(),
+            changes: crate::modules::cluster::scene_changes(),
             scenes,
             known: HashMap::new(),
             slots: crate::modules::cluster::slots_watch(),
@@ -210,12 +211,14 @@ impl Owner {
         if let Some(replicas) = &mut owner.replicas {
             owner.replicas_seen = replicas.borrow_and_update().clone();
         }
-        owner.known = owner.versions().await.unwrap_or_default();
+        let held: Vec<String> = owner.owned.borrow().keys().cloned().collect();
+        owner.known = owner.versions(&held).await.unwrap_or_default();
         owner
     }
 
-    async fn versions(&self) -> Option<HashMap<String, (i64, bool)>> {
-        match self.scenes.scene_versions().await {
+    /// The revisions of these scenes (gone ones left out).
+    async fn versions(&self, ids: &[String]) -> Option<HashMap<String, (i64, bool)>> {
+        match self.scenes.scene_versions_of(ids).await {
             Ok(v) => Some(v),
             Err(e) => {
                 log::warn!("Director: couldn't read the scenes' revisions: {e}");
@@ -279,16 +282,33 @@ impl Owner {
                         return Some(ids);
                     }
                 }
-                r = self.changes.changed() => {
-                    r.ok()?;
-                    let Some(now) = self.versions().await else { continue };
-                    let ids: Vec<String> = self
-                        .held
-                        .keys()
-                        .filter(|id| now.get(*id) != self.known.get(*id))
-                        .cloned()
+                change = self.changes.recv() => {
+                    use crate::modules::cluster::SceneChange;
+                    use tokio::sync::broadcast::error::RecvError;
+                    // Only the scenes held here that changed are read again.
+                    let held: Vec<String> = match change {
+                        Ok(SceneChange::Some(ids)) => {
+                            self.held.keys().filter(|id| ids.contains(*id)).cloned().collect()
+                        }
+                        Ok(SceneChange::All) | Err(RecvError::Lagged(_)) => {
+                            self.held.keys().cloned().collect()
+                        }
+                        Err(RecvError::Closed) => return None,
+                    };
+                    if held.is_empty() {
+                        continue;
+                    }
+                    let Some(now) = self.versions(&held).await else { continue };
+                    let ids: Vec<String> = held
+                        .into_iter()
+                        .filter(|id| now.get(id) != self.known.get(id))
                         .collect();
-                    self.known = now;
+                    for id in &ids {
+                        match now.get(id) {
+                            Some(v) => self.known.insert(id.clone(), *v),
+                            None => self.known.remove(id),
+                        };
+                    }
                     if !ids.is_empty() {
                         return Some(ids);
                     }

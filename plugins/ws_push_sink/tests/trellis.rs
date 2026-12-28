@@ -216,6 +216,36 @@ async fn envelopes_replay_and_refusals() {
     run("buffered.test.toml", port, stimulus).await;
 }
 
+/// The event whose data came from a blob, read back by a client resuming
+/// from an id of another run (a gap, then the ring).
+async fn blob_checks(port: u16) -> Result<(), String> {
+    let mut ws = connect(port, "/ws/bin?after=old-0", &[TOKEN])
+        .await
+        .map_err(|s| format!("blob: {s}"))?;
+    let got: Vec<Value> = messages(&mut ws, Duration::from_millis(300))
+        .await
+        .iter()
+        .map(json)
+        .collect();
+    let data: Vec<&str> = got.iter().filter_map(|v| v["data"].as_str()).collect();
+    if data != ["from a blob"] {
+        return Err(format!("blob data: {got:?}"));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn data_from_blobs() {
+    let port = free_port();
+    let stimulus = move |_: StimulusCtx| {
+        Box::pin(async move {
+            blob_checks(port).await?;
+            Ok(None)
+        }) as Fired
+    };
+    run("blob.test.toml", port, stimulus).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn follows_the_plugin_protocol() {
     let target = target()

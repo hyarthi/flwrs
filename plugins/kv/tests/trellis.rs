@@ -117,13 +117,14 @@ async fn behaves_on_the_server() {
 async fn behaves_on_databases() {
     use flwrs_plugin_kit::sql::{mysql, postgres, testing::test_name};
     let mut servers = vec![];
-    if let Some(pg) = postgres::test_config() {
+    // (The test files name no pooler.)
+    if let Some(pg) = postgres::test_config().and_then(|c| c.direct()) {
         let schema = test_name();
         let cleanup = postgres::drop_later(&pg, &schema);
         servers.push(("postgres", pg.url.clone(), schema, cleanup));
     }
     for var in ["FLWRS_TEST_MYSQL", "FLWRS_TEST_MARIADB"] {
-        let Ok(url) = std::env::var(var) else {
+        let Ok(url) = std::env::var(format!("{var}_DIRECT")).or_else(|_| std::env::var(var)) else {
             continue;
         };
         let schema = test_name();

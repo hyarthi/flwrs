@@ -7,7 +7,9 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    match flwrs_plugin::rt::runtime(args.bootstrap.threads) {
+    // Blobs are read and made in place (`block_in_place`): at least two
+    // threads.
+    match flwrs_plugin::rt::runtime(args.bootstrap.threads.map(|n| if n == 1 { 2 } else { n })) {
         Ok(runtime) => runtime.block_on(run(args)),
         Err(e) => {
             eprintln!("Failed to start the runtime: {e}");
@@ -46,6 +48,7 @@ async fn run(args: Args) -> ExitCode {
         engine,
         input,
         output,
+        blobs: flwrs_crypto::blobs::Hub(Default::default()),
     };
     let mut runner = match TransformRunner::initialize(plugin, config).await {
         Ok(runner) => runner,
@@ -116,6 +119,17 @@ mod package_tests {
         assert_eq!(from_schema, from_cli);
     }
 
+    /// `binary_as` is the kit's property (with its place in the form).
+    #[test]
+    fn binary_as_is_the_kits() {
+        let mut property = json("schema/launch_args.json")["properties"]["binary_as"].clone();
+        property.as_object_mut().unwrap().remove("x-flwrs-order");
+        assert_eq!(
+            property,
+            flwrs_plugin_kit::binary::BinaryAs::schema_property()
+        );
+    }
+
     /// Settings valid by the schema are planned like the server plans them,
     /// parsed back by the plugin, configured and run; settings it refuses
     /// the schema refuses too.
@@ -149,7 +163,8 @@ mod package_tests {
                 {"op": "decode", "input": "data", "output": "raw", "encoding": "hex"}
             ],
             "keys": {"a": "secret", "b": {"hex": "11".repeat(32)}},
-            "on_error": "emit", "error_field": "problem", "max_output_bytes": 4096
+            "on_error": "emit", "error_field": "problem", "max_output_bytes": 4096,
+            "binary_as": "blob"
         });
         assert!(validator.is_valid(&args), "{:?}", errors(&args));
         let (configured, _) = flwrs_crypto::configure::configure(&args).unwrap();
@@ -175,6 +190,7 @@ mod package_tests {
         let form = Args::try_parse_from(argv).unwrap().form().unwrap();
         let settings = Form::parse(&form).unwrap().check().unwrap();
         assert_eq!(settings.max_output_bytes, 4096);
+        assert_eq!(settings.binary_as, flwrs_plugin_kit::binary::BinaryAs::Blob);
         assert_eq!(settings.steps.len(), 9);
         assert_eq!(settings.keys.as_ref().unwrap().0.len(), 2);
         let output = settings.schemas.clone().unwrap().1;
@@ -191,6 +207,7 @@ mod package_tests {
                 json!([{"op": "encode", "input": "data", "encoding": "bytes"}]),
             ),
             ("on_error", json!("retry")),
+            ("binary_as", json!("file")),
             ("max_output_bytes", json!(0)),
             ("keys", json!({"k": {"base64": "AA", "hex": "00"}})),
         ] {

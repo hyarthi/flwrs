@@ -1,17 +1,20 @@
 //! The SDK's `Sink`: each event becomes a record (its value encoded by the
 //! codec when one is set), acknowledged once the brokers have it (or its
 //! transaction committed). Records that can't be made are refused for
-//! good; a broker error that may pass is a retryable refusal.
+//! good; a broker error that may pass is a retryable refusal. A value
+//! given as a blob reference is read from the hub's store first.
 
 use crate::producer::{Failure, Writer};
 use crate::schema::record_of;
 use crate::settings::Settings;
 use flwrs_codec::engine::Engine;
+use flwrs_plugin::plugin::blob::Blobs;
 use flwrs_plugin::plugin::core::{InboundEvent, InitializeRequest};
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, SinkError};
 use flwrs_plugin::schema::payload::SchemaDefinition;
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
 use flwrs_plugin::sink::plugin::Sink;
+use flwrs_plugin_kit::binary::BinaryError;
 use flwrs_types::value::Value;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,6 +30,32 @@ pub struct KafkaSink {
     writer: Option<Writer>,
     /// Events the codec dropped (`on_error: drop`).
     dropped: AtomicU64,
+    /// Reads values given as blobs.
+    blobs: Blobs,
+}
+
+/// The payload with its `value` read, when it's a blob reference (a null
+/// value stays a tombstone).
+pub async fn with_value_read(payload: Value, blobs: &Blobs) -> Result<Value, SinkError> {
+    let Value::Object(mut fields) = payload else {
+        return Ok(payload);
+    };
+    for (key, value) in &mut fields {
+        if key == "value"
+            && let Value::Blob(blob) = value
+        {
+            let data = blobs.read(blob).await.map_err(|e| {
+                let BinaryError { message, retryable } = BinaryError::from(e);
+                let message = format!("value: {message}");
+                match retryable {
+                    true => SinkError::retryable(message),
+                    false => SinkError::new(message),
+                }
+            })?;
+            *value = Value::Bytes(data);
+        }
+    }
+    Ok(Value::Object(fields))
 }
 
 impl KafkaSink {
@@ -48,6 +77,7 @@ impl KafkaSink {
             transactional_id,
             writer: None,
             dropped: AtomicU64::new(0),
+            blobs: Blobs::new(),
         }
     }
 
@@ -91,10 +121,12 @@ impl Sink for KafkaSink {
                 self.transactional_id.clone(),
             ));
         }
-        Ok(InitializeRequest::new()
+        let request = InitializeRequest::new()
             .with_id(plugin_id)
             .with_version(VERSION.to_string())
-            .with_in_schema(self.in_schema.clone().into()))
+            .with_in_schema(self.in_schema.clone().into());
+        self.blobs = request.blobs();
+        Ok(request)
     }
 
     fn shutdown(&mut self) -> Result<(), ShutdownError> {
@@ -115,6 +147,7 @@ impl Sink for KafkaSink {
         let Some(payload) = self.encoded(&event).await? else {
             return Ok(());
         };
+        let payload = with_value_read(payload, &self.blobs).await?;
         let record = record_of(&payload, &self.settings).map_err(SinkError::new)?;
         let writer = self
             .writer
@@ -130,5 +163,42 @@ impl Sink for KafkaSink {
                     SinkError::new(message)
                 }
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flwrs_plugin::schema::payload::BlobRef;
+
+    #[test]
+    fn only_blob_values_are_read() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let blobs = Blobs::new();
+        let event = |value: Value| {
+            Value::Object(vec![
+                ("key".into(), Value::String("k".into())),
+                ("value".into(), value),
+            ])
+        };
+        rt.block_on(async {
+            for kept in [Value::Null, Value::Bytes(b"v".to_vec())] {
+                let payload = event(kept);
+                assert_eq!(
+                    with_value_read(payload.clone(), &blobs).await.unwrap(),
+                    payload
+                );
+            }
+            // Without a hub the blob can't be read: refused, not sent as is.
+            let blob = event(Value::Blob(BlobRef {
+                id: "b".into(),
+                size: 1,
+                ..Default::default()
+            }));
+            let e = with_value_read(blob, &blobs).await.unwrap_err();
+            assert!(e.to_string().starts_with("value: blob:"), "{e}");
+        });
     }
 }

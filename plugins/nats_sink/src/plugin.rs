@@ -21,10 +21,12 @@ impl Sink for NatsSink {
         plugin_id: String,
         _: LogLevel,
     ) -> Result<InitializeRequest, InitializeError> {
-        Ok(InitializeRequest::new()
+        let request = InitializeRequest::new()
             .with_id(plugin_id)
             .with_version(VERSION.to_string())
-            .with_in_schema(self.in_schema.clone().into()))
+            .with_in_schema(self.in_schema.clone().into());
+        self.engine.set_blobs(request.blobs());
+        Ok(request)
     }
 
     fn shutdown(&mut self) -> Result<(), ShutdownError> {

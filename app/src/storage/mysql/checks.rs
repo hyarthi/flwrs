@@ -1,7 +1,8 @@
 //! Stored checks, check keys and scene states (`CheckOps`).
 
 use crate::storage::{AttentionRow, CheckRow, PageQuery, StateCounts, StateRow, StoredCheck};
-use flwrs_core::mysql::mysql_async::{Conn, Row, Value};
+use flwrs_core::mysql::Conn;
+use flwrs_core::mysql::mysql_async::{Row, Value};
 
 use super::rows::{at, col};
 use super::{Result, all, exec, json_text, one, search_cond, v};
@@ -16,7 +17,7 @@ fn cut(key: &str) -> String {
 pub(super) async fn stale_checks(c: &mut Conn) -> Result<Vec<String>> {
     all(
         c,
-        "SELECT s.id FROM scenes s LEFT JOIN scene_checks c ON c.scene_id = s.id \
+        "SELECT s.id FROM ~.scenes s LEFT JOIN ~.scene_checks c ON c.scene_id = s.id \
          WHERE c.scene_id IS NULL OR c.revision <> s.revision OR c.enabled <> s.enabled \
          ORDER BY s.id",
         vec![],
@@ -26,13 +27,16 @@ pub(super) async fn stale_checks(c: &mut Conn) -> Result<Vec<String>> {
 }
 
 pub(super) async fn all_scene_ids(c: &mut Conn) -> Result<Vec<String>> {
-    all(c, "SELECT id FROM scenes ORDER BY id", vec![], |r| at(r, 0)).await
+    all(c, "SELECT id FROM ~.scenes ORDER BY id", vec![], |r| {
+        at(r, 0)
+    })
+    .await
 }
 
 pub(super) async fn check_keys(c: &mut Conn, scene_id: &str) -> Result<Vec<String>> {
     all(
         c,
-        "SELECT check_key FROM scene_check_keys WHERE scene_id = ? ORDER BY check_key",
+        "SELECT check_key FROM ~.scene_check_keys WHERE scene_id = ? ORDER BY check_key",
         vec![v(scene_id)],
         |r| at(r, 0),
     )
@@ -42,15 +46,15 @@ pub(super) async fn check_keys(c: &mut Conn, scene_id: &str) -> Result<Vec<Strin
 pub(super) async fn set_check_keys(c: &mut Conn, scene_id: &str, keys: &[String]) -> Result<()> {
     exec(
         c,
-        "DELETE FROM scene_check_keys WHERE scene_id = ?",
+        "DELETE FROM ~.scene_check_keys WHERE scene_id = ?",
         vec![v(scene_id)],
     )
     .await?;
     for key in keys {
         exec(
             c,
-            "INSERT IGNORE INTO scene_check_keys (scene_id, check_key) \
-             SELECT ?, ? FROM DUAL WHERE EXISTS (SELECT 1 FROM scenes WHERE id = ?)",
+            "INSERT IGNORE INTO ~.scene_check_keys (scene_id, check_key) \
+             SELECT ?, ? FROM DUAL WHERE EXISTS (SELECT 1 FROM ~.scenes WHERE id = ?)",
             vec![v(scene_id), v(cut(key)), v(scene_id)],
         )
         .await?;
@@ -79,7 +83,7 @@ pub(super) async fn scenes_with_keys(
         any.push("k.check_key LIKE ? ESCAPE '!'");
     }
     let sql = format!(
-        "SELECT DISTINCT k.scene_id FROM scene_check_keys k JOIN scenes s ON s.id = k.scene_id \
+        "SELECT DISTINCT k.scene_id FROM ~.scene_check_keys k JOIN ~.scenes s ON s.id = k.scene_id \
          WHERE k.scene_id <> ?{} AND ({}) ORDER BY k.scene_id",
         if enabled_only { " AND s.enabled" } else { "" },
         any.join(" OR ")
@@ -91,7 +95,7 @@ pub(super) async fn mark_checks_stale(c: &mut Conn, scene_ids: &[String]) -> Res
     for id in scene_ids {
         exec(
             c,
-            "UPDATE scene_checks SET revision = -1 WHERE scene_id = ?",
+            "UPDATE ~.scene_checks SET revision = -1 WHERE scene_id = ?",
             vec![v(id.as_str())],
         )
         .await?;
@@ -102,10 +106,10 @@ pub(super) async fn mark_checks_stale(c: &mut Conn, scene_ids: &[String]) -> Res
 pub(super) async fn put_check(c: &mut Conn, row: &CheckRow) -> Result<()> {
     exec(
         c,
-        "INSERT INTO scene_checks (scene_id, revision, enabled, problem_count, warning_count, \
+        "INSERT INTO ~.scene_checks (scene_id, revision, enabled, problem_count, warning_count, \
              problems, warnings, summary, mobility, check_time) \
          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(6) FROM DUAL \
-         WHERE EXISTS (SELECT 1 FROM scenes WHERE id = ?) \
+         WHERE EXISTS (SELECT 1 FROM ~.scenes WHERE id = ?) \
          ON DUPLICATE KEY UPDATE revision = VALUES(revision), enabled = VALUES(enabled), \
              problem_count = VALUES(problem_count), warning_count = VALUES(warning_count), \
              problems = VALUES(problems), warnings = VALUES(warnings), \
@@ -150,14 +154,53 @@ pub(super) fn stored_check(r: &Row) -> Result<Option<StoredCheck>> {
     })
 }
 
-pub(super) async fn put_state(c: &mut Conn, row: &StateRow) -> Result<()> {
-    exec(
+/// Two statements (affected rows count matched rows here, so an upsert
+/// that kept another's row can't be told from one that wrote): an update
+/// of a row it may take, else an insert of a missing one.
+pub(super) async fn put_state(
+    c: &mut Conn,
+    row: &StateRow,
+    alive: &Option<Vec<String>>,
+) -> Result<bool> {
+    let (cond, mut params) = match alive {
+        None => (String::new(), vec![]),
+        Some(ids) if ids.is_empty() => (String::new(), vec![]),
+        Some(ids) => (
+            format!(
+                " AND (instance_id = ? OR instance_id NOT IN ({}))",
+                vec!["?"; ids.len()].join(", ")
+            ),
+            std::iter::once(v(row.instance_id.as_str()))
+                .chain(ids.iter().map(|id| v(id.as_str())))
+                .collect(),
+        ),
+    };
+    let mut all_params = vec![
+        v(row.instance_id.as_str()),
+        v(row.state.as_str()),
+        v(row.level.clone()),
+        v(row.reason.clone()),
+        v(row.scene_id.as_str()),
+    ];
+    all_params.append(&mut params);
+    let updated = exec(
         c,
-        "INSERT INTO scene_states (scene_id, instance_id, state, level, reason, update_time) \
+        &format!(
+            "UPDATE ~.scene_states SET instance_id = ?, state = ?, level = ?, reason = ?, \
+                 update_time = UTC_TIMESTAMP(6) \
+             WHERE scene_id = ?{cond}"
+        ),
+        all_params,
+    )
+    .await?;
+    if updated > 0 {
+        return Ok(true);
+    }
+    let inserted = exec(
+        c,
+        "INSERT IGNORE INTO ~.scene_states (scene_id, instance_id, state, level, reason, update_time) \
          SELECT ?, ?, ?, ?, ?, UTC_TIMESTAMP(6) FROM DUAL \
-         WHERE EXISTS (SELECT 1 FROM scenes WHERE id = ?) \
-         ON DUPLICATE KEY UPDATE instance_id = VALUES(instance_id), state = VALUES(state), \
-             level = VALUES(level), reason = VALUES(reason), update_time = VALUES(update_time)",
+         WHERE EXISTS (SELECT 1 FROM ~.scenes WHERE id = ?)",
         vec![
             v(row.scene_id.as_str()),
             v(row.instance_id.as_str()),
@@ -168,17 +211,30 @@ pub(super) async fn put_state(c: &mut Conn, row: &StateRow) -> Result<()> {
         ],
     )
     .await?;
-    Ok(())
+    Ok(inserted > 0)
 }
 
 pub(super) async fn delete_state(c: &mut Conn, scene_id: &str, instance_id: &str) -> Result<()> {
     exec(
         c,
-        "DELETE FROM scene_states WHERE scene_id = ? AND instance_id = ?",
+        "DELETE FROM ~.scene_states WHERE scene_id = ? AND instance_id = ?",
         vec![v(scene_id), v(instance_id)],
     )
     .await?;
     Ok(())
+}
+
+pub(super) async fn states_of(c: &mut Conn, instance_id: &str) -> Result<Vec<StateRow>> {
+    all(c, "SELECT scene_id, instance_id, state, level, reason FROM ~.scene_states WHERE instance_id = ?", vec![v(instance_id)], |r| {
+        Ok(StateRow {
+            scene_id: at(r, 0)?,
+            instance_id: at(r, 1)?,
+            state: at(r, 2)?,
+            level: at(r, 3)?,
+            reason: at(r, 4)?,
+        })
+    })
+    .await
 }
 
 pub(super) async fn clear_states(c: &mut Conn, instance_id: Option<&str>) -> Result<()> {
@@ -186,12 +242,12 @@ pub(super) async fn clear_states(c: &mut Conn, instance_id: Option<&str>) -> Res
         Some(id) => {
             exec(
                 c,
-                "DELETE FROM scene_states WHERE instance_id = ?",
+                "DELETE FROM ~.scene_states WHERE instance_id = ?",
                 vec![v(id)],
             )
             .await?
         }
-        None => exec(c, "DELETE FROM scene_states", vec![]).await?,
+        None => exec(c, "DELETE FROM ~.scene_states", vec![]).await?,
     };
     Ok(())
 }
@@ -216,7 +272,7 @@ pub(super) async fn state_counts(c: &mut Conn, alive: Option<Vec<String>>) -> Re
     };
     let sql = format!(
         "SELECT COUNT(*), {}, {}, {}, {}, {} \
-         FROM scenes s LEFT JOIN scene_states st ON st.scene_id = s.id AND {live}",
+         FROM ~.scenes s LEFT JOIN ~.scene_states st ON st.scene_id = s.id AND {live}",
         sum("st.state = 'RUNNING'"),
         sum("st.state = 'WAITING'"),
         sum("st.state = 'FAILED'"),
@@ -246,18 +302,18 @@ fn attention_rows(alive: &Option<Vec<String>>, values: &mut Vec<Value>) -> Strin
         "SELECT c.scene_id, s.\"name\" AS scene_name, \
              CASE WHEN s.enabled THEN 'danger' ELSE 'warn' END AS level, \
              c.summary AS reason, CAST(NULL AS CHAR) AS instance_id \
-           FROM scene_checks c JOIN scenes s ON s.id = c.scene_id WHERE c.problem_count > 0 \
+           FROM ~.scene_checks c JOIN ~.scenes s ON s.id = c.scene_id WHERE c.problem_count > 0 \
          UNION ALL \
          SELECT st.scene_id, s.\"name\", st.level, st.reason, st.instance_id \
-           FROM scene_states st JOIN scenes s ON s.id = st.scene_id \
+           FROM ~.scene_states st JOIN ~.scenes s ON s.id = st.scene_id \
            WHERE st.level IS NOT NULL AND {live} \
          UNION ALL \
          SELECT st.scene_id, s.\"name\", 'warn', 'no recent report from its instance', st.instance_id \
-           FROM scene_states st JOIN scenes s ON s.id = st.scene_id \
+           FROM ~.scene_states st JOIN ~.scenes s ON s.id = st.scene_id \
            WHERE s.enabled AND NOT ({live_again}) \
          UNION ALL \
-         SELECT s.id, s.\"name\", 'warn', 'enabled, but not running', NULL FROM scenes s \
-           WHERE s.enabled AND NOT EXISTS (SELECT 1 FROM scene_states st WHERE st.scene_id = s.id)"
+         SELECT s.id, s.\"name\", 'warn', 'enabled, but not running', NULL FROM ~.scenes s \
+           WHERE s.enabled AND NOT EXISTS (SELECT 1 FROM ~.scene_states st WHERE st.scene_id = s.id)"
     )
 }
 

@@ -35,7 +35,8 @@ struct Db {
 
 impl Db {
     async fn new() -> Option<Db> {
-        let Some(config) = test_config() else {
+        // (The test files name no pooler.)
+        let Some(config) = test_config().and_then(|c| c.direct()) else {
             eprintln!("FLWRS_TEST_POSTGRES isn't set: skipped");
             return None;
         };
@@ -288,13 +289,13 @@ async fn keeps_its_cursor_on_the_server() {
 async fn keeps_its_cursor_in_a_database() {
     use flwrs_plugin_kit::sql::{mysql, postgres, testing::test_name};
     let mut servers = vec![];
-    if let Some(pg) = postgres::test_config() {
+    if let Some(pg) = postgres::test_config().and_then(|c| c.direct()) {
         let schema = test_name();
         let cleanup = postgres::drop_later(&pg, &schema);
         servers.push(("postgres", pg.url.clone(), schema, cleanup));
     }
     for var in ["FLWRS_TEST_MYSQL", "FLWRS_TEST_MARIADB"] {
-        let Ok(url) = std::env::var(var) else {
+        let Ok(url) = std::env::var(format!("{var}_DIRECT")).or_else(|_| std::env::var(var)) else {
             continue;
         };
         let schema = test_name();

@@ -89,7 +89,9 @@ pub fn drop_topics_later(store: &KafkaStore, prefix: &str) -> crate::testing::Cl
                 .filter(|g| g.strip_prefix("flwrs-").is_some_and(gone))
                 .collect();
             if !groups.is_empty() {
-                let _ = admin.delete_consumer_groups(groups, Default::default()).await;
+                let _ = admin
+                    .delete_consumer_groups(groups, Default::default())
+                    .await;
             }
         }
         let Ok(topics) = admin.list_topics(Default::default()).await else {

@@ -81,6 +81,15 @@ pub fn shape(value: Value, def: &FieldDefinition, how: &Shaping) -> Result<Value
             Value::String(s) => parse_datetime(&s).map(Value::DateTime),
             other => Err(mismatch(&other)),
         },
+        // A reference in its JSON form (a document naming a blob).
+        FieldType::BlobRef => match value {
+            Value::Blob(_) => Ok(value),
+            Value::Object(_) => {
+                let json = crate::json::to_json(&value)?;
+                crate::value::blob_from_json(&json).map(Value::Blob)
+            }
+            other => Err(mismatch(&other)),
+        },
         FieldType::Bytes => match value {
             Value::Bytes(_) => Ok(value),
             Value::String(s) => match how.bytes {

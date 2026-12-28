@@ -321,6 +321,8 @@ impl Runtime {
             Value::F32(n) => mlua::Value::Number(f64::from(*n)),
             Value::F64(n) => mlua::Value::Number(*n),
             Value::DateTime(t) => mlua::Value::Integer(epoch_ms(t)),
+            // A reference as its JSON form: {blob = {id, size, sha256, content_type}}.
+            Value::Blob(r) => self.to_lua(&blob_value(r))?,
             Value::Array(items) => self.array_to_lua(items)?,
             // A packed array is a plain Lua sequence of numbers.
             Value::Packed(p) => self.array_to_lua(&p.to_values())?,
@@ -563,6 +565,12 @@ fn lossless(value: mlua::Value) -> Result<Value, String> {
     })
 }
 
+/// A blob reference as the value tree of its JSON form.
+fn blob_value(r: &flwrs_plugin::schema::payload::BlobRef) -> Value {
+    crate::json::decode(crate::value::blob_json(r).to_string().as_bytes(), None)
+        .unwrap_or(Value::Null)
+}
+
 /// A value as ordinary Lua values (writable tables).
 pub fn plain_lua(lua: &Lua, value: &Value) -> mlua::Result<mlua::Value> {
     Ok(match value {
@@ -579,6 +587,7 @@ pub fn plain_lua(lua: &Lua, value: &Value) -> mlua::Result<mlua::Value> {
         Value::F32(n) => mlua::Value::Number(f64::from(*n)),
         Value::F64(n) => mlua::Value::Number(*n),
         Value::DateTime(t) => mlua::Value::Integer(epoch_ms(t)),
+        Value::Blob(r) => plain_lua(lua, &blob_value(r))?,
         Value::Array(items) => {
             let t = lua.create_table()?;
             for (i, item) in items.iter().enumerate() {
@@ -764,6 +773,11 @@ fn table_value(table: Table, def: Option<&FieldDefinition>) -> Result<Value, Str
                 items.push(from_lua(item, None).map_err(|e| format!("[{}]: {e}", i - 1))?);
             }
             value::Packed::from_values(packed, items).map(Value::Packed)
+        }
+        // Its JSON form, {blob = {id = …, …}}: a script passing a reference on.
+        Some(FieldType::BlobRef) => {
+            let json = crate::json::to_json(&table_value(table, None)?)?;
+            value::blob_from_json(&json).map(Value::Blob)
         }
         Some(other) => Err(format!("a table can't be a {}", other.as_str_name())),
         None => {

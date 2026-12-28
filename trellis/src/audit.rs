@@ -93,6 +93,10 @@ pub const CASES: &[(&str, &str)] = &[
         "a node keeping its state on the server offers STATE; a plugin sends no state request while the hub hasn't enabled it",
     ),
     (
+        "blob-ref",
+        "with BLOB_REF: an event sent as a blob is read through the hub and answered (ACK, or a NACK after reading it); passes for plugins without it, and for sources",
+    ),
+    (
         "slots",
         "with SLOTS: a release of claimed slots is answered with SLOT_RELEASED and its request id (passes for plugins without it)",
     ),
@@ -178,6 +182,7 @@ impl Audit {
             "event-log" => crate::audit_event_log::event_log(&mut fixture).await,
             "state" => state(&mut fixture).await,
             "slots" => slots(&mut fixture).await,
+            "blob-ref" => blob_ref(&mut fixture).await,
             other => Err(format!("unknown case {other}")),
         };
         fixture.stop().await;
@@ -188,6 +193,76 @@ impl Audit {
 pub(crate) type CaseResultInner = Result<Outcome, String>;
 
 // --- the cases ---
+
+/// With `BLOB_REF`: a consumer gets an event as a blob, reads it through the
+/// hub (`BLOB_READ`) and answers it: an ACK (with `ACKS`), a transform's
+/// outputs tied to it, or a NACK once it has read it (its contents may not
+/// suit the plugin).
+async fn blob_ref(f: &mut Fixture) -> CaseResultInner {
+    let (mut conn, init, negotiated) = f.accepted().await?;
+    if !init.capabilities.contains(&(Capability::BlobRef as i32)) || !f.target.consumes() {
+        return Ok(Outcome::Pass);
+    }
+    if negotiated.credits {
+        conn.writer
+            .send(&Credit {
+                events: 10,
+                bytes: 0,
+            })
+            .await?;
+    }
+    let schema = f.target.in_schema.clone().unwrap_or_default();
+    let seq = conn
+        .writer
+        .send_blob_event(sample_payload(&schema), "audit-blob", &f.blobs)
+        .await?;
+    let reads = || f.blobs.lock().reads;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let frame = match conn.reader.next(left).await {
+            Err(_) => break,
+            Ok(None) => return Err("the plugin closed the connection".into()),
+            Ok(Some(frame)) => frame,
+        };
+        match frame.code() {
+            MsgCode::Ack => {
+                let ack = crate::hub::decode::<Ack>(&frame)?;
+                if ack.seqs.contains(&seq) {
+                    if reads() == 0 {
+                        return Err("acked the blob event without reading its blob".into());
+                    }
+                    return Ok(Outcome::Pass);
+                }
+            }
+            MsgCode::Nack => {
+                let nack = crate::hub::decode::<Nack>(&frame)?;
+                if nack.seq == seq {
+                    // Refusing what's in it is fine (the sample payload may
+                    // not suit the plugin); refusing it unread isn't.
+                    if reads() == 0 {
+                        return Err(format!(
+                            "refused the blob event without reading its blob: {}",
+                            nack.reason
+                        ));
+                    }
+                    return Ok(Outcome::Pass);
+                }
+            }
+            _ => {}
+        }
+    }
+    if reads() == 0 {
+        return Err("never read the blob of an event sent as one".into());
+    }
+    if negotiated.acks {
+        return Err("no answer to the blob event within 5 s".into());
+    }
+    Ok(Outcome::Pass)
+}
 
 /// With `SLOTS`: the hub claims slots, then releases some; the plugin lets
 /// them go and answers with the release's request id (no other answer).

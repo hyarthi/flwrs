@@ -63,6 +63,14 @@ async fn writes_a_file_per_event() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn writes_blobs() {
+    let dir = tempfile::tempdir().unwrap();
+    run("blob.test.toml", dir.path()).await;
+    assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), b"hello");
+    assert_eq!(std::fs::read(dir.path().join("b.bin")).unwrap(), [0, 255]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn writes_objects_to_s3() {
     use flwrs_plugin_kit::storage::s3_test_server::{S3TestServer, SECRET_KEY};
     let dir = tempfile::tempdir().unwrap();
@@ -94,9 +102,15 @@ async fn writes_batches() {
 #[tokio::test(flavor = "multi_thread")]
 async fn configures() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/trellis");
-    for file in ["sample.configure.toml", "unknown.configure.toml"] {
+    for file in [
+        "sample.configure.toml",
+        "unknown.configure.toml",
+        "blob.configure.toml",
+    ] {
         // FLWRS_UPDATE=1 writes the expected values anew.
-        let mut tester = Tester::new(target()).update(std::env::var_os("FLWRS_UPDATE").is_some());
+        let mut tester = Tester::new(target())
+            .update(std::env::var_os("FLWRS_UPDATE").is_some())
+            .var("dir", "out");
         let result = tester.run_file(&dir.join(file)).await;
         assert_eq!(
             result.outcome,

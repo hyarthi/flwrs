@@ -7,6 +7,7 @@ use clap::Parser;
 use flwrs_plugin::cli::{Bootstrap, read_json};
 use flwrs_plugin::schema::payload::SchemaDefinition;
 use flwrs_plugin::schema::rules;
+use flwrs_plugin_kit::binary::BinaryAs;
 use flwrs_types::path::Path as DotPath;
 use serde::Deserialize;
 use serde_json::{Map, Value as Json, json};
@@ -46,6 +47,9 @@ pub struct Args {
     /// Most bytes a decompressed or decrypted value may have
     #[arg(long)]
     pub max_output_bytes: Option<u64>,
+    /// bytes or blob: how the steps' byte outputs are declared and made
+    #[arg(long)]
+    pub binary_as: Option<String>,
     /// JSON file: the node's payload schemas, {"in": …, "out": …} (configured)
     #[arg(long)]
     pub schemas: Option<PathBuf>,
@@ -62,6 +66,9 @@ impl Args {
         }
         if let Some(n) = self.max_output_bytes {
             out.insert("max_output_bytes".into(), json!(n));
+        }
+        if let Some(b) = &self.binary_as {
+            out.insert("binary_as".into(), json!(b));
         }
         let mut file = |key: &str, path: Option<&PathBuf>| {
             if let Some(path) = path {
@@ -175,7 +182,7 @@ impl Op {
         }
     }
 
-    /// Whether its input is a document (BYTES or STRING) to be read back,
+    /// Whether its input is a document (BYTES, STRING or BLOB_REF) to be read back,
     /// rather than any value.
     pub fn reads_document(self) -> bool {
         matches!(self, Op::Decrypt | Op::Decompress | Op::Decode)
@@ -355,6 +362,8 @@ pub struct Settings {
     pub on_error: OnError,
     pub error_field: String,
     pub max_output_bytes: usize,
+    /// How byte outputs (and the default input field) are declared and made.
+    pub binary_as: BinaryAs,
     /// The configured payload schemas, if set.
     pub schemas: Option<(SchemaDefinition, SchemaDefinition)>,
 }
@@ -370,6 +379,7 @@ pub struct Form {
     on_error: Option<OnError>,
     error_field: Option<String>,
     max_output_bytes: Option<u64>,
+    binary_as: Option<BinaryAs>,
     schemas: Option<Json>,
 }
 
@@ -398,8 +408,9 @@ impl Form {
                 }
             }
         }
+        let binary_as = self.binary_as.unwrap_or_default();
         let in_schema = match &self.in_schema {
-            None => default_in_schema(),
+            None => default_in_schema(binary_as),
             Some(json) => schema_of("in_schema", json, &mut problems).unwrap_or_default(),
         };
         let keys = self.keys.as_ref().map(|k| keys(k, &mut problems));
@@ -438,14 +449,20 @@ impl Form {
             on_error: self.on_error.unwrap_or(OnError::Nack),
             error_field,
             max_output_bytes,
+            binary_as,
             schemas,
         })
     }
 }
 
-/// A BYTES field `data`: what most sources' bodies are.
-pub fn default_in_schema() -> SchemaDefinition {
-    rules::parse_json(r#"{"fields": [{"key": "data", "type": "BYTES"}]}"#).expect("valid")
+/// A field `data`: what most sources' bodies are, BYTES or (`binary_as:
+/// blob`) a BLOB_REF.
+pub fn default_in_schema(binary_as: BinaryAs) -> SchemaDefinition {
+    let t = binary_as.field_type().as_str_name();
+    rules::parse_json(&format!(
+        r#"{{"fields": [{{"key": "data", "type": "{t}"}}]}}"#
+    ))
+    .expect("valid")
 }
 
 fn schema_of(name: &str, json: &Json, problems: &mut Vec<String>) -> Option<SchemaDefinition> {
@@ -566,7 +583,7 @@ fn step(raw: &Json) -> Result<Step, Vec<String>> {
         (Some(i), None) => match input_of(i) {
             Ok(Input::Whole) if op.reads_document() => {
                 errors.push(format!(
-                    "input: {} reads a field (BYTES or STRING), not the whole payload",
+                    "input: {} reads a field (BYTES, STRING or BLOB_REF), not the whole payload",
                     op.name()
                 ));
                 vec![]
@@ -774,7 +791,21 @@ mod tests {
         assert_eq!(s.steps[2].output.as_deref(), Some("valid"));
         assert_eq!(s.steps[3].encoding, Encoding::Bytes);
         assert_eq!(s.steps[4].encoding, Encoding::Base64);
-        assert_eq!(s.in_schema, default_in_schema());
+        assert_eq!(s.in_schema, default_in_schema(BinaryAs::Bytes));
+        let blob =
+            Form::parse(&json!({"steps": [{"op": "hash", "input": "data"}], "binary_as": "blob"}))
+                .unwrap()
+                .check()
+                .unwrap();
+        assert_eq!(blob.binary_as, BinaryAs::Blob);
+        assert_eq!(
+            blob.in_schema.fields[0].r#type(),
+            BinaryAs::Blob.field_type()
+        );
+        assert!(
+            Form::parse(&json!({"steps": [], "binary_as": "file"})).is_err(),
+            "an unknown binary_as"
+        );
         assert_eq!(s.max_output_bytes, DEFAULT_MAX_OUTPUT_BYTES);
     }
 
@@ -795,7 +826,7 @@ mod tests {
             "steps[0] (hash): encoding: number is for crc32, xxh64 and xxh3_64",
             "steps[1] (hmac): level: not a setting of hmac",
             "steps[1] (hmac): key: missing (a key id)",
-            "steps[2] (decrypt): input: decrypt reads a field (BYTES or STRING), not the whole payload",
+            "steps[2] (decrypt): input: decrypt reads a field (BYTES, STRING or BLOB_REF), not the whole payload",
             "steps[3] (compress): level: Lz4 has no levels",
             "steps[4] (verify): message[0]: one of field or text",
             "steps[4] (verify): signature: missing (the field holding it)",

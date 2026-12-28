@@ -146,9 +146,8 @@
   }
 
   .actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: var(--space-1);
+    text-align: right;
+    white-space: nowrap;
   }
 
   ul {

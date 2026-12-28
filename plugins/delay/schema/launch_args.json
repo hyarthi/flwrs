@@ -218,6 +218,13 @@
                       "type": "integer",
                       "x-flwrs-advanced": true
                     },
+                    "pooler": {
+                      "default": false,
+                      "description": "The URL is a pooler's that lends connections per transaction (PgBouncer 1.21 or newer, pool_mode = transaction, max_prepared_statements above 0): the plugin then keeps the statement timeout itself (cancelling what runs longer). Worth it with many nodes on one server; a few do better without.",
+                      "title": "Through a pooler",
+                      "type": "boolean",
+                      "x-flwrs-advanced": true
+                    },
                     "statement_timeout_ms": {
                       "default": 30000,
                       "description": "The longest a statement may run (0: no limit). A statement that runs longer is cancelled by the server and tried again.",
@@ -269,6 +276,13 @@
                       "minimum": 1,
                       "title": "Connections",
                       "type": "integer",
+                      "x-flwrs-advanced": true
+                    },
+                    "pooler": {
+                      "default": false,
+                      "description": "The URL is ProxySQL's: the plugin then keeps the statement timeout itself (every statement, not only SELECTs), so ProxySQL can share its connections. Worth it with many nodes on one server; a few do better without.",
+                      "title": "Through a pooler",
+                      "type": "boolean",
                       "x-flwrs-advanced": true
                     },
                     "statement_timeout_ms": {

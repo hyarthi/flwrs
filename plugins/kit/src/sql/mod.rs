@@ -114,7 +114,7 @@ pub enum TlsMode {
 }
 
 /// A Postgres server.
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct PostgresConfig {
     /// `postgres://user@host:port/database?…` or libpq's `key=value` form.
@@ -130,6 +130,41 @@ pub struct PostgresConfig {
     pub statement_timeout_ms: Option<u64>,
     /// Default "flwrs".
     pub application_name: Option<String>,
+    /// `url` goes through a pooler that lends connections per transaction
+    /// (PgBouncer, ProxySQL): nothing is set at start-up that it refuses,
+    /// and the plugin keeps the statement timeout itself.
+    #[serde(default)]
+    pub pooler: bool,
+    /// With `pooler`: the server itself, for what needs a session of its
+    /// own (notifications, the change stream).
+    pub direct_url: Option<String>,
+}
+
+impl PostgresConfig {
+    /// Tests: as a node's `connection` setting (plain TCP).
+    #[doc(hidden)]
+    pub fn test_json(&self) -> serde_json::Value {
+        let mut v = serde_json::json!({"type": "postgres", "url": self.url, "tls": "disable"});
+        if self.pooler {
+            v["pooler"] = true.into();
+            v["direct_url"] = self.direct_url.clone().into();
+        }
+        v
+    }
+
+    /// The server itself: `direct_url` behind a pooler, else `url`. `None`:
+    /// behind a pooler, and `direct_url` isn't set.
+    pub fn direct(&self) -> Option<Self> {
+        if !self.pooler {
+            return Some(self.clone());
+        }
+        Some(PostgresConfig {
+            url: self.direct_url.clone()?,
+            pooler: false,
+            direct_url: None,
+            ..self.clone()
+        })
+    }
 }
 
 /// A SQLite database file.
@@ -155,7 +190,7 @@ pub struct SqliteConfig {
 }
 
 /// A MySQL or MariaDB server.
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct MysqlConfig {
     /// `mysql://user@host:3306/database`. The password goes in the
@@ -170,6 +205,41 @@ pub struct MysqlConfig {
     /// The longest a statement may run (default 30 000; 0: no limit;
     /// MySQL bounds only `SELECT`s, MariaDB every statement).
     pub statement_timeout_ms: Option<u64>,
+    /// `url` goes through a pooler that lends connections per transaction
+    /// (PgBouncer, ProxySQL): nothing is set at start-up that it refuses,
+    /// and the plugin keeps the statement timeout itself.
+    #[serde(default)]
+    pub pooler: bool,
+    /// With `pooler`: the server itself, for what needs a session of its
+    /// own (notifications, the change stream).
+    pub direct_url: Option<String>,
+}
+
+impl MysqlConfig {
+    /// Tests: as a node's `connection` setting (plain TCP).
+    #[doc(hidden)]
+    pub fn test_json(&self) -> serde_json::Value {
+        let mut v = serde_json::json!({"type": "mysql", "url": self.url, "tls": "disable"});
+        if self.pooler {
+            v["pooler"] = true.into();
+            v["direct_url"] = self.direct_url.clone().into();
+        }
+        v
+    }
+
+    /// The server itself: `direct_url` behind a pooler, else `url`. `None`:
+    /// behind a pooler, and `direct_url` isn't set.
+    pub fn direct(&self) -> Option<Self> {
+        if !self.pooler {
+            return Some(self.clone());
+        }
+        Some(MysqlConfig {
+            url: self.direct_url.clone()?,
+            pooler: false,
+            direct_url: None,
+            ..self.clone()
+        })
+    }
 }
 
 /// Where the database is, tagged by `type`.
@@ -223,6 +293,73 @@ impl Credentials {
     }
 }
 
+fn direct_problem(pooler: bool, direct_url: &Option<String>) -> Option<String> {
+    (!pooler && direct_url.is_some())
+        .then(|| "connection.direct_url: only with pooler (url is the server itself)".into())
+}
+
+/// What to say when something needs the server itself and the connection
+/// only names a pooler.
+pub fn needs_direct(what: &str) -> String {
+    format!(
+        "{what} needs a session of its own, which a pooler doesn't give: set connection.direct_url (the server itself)"
+    )
+}
+
+/// The error of a statement stopped after `limit` (behind a pooler, where
+/// the server isn't told the timeout).
+#[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+pub(crate) fn timed_out(limit: std::time::Duration) -> SqlError {
+    SqlError::retryable(format!(
+        "the statement ran longer than statement_timeout_ms ({} ms): cancelled",
+        limit.as_millis()
+    ))
+}
+
+/// How long a stopped statement has to end.
+#[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+pub(crate) const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A connection's work held to the statement timeout, where the pool keeps
+/// it itself (`pooler`); as long as it takes otherwise. `$statements`: how
+/// many it runs, each allowed the timeout. Past it, the server is told to
+/// stop the statement, and how it ended decides: done after all is done
+/// (never tried again as if it weren't). The connection isn't used again (a
+/// late stop must not hit its next statement).
+#[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+macro_rules! bounded {
+    ($db:expr, $statements:expr, |$c:ident| $work:expr) => {{
+        #[allow(unused_mut)]
+        let mut $c = $db.lease().await?;
+        match $db.own_timeout() {
+            None => $work.await,
+            Some(limit) => {
+                let limit =
+                    limit.saturating_mul(u32::try_from($statements).unwrap_or(u32::MAX).max(1));
+                let watch = $db.watch(&$c);
+                let (done, stopped) = {
+                    let mut work = std::pin::pin!($work);
+                    match tokio::time::timeout(limit, &mut work).await {
+                        Ok(done) => (Some(done), false),
+                        Err(_) => {
+                            let wait = $crate::sql::STOP_WAIT;
+                            let _ = tokio::time::timeout(wait, watch.stop()).await;
+                            let done = tokio::time::timeout(wait, &mut work).await;
+                            (done.ok().filter(|d| d.is_ok()), true)
+                        }
+                    }
+                };
+                if stopped {
+                    $db.close($c).await;
+                }
+                done.unwrap_or_else(|| Err($crate::sql::timed_out(limit).into()))
+            }
+        }
+    }};
+}
+#[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+pub(crate) use bounded;
+
 impl ConnectionConfig {
     /// Every problem with the settings.
     pub fn check(&self) -> Vec<String> {
@@ -241,9 +378,25 @@ impl ConnectionConfig {
                 if pg.connect_timeout_ms == Some(0) {
                     problems.push("connection.connect_timeout_ms: at least 1".into());
                 }
+                problems.extend(direct_problem(pg.pooler, &pg.direct_url));
                 #[cfg(feature = "sql-postgres")]
-                if let Err(e) = pg.url.parse::<tokio_postgres::Config>() {
-                    problems.push(format!("connection.url: {e}"));
+                if pg.pooler
+                    && let Ok(c) = pg.url.parse::<tokio_postgres::Config>()
+                    && c.get_options().is_some()
+                {
+                    problems.push(
+                        "connection.url: no options behind a pooler: its server connections are shared, so a search path would reach other clients (name tables with their schema, or set the role's search_path)"
+                            .into(),
+                    );
+                }
+                #[cfg(feature = "sql-postgres")]
+                for (key, url) in [
+                    ("url", Some(&pg.url)),
+                    ("direct_url", pg.direct_url.as_ref()),
+                ] {
+                    if let Some(Err(e)) = url.map(|u| u.parse::<tokio_postgres::Config>()) {
+                        problems.push(format!("connection.{key}: {e}"));
+                    }
                 }
             }
             ConnectionConfig::Mysql(my) => {
@@ -260,6 +413,12 @@ impl ConnectionConfig {
                 }
                 if my.connect_timeout_ms == Some(0) {
                     problems.push("connection.connect_timeout_ms: at least 1".into());
+                }
+                problems.extend(direct_problem(my.pooler, &my.direct_url));
+                if let Some(url) = &my.direct_url
+                    && !url.starts_with("mysql://")
+                {
+                    problems.push("connection.direct_url: mysql://user@host:3306/database".into());
                 }
                 #[cfg(feature = "sql-mysql")]
                 if my.url.starts_with("mysql://")

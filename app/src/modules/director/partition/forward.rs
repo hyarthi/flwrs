@@ -345,7 +345,7 @@ async fn run_connection(
 
 /// One message as records of up to [`CHUNK`] bytes, each led by a byte
 /// saying whether more follow.
-async fn send_message(
+pub(crate) async fn send_message(
     seal: &mut Sealing,
     to: &mut (impl AsyncWrite + Unpin),
     message: &[u8],
@@ -364,7 +364,7 @@ async fn send_message(
 }
 
 /// The next message; `None` at a clean end.
-async fn receive_message(
+pub(crate) async fn receive_message(
     open: &mut Opening,
     from: &mut (impl AsyncRead + Unpin),
 ) -> io::Result<Option<Vec<u8>>> {

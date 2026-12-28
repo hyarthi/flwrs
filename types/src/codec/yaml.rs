@@ -89,6 +89,10 @@ mod imp {
             Value::F64(n) => Y::Number((*n).into()),
             Value::DateTime(t) => Y::String(datetime_text(t)?),
             Value::Bytes(b) => Y::String(BASE64.encode(b)),
+            Value::Blob(r) => to_yaml(
+                &crate::json::decode(crate::value::blob_json(r).to_string().as_bytes(), None)?,
+                depth + 1,
+            )?,
             Value::Array(items) => Y::Sequence(
                 items
                     .iter()

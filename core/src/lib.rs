@@ -9,6 +9,8 @@ pub mod logging;
 pub mod mysql;
 #[cfg(feature = "nats")]
 pub mod nats;
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub mod pools;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 pub mod registry;

@@ -27,6 +27,7 @@
 pub mod audit;
 mod audit_event_log;
 pub mod bench;
+mod blobs;
 pub mod cli;
 pub mod config;
 pub mod configure_test;

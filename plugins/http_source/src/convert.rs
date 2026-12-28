@@ -6,6 +6,7 @@
 use crate::spec::{Api, Location, MediaKind, Operation};
 use flwrs_plugin::schema::payload::field_type::Enum as FieldType;
 use flwrs_plugin::schema::payload::{FieldDefinition, SchemaDefinition};
+use flwrs_plugin_kit::binary::BinaryAs;
 pub use flwrs_plugin_kit::schema::convert;
 use flwrs_plugin_kit::schema::{field, same_shape};
 use serde_json::Value;
@@ -22,8 +23,14 @@ fn string_map(key: &str, element: FieldDefinition) -> FieldDefinition {
     }
 }
 
-/// The fields every event has.
+/// The fields every event has, the body as bytes.
 pub fn common_fields() -> Vec<FieldDefinition> {
+    common_fields_as(BinaryAs::Bytes)
+}
+
+/// The fields every event has, the body (as sent) declared as `binary_as`
+/// says: BYTES, or BLOB_REF (a reference to the hub's blob store).
+pub fn common_fields_as(binary_as: BinaryAs) -> Vec<FieldDefinition> {
     let strings = FieldDefinition {
         nested_type_definition: Some(Box::new(field("", FieldType::String))),
         ..field("", FieldType::Array)
@@ -49,7 +56,7 @@ pub fn common_fields() -> Vec<FieldDefinition> {
             field("content_type", FieldType::String),
             "The body's media type",
         ),
-        described(field("body", FieldType::Bytes), "The body, as sent"),
+        described(field("body", binary_as.field_type()), "The body, as sent"),
         described(
             field("remote_addr", FieldType::String),
             "The client's address",
@@ -69,9 +76,17 @@ pub fn common_fields() -> Vec<FieldDefinition> {
     ]
 }
 
-/// The node's out schema.
+/// The node's out schema, the body as bytes.
 pub fn out_schema(api: Option<&Api>) -> Result<SchemaDefinition, Vec<String>> {
-    let mut fields = common_fields();
+    out_schema_as(api, BinaryAs::Bytes)
+}
+
+/// The node's out schema, the body (as sent) declared as `binary_as` says.
+pub fn out_schema_as(
+    api: Option<&Api>,
+    binary_as: BinaryAs,
+) -> Result<SchemaDefinition, Vec<String>> {
+    let mut fields = common_fields_as(binary_as);
     let Some(api) = api else {
         return Ok(SchemaDefinition { fields });
     };
@@ -340,6 +355,21 @@ mod tests {
         });
         let schema = out_schema(Some(&api(doc))).unwrap();
         assert_eq!(schema.fields.len(), common_fields().len());
+    }
+
+    #[test]
+    fn the_body_may_be_a_blob() {
+        let body = |binary_as| {
+            out_schema_as(None, binary_as)
+                .unwrap()
+                .fields
+                .into_iter()
+                .find(|f| f.key == "body")
+                .unwrap()
+                .r#type()
+        };
+        assert_eq!(body(BinaryAs::Bytes), FieldType::Bytes);
+        assert_eq!(body(BinaryAs::Blob), FieldType::BlobRef);
     }
 
     #[test]

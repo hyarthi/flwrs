@@ -58,21 +58,32 @@ impl Machines {
         Self(request.get("machines").and_then(Value::as_array).cloned())
     }
 
-    /// The most cores a machine has, and how many machines there are.
-    fn cores(&self) -> Option<(u64, usize)> {
+    /// How many machines an entry stands for (machines alike are told once).
+    fn count(machine: &Value) -> u64 {
+        machine.get("count").and_then(Value::as_u64).unwrap_or(1)
+    }
+
+    fn is_here(machine: &Value) -> bool {
+        machine.get("here").and_then(Value::as_bool) == Some(true)
+    }
+
+    /// The most cores a machine has, and whether that's about this machine
+    /// alone.
+    fn cores(&self) -> Option<(u64, bool)> {
         let list = self.0.as_ref().filter(|l| !l.is_empty())?;
         let most = list
             .iter()
             .filter_map(|m| m.pointer("/capabilities/cores").and_then(Value::as_u64))
             .max()?;
-        Some((most, list.len()))
+        let alone = matches!(&list[..], [m] if Self::is_here(m) && Self::count(m) == 1);
+        Some((most, alone))
     }
 
     /// Another machine than this one declares the camera `name`: the scene
     /// runs where it is, so this machine lacking it says nothing.
     fn camera_elsewhere(&self, name: &str) -> bool {
         self.0.iter().flatten().any(|m| {
-            m.get("here").and_then(Value::as_bool) != Some(true)
+            (!Self::is_here(m) || Self::count(m) > 1)
                 && m.pointer("/capabilities/devices")
                     .and_then(Value::as_array)
                     .into_iter()
@@ -358,20 +369,20 @@ fn probe(node: &Node, machines: &Machines) -> Probe {
 /// configured values don't depend on the host.
 fn core_note(graph: &GraphConfig, machines: &Machines) -> Option<String> {
     let asked = graph::groups::thread_sum(graph);
-    let (cores, count) = machines.cores().unwrap_or_else(|| {
+    let (cores, this_alone) = machines.cores().unwrap_or_else(|| {
         (
             std::thread::available_parallelism().map_or(1, |n| n.get()) as u64,
-            1,
+            true,
         )
     });
     (asked > cores).then(|| {
-        if count > 1 {
+        if this_alone {
             format!(
-                "the execution groups ask for {asked} threads, and no machine the node may run on has more than {cores} cores"
+                "the execution groups ask for {asked} threads, and this machine has {cores} cores"
             )
         } else {
             format!(
-                "the execution groups ask for {asked} threads, and this machine has {cores} cores"
+                "the execution groups ask for {asked} threads, and no machine the node may run on has more than {cores} cores"
             )
         }
     })
@@ -759,6 +770,15 @@ mod tests {
             !warnings.iter().any(|w| w.contains("camera")),
             "{warnings:?}"
         );
+        // Told once with machines alike: one of the others has it.
+        let told = |count: u64| {
+            Machines::of_request(&json!({"machines": [
+                {"here": true, "count": count, "capabilities": {"os": "linux", "arch": "x86_64",
+                    "devices": [{"class": "camera", "name": "cam"}]}}
+            ]}))
+        };
+        assert!(told(2).camera_elsewhere("cam"));
+        assert!(!told(1).camera_elsewhere("cam"));
     }
 
     /// Cores are counted on the machines the node may run on.
@@ -769,8 +789,7 @@ mod tests {
             json!([{"id": "g", "family": "execution", "policy": {"threads": 12}}]);
         settings["graph"]["nodes"]["det"]["groups"] = json!(["g"]);
         let graph = graph::parse(&settings["graph"]).unwrap().0;
-        let machine =
-            |cores: u64| json!({"capabilities": {"os": "linux", "arch": "x86_64", "cores": cores}});
+        let machine = |cores: u64| json!({"here": true, "capabilities": {"os": "linux", "arch": "x86_64", "cores": cores}});
         let note =
             |list: Vec<Value>| core_note(&graph, &Machines::of_request(&json!({"machines": list})));
         assert_eq!(note(vec![machine(16)]), None);
@@ -784,6 +803,14 @@ mod tests {
                 .contains("no machine the node may run on has more than 8 cores")
         );
         assert_eq!(note(vec![machine(4), machine(32)]), None);
+        // Several alike told once, or only another machine: not "this" one.
+        let mut alike = machine(8);
+        alike["count"] = json!(3);
+        let mut other = machine(8);
+        other["here"] = json!(false);
+        for m in [alike, other] {
+            assert!(note(vec![m]).unwrap().contains("no machine the node may"));
+        }
     }
 
     #[test]

@@ -1,0 +1,3 @@
+name = "binary_as blob: the content is a BLOB_REF"
+launch_args = "blob.json"
+values = "expected/blob.values.json"

@@ -122,6 +122,7 @@ impl<T: Sink> SinkRunner<T> {
         if let Some(slots) = request.slots() {
             self.client.attach_slots(slots);
         }
+        self.client.attach_blobs(request.blobs());
         let mut init = request.into_initialize(PluginType::Sink);
         init.token = self.connection.resolved_token();
         init.max_unacked = self.max_unacked;
@@ -161,7 +162,7 @@ macro_rules! finish_all {
                 while $running.len() < $max
                     && let Some(event) = $waiting.pop_front()
                 {
-                    $running.push(consume($plugin, event));
+                    $running.push(consume($plugin, $client, event));
                 }
                 let Some((seq, result)) = $running.next().await else {
                     break std::io::Result::Ok(());
@@ -188,7 +189,7 @@ async fn serve<T: Sink>(
         while running.len() < max_concurrent
             && let Some(event) = waiting.pop_front()
         {
-            running.push(consume(plugin, event));
+            running.push(consume(plugin, client, event));
         }
         tokio::select! {
             Some((seq, result)) = running.next(), if !running.is_empty() => {
@@ -229,8 +230,21 @@ async fn serve<T: Sink>(
     }
 }
 
-async fn consume<T: Sink>(plugin: &T, event: InboundEvent) -> (u64, Result<(), SinkError>) {
+async fn consume<T: Sink>(
+    plugin: &T,
+    client: &HubClient,
+    mut event: InboundEvent,
+) -> (u64, Result<(), SinkError>) {
     let seq = event.seq;
+    // A blob event is read first: the plugin sees it as any other.
+    if let Err((reason, retry)) = client.resolve(&mut event).await {
+        let error = if retry {
+            SinkError::retryable(reason)
+        } else {
+            SinkError::new(reason)
+        };
+        return (seq, Err(error));
+    }
     (seq, plugin.consume_event(event).await)
 }
 

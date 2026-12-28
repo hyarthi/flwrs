@@ -15,6 +15,7 @@ use super::backbone::{
 };
 use super::balance::{InstanceLoad, Load, instance_load, shares};
 use super::capacity::Capacity;
+use super::orchestration::Orchestration;
 use super::orders::{Orders, Target};
 use super::runtime::{ASSIGNER, SCENE_PREFIX, Status};
 use crate::modules::api_error::{ApiError, ErrorBody, api_error};
@@ -53,6 +54,8 @@ pub(crate) struct ClusterState {
     /// What each enabled scene needs (the scene service's), to work out
     /// moves as the assigner would.
     pub needs: fn() -> BoxFuture<'static, Result<Vec<Needs>, String>>,
+    /// Every live instance's overview (`status::reports`).
+    pub reports: fn() -> BoxFuture<'static, Vec<super::backbone::StatusReport>>,
     /// `[cluster.rebalance]` `threshold` and `sustain`.
     pub threshold: f64,
     pub sustain: std::time::Duration,
@@ -65,6 +68,21 @@ fn scene_needs() -> BoxFuture<'static, Result<Vec<Needs>, String>> {
             .await
             .map_err(|e| e.to_string())
     })
+}
+
+fn live_reports() -> BoxFuture<'static, Vec<super::backbone::StatusReport>> {
+    Box::pin(async {
+        match super::runtime() {
+            Some(rt) => super::status::reports(rt).await,
+            None => vec![],
+        }
+    })
+}
+
+/// None (tests).
+#[cfg(test)]
+pub(crate) fn no_reports() -> BoxFuture<'static, Vec<super::backbone::StatusReport>> {
+    Box::pin(async { vec![] })
 }
 
 /// No scenes (tests).
@@ -110,6 +128,7 @@ impl ClusterState {
                 interval,
                 names: scene_names,
                 needs: scene_needs,
+                reports: live_reports,
                 threshold: rt.settings().rebalance.threshold,
                 sustain: rt.settings().rebalance.sustain,
             },
@@ -122,6 +141,7 @@ impl ClusterState {
                 interval,
                 names: scene_names,
                 needs: scene_needs,
+                reports: live_reports,
                 threshold: 0.0,
                 sustain: std::time::Duration::ZERO,
             },
@@ -158,6 +178,10 @@ pub(crate) struct Instance {
     /// Its taints in effect: set at run time, else its config's.
     #[schema(value_type = Vec<Object>)]
     pub taints: Vec<Taint>,
+    /// How old its last status report is (ms): its figures and scenes'
+    /// states, written every 10 s. Absent while it hasn't written one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report_age_ms: Option<i64>,
     /// `set` (through the API) or `config`.
     pub taints_from: String,
 }
@@ -310,11 +334,15 @@ pub(super) struct Snapshot {
     pub held: std::collections::HashSet<String>,
     /// Taints set at run time, by instance.
     pub taints: Vec<TaintRow>,
+    /// Instance id → how old its status report is (ms).
+    pub report_ages: HashMap<String, i64>,
+    /// What the assigner's own work costs its instance.
+    pub orchestration: Option<Orchestration>,
 }
 
 pub(super) async fn snapshot(state: &ClusterState) -> Result<Snapshot, ApiError> {
     let b = state.backbone()?;
-    let (version, members, assigner, issues, assignments, leases, loads, pins, taints) =
+    let (version, members, assigner, issues, assignments, leases, loads, pins, taints, rebalance) =
         tokio::try_join!(
             b.version(),
             b.members(state.lease_ttl),
@@ -325,10 +353,16 @@ pub(super) async fn snapshot(state: &ClusterState) -> Result<Snapshot, ApiError>
             b.scene_loads(),
             b.pins(),
             b.taints(),
+            b.rebalance_state(),
         )
         .map_err(unavailable)?;
     let this = (state.status)()
         .ok_or_else(|| api_error(StatusCode::CONFLICT, "cluster mode is off", vec![]))?;
+    let report_ages = (state.reports)()
+        .await
+        .into_iter()
+        .map(|r| (r.instance_id, r.age_ms.max(0)))
+        .collect();
     let figures: Vec<(String, super::balance::Figures)> = loads
         .into_iter()
         .filter_map(|row| {
@@ -346,6 +380,8 @@ pub(super) async fn snapshot(state: &ClusterState) -> Result<Snapshot, ApiError>
         })
         .collect();
     Ok(Snapshot {
+        orchestration: rebalance.and_then(|(state, _)| Orchestration::read(&state)),
+        report_ages,
         this,
         version,
         members,
@@ -437,7 +473,12 @@ pub(super) fn instances_page(snap: &Snapshot, query: &PageQuery, alive_only: boo
                 })
             })
             .collect();
-        Some(instance_load(loads.iter().map(Option::as_ref), &capacity))
+        let base = Orchestration::on(snap.orchestration.as_ref(), &member.id);
+        Some(instance_load(
+            base,
+            loads.iter().map(Option::as_ref),
+            &capacity,
+        ))
     };
     let mut rows: Vec<Instance> = snap
         .members
@@ -457,6 +498,7 @@ pub(super) fn instances_page(snap: &Snapshot, query: &PageQuery, alive_only: boo
             scenes_assigned: assigned.get(member.id.as_str()).copied().unwrap_or(0),
             scenes_running: running.get(member.id.as_str()).copied().unwrap_or(0),
             load: if member.alive { load_of(member) } else { None },
+            report_age_ms: snap.report_ages.get(&member.id).copied(),
             taints: super::taints_of(&member.id, &member.capabilities, &snap.taints),
             taints_from: if snap.taints.iter().any(|t| t.instance_id == member.id) {
                 "set"
@@ -464,7 +506,15 @@ pub(super) fn instances_page(snap: &Snapshot, query: &PageQuery, alive_only: boo
                 "config"
             }
             .into(),
-            member: member.clone(),
+            member: {
+                // Its labels now (they may change while it runs: a labels
+                // file), as its capabilities advertise them.
+                let mut member = member.clone();
+                if let Some(labels) = member.capabilities.get("labels").filter(|l| l.is_object()) {
+                    member.labels = labels.clone();
+                }
+                member
+            },
         })
         .filter(|i| {
             let labels: Vec<String> = i
@@ -569,8 +619,15 @@ pub(super) async fn placements_page(
         }
     }
     if let Some(on) = on {
+        // Placed there, running there, one of its hosts (a spread scene)
+        // or running one of its replicas (a cool scene).
         rows.retain(|r| {
-            r.instance_id.as_deref() == Some(on) || r.running_on.as_deref() == Some(on)
+            r.instance_id.as_deref() == Some(on)
+                || r.running_on.as_deref() == Some(on)
+                || r.hosts.iter().any(|h| h.instance_id == on)
+                || r.replicas
+                    .iter()
+                    .any(|n| n.instances.iter().any(|i| i == on))
         });
     }
     let name = |rows: &mut [Placement], names: &HashMap<String, SceneLabel>| {
@@ -1179,6 +1236,86 @@ async fn undrain(
     set_draining(state, id, false).await
 }
 
+/// A refresh's outcome.
+#[derive(Serialize, utoipa::ToSchema, Debug)]
+pub(crate) struct Refreshed {
+    /// The instances asked to write their status reports now.
+    pub asked: Vec<String>,
+    /// Those that couldn't, with why (their rows stay as they were).
+    pub failed: std::collections::BTreeMap<String, String>,
+}
+
+async fn refresh_of(ids: std::collections::BTreeSet<String>) -> Result<Json<Refreshed>, ApiError> {
+    let rt = super::runtime()
+        .ok_or_else(|| api_error(StatusCode::CONFLICT, "cluster mode is off", vec![]))?;
+    let failed = super::status::refresh(rt, &ids).await;
+    Ok(Json(Refreshed {
+        asked: ids.into_iter().collect(),
+        failed,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/instances/by-id/{id}/refresh",
+    operation_id = "cluster-refresh-instance",
+    summary = "Refresh an instance's status",
+    description = "Instances write their status (their figures and their scenes' states and counters) to the cluster database every 10 s, and what the API shows of other instances is read from there, so it may be that much behind. This asks the instance, over the cluster's internal channel, to write its status now; what's read next shows it.",
+    params(("id" = String, Path, description = "The instance's id")),
+    responses(
+        (status = 200, description = "Asked; `failed` names it if it couldn't", body = Refreshed),
+        (status = 404, description = "No live instance has that id", body = ErrorBody),
+        (status = 409, description = "Cluster mode is off", body = ErrorBody),
+    )
+)]
+async fn refresh_instance(Path(id): Path<String>) -> Result<Json<Refreshed>, ApiError> {
+    let live = super::runtime().is_some_and(|rt| rt.view().members.iter().any(|(m, _)| *m == id));
+    if super::runtime().is_some() && !live {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            format!("no live instance \"{id}\""),
+            vec![],
+        ));
+    }
+    refresh_of([id].into()).await
+}
+
+#[utoipa::path(
+    post,
+    path = "/scenes/by-id/{id}/refresh",
+    operation_id = "cluster-refresh-scene",
+    summary = "Refresh a scene's status",
+    description = "As refreshing an instance, for every instance placed to run the scene or holding one of its leases (a scene that's moving, spread over several instances, or a cool scene's replicas).",
+    params(("id" = String, Path, description = "The scene's id")),
+    responses(
+        (status = 200, description = "Asked (`asked` empty: it runs nowhere)", body = Refreshed),
+        (status = 409, description = "Cluster mode is off", body = ErrorBody),
+        (status = 503, description = "The cluster database doesn't answer", body = ErrorBody),
+    )
+)]
+async fn refresh_scene(
+    State(state): State<ClusterState>,
+    Path(id): Path<String>,
+) -> Result<Json<Refreshed>, ApiError> {
+    let rt = super::runtime()
+        .ok_or_else(|| api_error(StatusCode::CONFLICT, "cluster mode is off", vec![]))?;
+    let mut ids = std::collections::BTreeSet::new();
+    if let Some(a) = rt.assignment_of(&id) {
+        ids.extend(a.slot_map().into_iter().map(|h| h.instance_id));
+        ids.extend(a.replicas.iter().flat_map(|n| n.instances.iter().cloned()));
+    }
+    let holders = state
+        .backbone()?
+        .holders(&super::backbone::scene_leases(&id))
+        .await
+        .map_err(unavailable)?;
+    ids.extend(holders.into_iter().map(|(_, h)| h.owner));
+    let live: std::collections::BTreeSet<String> =
+        rt.view().members.into_iter().map(|(m, _)| m).collect();
+    ids.retain(|i| live.contains(i));
+    refresh_of(ids).await
+}
+
 /// What the assigner would work out now.
 struct Planning {
     current: Vec<Assignment>,
@@ -1193,15 +1330,17 @@ struct Planning {
 impl Planning {
     async fn read(state: &ClusterState) -> Result<Self, ApiError> {
         let b = state.backbone()?;
-        let (current, members, loads, moves, pins, taints) = tokio::try_join!(
+        let (current, members, loads, moves, pins, taints, rebalance) = tokio::try_join!(
             b.assignments(),
             b.members(state.lease_ttl),
             b.scene_loads(),
             b.move_orders(),
             b.pins(),
             b.taints(),
+            b.rebalance_state(),
         )
         .map_err(unavailable)?;
+        let orchestration = rebalance.and_then(|(state, _)| Orchestration::read(&state));
         let mut needs = (state.needs)().await.map_err(|e| {
             api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1222,7 +1361,9 @@ impl Planning {
             members: members
                 .iter()
                 .filter(|m| m.alive && m.state == "active")
-                .filter_map(|m| super::candidate(&m.id, &m.capabilities, &taints))
+                .filter_map(|m| {
+                    super::candidate(&m.id, &m.capabilities, &taints, orchestration.as_ref())
+                })
                 .collect(),
             needs,
             loads,
@@ -1519,6 +1660,8 @@ async fn rebalance_now(
         close_issue,
         drain,
         undrain,
+        refresh_instance,
+        refresh_scene,
         set_taints,
         clear_taints,
         move_scene,
@@ -1534,6 +1677,7 @@ async fn rebalance_now(
         Holder,
         Status,
         Drained,
+        Refreshed,
         Tainted,
         TaintsRequest,
         ErrorBody,
@@ -1573,6 +1717,7 @@ pub(crate) fn router(state: ClusterState) -> Router {
             "/cluster/instances/by-id/{id}/stream",
             get(super::api_instance::stream),
         )
+        .route("/cluster/report", post(super::status::answer))
         .route("/cluster/issues", get(issues))
         .route("/cluster/issues/by-id/{id}/close", post(close_issue))
         .route("/cluster/placements", get(placements))
@@ -1580,6 +1725,11 @@ pub(crate) fn router(state: ClusterState) -> Router {
         .route("/cluster/rebalance", get(rebalance).post(rebalance_now))
         .route("/cluster/scenes/by-id/{id}/move", post(move_scene))
         .route("/cluster/scenes/by-id/{id}/pin", delete(unpin_scene))
+        .route("/cluster/scenes/by-id/{id}/refresh", post(refresh_scene))
+        .route(
+            "/cluster/instances/by-id/{id}/refresh",
+            post(refresh_instance),
+        )
         .route(
             "/cluster/instances/by-id/{id}/taints",
             put(set_taints).delete(clear_taints),
@@ -1645,6 +1795,7 @@ mod tests {
                 interval: std::time::Duration::from_millis(50),
                 names: no_names,
                 needs: no_needs,
+                reports: no_reports,
                 threshold: 0.2,
                 sustain: std::time::Duration::ZERO,
             };
@@ -1683,6 +1834,7 @@ mod tests {
                 interval: std::time::Duration::from_millis(50),
                 names: no_names,
                 needs: no_needs,
+                reports: no_reports,
                 threshold: 0.2,
                 sustain: std::time::Duration::ZERO,
             };
@@ -1721,6 +1873,7 @@ mod tests {
             interval: std::time::Duration::from_millis(50),
             names: no_names,
             needs: no_needs,
+            reports: no_reports,
             threshold: 0.2,
             sustain: std::time::Duration::ZERO,
         };
@@ -1753,6 +1906,7 @@ mod tests {
             interval: std::time::Duration::from_millis(50),
             names: no_names,
             needs: no_needs,
+            reports: no_reports,
             threshold: 0.2,
             sustain: std::time::Duration::ZERO,
         };
@@ -1794,6 +1948,7 @@ mod tests {
                 interval: std::time::Duration::from_millis(50),
                 names: no_names,
                 needs: no_needs,
+                reports: no_reports,
                 threshold: 0.2,
                 sustain: std::time::Duration::ZERO,
             };
@@ -1881,6 +2036,7 @@ mod tests {
                 interval: std::time::Duration::from_millis(50),
                 names,
                 needs: no_needs,
+                reports: no_reports,
                 threshold: 0.2,
                 sustain: std::time::Duration::ZERO,
             };
@@ -1979,6 +2135,7 @@ mod tests {
                 interval: std::time::Duration::from_millis(50),
                 names,
                 needs: no_needs,
+                reports: no_reports,
                 threshold: 0.2,
                 sustain: std::time::Duration::ZERO,
             };
@@ -2136,6 +2293,7 @@ mod tests {
                 interval: std::time::Duration::from_millis(50),
                 names,
                 needs,
+                reports: no_reports,
                 threshold: 0.2,
                 sustain: std::time::Duration::ZERO,
             };

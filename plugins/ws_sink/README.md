@@ -26,7 +26,7 @@ Sends each event as a WebSocket message, over one long-lived connection per serv
 
 ## Events
 
-The input schema (`schema/in.json`): `url`, `data` (bytes, or a string), `message_type` and `correlation_id`. Every field is optional.
+The input schema (`schema/in.json`): `url`, `data` (bytes, or a string; a blob reference from an unmapped edge is read too), `data_blob` (BLOB_REF: the message as a reference to the server's blob store, used instead of `data`, so large messages reach the plugin without the server reading them into the event; an event setting both is refused), `message_type` and `correlation_id`. Every field is optional.
 
 ## Delivery
 
@@ -37,7 +37,7 @@ WebSocket has no acknowledgement per message, so:
 - Incoming messages that aren't a reply are ignored (counted at DEBUG).
 - **Disconnected:** an event waits up to a second for the connection, then it's NACKed retryably; the plugin doesn't buffer while offline (the node's queue is the buffer). A send in flight when the connection drops is NACKed retryably too, and so is a reply that can no longer come.
 - **Reconnects** use a backoff (1 s, doubling to 30 s, with jitter). A refusal that needs a config change (the handshake answered 400, 401, 403 or 404; the server closing with 1003 or 1008) is retried at the longest delay. A WARN when a connection drops, then at most once a minute while it stays down.
-- **Rejected, not retried:** a URL outside `allowed_urls`, a wrong field type, text that isn't UTF-8, data that isn't JSON when the reply mode must insert an id, a message over `max_message_bytes`.
+- **Rejected, not retried:** a URL outside `allowed_urls`, a wrong field type, text that isn't UTF-8, data that isn't JSON when the reply mode must insert an id, a message over `max_message_bytes`, both `data` and `data_blob` set. A blob that can't be read is retried when the connection to the server is the cause, else rejected.
 
 HTTP/1.1 upgrade only (no WebSocket over HTTP/2), and no `permessage-deflate` (tungstenite doesn't support it yet). No proxy support yet.
 
@@ -56,4 +56,4 @@ Binary 4.8 MB, package 2.0 MB. ~120-byte JSON text messages.
 
 ## Tests
 
-`cargo test -p flwrs-ws-sink`: JSON paths, the settings (URLs and the prefix rule, headers, every problem reported), building messages (URLs, types, reply ids), the package files against the CLI, and `tests/trellis.rs` against an in-test server: the trellis audit, `ack: write` (text and binary, a second connection for an allowed URL, the handshake's Authorization, Origin and subprotocol as the server saw them, a URL outside `allowed_urls` never sent), `ack: reply` (a generated id put into the JSON, a given one used as is, an error reply, a timeout, an unrelated message ignored), a refused handshake, and redialling after the server closes.
+`cargo test -p flwrs-ws-sink`: JSON paths, the settings (URLs and the prefix rule, headers, every problem reported), building messages (URLs, types, reply ids), the package files against the CLI, and `tests/trellis.rs` against an in-test server: the trellis audit, `ack: write` (text and binary, a second connection for an allowed URL, the handshake's Authorization, Origin and subprotocol as the server saw them, a URL outside `allowed_urls` never sent), messages from blobs (`data_blob` sent; with `data` too, refused), `ack: reply` (a generated id put into the JSON, a given one used as is, an error reply, a timeout, an unrelated message ignored), a refused handshake, and redialling after the server closes.

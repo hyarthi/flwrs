@@ -31,6 +31,9 @@ pub struct Received {
     pub attempt: u32,
     pub size: u32,
     pub payload: PluginPayload,
+    /// Kept without its contents whatever its encoded size (its blobs'
+    /// contents wouldn't fit `max_payload_bytes`).
+    pub omit: bool,
 }
 
 /// One file of the log.
@@ -121,7 +124,8 @@ impl Store {
         }
         let seq = state.next_seq;
         let encoded = event.payload.encode_to_vec();
-        let keep = self.settings.max_payload_bytes > 0
+        let keep = !event.omit
+            && self.settings.max_payload_bytes > 0
             && encoded.len() <= self.settings.max_payload_bytes as usize;
         let text = (keep && self.settings.text_search == TextSearch::On)
             .then(|| search_text(&event.payload));
@@ -532,6 +536,7 @@ mod tests {
             max_payload_bytes: 1024,
             text_search: TextSearch::On,
             log_events: false,
+            keep_blobs: true,
             in_schema: Default::default(),
         }
     }
@@ -557,6 +562,7 @@ mod tests {
                     }),
                 }],
             },
+            omit: false,
         }
     }
 

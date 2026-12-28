@@ -1,0 +1,20 @@
+# Each stimulus writes f<n>.bin in `${dir}`; its content comes as a blob
+# reference (binary_as blob).
+name = "contents as blob references"
+launch_args = "blob.json"
+
+[[steps]]
+stimulus = true
+within_ms = 5000
+expect_outputs = [{ path = "content", eq = { blob_text = "file 1" } }]
+
+[[steps]]
+stimulus = true
+within_ms = 5000
+expect_outputs = [{ path = "content", eq = { blob_bytes = [0, 255] } }]
+
+# Over max_content_bytes (16): an error event, no blob.
+[[steps]]
+stimulus = true
+within_ms = 5000
+expect_outputs = [{ path = "error", contains = "max_content_bytes" }]

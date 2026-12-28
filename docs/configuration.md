@@ -111,7 +111,8 @@ Where data lives is set per feature through named stores. A store called `sqlite
 | `tls` | `"verify_full"` | `verify_full`: TLS, with the server's certificate checked against `ca` (or the public roots) and its name. `disable`: plain TCP (a socket on this machine, or a trusted network). |
 | `ca` | none | CA certificates (PEM) the server's certificate must chain to. |
 | `client_cert`, `client_key` | none | A client certificate (PEM chain) and its key, for servers that ask. |
-| `max_connections` | `10` | Connections per feature using the store (the main DB, the queues). |
+| `direct_url` | none | Set it when `url` goes through a pooler (PgBouncer in transaction mode): the Postgres server itself, for the few things that need a session of their own (migrations). Same credentials and TLS settings. See [poolers](cluster.md#poolers). |
+| `max_connections` | `20` | The most connections this server opens to the store, shared by every feature using it (the main DB, the queues, …); at least 2. |
 | `connect_timeout_ms` | `10000` | How long to wait for a connection to open. |
 
 `backend = "mysql"` (builds with the `mysql` feature, part of the default `full` build; elsewhere such a store is refused where it's used). MySQL 8.0 or newer, or MariaDB 10.6 or newer:
@@ -124,7 +125,8 @@ Where data lives is set per feature through named stores. A store called `sqlite
 | `tls` | `"verify_full"` | `verify_full`: TLS, with the server's certificate checked against `ca` (or the public roots) and its name. `disable`: plain TCP. |
 | `ca` | none | CA certificates (PEM) the server's certificate must chain to. |
 | `client_cert`, `client_key` | none | A client certificate (PEM chain) and its key, for servers that ask. |
-| `max_connections` | `10` | Connections per feature using the store (the main DB, the queues). |
+| `direct_url` | none | Set it when `url` goes through a pooler (ProxySQL): the server itself, for the few things that need a session of their own (migrations, named locks). Same credentials and TLS settings. See [poolers](cluster.md#poolers). |
+| `max_connections` | `20` | The most connections this server opens to the store, shared by every feature using it (the main DB, the queues, …); at least 2. |
 | `connect_timeout_ms` | `10000` | How long to wait for a connection to open. |
 
 `backend = "nats"` (builds with the `nats` feature, part of the `single` build and up): a NATS server with JetStream (2.10 or newer). It holds durable queues and cool scenes' shared queues, never spill queues or a database:
@@ -156,6 +158,8 @@ Where data lives is set per feature through named stores. A store called `sqlite
 
 The user needs the right to create and delete topics, write to them transactionally (a durable queue's transactional id is its topic's name: a new owner fences out the old one), delete records, and, for share groups, alter a group's configuration (each topic's group, `flwrs-<topic>`, starts from its earliest record).
 
+**Event size:** a broker takes messages up to its limit: NATS' `max_payload` (1 MiB by default), Kafka's `max.message.bytes` of the topic (the broker's `message.max.bytes`, about 1 MiB, unless set). An event larger than that for a queue in a broker store is dropped when it's queued (counted as oversized, an error catch's `dropped`, its producer told for good), so it never fails the write of the events queued with it. The limit is read once the store is connected; when it's below `[hub] max_event_bytes`, the server log says so once per store. Raise the broker's limit, or lower `[hub] max_event_bytes` or the nodes' `runtime.queue.max_event_bytes` to match, or let such events travel as blobs (`[blobs] fallback`, or a scene's `defaults.blob_fallback`): an event over its queue's limit (the node's, the hub's or the store's, whichever is smallest) is then kept in the blob store and queued as a reference.
+
 A broker store keeps its bookkeeping in the **queue ledger**, a few tables beside the cluster database in cluster mode, else beside the main database: the queues it made, scenes' fences (so a former owner's writes are refused, as in a database store), acknowledgements that came out of order (Kafka: a queue's committed offset follows its oldest event not acknowledged, and what's behind it is deleted), and broadcast readers' places.
 
 A MySQL database plays the part of a Postgres schema: each feature keeps its tables in a database of its own (`[db.main] schema`, `[director] queue_schema`), created when missing (`utf8mb4`, binary collation), so the user needs the right to create databases, or one made for it. MySQL's DDL isn't transactional: a main DB migration that fails halfway can leave part of its changes behind (each script is undone by its `down` script where it can be).
@@ -183,11 +187,14 @@ Cluster mode: several servers sharing a Postgres or MySQL / MariaDB server (the 
 | `secret` | none | The secret instances sign their messages to each other with: 16 bytes or more, the same on every instance. Prefer `secret_file` or `FLWRS_CLUSTER_SECRET`. Required in cluster mode. |
 | `secret_file` | none | A file holding the secret (surrounding whitespace ignored). |
 | `labels` | `{}` | This instance's labels, `name = "value"` (names: letters, digits, `.`, `_`, `-`, `/`; values: letters, digits, `.`, `_`, `-`; at most 63 characters each). Listed with the instance; scenes' `placement` groups require or prefer them ([placement rules](cluster.md#placement-rules)). |
+| `labels_file` | none | A file of more labels, `name="value"` lines (the form Kubernetes' downward API writes a pod's labels or annotations in), over `labels` and under `FLWRS_LABELS`. Read at start and every 5 s after: a change goes out with the instance's capabilities, so its scenes are placed by its new labels. Lines that aren't valid labels (e.g. long annotation values) are skipped with a warning; a missing file adds nothing. |
 | `taints` | `[]` | What this instance takes only from scenes that tolerate it: `[{ key = "gpu", value = "a100", effect = "no_schedule" }]` (`value` optional; `effect` `no_schedule`: only tolerating scenes are placed here, those already here stay; `no_execute`: also moves scenes off that don't tolerate it; `prefer_no_schedule`: taken last). Keys and values as labels'; one taint per key and effect, at most 32. The start value: taints set through the API (`PUT /api/cluster/instances/by-id/{id}/taints`) replace it until dropped ([placement rules](cluster.md#placement-rules)). |
 | `lease_ttl` | `"15s"` | How long a lease lasts without a renewal, on the database's clock (at least `3s`): roughly how long a dead instance's work waits to be taken over. Each instance takes its leases as gone a little earlier (a fifth of this, at most 2 s), so it stops before another can start. Also how long one of the server's database sessions may sit idle inside a transaction before the database ends it. |
 | `lease_renew_every` | `"5s"` | How often leases are renewed and the heartbeat written; at most a third of `lease_ttl`. |
 | `check_every` | `"5s"` | How often the cluster's change counter is read, as a backup for change notices that got lost. |
 | `drain_timeout` | `"60s"` | At a graceful stop, how long the instance waits for its scenes to stop (each handed to its next instance as it stops) before it leaves anyway, which frees the rest (at least `1s`). Also how long a drain-move waits for a leaving scene's memory and spill queues to empty, unless the scene sets its own `defaults.drain_timeout` ([cluster docs](cluster.md)). |
+| `assigner` | `"allow"` | Whether this instance may be the assigner, the one that decides where scenes run ([the assigner](cluster.md#how-instances-work-together)): `allow`; `avoid`: only while no other active instance allows it; `never` (a cluster of only such instances places nothing). |
+| `assigner_reserve` | `0.0` | The least share of this instance (0 to 1) that counts as used by the assigner's work while it has that role, so fewer scenes are placed here; the work's measured CPU time counts anyway ([load](cluster.md#load-and-capacity)). |
 
 ### `[cluster.internal]`
 
@@ -276,11 +283,11 @@ The location must answer at start-up (within 15 s), or the start is refused.
 
 ## `[db.cluster]`
 
-Cluster mode's own database (only opened in cluster mode, so a single server never gets its tables): the instances, the leases, the change counters (also the change feed's, which the main database's write transactions bump) and the issues instances report; later the cluster's assignments. Its migrations run at start-up, one instance at a time. Locked against editing from the web UI.
+Cluster mode's own database (only opened in cluster mode, so a single server never gets its tables): the instances, the leases, the change counter and its log (which the main database's write transactions write too), the issues instances report, the cluster's assignments. Its migrations run at start-up, one instance at a time. Locked against editing from the web UI.
 
 | Key | Default | What it does |
 |---|---|---|
-| `store` | `[db.main]`'s | The store holding it: `[db.main]`'s (a Postgres or MySQL / MariaDB store). Another store is refused at start-up: the main database's transactions write the change feed's counters here. |
+| `store` | `[db.main]`'s | The store holding it: `[db.main]`'s (a Postgres or MySQL / MariaDB store). Another store is refused at start-up: the main database's transactions write the change log here. |
 | `schema` | `"flwrs_cluster"` | Postgres stores: the schema holding its tables; MySQL / MariaDB stores: the database (created if missing). |
 
 ## `[hub]`
@@ -358,6 +365,19 @@ A queue's store is picked by its kind: the setting for its kind at the node (`ru
 | `max_import_entries` | `10000` | The most entries in an imported archive. |
 | `stream_interval_ms` | `1000` | How often the live scene list and the overview (`GET /api/scenes/stream`, `/api/status/stream`) send the scenes' status. At least 100. |
 
+## `[blobs]`
+
+The blob store: events too large for where they go, and the files plugins hand along by reference in `BLOB_REF` fields ([protocol, section 25](protocol.md#25-blobs-capability-blob_ref)). In cluster mode blobs are kept in `[cluster.files]` (under `blobs/`), so every instance reads them; `dir` is then only a working folder.
+
+| Key | Default | What it does |
+|---|---|---|
+| `dir` | `"./blobs"` | Where blobs are kept on a single server (relative to the server's working folder). |
+| `fallback` | `false` | Scenes' default for `defaults.blob_fallback`: an event over its target queue's limit (the node's `runtime.queue.max_event_bytes`, `[hub] max_event_bytes` or its store's, whichever is smallest) is kept as a blob and queued as a reference, instead of being dropped as oversized; and producers may send events over their limit as blobs. Delivered to a plugin without `BLOB_REF`, such an event is dead-lettered. |
+| `ttl` | `"1d"` | How long a blob is kept at most (the backstop: an event's blob goes once the event is delivered, dead-lettered or dropped from memory; events dropped from disk, by a purge or a deleted spill file, leave theirs to it). A tunnel log keeps its blob events' blobs this long, not as long as its `retention`: a source reading such an event after that dead-letters it. At least `1m`. |
+| `url_ttl` | `"15m"` | How long a signed URL to a blob in an object store is good for (cluster mode). At least `1m`. |
+| `max_blob_bytes` | `4294967296` (4 GiB) | The largest blob a plugin may create. |
+| `max_fetch_bytes` | `67108864` (64 MiB) | The most the server reads of a blob itself: a blob event whose edge maps it, a `BLOB_REF` field a mapping turns into bytes. Larger ones fail their mapping. |
+
 ## `[plugins]`
 
 The plugin registry. Installing a plugin installs code this server runs, so changes are off by default.
@@ -387,7 +407,7 @@ What this server's machine offers, for plugin packages with targets (manifest ve
 
 | Key | Default | What it does |
 |---|---|---|
-| `labels` | `{}` | Labels this machine carries (`rack = "r1"`). In cluster mode `[cluster] labels` are added. |
+| `labels` | `{}` | Labels this machine carries (`rack = "r1"`). In cluster mode the instance's labels are added (`[cluster] labels`, `labels_file`, `FLWRS_LABELS`). |
 | `libraries` | `{}` | Libraries it has: name → version, or `"*"` for any. |
 | `accelerators` | `{}` | Accelerators it has: name → version, or `"*"`. |
 | `devices` | `[]` | Devices it has, each `{class, name, label?}` (`{class = "camera", name = "/dev/video0"}`). |
@@ -452,6 +472,7 @@ To local files (builds with the `telemetry-file` feature), one entry per format.
 | `FLWRS_INSTANCE_ID` | This instance's id in cluster mode, over `[cluster] instance_id` (empty = unset). |
 | `FLWRS_CLUSTER_SECRET` | The cluster secret, when neither `[cluster] secret` nor `secret_file` is set. |
 | `FLWRS_CLUSTER_ADVERTISE` | The host other instances reach this one at, over `[cluster.internal] advertise`. |
+| `FLWRS_LABELS` | More labels for this instance, `name=value,…`, over `[cluster] labels` and `labels_file`'s (an invalid one stops the start). |
 | `OTEL_EXPORTER_OTLP_*`, `OTEL_METRIC_EXPORT_INTERVAL`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_SERVICE_NAME` | `[telemetry.otlp]` keys left unset (only when the section is present). |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` | Proxies for the server's outgoing HTTP (OTLP export, remote configurators). The OS proxy settings aren't read. |
 

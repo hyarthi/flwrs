@@ -1,0 +1,12 @@
+# Blob references kept with their contents (tests/trellis.rs reads the log
+# file): text, and bytes that aren't UTF-8.
+name = "keeps blobs' contents"
+launch_args = "blobs.json"
+
+[[steps]]
+send = "payloads/text_blob.json"
+expect_ack = "ack"
+
+[[steps]]
+send = "payloads/bytes_blob.json"
+expect_ack = "ack"

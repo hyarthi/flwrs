@@ -11,8 +11,8 @@ use super::codec::decode;
 use super::pull::{Leased, NewRow, Parts, PullBackend, PullPlace, PullQueue};
 use super::store_mysql::{INSERT_BYTES, MysqlQueues, layout_name, take_seqs};
 use async_trait::async_trait;
+use flwrs_core::mysql::Queryable;
 use flwrs_core::mysql::mysql_async::Value;
-use flwrs_core::mysql::mysql_async::prelude::Queryable;
 use flwrs_core::store::StoreError;
 use std::time::Duration;
 
@@ -34,14 +34,14 @@ impl PullBackend for MysqlQueues {
     ) -> Result<PullPlace, StoreError> {
         let mut c = self.pool().await?.get().await?;
         c.exec_drop(
-            "INSERT IGNORE INTO pull_queues (store, scene_id, node_id, layout) VALUES (?, ?, ?, ?)",
+            "INSERT IGNORE INTO ~.pull_queues (store, scene_id, node_id, layout) VALUES (?, ?, ?, ?)",
             (&self.name, scene, node, layout_name(self.tables)),
         )
         .await?;
         // A queue made under the other layout stays in it.
         let (id, layout): (i64, String) = c
             .exec_first(
-                "SELECT id, layout FROM pull_queues WHERE store = ? AND scene_id = ? AND node_id = ?",
+                "SELECT id, layout FROM ~.pull_queues WHERE store = ? AND scene_id = ? AND node_id = ?",
                 (&self.name, scene, node),
             )
             .await?
@@ -150,7 +150,7 @@ impl PullBackend for MysqlQueues {
                 }
                 tx.exec(
                     format!(
-                        "SELECT part FROM pull_fences WHERE queue_id = ? AND (part, epoch) IN ({}) \
+                        "SELECT part FROM ~.pull_fences WHERE queue_id = ? AND (part, epoch) IN ({}) \
                          LOCK IN SHARE MODE",
                         vec!["(?, ?)"; held.len()].join(", ")
                     ),
@@ -239,7 +239,7 @@ impl PullBackend for MysqlQueues {
         }
         tx.exec_drop(
             format!(
-                "INSERT INTO pull_fences (queue_id, part, epoch) VALUES {} \
+                "INSERT INTO ~.pull_fences (queue_id, part, epoch) VALUES {} \
                  ON DUPLICATE KEY UPDATE epoch = GREATEST(epoch, VALUES(epoch))",
                 vec!["(?, ?, ?)"; held.len()].join(", ")
             ),
@@ -251,7 +251,7 @@ impl PullBackend for MysqlQueues {
         let stood: Vec<(i64, i64)> = tx
             .exec(
                 format!(
-                    "SELECT part, epoch FROM pull_fences WHERE queue_id = ? AND part IN ({})",
+                    "SELECT part, epoch FROM ~.pull_fences WHERE queue_id = ? AND part IN ({})",
                     marks(held.len())
                 ),
                 params,
@@ -272,7 +272,7 @@ impl PullBackend for MysqlQueues {
         // A new reader starts after the newest row.
         c.exec_drop(
             format!(
-                "INSERT IGNORE INTO pull_readers (queue_id, reader, seq) \
+                "INSERT IGNORE INTO ~.pull_readers (queue_id, reader, seq) \
                  SELECT ?, ?, COALESCE(MAX(seq), 0) FROM {} WHERE {}",
                 queue.table(),
                 queue.scope()
@@ -282,7 +282,7 @@ impl PullBackend for MysqlQueues {
         .await?;
         let seq: Option<i64> = c
             .exec_first(
-                "SELECT seq FROM pull_readers WHERE queue_id = ? AND reader = ?",
+                "SELECT seq FROM ~.pull_readers WHERE queue_id = ? AND reader = ?",
                 (queue.id, reader),
             )
             .await?;
@@ -324,7 +324,7 @@ impl PullBackend for MysqlQueues {
     async fn confirm(&self, queue: PullPlace, reader: &str, seq: i64) -> Result<(), StoreError> {
         let mut c = self.pool().await?.get().await?;
         c.exec_drop(
-            "INSERT INTO pull_readers (queue_id, reader, seq) VALUES (?, ?, ?) \
+            "INSERT INTO ~.pull_readers (queue_id, reader, seq) VALUES (?, ?, ?) \
              ON DUPLICATE KEY UPDATE seq = GREATEST(seq, VALUES(seq)), update_time = NOW(6)",
             (queue.id, reader, seq),
         )
@@ -344,7 +344,7 @@ impl PullBackend for MysqlQueues {
             params.extend(live.iter().map(|r| Value::from(r.as_str())));
             c.exec_drop(
                 format!(
-                    "DELETE FROM pull_readers WHERE queue_id = ? \
+                    "DELETE FROM ~.pull_readers WHERE queue_id = ? \
                      AND update_time < TIMESTAMPADD(MICROSECOND, -?, NOW(6)) AND reader NOT IN ({})",
                     marks(live.len())
                 ),
@@ -354,7 +354,7 @@ impl PullBackend for MysqlQueues {
         }
         let min: Option<Option<i64>> = c
             .exec_first(
-                "SELECT MIN(seq) FROM pull_readers WHERE queue_id = ?",
+                "SELECT MIN(seq) FROM ~.pull_readers WHERE queue_id = ?",
                 (queue.id,),
             )
             .await?;
@@ -470,6 +470,59 @@ impl PullBackend for MysqlQueues {
         ))
     }
 
+    async fn shared_depth(
+        &self,
+        queue: PullPlace,
+        every: std::time::Duration,
+    ) -> Result<(u64, u64), StoreError> {
+        let every_us = i64::try_from(every.as_micros()).unwrap_or(i64::MAX);
+        let stored = {
+            let mut c = self.pool().await?.get().await?;
+            // The next count claimed, else the stored one; a queue without
+            // a row yet gets one, claimed.
+            c.exec_drop(
+                "UPDATE ~.pull_depths SET count_time = UTC_TIMESTAMP(6) \
+                 WHERE queue_id = ? AND count_time < UTC_TIMESTAMP(6) - INTERVAL ? MICROSECOND",
+                (queue.id, every_us),
+            )
+            .await?;
+            if c.affected_rows() > 0 {
+                None
+            } else {
+                let row: Option<(i64, i64)> = c
+                    .exec_first(
+                        "SELECT events, bytes FROM ~.pull_depths WHERE queue_id = ?",
+                        (queue.id,),
+                    )
+                    .await?;
+                if row.is_none() {
+                    c.exec_drop(
+                        "INSERT IGNORE INTO ~.pull_depths (queue_id, count_time) \
+                         VALUES (?, UTC_TIMESTAMP(6))",
+                        (queue.id,),
+                    )
+                    .await?;
+                }
+                row
+            }
+        };
+        if let Some((n, b)) = stored {
+            return Ok((u64::try_from(n).unwrap_or(0), u64::try_from(b).unwrap_or(0)));
+        }
+        let depth = self.depth(queue).await?;
+        let mut c = self.pool().await?.get().await?;
+        c.exec_drop(
+            "UPDATE ~.pull_depths SET events = ?, bytes = ? WHERE queue_id = ?",
+            (
+                i64::try_from(depth.0).unwrap_or(i64::MAX),
+                i64::try_from(depth.1).unwrap_or(i64::MAX),
+                queue.id,
+            ),
+        )
+        .await?;
+        Ok(depth)
+    }
+
     async fn purge(&self, queue: PullPlace) -> Result<u64, StoreError> {
         let mut c = self.pool().await?.get().await?;
         c.query_drop(format!(
@@ -478,14 +531,20 @@ impl PullBackend for MysqlQueues {
             queue.scope()
         ))
         .await?;
-        Ok(c.affected_rows())
+        let n = c.affected_rows();
+        c.exec_drop(
+            "UPDATE ~.pull_depths SET events = 0, bytes = 0 WHERE queue_id = ?",
+            (queue.id,),
+        )
+        .await?;
+        Ok(n)
     }
 
     async fn pull_queues(&self) -> Result<Vec<PullQueue>, StoreError> {
         let mut c = self.pool().await?.get().await?;
         let rows: Vec<(i64, String, String, String)> = c
             .exec(
-                "SELECT id, layout, scene_id, node_id FROM pull_queues WHERE store = ? ORDER BY id",
+                "SELECT id, layout, scene_id, node_id FROM ~.pull_queues WHERE store = ? ORDER BY id",
                 (&self.name,),
             )
             .await?;
@@ -510,7 +569,7 @@ impl PullBackend for MysqlQueues {
                 // The row first: a table no row names is dropped by `init`
                 // if this stops halfway.
                 c.exec_drop(
-                    "DELETE FROM pull_queues WHERE store = ? AND id = ?",
+                    "DELETE FROM ~.pull_queues WHERE store = ? AND id = ?",
                     (&self.name, place.id),
                 )
                 .await?;
@@ -519,8 +578,8 @@ impl PullBackend for MysqlQueues {
                 let exists: Option<i64> = c
                     .exec_first(
                         "SELECT 1 FROM information_schema.tables \
-                         WHERE table_schema = DATABASE() AND table_name = ?",
-                        (&table,),
+                         WHERE table_schema = '~schema~' AND table_name = ?",
+                        (place.table_name(),),
                     )
                     .await?;
                 if exists.is_some() {
@@ -533,11 +592,11 @@ impl PullBackend for MysqlQueues {
                 }
             } else {
                 let mut tx = flwrs_core::mysql::begin(&mut c).await?;
-                tx.exec_drop("DELETE FROM pull_events WHERE queue_id = ?", (place.id,))
+                tx.exec_drop("DELETE FROM ~.pull_events WHERE queue_id = ?", (place.id,))
                     .await?;
                 n += tx.affected_rows();
                 tx.exec_drop(
-                    "DELETE FROM pull_queues WHERE store = ? AND id = ?",
+                    "DELETE FROM ~.pull_queues WHERE store = ? AND id = ?",
                     (&self.name, place.id),
                 )
                 .await?;
@@ -551,9 +610,11 @@ impl PullBackend for MysqlQueues {
 
 /// A queue's fences and readers go with it.
 async fn forget(c: &mut impl Queryable, id: i64) -> Result<(), StoreError> {
-    c.exec_drop("DELETE FROM pull_fences WHERE queue_id = ?", (id,))
+    c.exec_drop("DELETE FROM ~.pull_fences WHERE queue_id = ?", (id,))
         .await?;
-    c.exec_drop("DELETE FROM pull_readers WHERE queue_id = ?", (id,))
+    c.exec_drop("DELETE FROM ~.pull_readers WHERE queue_id = ?", (id,))
+        .await?;
+    c.exec_drop("DELETE FROM ~.pull_depths WHERE queue_id = ?", (id,))
         .await?;
     Ok(())
 }

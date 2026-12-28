@@ -210,11 +210,23 @@ pub(crate) fn choose(
         })
 }
 
-/// The index of remote nodes, as of a scene service change counter.
-#[derive(Default)]
+/// Remote nodes of enabled scenes, per scene: kept up to date by the
+/// scenes the change log names (all read again when it can't tell).
 struct Index {
-    version: Option<u64>,
-    by_instance: HashMap<String, Vec<Candidate>>,
+    /// Read whole once at least.
+    loaded: bool,
+    changes: tokio::sync::broadcast::Receiver<super::SceneChange>,
+    by_scene: HashMap<String, Vec<(String, Candidate)>>,
+}
+
+impl Default for Index {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            changes: super::scene_changes(),
+            by_scene: HashMap::new(),
+        }
+    }
 }
 
 /// The hub's [`Redirector`] in cluster mode.
@@ -234,11 +246,11 @@ impl ClusterRedirector {
     }
 
     /// Which instances have plugins connected for replicated nodes, by
-    /// their last status reports (none when the database doesn't answer:
-    /// every replica a candidate then).
+    /// their overviews (none when they don't come in time: every replica a
+    /// candidate then).
     async fn connected(&self) -> Connected {
-        match tokio::time::timeout(PROXY_CONNECT, self.rt.backbone().status_reports()).await {
-            Ok(Ok(reports)) => connected_of(&reports),
+        match tokio::time::timeout(PROXY_CONNECT, super::status::reports(self.rt)).await {
+            Ok(reports) => connected_of(&reports),
             _ => Connected::new(),
         }
     }
@@ -248,34 +260,58 @@ impl ClusterRedirector {
     async fn candidates(&self, instance_id: &str) -> Option<Vec<Candidate>> {
         let scenes = crate::modules::scene::service();
         let mut index = self.index.lock().await;
-        let version = *scenes.changes().borrow();
-        if index.version != Some(version) {
-            let mut by_instance: HashMap<String, Vec<Candidate>> = HashMap::new();
-            let ids = scenes
-                .enabled_scene_ids()
-                .await
-                .inspect_err(|e| log::warn!("Hub: can't read the enabled scenes: {e}"))
-                .ok()?;
-            for id in ids {
-                // A scene deleted meanwhile is simply left out.
-                let Ok(snapshot) = scenes.snapshot(&id).await else {
-                    continue;
-                };
-                for (instance, candidate) in candidates_of(&snapshot, self.tls_available) {
-                    by_instance.entry(instance).or_default().push(candidate);
+        // The scenes changed since: `None` = all of them.
+        let mut changed: Option<std::collections::BTreeSet<String>> = Some(Default::default());
+        loop {
+            use tokio::sync::broadcast::error::TryRecvError;
+            match index.changes.try_recv() {
+                Ok(super::SceneChange::Some(ids)) => {
+                    if let Some(c) = &mut changed {
+                        c.extend(ids.iter().cloned());
+                    }
                 }
+                Ok(super::SceneChange::All) | Err(TryRecvError::Lagged(_)) => changed = None,
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
             }
-            *index = Index {
-                version: Some(version),
-                by_instance,
+        }
+        if !index.loaded {
+            changed = None;
+        }
+        let reread: Vec<String> = match changed {
+            None => {
+                let ids = scenes
+                    .enabled_scene_ids()
+                    .await
+                    .inspect_err(|e| log::warn!("Hub: can't read the enabled scenes: {e}"))
+                    .ok()?;
+                index.by_scene.clear();
+                index.loaded = true;
+                ids
+            }
+            Some(ids) => ids.into_iter().collect(),
+        };
+        for id in reread {
+            index.by_scene.remove(&id);
+            // A scene deleted or disabled meanwhile is simply left out.
+            let Ok(snapshot) = scenes.snapshot(&id).await else {
+                continue;
             };
+            if !snapshot.scene.enabled {
+                continue;
+            }
+            let found = candidates_of(&snapshot, self.tls_available);
+            if !found.is_empty() {
+                index.by_scene.insert(id, found);
+            }
         }
         Some(
             index
-                .by_instance
-                .get(instance_id)
-                .cloned()
-                .unwrap_or_default(),
+                .by_scene
+                .values()
+                .flatten()
+                .filter(|(instance, _)| instance == instance_id)
+                .map(|(_, c)| c.clone())
+                .collect(),
         )
     }
 }

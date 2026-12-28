@@ -16,7 +16,7 @@ pub(crate) use flwrs_types::lua;
 mod lua_tests;
 pub(crate) use flwrs_types::{path, value};
 
-pub(crate) use compile::{Mapping, Schemas, compile};
+pub(crate) use compile::{Mapping, Schemas, blob_pass, compile};
 
 use flwrs_types::digest::{Algorithm, TextEncoding};
 use serde::{Deserialize, Serialize};

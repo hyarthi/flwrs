@@ -119,29 +119,50 @@ pub(super) fn stored_check(
     }))
 }
 
-pub(super) fn put_state(c: &Connection, row: &StateRow) -> Result<()> {
-    c.prepare_cached(
-        "INSERT INTO scene_states (scene_id, instance_id, state, level, reason, update_time) \
-         SELECT ?1, ?2, ?3, ?4, ?5, CURRENT_TIMESTAMP \
-         WHERE EXISTS (SELECT 1 FROM scenes WHERE id = ?1) \
-         ON CONFLICT (scene_id) DO UPDATE SET instance_id = excluded.instance_id, \
-             state = excluded.state, level = excluded.level, reason = excluded.reason, \
-             update_time = excluded.update_time",
-    )?
-    .execute(params![
-        row.scene_id,
-        row.instance_id,
-        row.state,
-        row.level,
-        row.reason
-    ])?;
-    Ok(())
+pub(super) fn put_state(c: &Connection, row: &StateRow, alive: Option<&str>) -> Result<bool> {
+    let n = c
+        .prepare_cached(
+            "INSERT INTO scene_states (scene_id, instance_id, state, level, reason, update_time) \
+             SELECT ?1, ?2, ?3, ?4, ?5, CURRENT_TIMESTAMP \
+             WHERE EXISTS (SELECT 1 FROM scenes WHERE id = ?1) \
+             ON CONFLICT (scene_id) DO UPDATE SET instance_id = excluded.instance_id, \
+                 state = excluded.state, level = excluded.level, reason = excluded.reason, \
+                 update_time = excluded.update_time \
+             WHERE ?6 IS NULL OR scene_states.instance_id = excluded.instance_id \
+                 OR scene_states.instance_id NOT IN (SELECT value FROM json_each(?6))",
+        )?
+        .execute(params![
+            row.scene_id,
+            row.instance_id,
+            row.state,
+            row.level,
+            row.reason,
+            alive
+        ])?;
+    Ok(n > 0)
 }
 
 pub(super) fn delete_state(c: &Connection, scene_id: &str, instance_id: &str) -> Result<()> {
     c.prepare_cached("DELETE FROM scene_states WHERE scene_id = ?1 AND instance_id = ?2")?
         .execute([scene_id, instance_id])?;
     Ok(())
+}
+
+pub(super) fn states_of(c: &Connection, instance_id: &str) -> Result<Vec<StateRow>> {
+    all(
+        c,
+        "SELECT scene_id, instance_id, state, level, reason FROM scene_states WHERE instance_id = ?1",
+        [instance_id],
+        |r| {
+            Ok(StateRow {
+                scene_id: r.get(0)?,
+                instance_id: r.get(1)?,
+                state: r.get(2)?,
+                level: r.get(3)?,
+                reason: r.get(4)?,
+            })
+        },
+    )
 }
 
 pub(super) fn clear_states(c: &Connection, instance_id: Option<&str>) -> Result<()> {

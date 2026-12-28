@@ -6,12 +6,13 @@
 //! run one: their configured fields are set by the user.
 
 use crate::modules::plugin::service::Plugin;
+use crate::modules::scene::placement::Selector;
 use crate::modules::scene::service::{Store, stored_name};
 use crate::storage::{Ops, StoreError};
 use flwrs_plugin::package::configure::{
     self, Configured, Invocation, PreflightProblem, PreflightReport,
 };
-use flwrs_plugin::package::{LaunchSpec, Manifest};
+use flwrs_plugin::package::{Capabilities, LaunchSpec, Manifest};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -92,6 +93,15 @@ pub(crate) async fn uploads(
     node_id: &str,
 ) -> Result<HashMap<String, PathBuf>, StoreError> {
     let rows = conn.upload_hashes(store, node_id).await?;
+    local_files(files_dir, rows).await
+}
+
+/// Uploads (name, SHA-256) as files here, fetched where they're missing: name
+/// → stored file.
+pub(crate) async fn local_files(
+    files_dir: &Path,
+    rows: Vec<(String, String)>,
+) -> Result<HashMap<String, PathBuf>, StoreError> {
     let mut out = HashMap::new();
     for (name, sha) in rows {
         let path = crate::modules::shared_files::ensure(files_dir, &name, &sha)
@@ -102,37 +112,61 @@ pub(crate) async fn uploads(
     Ok(out)
 }
 
-/// The machines a node may run on, as a configurator declaring `machines`
-/// is told of them: where scenes run (this server; in cluster mode the live
-/// instances), or for a pre-flight check (`here_only`) this machine.
-pub(crate) fn machines(here_only: bool) -> Vec<configure::Machine> {
-    let here = crate::modules::cluster::instance_id().map(str::to_string);
-    let members = (!here_only)
-        .then(crate::modules::cluster::placement)
-        .flatten()
-        .map(|p| p.members)
-        .filter(|m| !m.is_empty());
-    match members {
-        Some(members) => members
-            .into_iter()
-            .map(|(id, capabilities)| configure::Machine {
-                here: here.as_deref() == Some(id.as_str()),
-                instance: Some(id),
-                capabilities,
-            })
-            .collect(),
-        None => vec![configure::Machine {
-            instance: here,
-            here: true,
-            capabilities: crate::modules::capabilities::host(),
-        }],
-    }
+/// Which machines a configurator declaring `machines` is told of.
+#[derive(Clone, Copy)]
+enum Machines<'a> {
+    /// This one (a pre-flight check's).
+    Here,
+    /// Where the node may run: this server; in cluster mode, the live
+    /// instances its plugin can run on and its scene's required label
+    /// selectors allow.
+    Candidates(&'a [Selector]),
 }
 
-/// Builds the invocation (the plugin's rules) and calls `f` with it;
-/// `here_only`: a pre-flight check's [`machines`].
+/// The machines `manifest`'s configurator is told of (none, and nothing
+/// worked out, when it doesn't declare `machines`).
+fn machines(manifest: &Manifest, which: Machines) -> Vec<configure::Machine> {
+    if !manifest.configurator.as_ref().is_some_and(|c| c.machines) {
+        return vec![];
+    }
+    let here = crate::modules::cluster::instance_id();
+    if let Machines::Candidates(selectors) = which
+        && let Some(placement) = crate::modules::cluster::placement()
+        && !placement.members.is_empty()
+    {
+        return candidates(manifest, selectors, placement.members, here);
+    }
+    vec![configure::Machine::new(
+        here.map(str::to_string),
+        true,
+        crate::modules::capabilities::host(),
+    )]
+}
+
+/// The `members` a node of the plugin could run on, those alike told once.
+fn candidates(
+    manifest: &Manifest,
+    selectors: &[Selector],
+    members: Vec<(String, Capabilities)>,
+    here: Option<&str>,
+) -> Vec<configure::Machine> {
+    configure::Machine::merged(
+        members
+            .into_iter()
+            .filter(|(_, caps)| {
+                crate::modules::capabilities::fit_on(manifest, caps).is_ok()
+                    && selectors.iter().all(|s| !s.required || s.matches(caps))
+            })
+            .map(|(id, caps)| {
+                let is_here = here == Some(id.as_str());
+                configure::Machine::new(Some(id), is_here, caps)
+            }),
+    )
+}
+
+/// Builds the invocation (the plugin's rules) and calls `f` with it.
 fn with_invocation<T>(
-    here_only: bool,
+    machines: &[configure::Machine],
     package: &PackageRef,
     launch_args: &Value,
     node_id: &str,
@@ -156,7 +190,6 @@ fn with_invocation<T>(
     let lookup = |name: &str| uploads.get(name).cloned();
     let fit = crate::modules::capabilities::fit(&package.manifest)
         .map_err(|no| vec![format!("this server can't run the plugin: {no}")])?;
-    let machines = machines(here_only);
     f(&Invocation {
         package_dir: &package.dir,
         fit,
@@ -168,7 +201,7 @@ fn with_invocation<T>(
         uploads: &lookup,
         node_id,
         limits,
-        machines: &machines,
+        machines,
     })
 }
 
@@ -180,8 +213,10 @@ pub(crate) async fn describe(
     node_id: &str,
     uploads: HashMap<String, PathBuf>,
     limits: &Limits,
+    selectors: &[Selector],
 ) -> Result<Option<serde_json::Map<String, Value>>, Vec<String>> {
     let _pin = package.ensure().await.map_err(|e| vec![e])?;
+    let machines = machines(&package.manifest, Machines::Candidates(selectors));
     let (package, launch_args, node_id, limits) = (
         package.clone(),
         launch_args.clone(),
@@ -190,7 +225,7 @@ pub(crate) async fn describe(
     );
     tokio::task::spawn_blocking(move || {
         with_invocation(
-            false,
+            &machines,
             &package,
             &launch_args,
             &node_id,
@@ -204,14 +239,18 @@ pub(crate) async fn describe(
 }
 
 /// Runs the package's configurator for a node (on a blocking thread).
+/// `selectors`: its scene's (`placement::selectors`), for the machines a
+/// configurator asking for them is told of.
 pub(crate) async fn run(
     package: &PackageRef,
     launch_args: &Value,
     node_id: &str,
     uploads: HashMap<String, PathBuf>,
     limits: &Limits,
+    selectors: &[Selector],
 ) -> Result<Configured, Vec<String>> {
     let _pin = package.ensure().await.map_err(|e| vec![e])?;
+    let machines = machines(&package.manifest, Machines::Candidates(selectors));
     let (package, launch_args, node_id, limits) = (
         package.clone(),
         launch_args.clone(),
@@ -220,7 +259,7 @@ pub(crate) async fn run(
     );
     tokio::task::spawn_blocking(move || {
         with_invocation(
-            false,
+            &machines,
             &package,
             &launch_args,
             &node_id,
@@ -322,7 +361,7 @@ pub(crate) async fn run_preflight(
             };
             let ran = tokio::task::spawn_blocking(move || {
                 with_invocation(
-                    true,
+                    &machines(&target.package.manifest, Machines::Here),
                     &target.package,
                     &target.launch_args,
                     &target.node_id,
@@ -419,7 +458,7 @@ pub(crate) async fn run_remote(
         remote.send_secrets,
     );
     let request = tokio::task::spawn_blocking(move || {
-        with_invocation(false, &pkg, &args, &id, &ups, &lim, |inv| {
+        with_invocation(&[], &pkg, &args, &id, &ups, &lim, |inv| {
             configure::remote_request(inv, send)
         })
     })
@@ -478,7 +517,7 @@ pub(crate) async fn run_remote(
                 std::fs::write(dest, bytes).map_err(|e| e.to_string())
             })
         };
-        with_invocation(false, &pkg, &args, &id, &uploads, &lim, |inv| {
+        with_invocation(&[], &pkg, &args, &id, &uploads, &lim, |inv| {
             configure::remote_result(inv, response, &download)
         })
     })
@@ -681,4 +720,65 @@ pub(crate) async fn warnings(
 /// Drops the warnings of nodes that are in neither the live graph nor a draft.
 pub(crate) async fn forget_warnings(conn: &mut (impl Ops + ?Sized)) -> Result<(), StoreError> {
     conn.forget_run_notes().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    /// Only the instances the node could run on (its plugin's targets, the
+    /// scene's required labels), those alike told once.
+    #[test]
+    fn candidates_are_where_the_node_could_run() {
+        let manifest: Manifest = serde_json::from_value(json!({
+            "manifest_version": 3, "id": "p", "name": "P", "version": "1.0.0", "type": "SOURCE",
+            "executable": "run", "payload_schemas": {"out": "o.json"},
+            "targets": [{"key": "x86", "dir": "t", "requires": {"arch": "x86_64"}}]
+        }))
+        .unwrap();
+        let member = |id: &str, arch: &str, zone: &str| {
+            let mut caps = Capabilities::of_platform("linux", arch);
+            caps.labels = BTreeMap::from([
+                ("zone".to_string(), zone.to_string()),
+                ("pod".to_string(), id.to_string()),
+            ]);
+            (id.to_string(), caps)
+        };
+        let members = vec![
+            member("a", "x86_64", "1"),
+            member("b", "aarch64", "1"),
+            member("c", "x86_64", "2"),
+            member("d", "x86_64", "1"),
+        ];
+        let zone_1 = |required| Selector {
+            group: "g".into(),
+            labels: BTreeMap::from([("zone".into(), "1".into())]),
+            required,
+            weight: 1,
+        };
+        let told = |selectors: &[Selector]| {
+            candidates(&manifest, selectors, members.clone(), Some("d"))
+                .into_iter()
+                .map(|m| (m.instance, m.count, m.instances, m.here))
+                .collect::<Vec<_>>()
+        };
+        let ids = |ids: &[&str]| ids.iter().map(|i| i.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            told(&[zone_1(true)]),
+            [(Some("d".into()), 2, ids(&["a", "d"]), true)]
+        );
+        // A preference leaves nobody out.
+        assert_eq!(
+            told(&[zone_1(false)]),
+            [(Some("d".into()), 3, ids(&["a", "c", "d"]), true)]
+        );
+        // Nowhere to run: none.
+        let nowhere = Selector {
+            labels: BTreeMap::from([("zone".into(), "9".into())]),
+            ..zone_1(true)
+        };
+        assert!(told(&[nowhere]).is_empty());
+    }
 }

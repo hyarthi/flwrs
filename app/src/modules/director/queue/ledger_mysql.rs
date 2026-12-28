@@ -4,8 +4,8 @@
 use super::ledger::{Claim, LedgerQueue, PartRow, QueueLedger, ReaderRow};
 use async_trait::async_trait;
 use flwrs_core::mysql::Pool;
+use flwrs_core::mysql::Queryable;
 use flwrs_core::mysql::mysql_async::Value;
-use flwrs_core::mysql::mysql_async::prelude::Queryable;
 use flwrs_core::store::StoreError;
 
 pub(crate) struct MysqlLedger {
@@ -30,13 +30,13 @@ async fn part_row(
     part: i64,
 ) -> Result<PartRow, StoreError> {
     c.exec_drop(
-        "INSERT IGNORE INTO queue_ledger_parts (store, queue_key, part) VALUES (?, ?, ?)",
+        "INSERT IGNORE INTO ~.queue_ledger_parts (store, queue_key, part) VALUES (?, ?, ?)",
         (s, k, part),
     )
     .await?;
     let (part, epoch, mark, committed): (i64, i64, i64, i64) = c
         .exec_first(
-            "SELECT part, epoch, mark, committed FROM queue_ledger_parts \
+            "SELECT part, epoch, mark, committed FROM ~.queue_ledger_parts \
              WHERE store = ? AND queue_key = ? AND part = ? FOR UPDATE",
             (s, k, part),
         )
@@ -57,7 +57,7 @@ impl QueueLedger for MysqlLedger {
             .get()
             .await?
             .exec_drop(
-                "INSERT IGNORE INTO queue_ledger_queues \
+                "INSERT IGNORE INTO ~.queue_ledger_queues \
                  (store, queue_key, scene_id, node_id, kind, owner) VALUES (?, ?, ?, ?, ?, ?)",
                 (&q.store, &q.key, &q.scene, &q.node, &q.kind, &q.owner),
             )
@@ -71,7 +71,7 @@ impl QueueLedger for MysqlLedger {
             .get()
             .await?
             .exec(
-                "SELECT store, queue_key, scene_id, node_id, kind, owner FROM queue_ledger_queues \
+                "SELECT store, queue_key, scene_id, node_id, kind, owner FROM ~.queue_ledger_queues \
                  WHERE store = ? ORDER BY queue_key",
                 (store,),
             )
@@ -105,7 +105,7 @@ impl QueueLedger for MysqlLedger {
         ] {
             tx.exec_drop(
                 format!(
-                    "DELETE FROM {table} WHERE store = ? AND queue_key IN ({})",
+                    "DELETE FROM ~.{table} WHERE store = ? AND queue_key IN ({})",
                     marks(keys.len())
                 ),
                 params.clone(),
@@ -132,7 +132,7 @@ impl QueueLedger for MysqlLedger {
         }
         if row.epoch < epoch {
             tx.exec_drop(
-                "UPDATE queue_ledger_parts SET epoch = ?, mark = ? \
+                "UPDATE ~.queue_ledger_parts SET epoch = ?, mark = ? \
                  WHERE store = ? AND queue_key = ? AND part = ?",
                 (epoch, mark, store, key, part),
             )
@@ -150,7 +150,7 @@ impl QueueLedger for MysqlLedger {
             .get()
             .await?
             .exec(
-                "SELECT part, epoch, mark, committed FROM queue_ledger_parts \
+                "SELECT part, epoch, mark, committed FROM ~.queue_ledger_parts \
                  WHERE store = ? AND queue_key = ? ORDER BY part",
                 (store, key),
             )
@@ -188,7 +188,7 @@ impl QueueLedger for MysqlLedger {
         }
         let committed = row.committed.max(committed);
         tx.exec_drop(
-            "UPDATE queue_ledger_parts SET committed = ? \
+            "UPDATE ~.queue_ledger_parts SET committed = ? \
              WHERE store = ? AND queue_key = ? AND part = ?",
             (committed, store, key, part),
         )
@@ -206,7 +206,7 @@ impl QueueLedger for MysqlLedger {
             }
             tx.exec_drop(
                 format!(
-                    "INSERT IGNORE INTO queue_ledger_acks (store, queue_key, part, seq) VALUES {}",
+                    "INSERT IGNORE INTO ~.queue_ledger_acks (store, queue_key, part, seq) VALUES {}",
                     vec!["(?, ?, ?, ?)"; chunk.len()].join(", ")
                 ),
                 params,
@@ -214,7 +214,7 @@ impl QueueLedger for MysqlLedger {
             .await?;
         }
         tx.exec_drop(
-            "DELETE FROM queue_ledger_acks \
+            "DELETE FROM ~.queue_ledger_acks \
              WHERE store = ? AND queue_key = ? AND part = ? AND seq < ?",
             (store, key, part, committed),
         )
@@ -229,7 +229,7 @@ impl QueueLedger for MysqlLedger {
             .get()
             .await?
             .exec(
-                "SELECT seq FROM queue_ledger_acks \
+                "SELECT seq FROM ~.queue_ledger_acks \
                  WHERE store = ? AND queue_key = ? AND part = ? ORDER BY seq",
                 (store, key, part),
             )
@@ -245,13 +245,13 @@ impl QueueLedger for MysqlLedger {
     ) -> Result<i64, StoreError> {
         let mut c = self.pool.get().await?;
         c.exec_drop(
-            "INSERT IGNORE INTO queue_ledger_readers (store, queue_key, reader, place) \
+            "INSERT IGNORE INTO ~.queue_ledger_readers (store, queue_key, reader, place) \
              VALUES (?, ?, ?, ?)",
             (store, key, reader, start),
         )
         .await?;
         c.exec_first(
-            "SELECT place FROM queue_ledger_readers WHERE store = ? AND queue_key = ? AND reader = ?",
+            "SELECT place FROM ~.queue_ledger_readers WHERE store = ? AND queue_key = ? AND reader = ?",
             (store, key, reader),
         )
         .await?
@@ -269,7 +269,7 @@ impl QueueLedger for MysqlLedger {
             .get()
             .await?
             .exec_drop(
-                "INSERT INTO queue_ledger_readers (store, queue_key, reader, place) \
+                "INSERT INTO ~.queue_ledger_readers (store, queue_key, reader, place) \
                  VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE \
                  place = GREATEST(place, VALUES(place)), update_time = CURRENT_TIMESTAMP(6)",
                 (store, key, reader, place),
@@ -286,7 +286,7 @@ impl QueueLedger for MysqlLedger {
             .exec(
                 "SELECT reader, place, \
                  CAST(TIMESTAMPDIFF(MICROSECOND, update_time, CURRENT_TIMESTAMP(6)) / 1000 AS SIGNED) \
-                 FROM queue_ledger_readers WHERE store = ? AND queue_key = ? ORDER BY reader",
+                 FROM ~.queue_ledger_readers WHERE store = ? AND queue_key = ? ORDER BY reader",
                 (store, key),
             )
             .await?;
@@ -316,7 +316,7 @@ impl QueueLedger for MysqlLedger {
             .await?
             .exec_drop(
                 format!(
-                    "DELETE FROM queue_ledger_readers WHERE store = ? AND queue_key = ? AND reader IN ({})",
+                    "DELETE FROM ~.queue_ledger_readers WHERE store = ? AND queue_key = ? AND reader IN ({})",
                     marks(readers.len())
                 ),
                 params,

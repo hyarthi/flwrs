@@ -1,0 +1,6 @@
+{
+  "url": "${url}",
+  "mode": "object",
+  "bucket": "${bucket}",
+  "binary_as": "blob"
+}

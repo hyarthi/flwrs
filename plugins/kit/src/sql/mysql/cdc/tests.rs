@@ -94,6 +94,7 @@ fn get<'a>(row: &'a Option<Vec<(String, Value)>>, name: &str) -> &'a Value {
 #[tokio::test(flavor = "multi_thread")]
 async fn streams_changes() {
     for (server, config, _drop) in test_configs().await {
+        let config = config.direct().unwrap();
         let my = Mysql::connect(&config, &Credentials::default())
             .await
             .unwrap();
@@ -204,6 +205,7 @@ async fn tables_of(my: &Mysql, names: &[String]) -> Vec<TableColumns> {
 #[tokio::test(flavor = "multi_thread")]
 async fn refuses_unknown_tables() {
     for (server, config, _drop) in test_configs().await {
+        let config = config.direct().unwrap();
         let my = Mysql::connect(&config, &Credentials::default())
             .await
             .unwrap();
@@ -224,6 +226,7 @@ async fn refuses_unknown_tables() {
 #[tokio::test(flavor = "multi_thread")]
 async fn partial_json_updates() {
     for (server, config, _drop) in test_configs().await {
+        let config = config.direct().unwrap();
         let my = Mysql::connect(&config, &Credentials::default())
             .await
             .unwrap();

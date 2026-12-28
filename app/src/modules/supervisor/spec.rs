@@ -64,6 +64,8 @@ pub(crate) struct NodeSpec {
     /// A cool scene's remote node with replicas on other instances (set by
     /// the director): a second plugin for it is sent to another replica.
     pub replicated: bool,
+    /// The scene's `defaults.blob_fallback`, else `[blobs] fallback`.
+    pub blob_fallback: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -694,6 +696,9 @@ impl NodeSpec {
             slots: None,
             filter_key: Default::default(),
             replicated: false,
+            blob_fallback: scene_defaults
+                .blob_fallback
+                .unwrap_or_else(|| crate::modules::blobs::get().is_some_and(|b| b.fallback())),
         })
     }
 
@@ -725,6 +730,8 @@ impl NodeSpec {
             slots: self.slots.clone(),
             filter_key: self.filter_key.clone(),
             replicated: self.replicated,
+            blob_fallback: self.blob_fallback,
+            local: matches!(self.launch, Launch::Local(_)),
         }
     }
 

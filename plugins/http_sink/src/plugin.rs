@@ -1,13 +1,15 @@
 use crate::schema::build_schema;
-use crate::schema::{BODY_KEY, HEADERS_KEY, METHOD_KEY, URL_KEY};
+use crate::schema::{BODY_BLOB_KEY, BODY_KEY, HEADERS_KEY, METHOD_KEY, URL_KEY};
 use bytes::Bytes;
+use flwrs_plugin::plugin::blob::Blobs;
 use flwrs_plugin::plugin::core::InboundEvent;
 use flwrs_plugin::plugin::core::InitializeRequest;
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, SinkError};
 use flwrs_plugin::schema::payload::field_value::Value;
-use flwrs_plugin::schema::payload::{Field, PluginPayload};
+use flwrs_plugin::schema::payload::{Field, FieldValue, PluginPayload};
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
 use flwrs_plugin::sink::plugin::Sink;
+use flwrs_plugin_kit::binary::{self, BinaryError};
 use reqwest::{Client, ClientBuilder, Method, RequestBuilder};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -25,6 +27,7 @@ pub(crate) struct PluginSettings {
 pub(crate) struct Plugin {
     id: String,
     client: Client,
+    blobs: Blobs,
 }
 
 impl Plugin {
@@ -45,11 +48,24 @@ impl Plugin {
         Ok(Self {
             id: id.to_string(),
             client,
+            blobs: Blobs::new(),
         })
     }
 
-    fn build_request(&self, payload: PluginPayload) -> Result<RequestBuilder, SinkError> {
-        let parsed_payload = ParsedPayload::parse(payload)?;
+    async fn build_request(&self, payload: PluginPayload) -> Result<RequestBuilder, SinkError> {
+        let mut parsed_payload = ParsedPayload::parse(payload)?;
+        let body = parsed_payload.body.read(&self.blobs).await?;
+        // A blob's own media type stands in for a missing Content-Type.
+        if let Some(content_type) = parsed_payload.body.blob_content_type()
+            && !parsed_payload
+                .headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("content-type"))
+        {
+            parsed_payload
+                .headers
+                .insert("content-type".into(), vec![content_type.to_string()]);
+        }
         let mut request = self
             .client
             .request(parsed_payload.method, parsed_payload.url);
@@ -58,7 +74,7 @@ impl Plugin {
                 request = request.header(key, value);
             }
         }
-        request = request.body(parsed_payload.body);
+        request = request.body(body);
         Ok(request)
     }
 }
@@ -70,10 +86,12 @@ impl Sink for Plugin {
         _: LogLevel,
     ) -> Result<InitializeRequest, InitializeError> {
         self.id = plugin_id;
-        Ok(InitializeRequest::new()
+        let request = InitializeRequest::new()
             .with_id(self.id.clone())
             .with_version(VERSION.to_string())
-            .with_schema(build_schema()))
+            .with_schema(build_schema());
+        self.blobs = request.blobs();
+        Ok(request)
     }
 
     fn shutdown(&mut self) -> Result<(), ShutdownError> {
@@ -91,7 +109,7 @@ impl Sink for Plugin {
     async fn consume_event(&self, event: InboundEvent) -> Result<(), SinkError> {
         let payload = event.payload;
         log::trace!("Received event (attempt {}): {:?}", event.attempt, payload);
-        let request = self.build_request(payload)?;
+        let request = self.build_request(payload).await?;
         let response = request.send().await.map_err(classify)?;
         response.error_for_status().map_err(classify)?;
         log::trace!("Request sent successfully");
@@ -122,7 +140,50 @@ struct ParsedPayload {
     url: String,
     method: Method,
     headers: HashMap<String, Vec<String>>,
-    body: Bytes,
+    body: Body,
+}
+
+/// The request body as the event gave it: `body` (bytes or text; a blob
+/// reference too, from an unmapped edge) or `body_blob`, read only when
+/// the request is made.
+#[derive(Debug, Default)]
+enum Body {
+    #[default]
+    Empty,
+    Value(FieldValue),
+}
+
+impl Body {
+    async fn read(&self, blobs: &Blobs) -> Result<Bytes, SinkError> {
+        match self {
+            Body::Empty => Ok(Bytes::new()),
+            Body::Value(v) => match binary::read(v, blobs).await {
+                Ok(data) => Ok(data.map(Bytes::from).unwrap_or_default()),
+                Err(e) => Err(blob_error(e)),
+            },
+        }
+    }
+
+    /// The media type of a body that's a blob, if it has one.
+    fn blob_content_type(&self) -> Option<&str> {
+        match self {
+            Body::Value(FieldValue {
+                value: Some(Value::BlobRef(r)),
+            }) if !r.content_type.is_empty() => Some(&r.content_type),
+            _ => None,
+        }
+    }
+}
+
+/// A body that couldn't be read: retried when the hub's connection may
+/// bring it, else final.
+fn blob_error(e: BinaryError) -> SinkError {
+    let message = format!("reading the body: {e}");
+    if e.retryable {
+        SinkError::retryable(message)
+    } else {
+        SinkError::new(message)
+    }
 }
 
 impl ParsedPayload {
@@ -130,7 +191,8 @@ impl ParsedPayload {
         let mut url = String::new();
         let mut method = Method::GET;
         let mut headers = HashMap::new();
-        let mut body = Bytes::new();
+        let mut body = Body::Empty;
+        let mut body_blob = Body::Empty;
 
         payload
             .fields
@@ -152,8 +214,19 @@ impl ParsedPayload {
                     body = Self::parse_body(field)?;
                     Ok(())
                 }
+                BODY_BLOB_KEY => {
+                    body_blob = Self::parse_body_blob(field)?;
+                    Ok(())
+                }
                 _ => Ok(()),
             })?;
+        let body = match (body, body_blob) {
+            (Body::Value(_), Body::Value(_)) => {
+                return Err(SinkError::new("both body and body_blob are set: send one"));
+            }
+            (Body::Empty, blob) => blob,
+            (body, Body::Empty) => body,
+        };
 
         Ok(Self {
             url,
@@ -240,18 +313,23 @@ impl ParsedPayload {
         }
     }
 
-    fn parse_body(field: &Field) -> Result<Bytes, SinkError> {
+    /// `body`: bytes or text, or a blob reference (an unmapped edge passes
+    /// a producer's blobs as they are).
+    fn parse_body(field: &Field) -> Result<Body, SinkError> {
         match &field.value {
-            None => Ok(Bytes::new()),
-            Some(value) => match &value.value {
-                None => Ok(Bytes::new()),
-                Some(value) => match value {
-                    Value::String(s) => Ok(Bytes::from(s.clone().into_bytes())),
-                    Value::Bytes(b) => Ok(Bytes::from(b.clone())),
-                    _ => Err(SinkError::new("Unsupported body value type")),
-                },
+            Some(v @ FieldValue { value: Some(value) }) => match value {
+                Value::String(_) | Value::Bytes(_) | Value::BlobRef(_) => {
+                    Ok(Body::Value(v.clone()))
+                }
+                _ => Err(SinkError::new("Unsupported body value type")),
             },
+            _ => Ok(Body::Empty),
         }
+    }
+
+    /// `body_blob`: a blob reference (or bytes, from a producer of bytes).
+    fn parse_body_blob(field: &Field) -> Result<Body, SinkError> {
+        Self::parse_body(field).map_err(|_| SinkError::new("Unsupported body_blob value type"))
     }
 }
 
@@ -269,6 +347,43 @@ mod tests {
 
     fn string(s: &str) -> Value {
         Value::String(s.into())
+    }
+
+    fn read_now(body: &Body) -> Bytes {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(body.read(&Blobs::new()))
+            .unwrap()
+    }
+
+    fn blob(content_type: &str) -> Value {
+        Value::BlobRef(flwrs_plugin::schema::payload::BlobRef {
+            id: "b1".into(),
+            size: 3,
+            content_type: content_type.into(),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn takes_the_body_from_either_field_but_not_both() {
+        let parse = |fields| ParsedPayload::parse(PluginPayload { fields });
+        // body_blob may carry bytes from a producer of bytes.
+        let parsed = parse(vec![field(BODY_BLOB_KEY, Value::Bytes(b"abc".to_vec()))]).unwrap();
+        assert_eq!(read_now(&parsed.body), Bytes::from_static(b"abc"));
+        // A blob reference names its media type.
+        let parsed = parse(vec![field(BODY_BLOB_KEY, blob("image/png"))]).unwrap();
+        assert_eq!(parsed.body.blob_content_type(), Some("image/png"));
+        let parsed = parse(vec![field(BODY_KEY, blob(""))]).unwrap();
+        assert_eq!(parsed.body.blob_content_type(), None);
+        // Both set: refused for good.
+        let both = parse(vec![
+            field(BODY_KEY, string("x")),
+            field(BODY_BLOB_KEY, blob("")),
+        ]);
+        assert!(both.is_err_and(|e| !e.retry));
+        assert!(parse(vec![field(BODY_BLOB_KEY, Value::Bool(true))]).is_err());
     }
 
     #[test]
@@ -308,7 +423,7 @@ mod tests {
             parsed.headers["accept"],
             vec!["text/plain", "application/json"]
         );
-        assert_eq!(parsed.body, Bytes::from_static(b"raw"));
+        assert_eq!(read_now(&parsed.body), Bytes::from_static(b"raw"));
     }
 
     #[test]
@@ -318,7 +433,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(parsed.method, Method::GET);
-        assert!(parsed.body.is_empty());
+        assert!(read_now(&parsed.body).is_empty());
         assert!(parsed.headers.is_empty());
     }
 

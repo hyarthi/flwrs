@@ -7,6 +7,7 @@ use flwrs_codec::stream::{FileFormat, FormatForm, Limits};
 use flwrs_plugin::cli::Bootstrap;
 use flwrs_plugin::schema::payload::SchemaDefinition;
 use flwrs_plugin::schema::rules;
+use flwrs_plugin_kit::binary::BinaryAs;
 use flwrs_plugin_kit::schedule::{Schedule, parse_cron, parse_duration};
 use flwrs_plugin_kit::state::node::{StateArgs, StateSettings};
 use flwrs_plugin_kit::storage::args::LocationArgs;
@@ -66,6 +67,9 @@ pub struct Args {
     /// Largest file read as content
     #[arg(long)]
     pub max_content_bytes: Option<u64>,
+    /// bytes or blob: how the content is declared and made
+    #[arg(long)]
+    pub binary_as: Option<String>,
     /// beginning or end: where reading lines starts in a file seen for the
     /// first time
     #[arg(long)]
@@ -154,6 +158,7 @@ impl Args {
             ("emit", &self.emit),
             ("min_age", &self.min_age),
             ("read", &self.read),
+            ("binary_as", &self.binary_as),
             ("start_at", &self.start_at),
             ("format", &self.format),
             ("records_path", &self.records_path),
@@ -321,6 +326,7 @@ pub struct Form {
     #[serde(default)]
     pub as_text: bool,
     pub max_content_bytes: Option<u64>,
+    pub binary_as: Option<BinaryAs>,
     #[serde(default)]
     pub start_at: StartAt,
     pub format: Option<Json>,
@@ -372,6 +378,8 @@ pub enum Read {
     Content {
         as_text: bool,
         max_bytes: u64,
+        /// BYTES or a blob (not with `as_text`).
+        binary_as: BinaryAs,
     },
     Lines {
         start_at: StartAt,
@@ -578,6 +586,7 @@ impl Form {
                     ReadName::Content => Read::Content {
                         as_text: self.as_text,
                         max_bytes: self.max_content_bytes.unwrap_or(DEFAULT_MAX_CONTENT_BYTES),
+                        binary_as: self.binary_as.unwrap_or_default(),
                     },
                     _ => Read::Lines {
                         start_at: self.start_at,
@@ -589,11 +598,14 @@ impl Form {
             for (key, set) in [
                 ("as_text", self.as_text),
                 ("max_content_bytes", self.max_content_bytes.is_some()),
+                ("binary_as", self.binary_as.is_some()),
             ] {
                 if set {
                     problems.push(format!("{key}: for read content"));
                 }
             }
+        } else if self.as_text && self.binary_as.is_some() {
+            problems.push("binary_as: the content is text (as_text)".into());
         }
         if self.read != ReadName::Lines && self.start_at != StartAt::Beginning {
             problems.push("start_at: for read lines".into());
@@ -692,13 +704,20 @@ mod tests {
         assert!(
             matches!(s.trigger, Trigger::Watch { rescan } if rescan == Duration::from_secs(60))
         );
-        assert!(matches!(s.read, Read::Content { as_text: false, .. }));
+        assert!(matches!(
+            s.read,
+            Read::Content {
+                as_text: false,
+                binary_as: BinaryAs::Bytes,
+                ..
+            }
+        ));
         assert_eq!((s.emit, s.after.clone()), (Emit::New, After::Keep));
         assert_eq!(s.min_age, Duration::from_secs(1));
 
         let e = check(
             json!({"location": {"type": "local"}, "read": "records", "after": "move",
-                             "trigger": "cron", "as_text": true, "include": ["["]}),
+                             "trigger": "cron", "as_text": true, "include": ["["], "binary_as": "blob"}),
         )
         .unwrap_err();
         for wanted in [
@@ -706,6 +725,7 @@ mod tests {
             "move_to: the folder",
             "cron: the pattern",
             "as_text: for read content",
+            "binary_as: for read content",
             "include",
         ] {
             assert!(e.iter().any(|p| p.contains(wanted)), "{wanted}: {e:?}");

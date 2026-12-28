@@ -10,6 +10,7 @@ use flwrs_codec::settings::REGISTRY_SECRET_ENV;
 use flwrs_plugin::cli::{Bootstrap, read_json};
 use flwrs_plugin::schema::payload::SchemaDefinition;
 use flwrs_plugin::schema::rules;
+use flwrs_plugin_kit::binary::BinaryAs;
 use flwrs_plugin_kit::kafka::{Connection, ConnectionArgs, ConnectionForm, PASSWORD_ENV};
 use serde::Deserialize;
 use serde_json::{Map, Value as Json, json};
@@ -46,6 +47,9 @@ pub struct Args {
     /// The value as text (STRING), not bytes (without a codec)
     #[arg(long)]
     pub value_as_text: bool,
+    /// bytes, or blob: the value is declared a blob reference (without a codec)
+    #[arg(long, default_value = "bytes")]
+    pub binary_as: String,
     /// all (every in-sync replica), leader or none
     #[arg(long, default_value = "all")]
     pub acks: String,
@@ -100,6 +104,7 @@ impl Args {
         let mut out = self.connection.form();
         out.insert("key_as_text".into(), json!(self.key_as_text));
         out.insert("value_as_text".into(), json!(self.value_as_text));
+        out.insert("binary_as".into(), json!(self.binary_as));
         out.insert("acks".into(), json!(self.acks));
         out.insert("idempotence".into(), json!(self.idempotence));
         out.insert("compression".into(), json!(self.compression));
@@ -223,6 +228,8 @@ pub struct Form {
     #[serde(default)]
     value_as_text: bool,
     #[serde(default)]
+    binary_as: BinaryAs,
+    #[serde(default)]
     acks: Acks,
     #[serde(default)]
     idempotence: OnOff,
@@ -261,6 +268,9 @@ pub struct Settings {
     pub allowed_topics: AllowedTopics,
     pub key_as_text: bool,
     pub value_as_text: bool,
+    /// How the value is declared without a codec (`blob`: a reference).
+    /// Either is taken at run time.
+    pub binary_as: BinaryAs,
     pub acks: Acks,
     pub idempotent: bool,
     pub compression: Compression,
@@ -396,6 +406,12 @@ impl Form {
                 if self.value_as_text {
                     problems.push("value_as_text: for values without a codec".into());
                 }
+                if self.binary_as == BinaryAs::Blob {
+                    problems.push(
+                        "binary_as: blob is for values without a codec (the codec encodes a record)"
+                            .into(),
+                    );
+                }
                 encode_settings(
                     codec,
                     &files,
@@ -406,6 +422,11 @@ impl Form {
                 .ok()
             }
             None => {
+                if self.binary_as == BinaryAs::Blob && self.value_as_text {
+                    problems.push(
+                        "value_as_text and binary_as blob: the value is one or the other".into(),
+                    );
+                }
                 if files.sample.is_some()
                     || !files.proto_files.is_empty()
                     || files.registry_ca.is_some()
@@ -439,6 +460,7 @@ impl Form {
                 allowed_topics,
                 key_as_text: self.key_as_text,
                 value_as_text: self.value_as_text,
+                binary_as: self.binary_as,
                 acks: self.acks,
                 idempotent,
                 compression: self.compression,
@@ -489,6 +511,11 @@ mod tests {
         let s =
             check(json!({"bootstrap": "k:9092", "acks": "leader", "idempotence": "off"})).unwrap();
         assert!(!s.idempotent);
+        let s = check(json!({"bootstrap": "k:9092", "binary_as": "blob"})).unwrap();
+        assert_eq!(s.binary_as, BinaryAs::Blob);
+        let e = check(json!({"bootstrap": "k:9092", "binary_as": "blob", "value_as_text": true}))
+            .unwrap_err();
+        assert!(e.iter().any(|p| p.contains("one or the other")), "{e:?}");
     }
 
     #[test]
@@ -496,7 +523,7 @@ mod tests {
         let e = check(
             json!({"bootstrap": "k:9092", "topic": "a b", "acks": "none",
             "allowed_topics": ["x"], "transaction_events": 3, "max_in_flight": 0,
-            "value_as_text": true,
+            "value_as_text": true, "binary_as": "blob",
             "codec": {"format": "json", "mode": "decode", "on_error": "emit"}}),
         )
         .unwrap_err();
@@ -507,6 +534,7 @@ mod tests {
             "for transactional",
             "max_in_flight",
             "value_as_text",
+            "binary_as",
             "codec.mode",
             "codec.on_error",
         ] {

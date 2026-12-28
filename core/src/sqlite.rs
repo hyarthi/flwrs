@@ -192,7 +192,12 @@ impl Options {
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
         // In the order SQLite needs them: auto_vacuum before the journal mode
         // (WAL fixes the page layout of a new file).
-        if self.auto_vacuum_incremental {
+        // Only a new file takes it, and setting it takes the write lock: on
+        // an existing one, a connection opened while a transaction writes
+        // (perhaps the opener's own) would wait for that to end.
+        if self.auto_vacuum_incremental
+            && conn.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))? == 0
+        {
             conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL")?;
         }
         if self.wal {
@@ -666,6 +671,38 @@ mod tests {
             }
         }
         assert_eq!(count(&pool).await, 0);
+    }
+
+    /// A connection opened while a transaction writes doesn't wait for it
+    /// (it may be the opener's own), and a new file is still auto-vacuumed.
+    #[tokio::test]
+    async fn connections_open_beside_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Pool::open(
+            Options::new(dir.path().join("t.db"))
+                .create_if_missing(true)
+                .wal(true)
+                .auto_vacuum_incremental(true)
+                .busy_timeout(Duration::from_millis(100)),
+        )
+        .await
+        .unwrap();
+        let mut conn = pool.get().await.unwrap();
+        conn.call(|c| c.execute_batch("CREATE TABLE t (x INTEGER)"))
+            .await
+            .unwrap();
+        let mut tx = conn.begin_immediate().await.unwrap();
+        tx.call(|c| c.execute("INSERT INTO t VALUES (1)", []))
+            .await
+            .unwrap();
+        assert_eq!(count(&pool).await, 0, "a second connection reads");
+        tx.commit().await.unwrap();
+        assert_eq!(count(&pool).await, 1);
+        let mode = pool
+            .call(|c| c.query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0)))
+            .await
+            .unwrap();
+        assert_eq!(mode, 2, "incremental");
     }
 
     #[tokio::test]

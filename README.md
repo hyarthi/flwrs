@@ -329,7 +329,7 @@ Each change through the endpoints above is committed (and a running scene reload
 
 **Reservations:** a plugin can mark a setting as naming something its node uses exclusively: a device, a file or folder, or a remote location such as a bucket prefix (`x-flwrs-resource`, see `docs/plugin-spec.md`; the vision source's camera and the serial ports do). The server keeps a reservation per node: overlapping ones (the same device, a folder and a file in it, a bucket and a prefix of it), in a scene or across enabled scenes, are a `check` problem, and the server takes a scene's reservations before starting its nodes, so a clashing scene doesn't start and a clashing update doesn't apply. Plugins can also reserve while they run (the `RESERVATIONS` capability, `docs/protocol.md`). Devices are compared by the string each node names, so two names for one camera aren't recognised as the same; remote nodes reserve only remote locations.
 
-**Scene defaults** (`defaults`, all optional) apply to every node that doesn't set its own: `durable` (durable queues, below), `queue_store`, `remote_auth` (`token` or `mtls`) and `require_tls` (remote nodes, below), `preflight_retry`, and in cluster mode `allow_lossy_moves`, `drain_timeout` (how long a drain-move waits for the scene's queues to empty) `tags` (names other scenes' placement rules refer to; [docs/cluster.md](docs/cluster.md#placement-rules)), `mode` (`hot` or `cool`), `partitioning` (`slots`, `hosts`: [docs/cluster.md](docs/cluster.md#where-scenes-run)) and a cool scene's `replicas` ([docs/cluster.md](docs/cluster.md#cool-scenes)).
+**Scene defaults** (`defaults`, all optional) apply to every node that doesn't set its own: `durable` (durable queues, below), `queue_store`, `remote_auth` (`token` or `mtls`) and `require_tls` (remote nodes, below), `preflight_retry`, `blob_fallback` (events too large for a node's queue travel as blobs; default `[blobs] fallback`; [docs/configuration.md](docs/configuration.md#blobs)), and in cluster mode `allow_lossy_moves`, `drain_timeout` (how long a drain-move waits for the scene's queues to empty) `tags` (names other scenes' placement rules refer to; [docs/cluster.md](docs/cluster.md#placement-rules)), `mode` (`hot` or `cool`), `partitioning` (`slots`, `hosts`: [docs/cluster.md](docs/cluster.md#where-scenes-run)) and a cool scene's `replicas` ([docs/cluster.md](docs/cluster.md#cool-scenes)).
 
 **Node config** (all optional):
 
@@ -406,6 +406,10 @@ CREATE TABLE pull_readers (
     queue_id BIGINT NOT NULL REFERENCES pull_queues (id) ON DELETE CASCADE,
     reader TEXT NOT NULL, seq BIGINT NOT NULL,
     update_time TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (queue_id, reader));
+CREATE TABLE pull_depths (
+    queue_id BIGINT NOT NULL PRIMARY KEY REFERENCES pull_queues (id) ON DELETE CASCADE,
+    events BIGINT NOT NULL DEFAULT 0, bytes BIGINT NOT NULL DEFAULT 0,
+    count_time TIMESTAMPTZ NOT NULL DEFAULT '1970-01-01T00:00:00Z');
 GRANT USAGE ON SCHEMA flwrs_queues TO flwrs;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA flwrs_queues TO flwrs;
 GRANT USAGE ON SEQUENCE queue_seq TO flwrs;
@@ -458,6 +462,10 @@ CREATE TABLE pull_readers (
     queue_id BIGINT NOT NULL, reader VARCHAR(255) NOT NULL, seq BIGINT NOT NULL,
     update_time DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     PRIMARY KEY (queue_id, reader)) ENGINE = InnoDB;
+CREATE TABLE pull_depths (
+    queue_id BIGINT NOT NULL PRIMARY KEY, events BIGINT NOT NULL DEFAULT 0,
+    bytes BIGINT NOT NULL DEFAULT 0,
+    count_time DATETIME(6) NOT NULL DEFAULT '1970-01-01 00:00:01') ENGINE = InnoDB;
 GRANT SELECT, INSERT, UPDATE, DELETE ON flwrs_queues.* TO 'flwrs'@'%';
 ```
 
@@ -473,7 +481,7 @@ backend = "postgres"
 url = "postgres://flwrs@db.example.com:5432/flwrs"
 password_file = "/run/secrets/flwrs-pg"   # or password = "…" (a secret on the server page)
 # tls = "verify_full"; ca = "/etc/flwrs/pg-ca.pem"; client_cert = "…"; client_key = "…"
-# max_connections = 10; connect_timeout_ms = 10000
+# max_connections = 20; connect_timeout_ms = 10000; direct_url = "…" (the server itself, when url is a pooler's)
 
 [stores.my]
 backend = "mysql"          # MySQL 8.0+ or MariaDB 10.6+

@@ -38,6 +38,8 @@ pub(crate) struct NatsQueues {
     pub(super) config: NatsStore,
     pub(super) ledger: Ledger,
     js: Arc<OnceCell<jetstream::Context>>,
+    /// The server's `max_payload`, once connected.
+    limit: Arc<super::broker::Limit>,
     /// Pull queues' leases this instance holds (`pull_nats`).
     pub(super) pulls: super::pull_nats::Pulls,
 }
@@ -49,6 +51,7 @@ impl NatsQueues {
             config,
             ledger,
             js: Arc::default(),
+            limit: Arc::default(),
             pulls: super::pull_nats::Pulls::default(),
         }
     }
@@ -60,6 +63,7 @@ impl NatsQueues {
             config: self.config.clone(),
             ledger: self.ledger.clone(),
             js: self.js.clone(),
+            limit: self.limit.clone(),
             pulls: super::pull_nats::Pulls::default(),
         }
     }
@@ -69,7 +73,8 @@ impl NatsQueues {
     pub(super) async fn js(&self) -> Result<jetstream::Context, StoreError> {
         self.js
             .get_or_try_init(|| async {
-                let (_, js) = flwrs_core::nats::connect(&self.config).await?;
+                let (client, js) = flwrs_core::nats::connect(&self.config).await?;
+                self.limit.known(&self.name, client.max_payload());
                 Ok::<_, StoreError>(js)
             })
             .await
@@ -171,6 +176,10 @@ impl QueueBackend for NatsQueues {
 
     fn is_broker(&self) -> bool {
         true
+    }
+
+    fn max_event_bytes(&self) -> Option<usize> {
+        self.limit.get()
     }
 
     fn pull(&self) -> Option<&dyn super::pull::PullBackend> {
@@ -672,6 +681,42 @@ mod tests {
             owner: None,
             spread: false,
         }
+    }
+
+    /// The broker's limit is known once connected, an event within it (as
+    /// the push check measures it) is stored, and one over it is refused by
+    /// the broker: the push check keeps such events away from its writes.
+    #[tokio::test]
+    async fn the_brokers_limit_is_known_and_kept() {
+        let Some((q, _, _dropped)) = pair() else {
+            return;
+        };
+        q.init().await.unwrap();
+        let opened = q
+            .open(&id("big"), Durability::Durable, false)
+            .await
+            .unwrap();
+        let limit = q.max_event_bytes().expect("known once connected");
+        assert!(limit >= 64 * 1024, "{limit}");
+        let sized = |stored: usize| {
+            let empty = DataEvent {
+                attempt: 1,
+                ..Default::default()
+            };
+            let body = stored - broker::stored_len(&empty);
+            DataEvent {
+                body: vec![b'x'; body].into(),
+                attempt: 1,
+                ..Default::default()
+            }
+        };
+        let fits = sized(limit);
+        assert_eq!(broker::stored_len(&fits), limit);
+        opened.store.append(&[(&fits, fits.size())]).await.unwrap();
+        // Its payload alone over the broker's limit.
+        let over = sized(limit + broker::MESSAGE_OVERHEAD + 1);
+        assert!(opened.store.append(&[(&over, over.size())]).await.is_err());
+        opened.store.close(true).await;
     }
 
     #[tokio::test]

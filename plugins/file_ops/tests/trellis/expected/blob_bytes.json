@@ -1,0 +1,5 @@
+{
+  "data": { "blob_bytes": [0, 255] },
+  "written": "in/b.bin",
+  "file_error": "steps[2] (read): in/b.bin: not UTF-8 text (as_text)"
+}

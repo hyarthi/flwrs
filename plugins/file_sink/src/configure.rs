@@ -1,5 +1,6 @@
 //! The configurator: the node's in schema (`in_schema`) from its settings.
-//! Write content: the content field (BYTES, or STRING with `as_text`) and
+//! Write content: the content field (BYTES, a BLOB_REF with `binary_as:
+//! blob`, or STRING with `as_text`) and
 //! the fields the path reads (STRING, top level). Write record: the
 //! records' fields, from `record_schema`, else the format's own schema
 //! (Avro, Protobuf), else an uploaded `sample` file; every field the path
@@ -59,6 +60,7 @@ pub fn in_schema(
         Write::Content {
             field: name,
             as_text,
+            binary_as,
         } => {
             if settings.sample.is_some() {
                 problems.push("sample: for write record".into());
@@ -66,7 +68,7 @@ pub fn in_schema(
             let mut fields = vec![if *as_text {
                 field(name, FieldType::String, "The text written")
             } else {
-                field(name, FieldType::Bytes, "The bytes written")
+                field(name, binary_as.field_type(), "The bytes written")
             }];
             for (path, _) in settings.path.fields() {
                 match path.0.as_slice() {
@@ -230,6 +232,12 @@ mod tests {
             keys(&v["in_schema"]),
             ["content:STRING", "device:STRING", "name:STRING"]
         );
+        let (v, _) = configure(
+            &json!({"location": {"type": "local"}, "path": "{name}", "binary_as": "blob"}),
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(keys(&v["in_schema"]), ["content:BLOB_REF", "name:STRING"]);
         let e = configure(
             &json!({"location": {"type": "local"}, "path": "{a.b}/{content}"}),
             dir.path(),

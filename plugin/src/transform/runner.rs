@@ -106,6 +106,7 @@ impl<T: Transform> TransformRunner<T> {
         if let Some(slots) = request.slots() {
             self.client.attach_slots(slots);
         }
+        self.client.attach_blobs(request.blobs());
         let mut init = request.into_initialize(PluginType::Transform);
         init.token = self.connection.resolved_token();
         init.max_unacked = self.max_unacked;
@@ -135,9 +136,22 @@ impl<T: Transform> TransformRunner<T> {
             };
             match msg {
                 Incoming::Accepted(response) => accept(session, &response, backoff),
-                Incoming::Event(event) => {
+                Incoming::Event(mut event) => {
                     let seq = event.seq;
                     let input = event.input_ref();
+                    // A blob event is read first: the plugin sees it as any other.
+                    if let Err((reason, retry)) = self.client.resolve(&mut event).await {
+                        log::error!("Error processing event: {reason}");
+                        if self
+                            .client
+                            .nack(session.id, seq, reason, retry)
+                            .await
+                            .is_err()
+                        {
+                            return SessionEnd::Disconnected;
+                        }
+                        continue;
+                    }
                     let sent = match self.plugin.process_event(event) {
                         Ok(outputs) => self.send_outputs(session.id, input, outputs).await,
                         Err(err) => {

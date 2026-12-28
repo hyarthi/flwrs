@@ -1,0 +1,3 @@
+name = "binary_as blob: the document field is a BLOB_REF"
+launch_args = "blob_encode.json"
+values = "expected/blob.values.json"

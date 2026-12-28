@@ -253,6 +253,32 @@ pub trait Location: Send + Sync {
 
     /// Moves `from` to `to` (folders created).
     async fn rename(&self, from: &str, to: &str, if_exists: IfExists) -> Result<Written>;
+
+    /// A short-lived URL to GET `key` (`write`: to PUT it) without this
+    /// location's credentials, valid for `expires`: an object store's signed
+    /// URL. `None`: the backend has none.
+    async fn signed_url(
+        &self,
+        key: &str,
+        write: bool,
+        expires: std::time::Duration,
+    ) -> Result<Option<String>> {
+        let _ = (key, write, expires);
+        Ok(None)
+    }
+
+    /// Copies `from` to `to`, replacing it: inside the backend where it can
+    /// (an object store's copy, a hard link), else read and written.
+    async fn copy(&self, from: &str, to: &str) -> Result<()> {
+        use tokio::io::AsyncReadExt;
+        let mut data = vec![];
+        self.read(from, 0)
+            .await?
+            .read_to_end(&mut data)
+            .await
+            .map_err(|e| StorageError::io(from, &e))?;
+        self.put(to, data, IfExists::Overwrite).await.map(|_| ())
+    }
 }
 
 /// A resource a node reserves (see the server's reservations).

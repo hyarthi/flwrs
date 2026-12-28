@@ -1,0 +1,27 @@
+# binary_as blob: the body as sent becomes a blob in the hub's store (its
+# media type the request's). Requests are sent by the stimulus in
+# tests/trellis.rs. `${http}` is the server's port.
+name = "bodies as blobs"
+launch_args = "blobs.json"
+
+[[steps]]
+wait_ms = 1000
+
+# Bytes for a media type without a schema: a blob.
+[[steps]]
+stimulus = true
+expect_outputs = [{ path = "body", eq = { blob_text = "raw bytes" } }]
+
+# JSON: typed under paths as always, its text as a blob too.
+[[steps]]
+stimulus = true
+expect_outputs = [{ path = "body", eq = { blob_text = '{"temp": 21.5}' } }]
+
+# GET: no body, still an event.
+[[steps]]
+stimulus = true
+expect_outputs = [{ path = "method", eq = "GET" }]
+
+# Let the last answer go out before the plugin stops.
+[[steps]]
+wait_ms = 300

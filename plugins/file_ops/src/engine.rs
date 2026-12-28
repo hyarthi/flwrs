@@ -5,7 +5,9 @@
 //! the hub sends the event again; any other goes by `on_error`.
 
 use crate::settings::{OnError, Settings, StepOp, StepSpec};
+use flwrs_plugin::plugin::blob::Blobs;
 use flwrs_plugin::schema::payload::{PluginPayload, SchemaDefinition};
+use flwrs_plugin_kit::binary::{self, BinaryError};
 use flwrs_plugin_kit::storage::template::Context;
 use flwrs_plugin_kit::storage::{Entry, ErrorKind, Location, StorageError, Written};
 use flwrs_types::value::{Value, coerce_payload};
@@ -53,6 +55,15 @@ impl From<StorageError> for Failure {
     }
 }
 
+impl From<BinaryError> for Failure {
+    fn from(e: BinaryError) -> Self {
+        Failure {
+            retry: e.retryable,
+            message: e.message,
+        }
+    }
+}
+
 fn final_(message: impl Into<String>) -> Failure {
     Failure {
         message: message.into(),
@@ -67,6 +78,8 @@ pub struct Engine {
     node_id: String,
     staging: PathBuf,
     drops: Drops,
+    /// Blobs read (`write` from a `BLOB_REF`) and made (`binary_as: blob`).
+    blobs: Blobs,
 }
 
 /// Drops are logged at most once a minute.
@@ -123,7 +136,13 @@ impl Engine {
                 last: None,
                 since: 0,
             },
+            blobs: Blobs::default(),
         }
+    }
+
+    /// The plugin's blobs (from its `InitializeRequest`).
+    pub fn set_blobs(&mut self, blobs: Blobs) {
+        self.blobs = blobs;
     }
 
     /// Copies are staged in `dir` (default [`STAGING`], in the working
@@ -270,7 +289,8 @@ impl Engine {
                         .map(Value::String)
                         .map_err(|_| final_(format!("{key}: not UTF-8 text (as_text)")))
                 } else {
-                    Ok(Value::Bytes(data))
+                    let made = binary::make(data, self.settings.binary_as, "", &self.blobs).await?;
+                    Ok(flwrs_types::value::from_field_value(Some(&made)))
                 }
             }
             StepOp::Stat => Ok(loc
@@ -314,12 +334,17 @@ impl Engine {
                 let data = match from.get(payload) {
                     Some(Value::Bytes(b)) => b.clone(),
                     Some(Value::String(s)) => s.clone().into_bytes(),
+                    Some(Value::Blob(r)) => self
+                        .blobs
+                        .read(r)
+                        .await
+                        .map_err(|e| Failure::from(BinaryError::from(e)))?,
                     None | Some(Value::Null) => {
                         return Err(final_(format!("the event has no {from}")));
                     }
                     Some(v) => {
                         return Err(final_(format!(
-                            "{from}: a {}, not bytes or text",
+                            "{from}: a {}, not bytes, text or a blob",
                             v.type_name()
                         )));
                     }

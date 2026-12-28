@@ -361,6 +361,17 @@ pub(crate) trait QueueBackend: Send + Sync {
         None
     }
 
+    /// The largest event it takes, stored as a broker stores it
+    /// ([`super::broker::stored_len`]): a broker's message limit, once it's
+    /// known (connected). `None`: no limit but the hub's.
+    #[cfg_attr(
+        not(any(feature = "nats", feature = "kafka")),
+        allow(dead_code, reason = "only brokers have one")
+    )]
+    fn max_event_bytes(&self) -> Option<usize> {
+        None
+    }
+
     /// Once, at director start, before anything else: the backend's base
     /// structures (SQLite: the spool folder) and a check that they're usable.
     async fn init(&self) -> Result<(), StoreError>;
@@ -1092,6 +1103,7 @@ pub(crate) async fn check_slots(a: &dyn QueueBackend, b: &dyn QueueBackend) {
             partition_hash: Some(slot),
             ..Default::default()
         }),
+        blob: false,
     };
     let bodies = |rows: &[Row]| -> Vec<String> {
         rows.iter()

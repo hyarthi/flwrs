@@ -27,7 +27,7 @@ path = "src/bin/config.rs"
 
 [dependencies]
 flwrs-plugin = { workspace = true, features = ["cli", "tls"] } # bootstrap args; TLS for remote use
-flwrs-plugin-kit = { workspace = true, features = ["kafka"] }
+flwrs-plugin-kit = { workspace = true, features = ["kafka", "binary"] } # binary: values given as blobs
 flwrs-codec = { workspace = true, features = ["avro", "protobuf", "registry"] } # values encoded (a schema registry's framings too)
 flwrs-types.workspace = true # payloads as value trees
 bytes.workspace = true # records' keys and values

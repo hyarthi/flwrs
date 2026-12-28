@@ -1,0 +1,41 @@
+{
+  "reservations": [],
+  "schemas": {
+    "in": {
+      "fields": [
+        {
+          "key": "name",
+          "type": "STRING"
+        },
+        {
+          "key": "data",
+          "type": "BLOB_REF"
+        }
+      ]
+    },
+    "out": {
+      "fields": [
+        {
+          "key": "name",
+          "type": "STRING"
+        },
+        {
+          "key": "data",
+          "type": "BLOB_REF"
+        },
+        {
+          "key": "written",
+          "type": "STRING"
+        },
+        {
+          "key": "text",
+          "type": "STRING"
+        },
+        {
+          "key": "file_error",
+          "type": "STRING"
+        }
+      ]
+    }
+  }
+}

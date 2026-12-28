@@ -2,17 +2,27 @@
 //! the ack mode, with the refusals mapped to NACKs.
 
 use super::{AckMode, Broadcaster, Refused, Undelivered, message_of};
+use flwrs_plugin::plugin::blob::Blobs;
 use flwrs_plugin::plugin::core::InboundEvent;
 use flwrs_plugin::plugin::error::SinkError;
 
 /// Publishes an event and waits for its ack (channel and size refusals are final;
-/// limits and undelivered events retryable).
+/// limits and undelivered events retryable). A data blob is read first
+/// (`blobs`: the plugin's, from its `InitializeRequest`); one that can't be
+/// read is refused, retryable when the hub's connection is the cause.
 pub async fn publish(
     broadcaster: &Broadcaster,
     ack_mode: AckMode,
+    blobs: &Blobs,
     event: &InboundEvent,
 ) -> Result<(), SinkError> {
-    let (channel, message) = message_of(&event.payload);
+    let (channel, message) = message_of(&event.payload, blobs).await.map_err(|e| {
+        if e.retryable {
+            SinkError::retryable(e.message)
+        } else {
+            SinkError::new(e.message)
+        }
+    })?;
     let delivery = match broadcaster.publish(channel.as_deref(), message, ack_mode) {
         Ok(d) => d,
         Err(e @ (Refused::TooManyChannels | Refused::TooManySubscribers)) => {

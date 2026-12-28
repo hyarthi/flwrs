@@ -11,9 +11,11 @@ use crate::schema::out_schema;
 use crate::settings::{After, Emit, OnError, Read, Settings, StartAt, Trigger};
 use crate::state::{FileState, PREFIX_BYTES, State, Status};
 use flwrs_codec::stream::{self, Input};
+use flwrs_plugin::plugin::blob::Blobs;
 use flwrs_plugin::plugin::core::Unconfirmed;
 use flwrs_plugin::plugin::error::SourceError;
 use flwrs_plugin::schema::payload::{FieldDefinition, PluginPayload, SchemaDefinition};
+use flwrs_plugin_kit::binary::{self, BinaryAs, BinaryError};
 use flwrs_plugin_kit::storage::{Entry, IfExists, Location, StorageError, join, transfer};
 use flwrs_types::value::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -62,6 +64,8 @@ pub struct Engine {
     /// The node's slots, when its plugin offers `SLOTS`: on several hosts
     /// at once, each reads the files whose key falls in its slots.
     slots: Option<flwrs_plugin::plugin::slots::Slots>,
+    /// The plugin's blobs: content made as blobs (`binary_as: blob`).
+    blobs: Blobs,
 }
 
 /// One run's identity, in every event.
@@ -227,7 +231,13 @@ impl Engine {
             once_done: AtomicBool::new(false),
             download_dir: DOWNLOADS.into(),
             slots: None,
+            blobs: Blobs::default(),
         }
+    }
+
+    /// The plugin's blobs (from its `InitializeRequest`).
+    pub fn set_blobs(&mut self, blobs: Blobs) {
+        self.blobs = blobs;
     }
 
     /// Splits its files by slot when the server says so (capability
@@ -600,35 +610,20 @@ impl Engine {
                     .await?;
                 flight.push(ticket, 0, 0).await?;
             }
-            Read::Content { as_text, max_bytes } => {
+            Read::Content {
+                as_text,
+                max_bytes,
+                binary_as,
+            } => {
                 if entry.size > *max_bytes {
                     return Ok(Outcome::Failed(format!(
                         "{} bytes, more than max_content_bytes ({max_bytes})",
                         entry.size
                     )));
                 }
-                let mut bytes = vec![];
-                let read = match self.location.read(key, 0).await {
-                    Ok(r) => r,
-                    Err(e) if e.retryable() => return Err(storage(e)),
-                    Err(e) => return Ok(Outcome::Failed(e.message)),
-                };
-                read.take(max_bytes + 1)
-                    .read_to_end(&mut bytes)
-                    .await
-                    .map_err(|e| SourceError::new(format!("{key}: {e}")))?;
-                if bytes.len() as u64 > *max_bytes {
-                    return Ok(Outcome::Failed(format!(
-                        "more than max_content_bytes ({max_bytes})"
-                    )));
-                }
-                let content = if *as_text {
-                    match String::from_utf8(bytes) {
-                        Ok(t) => Value::String(t),
-                        Err(_) => return Ok(Outcome::Failed("not UTF-8 text (as_text)".into())),
-                    }
-                } else {
-                    Value::Bytes(bytes)
+                let content = match self.content(key, *as_text, *max_bytes, *binary_as).await? {
+                    Ok(content) => content,
+                    Err(why) => return Ok(Outcome::Failed(why)),
                 };
                 let ticket = self
                     .send(
@@ -817,6 +812,70 @@ impl Engine {
         flight.finish().await?;
         self.after(entry, flight).await?;
         Ok(Outcome::Done)
+    }
+
+    /// A file's content as the `content` field: text, bytes or a blob (a
+    /// local file goes into the hub's store from the file, never whole in
+    /// memory). `Ok(Err(why))`: the file failed (by `on_error`); `Err`: try
+    /// again later (the store, the hub's connection).
+    async fn content(
+        &self,
+        key: &str,
+        as_text: bool,
+        max_bytes: u64,
+        binary_as: BinaryAs,
+    ) -> Result<Result<Value, String>, SourceError> {
+        let blob_failure = |e: BinaryError| {
+            if e.retryable {
+                Err(SourceError::new(format!("{key}: {e}")))
+            } else {
+                Ok(Err(e.message))
+            }
+        };
+        if !as_text
+            && binary_as == BinaryAs::Blob
+            && let Some(path) = self.location.local_path(key)
+        {
+            match tokio::fs::metadata(&path).await {
+                Ok(m) if m.len() > max_bytes => {
+                    return Ok(Err(format!("more than max_content_bytes ({max_bytes})")));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let e = StorageError::io(key, &e);
+                    if e.retryable() {
+                        return Err(storage(e));
+                    }
+                    return Ok(Err(e.message));
+                }
+            }
+            return match binary::make_from_file(&path, binary_as, "", &self.blobs).await {
+                Ok(v) => Ok(Ok(flwrs_types::value::from_field_value(Some(&v)))),
+                Err(e) => blob_failure(e),
+            };
+        }
+        let mut bytes = vec![];
+        let read = match self.location.read(key, 0).await {
+            Ok(r) => r,
+            Err(e) if e.retryable() => return Err(storage(e)),
+            Err(e) => return Ok(Err(e.message)),
+        };
+        read.take(max_bytes + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| SourceError::new(format!("{key}: {e}")))?;
+        if bytes.len() as u64 > max_bytes {
+            return Ok(Err(format!("more than max_content_bytes ({max_bytes})")));
+        }
+        if as_text {
+            return Ok(String::from_utf8(bytes)
+                .map(Value::String)
+                .map_err(|_| "not UTF-8 text (as_text)".to_string()));
+        }
+        match binary::make(bytes, binary_as, "", &self.blobs).await {
+            Ok(v) => Ok(Ok(flwrs_types::value::from_field_value(Some(&v)))),
+            Err(e) => blob_failure(e),
+        }
     }
 
     /// The file is read: noted, then kept, deleted or moved.

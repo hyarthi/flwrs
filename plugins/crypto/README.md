@@ -11,17 +11,18 @@ The node's payload schemas come from its **configurator**: `in_schema` (default:
 | Setting | Default | |
 |---|---|---|
 | `steps` | (required) | The operations, in order (at most 32). |
-| `in_schema` | `data` (BYTES) | The input payload's fields, `{"fields": […]}`. |
+| `in_schema` | `data` (BYTES; a BLOB_REF with `binary_as: blob`) | The input payload's fields, `{"fields": […]}`. |
 | `keys` | | **Secret.** Keys by id: text (its UTF-8 bytes, e.g. a webhook secret), `{"base64": "…"}` or `{"hex": "…"}`. Encryption keys are 32 bytes. |
 | `on_error` | `nack` | A step that fails (input that isn't base64, isn't compressed, can't be decrypted, …). `nack`: refuse the event (the error catch reports it); `drop`: leave it out, with a WARN; `emit`: the input without the fields the steps write, with the message in `error_field`. |
 | `error_field` | `error` | |
 | `max_output_bytes` | 16 MiB | Most bytes a decompressed or decrypted value may have: a guard against compression bombs. |
+| `binary_as` | `bytes` | How the steps' byte results are declared and made: `bytes` (BYTES fields) or `blob` (BLOB_REF fields: references to the bytes in the server's blob store). Text and number encodings stay STRING / U32 / U64. See [Blobs](#blobs). |
 
 ### Steps
 
 Every step has an `op`, an `input` and an `output`:
 
-- `input`: a field, as a dot path (`body`, `headers["x-signature"]`), or `.` for the whole payload as JSON text. BYTES are used as they are, STRING as UTF-8, any other value as its JSON text. A missing or null input writes null.
+- `input`: a field, as a dot path (`body`, `headers["x-signature"]`), or `.` for the whole payload as JSON text. BYTES are used as they are, STRING as UTF-8, a BLOB_REF's bytes are read from the blob store, any other value as its JSON text. A missing or null input writes null.
 - `output`: the top-level field written: added, or replaced in place. Default: the input field (when it's a top-level field).
 - `encoding`: how the result is written: `bytes` (a BYTES field), `hex`, `base64` or `base64url` (unpadded; a STRING field). For `decrypt`, `decompress` and `decode`, it says how the input is written instead. Text is read with or without padding, in either case, with surrounding spaces ignored.
 
@@ -38,6 +39,14 @@ Every step has an `op`, an `input` and an `output`:
 | `decode` | `encoding` (`base64`), `as_text` | Text back into bytes. |
 
 **Parts** (`message`, `aad`): a list of `{"field": "…"}` (a dot path, or `.`) and `{"text": "…"}`, joined into one byte string. A missing field fails the step: a signed message must be whole.
+
+## Blobs
+
+Any step's input (and a `message`'s, `aad`'s or `signature`'s field) may be a BLOB_REF: its bytes are read from the server's blob store when a step reads it, once per event however many steps read it. With `binary_as: blob`, every byte result (a hash or signature with `encoding: bytes`, a ciphertext, compressed data, what `decrypt`, `decompress` and `decode` give without `as_text`) is declared BLOB_REF, and so is the default input field `data`. The steps keep their results as bytes while they run, so a later step reads an earlier one's without a round trip; each BLOB_REF output field becomes a new blob when the event is done, typed by what made it (`application/gzip`, `application/zstd`, …, else `application/octet-stream`). A field declared BLOB_REF that arrives as bytes (an unmapped edge from a producer of bytes) is taken, and sent on as a new blob.
+
+The whole payload (`input: "."`) is read as its JSON text, in which a blob is its reference (`{"blob": {"id": …, "size": …}}`), not its bytes.
+
+A blob the server can't read or write for now (the connection to it dropped) refuses the event for a retry whatever `on_error` says; one that can't be read at all (gone) is a failure `on_error` handles.
 
 ## Examples
 

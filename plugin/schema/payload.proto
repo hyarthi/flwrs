@@ -38,6 +38,10 @@ message FieldType {
     PACKED_I64 = 17;
     PACKED_U32 = 18;
     PACKED_U64 = 19;
+    // Bytes kept outside the event, in a blob store the hub manages: the
+    // value is a `blob_ref` (BlobRef). Only for peers that enabled the
+    // BLOB_REF capability; FieldDefinition.content_type applies as to BYTES.
+    BLOB_REF = 20;
   }
 }
 
@@ -65,6 +69,34 @@ message FieldValue {
     PackedI64 packed_i64 = 17;
     PackedU32 packed_u32 = 18;
     PackedU64 packed_u64 = 19;
+    BlobRef blob_ref = 20;
+  }
+}
+
+// Bytes kept in the hub's blob store instead of in the event: a BLOB_REF
+// field's value, or (FrameHeader.blob) a whole event's body. See the blob
+// section of docs/protocol.md.
+message BlobRef {
+  // The blob's id in the hub's store: what BLOB_READ, BLOB_WRITE and events
+  // name it by.
+  string id = 1;
+  // Its length in bytes.
+  uint64 size = 2;
+  // The SHA-256 of its bytes (32 bytes); empty when not known (a plugin
+  // uploading it itself without saying).
+  bytes sha256 = 3;
+  // The media type of the bytes, if known.
+  string content_type = 4;
+  // After this the hub may have deleted it. Unset: no expiry known.
+  google.protobuf.Timestamp expire_time = 5;
+  // Set by the hub on what it sends, for this connection only: where the
+  // plugin may read the bytes itself. Neither set: read it through the hub
+  // (BLOB_READ). Plugins never set them; the hub ignores them on input.
+  oneof access {
+    // A file on the plugin's machine (local plugins, a local store).
+    string path = 6;
+    // A short-lived URL to GET it from (an object store's signed URL).
+    string url = 7;
   }
 }
 

@@ -373,3 +373,40 @@ async fn split_by(key: &str, slot: impl Fn(&str) -> u32) {
     b.pass(&out_b).await.unwrap();
     assert!(out_a.take().is_empty() && out_b.take().is_empty());
 }
+
+#[tokio::test]
+async fn content_as_blobs_goes_through_the_hub() {
+    let f = fixture(
+        json!({"min_age": "0s", "binary_as": "blob", "on_error": "emit",
+                           "max_content_bytes": 4}),
+    );
+    assert_eq!(
+        f.engine
+            .out_schema()
+            .fields
+            .iter()
+            .find(|d| d.key == "content")
+            .unwrap()
+            .r#type(),
+        flwrs_plugin::schema::payload::field_type::Enum::BlobRef
+    );
+    let out = Collect::default();
+    f.write("a", "abc");
+    f.write("b", "too large");
+    // No hub here (the plugin's stopping): the blob can't be made, the file
+    // fails for good; max_content_bytes is checked first.
+    f.engine.pass(&out).await.unwrap();
+    let events = out.take();
+    assert_eq!(field(&events, "event_type"), ["error", "error"]);
+    assert!(
+        events[0]["error"].as_str().unwrap().starts_with("blob:"),
+        "{events:?}"
+    );
+    assert!(
+        events[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("max_content_bytes"),
+        "{events:?}"
+    );
+}

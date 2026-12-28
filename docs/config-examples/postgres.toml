@@ -14,7 +14,7 @@ url = "postgres://flwrs@db.example.com:5432/flwrs"
 password_file = "/run/secrets/flwrs-pg"
 tls = "verify_full"
 ca = "/etc/flwrs/pg-ca.pem"
-max_connections = 10
+max_connections = 20
 
 [db.main]
 store = "pg"

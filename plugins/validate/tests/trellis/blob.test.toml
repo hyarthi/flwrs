@@ -1,0 +1,12 @@
+name = "a blob reference is checked as its JSON form ({\"blob\": {\"id\", \"size\", …}}), not its bytes"
+launch_args = "blob.json"
+
+[[steps]]
+send = "payloads/small_file.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "valid", eq = true }]
+
+[[steps]]
+send = "payloads/large_file.json"
+expect_ack = "ack"
+expect_outputs = [{ path = "errors[0].path", eq = "/file/blob/size" }]

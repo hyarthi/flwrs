@@ -42,7 +42,7 @@ pub fn message_fields(settings: &Settings) -> Vec<FieldDefinition> {
     let mut fields = metadata_fields(settings.mode);
     let t = match settings.as_text {
         true => FieldType::String,
-        false => FieldType::Bytes,
+        false => settings.binary_as.field_type(),
     };
     fields.push(field(DATA, t));
     fields

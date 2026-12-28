@@ -1,0 +1,5 @@
+{
+  "url": "${url}",
+  "subject": "${subject}.blob",
+  "binary_as": "blob"
+}

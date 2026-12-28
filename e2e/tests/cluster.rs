@@ -13,6 +13,7 @@
 
 mod common;
 
+use common::cluster::{Backbone, cluster_config, dropped_after, mysql, postgres, shared_files};
 use common::{
     Server, base_config, call, free_port, install, package, run_to_exit, server_binary, spawn,
     start_server, target_dir, unique_name, wait_for_port, wait_ready,
@@ -21,13 +22,12 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
-/// The cluster's secret in these tests.
-const SECRET: &str = "e2e-cluster-secret-0123456789";
 /// Longer than a lease and the checks after it, with room for a busy machine.
 const FAILOVER: Duration = Duration::from_secs(30);
 
 #[test]
 fn cluster_mode_refuses_sqlite_and_needs_an_instance_id() {
+    let _turn = common::turn_blocking();
     let dir = tempfile::tempdir().unwrap();
     let config = format!(
         "{}\n[db.main]\nfilename = \"main.db\"\n\n[cluster]\nenabled = true\n",
@@ -53,6 +53,7 @@ fn cluster_mode_refuses_sqlite_and_needs_an_instance_id() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_single_server_answers_its_probes() {
+    let _turn = common::turn().await;
     let dir = tempfile::tempdir().unwrap();
     let server = start_server(dir.path(), &server_binary());
     let client = reqwest::Client::new();
@@ -81,140 +82,6 @@ async fn a_single_server_answers_its_probes() {
 }
 
 /// A shared store as `[stores.shared]` in a config.
-struct Backbone {
-    backend: &'static str,
-    url: String,
-    tls: &'static str,
-}
-
-/// Drops the schemas / databases the cluster made under `prefix` (main,
-/// cluster, queues, tunnel logs, the script transform's state) when dropped:
-/// declared before the servers, so they're stopped first.
-fn dropped_after(backbone: &Backbone, prefix: &str) -> flwrs_core::testing::Cleanup {
-    let names = [
-        "main",
-        "cluster",
-        "queues",
-        "tunnels",
-        // The plugin state store's own (its pool works there), then a
-        // schema per plugin type.
-        "state",
-        "state_script-transform",
-        "state_sql-source",
-        "rows",
-    ]
-    .map(|n| format!("{prefix}_{n}"));
-    let mut all = flwrs_core::testing::Cleanup::none();
-    for name in names {
-        all = all.and(match backbone.backend {
-            "postgres" => {
-                let mut store = flwrs_core::store::PostgresStore::at(&backbone.url);
-                if backbone.tls == "disable" {
-                    store.tls = flwrs_core::store::PostgresTls::Disable;
-                }
-                flwrs_core::postgres::drop_schema_later(&store, &name)
-            }
-            _ => {
-                let mut store = flwrs_core::store::MysqlStore::at(&backbone.url);
-                store.tls = flwrs_core::store::PostgresTls::Disable;
-                flwrs_core::mysql::drop_database_later(&store, &name)
-            }
-        });
-    }
-    all
-}
-
-fn postgres() -> Option<Backbone> {
-    let url = std::env::var("FLWRS_TEST_POSTGRES").ok()?;
-    let tls = if url.contains("sslmode=require") {
-        "verify_full"
-    } else {
-        "disable"
-    };
-    Some(Backbone {
-        backend: "postgres",
-        url,
-        tls,
-    })
-}
-
-fn mysql(var: &str) -> Option<Backbone> {
-    let url = std::env::var(var).ok()?;
-    // The server works in databases of its own: the URL's isn't needed.
-    let start = url.find("://").map_or(0, |i| i + 3);
-    let url = match url[start..].find('/') {
-        Some(i) => url[..start + i].to_string(),
-        None => url,
-    };
-    Some(Backbone {
-        backend: "mysql",
-        url,
-        tls: "disable",
-    })
-}
-
-/// One instance's config: everything in `shared` (the main and cluster
-/// databases and node queues, under names starting with `prefix`).
-/// The folder every instance of a run keeps its shared files in.
-fn shared_files(prefix: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("{prefix}_files"))
-}
-
-fn cluster_config(port: u16, backbone: &Backbone, prefix: &str, id: Option<&str>) -> String {
-    let id = id.map_or(String::new(), |id| format!("instance_id = \"{id}\"\n"));
-    // Asked for, and still off: cluster mode never edits the file.
-    let base = base_config(port).replace("[http]\n", "[http]\nconfig_edit = true\n");
-    format!(
-        r#"{base}
-[stores.shared]
-backend = "{backend}"
-url = "{url}"
-tls = "{tls}"
-
-[db.main]
-store = "shared"
-schema = "{prefix}_main"
-
-[db.cluster]
-schema = "{prefix}_cluster"
-
-[director]
-queue_store = "shared"
-queue_schema = "{prefix}_queues"
-tunnel_schema = "{prefix}_tunnels"
-plugin_threads = 1
-nodes_dir = "nodes"
-files_dir = "files"
-
-[cluster]
-enabled = true
-{id}secret = "{secret}"
-labels = {{ api = "{port}" }}
-lease_ttl = "3s"
-lease_renew_every = "1s"
-check_every = "1s"
-
-[cluster.internal]
-host = "127.0.0.1"
-port = 0
-
-[cluster.files]
-type = "local"
-root = "{files}"
-"#,
-        files = shared_files(prefix)
-            .display()
-            .to_string()
-            .replace('\\', "/"),
-        secret = SECRET,
-        base = base,
-        port = port,
-        backend = backbone.backend,
-        url = backbone.url,
-        tls = backbone.tls,
-    )
-}
-
 /// `GET` on a server's API: the status and the answer.
 async fn get(client: &reqwest::Client, server: &Server, path: &str) -> (u16, Value) {
     call(client, Method::GET, &format!("{}{path}", server.base), None).await
@@ -573,18 +440,20 @@ async fn cluster_life(
         assert!(Instant::now() < deadline, "the duplicate: {status} {ready}");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    let (status, issues) = get(client, &servers[0], "/cluster/issues").await;
-    assert_eq!(status, 200, "{issues}");
-    assert!(
-        issues["issues"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|i| i["instance_id"] == "node-1"
+    // Reported right after it's found out.
+    loop {
+        let (status, issues) = get(client, &servers[0], "/cluster/issues").await;
+        assert_eq!(status, 200, "{issues}");
+        if issues["issues"].as_array().unwrap().iter().any(|i| {
+            i["instance_id"] == "node-1"
                 && i["kind"] == "duplicate_id"
-                && i["resolve_time"].is_null()),
-        "{issues:#}"
-    );
+                && i["resolve_time"].is_null()
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{issues:#}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     let (_, own) = get(client, &duplicate, "/cluster/instances").await;
     assert_eq!(own["self"]["state"], "waiting", "{own:#}");
     drop(duplicate);
@@ -1052,14 +921,22 @@ async fn inject_texts(
     }
 }
 
-/// Waits until `sending`'s push tunnel sink holds a subscriber on another
-/// instance: it drops what it publishes while it knows none, and learns of
-/// those elsewhere every 2 s.
-async fn until_subscribed(client: &reqwest::Client, server: &Server, sending: &str) {
+/// Waits until a push tunnel sink of `sending` holds `receiving`'s source
+/// as a subscriber: it drops what it publishes while it knows none, and
+/// learns of those elsewhere every 2 s. (`sending` has another sink, whose
+/// subscriber is its own scene's source: that one doesn't count.)
+async fn until_subscribed(
+    client: &reqwest::Client,
+    server: &Server,
+    sending: &str,
+    receiving: &str,
+) {
     until_status_answers(client, server, sending, "subscribed", |b| {
         b["nodes"].as_array().into_iter().flatten().any(|n| {
             n["plugin_id"] == "flwrs.tunnel-sink"
-                && n["tunnel"]["held"].as_array().is_some_and(|h| !h.is_empty())
+                && n["tunnel"]["held"]
+                    .as_array()
+                    .is_some_and(|h| h.iter().any(|s| s["scene_id"] == json!(receiving)))
         })
     })
     .await;
@@ -1093,7 +970,7 @@ async fn tunnels_cross_instances(client: &reqwest::Client, servers: &[Server]) {
         })
         .await;
     }
-    until_subscribed(client, &servers[2], &sending).await;
+    until_subscribed(client, &servers[2], &sending, &receiving).await;
     inject_texts(
         client,
         &servers[2],
@@ -1102,10 +979,19 @@ async fn tunnels_cross_instances(client: &reqwest::Client, servers: &[Server]) {
         (0..3).map(|i| format!("x{i}")),
     )
     .await;
-    let body = until_status(client, &servers[2], &receiving, "delivered", |b| {
-        emitted(b, &nodes[0]) == Some(3)
-    })
-    .await;
+    // Delivered; if not, what the sending side holds says why.
+    let deadline = Instant::now() + FAILOVER;
+    let body = loop {
+        let body = scene_status(client, &servers[2], &receiving).await;
+        if emitted(&body, &nodes[0]) == Some(3) {
+            break body;
+        }
+        if Instant::now() >= deadline {
+            let sender = scene_status(client, &servers[2], &sending).await;
+            panic!("never delivered: {body:#}\nthe sending scene: {sender:#}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
     assert_eq!(body["answered_by"], json!("node-1"), "{body:#}");
     for scene in [&sending, &receiving] {
         set_enabled(client, &servers[0], scene, false).await;
@@ -1215,6 +1101,38 @@ async fn paused_owner(client: &reqwest::Client, servers: &[Server]) -> String {
     .await;
     overview_shows_on(client, stalled, &scene, &second).await;
 
+    // Refreshing the scene's status through it asks its owner to write its
+    // report now (status comes from the cluster database, every 10 s).
+    let (status, body) = call(
+        client,
+        Method::POST,
+        &format!("{}/cluster/scenes/by-id/{scene}/refresh", stalled.base),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["asked"].as_array().unwrap().contains(&json!(second)),
+        "{body}"
+    );
+    assert_eq!(body["failed"], json!({}), "{body}");
+    let (status, body) = call(
+        client,
+        Method::POST,
+        &format!("{}/cluster/instances/by-id/{second}/refresh", stalled.base),
+        None,
+    )
+    .await;
+    assert_eq!((status, &body["failed"]), (200, &json!({})), "{body}");
+    let (status, _) = call(
+        client,
+        Method::POST,
+        &format!("{}/cluster/instances/by-id/nobody/refresh", stalled.base),
+        None,
+    )
+    .await;
+    assert_eq!(status, 404);
+
     // A purge sent to an instance that doesn't run the scene goes to the
     // owner, which starts its queues over.
     let other = servers
@@ -1251,6 +1169,7 @@ async fn paused_owner(client: &reqwest::Client, servers: &[Server]) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn three_instances_share_a_postgres_backbone() {
+    let _turn = common::turn().await;
     match postgres() {
         Some(backbone) => three_instances_share(backbone).await,
         None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
@@ -1259,6 +1178,7 @@ async fn three_instances_share_a_postgres_backbone() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn three_instances_share_a_mysql_backbone() {
+    let _turn = common::turn().await;
     match mysql("FLWRS_TEST_MYSQL") {
         Some(backbone) => three_instances_share(backbone).await,
         None => eprintln!("skipped: FLWRS_TEST_MYSQL isn't set"),
@@ -1267,6 +1187,7 @@ async fn three_instances_share_a_mysql_backbone() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn three_instances_share_a_mariadb_backbone() {
+    let _turn = common::turn().await;
     match mysql("FLWRS_TEST_MARIADB") {
         Some(backbone) => three_instances_share(backbone).await,
         None => eprintln!("skipped: FLWRS_TEST_MARIADB isn't set"),
@@ -1502,6 +1423,7 @@ async fn forwarded_alongside(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn remote_plugins_follow_their_scene_on_postgres() {
+    let _turn = common::turn().await;
     match postgres() {
         Some(backbone) => remote_plugins_follow_their_scene(backbone, true).await,
         None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
@@ -1510,6 +1432,7 @@ async fn remote_plugins_follow_their_scene_on_postgres() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn remote_plugins_are_passed_through_on_postgres() {
+    let _turn = common::turn().await;
     match postgres() {
         Some(backbone) => remote_plugins_follow_their_scene(backbone, false).await,
         None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
@@ -1902,6 +1825,7 @@ async fn memory_queues_drain_before_a_move(backbone: Backbone) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn durable_events_survive_a_move_on_postgres() {
+    let _turn = common::turn().await;
     match postgres() {
         Some(backbone) => durable_events_survive_a_move(backbone).await,
         None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
@@ -1910,6 +1834,7 @@ async fn durable_events_survive_a_move_on_postgres() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn memory_queues_drain_before_a_move_on_postgres() {
+    let _turn = common::turn().await;
     match postgres() {
         Some(backbone) => memory_queues_drain_before_a_move(backbone).await,
         None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
@@ -1990,7 +1915,7 @@ async fn tunnels_across_a_move(backbone: Backbone) {
         b["state"] == "RUNNING" && b["answered_by"] == json!("node-1")
     })
     .await;
-    until_subscribed(&client, &servers[2], &sending).await;
+    until_subscribed(&client, &servers[2], &sending, &receiving).await;
     let texts = |from: usize, n: usize| (from..from + n).map(|i| format!("p{i}"));
     inject_texts(&client, &servers[2], &sending, &feed, texts(0, 3)).await;
     until_status_answers(&client, &servers[2], &receiving, "delivered", |b| {
@@ -2075,6 +2000,7 @@ async fn tunnels_across_a_move(backbone: Backbone) {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn tunnels_across_a_move_on_postgres() {
+    let _turn = common::turn().await;
     match postgres() {
         Some(backbone) => tunnels_across_a_move(backbone).await,
         None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
@@ -2222,6 +2148,7 @@ async fn rebalancing_evens_out_a_new_instance(backbone: Backbone, mode: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rebalancing_moves_scenes_to_a_new_instance_on_postgres() {
+    let _turn = common::turn().await;
     match postgres() {
         Some(backbone) => rebalancing_evens_out_a_new_instance(backbone, "auto").await,
         None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
@@ -2420,6 +2347,7 @@ fn latest_metric(dirs: &[tempfile::TempDir], name: &str) -> Vec<f64> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn orders_are_carried_out_on_postgres() {
+    let _turn = common::turn().await;
     match postgres() {
         Some(backbone) => orders_are_carried_out(backbone).await,
         None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
@@ -2623,6 +2551,7 @@ async fn placement_rules(backbone: Backbone) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn placement_rules_on_postgres() {
+    let _turn = common::turn().await;
     match postgres() {
         Some(backbone) => placement_rules(backbone).await,
         None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
@@ -2631,6 +2560,7 @@ async fn placement_rules_on_postgres() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rebalancing_only_suggests_on_postgres() {
+    let _turn = common::turn().await;
     match postgres() {
         Some(backbone) => rebalancing_evens_out_a_new_instance(backbone, "suggest").await,
         None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
@@ -2639,6 +2569,7 @@ async fn rebalancing_only_suggests_on_postgres() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rebalancing_does_nothing_when_off_on_postgres() {
+    let _turn = common::turn().await;
     match postgres() {
         Some(backbone) => rebalancing_evens_out_a_new_instance(backbone, "off").await,
         None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
@@ -2866,6 +2797,7 @@ async fn counts_survive_a_move(backbone: Backbone, state: &str) {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn counts_on_the_server_survive_a_move_on_postgres() {
+    let _turn = common::turn().await;
     match postgres() {
         Some(backbone) => counts_survive_a_move(backbone, "server").await,
         None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
@@ -2875,6 +2807,7 @@ async fn counts_on_the_server_survive_a_move_on_postgres() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn counts_in_a_database_survive_a_move_on_postgres() {
+    let _turn = common::turn().await;
     match postgres() {
         Some(backbone) => counts_survive_a_move(backbone, "database").await,
         None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
@@ -2885,8 +2818,8 @@ async fn counts_in_a_database_survive_a_move_on_postgres() {
 /// up behind it, inside their transactions.
 #[cfg(unix)]
 enum WriteLock {
-    Postgres(Box<flwrs_core::postgres::deadpool_postgres::Object>),
-    Mysql(flwrs_core::mysql::mysql_async::Conn),
+    Postgres(Box<flwrs_core::postgres::Client>),
+    Mysql(flwrs_core::mysql::Conn),
 }
 
 #[cfg(unix)]
@@ -2895,16 +2828,12 @@ impl WriteLock {
         let name = format!("{prefix}_main");
         let mut lock = match backbone.backend {
             "postgres" => {
-                let mut store = flwrs_core::store::PostgresStore::at(&backbone.url);
-                if backbone.tls == "disable" {
-                    store.tls = flwrs_core::store::PostgresTls::Disable;
-                }
+                let store = backbone.postgres_store();
                 let pool = flwrs_core::postgres::open(&store, &name).await.unwrap();
                 Self::Postgres(Box::new(pool.get().await.unwrap()))
             }
             _ => {
-                let mut store = flwrs_core::store::MysqlStore::at(&backbone.url);
-                store.tls = flwrs_core::store::PostgresTls::Disable;
+                let store = backbone.mysql_store();
                 let pool = flwrs_core::mysql::open(&store, &name).await.unwrap();
                 Self::Mysql(pool.get().await.unwrap())
             }
@@ -2919,7 +2848,8 @@ impl WriteLock {
     }
 
     async fn run(&mut self, sql: &str) {
-        use flwrs_core::mysql::mysql_async::prelude::Queryable;
+        use flwrs_core::mysql::Queryable as _;
+        use flwrs_core::postgres::GenericClient as _;
         match self {
             Self::Postgres(c) => c.batch_execute(sql).await.unwrap(),
             Self::Mysql(c) => c.query_drop(sql).await.unwrap(),
@@ -3017,6 +2947,7 @@ async fn a_frozen_transaction_is_ended(backbone: Backbone) {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_frozen_transaction_is_ended_on_postgres() {
+    let _turn = common::turn().await;
     match postgres() {
         Some(backbone) => a_frozen_transaction_is_ended(backbone).await,
         None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
@@ -3026,6 +2957,7 @@ async fn a_frozen_transaction_is_ended_on_postgres() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_frozen_transaction_is_ended_on_mysql() {
+    let _turn = common::turn().await;
     match mysql("FLWRS_TEST_MYSQL") {
         Some(backbone) => a_frozen_transaction_is_ended(backbone).await,
         None => eprintln!("skipped: FLWRS_TEST_MYSQL isn't set"),
@@ -3035,46 +2967,62 @@ async fn a_frozen_transaction_is_ended_on_mysql() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_frozen_transaction_is_ended_on_mariadb() {
+    let _turn = common::turn().await;
     match mysql("FLWRS_TEST_MARIADB") {
         Some(backbone) => a_frozen_transaction_is_ended(backbone).await,
         None => eprintln!("skipped: FLWRS_TEST_MARIADB isn't set"),
     }
 }
 
-/// Each instance's report of `scene`: what its nodes received (from the
-/// cluster database's status reports, which every instance writes).
-async fn received_by_instance(
-    backbone: &Backbone,
-    prefix: &str,
+/// Each live instance's scene `scene` as its instance page shows it (the
+/// instance's own figures): its row there, by instance, while it runs.
+async fn scene_by_instance(
+    client: &reqwest::Client,
+    entry: &Server,
     scene: &str,
-) -> std::collections::BTreeMap<String, u64> {
-    use flwrs_core::postgres::tokio_postgres;
-    let (client, connection) = tokio_postgres::connect(&backbone.url, tokio_postgres::NoTls)
-        .await
-        .unwrap();
-    tokio::spawn(connection);
-    let rows = client
-        .query(
-            &format!("SELECT instance_id, report::text FROM \"{prefix}_cluster\".status_reports"),
-            &[],
-        )
-        .await
-        .unwrap();
+) -> std::collections::BTreeMap<String, Value> {
+    let (_, instances) = get(client, entry, "/cluster/instances?alive=true&limit=200").await;
+    let ids: Vec<String> = instances["instances"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| i["id"].as_str().map(String::from))
+        .collect();
     let mut out = std::collections::BTreeMap::new();
-    for row in rows {
-        let (id, report): (String, String) = (row.get(0), row.get(1));
-        let report: Value = serde_json::from_str(&report).unwrap();
-        let got = report["scenes"]
+    for id in ids {
+        let (status, page) = get(
+            client,
+            entry,
+            &format!("/cluster/instances/by-id/{id}?limit=200"),
+        )
+        .await;
+        if status != 200 {
+            continue;
+        }
+        let row = page["scenes"]["rows"]
             .as_array()
             .into_iter()
             .flatten()
             .find(|s| s["scene_id"] == json!(scene) && s["state"] == json!("RUNNING"))
-            .and_then(|s| s["received"].as_u64());
-        if let Some(got) = got {
-            out.insert(id, got);
+            .cloned();
+        if let Some(row) = row {
+            out.insert(id, row);
         }
     }
     out
+}
+
+/// Events each live instance's nodes of `scene` received, as it reports.
+async fn received_by_instance(
+    client: &reqwest::Client,
+    entry: &Server,
+    scene: &str,
+) -> std::collections::BTreeMap<String, u64> {
+    scene_by_instance(client, entry, scene)
+        .await
+        .into_iter()
+        .filter_map(|(id, row)| Some((id, row["received"].as_u64()?)))
+        .collect()
 }
 
 /// A partitioned scene on three instances at once: its slots spread over
@@ -3213,7 +3161,7 @@ async fn slots_are_spread_over_hosts(backbone: Backbone) {
     };
     // Running on every host (each reports it).
     let deadline = Instant::now() + FAILOVER;
-    while received_by_instance(&backbone, &prefix, &scene).await.len() < 3 {
+    while received_by_instance(&client, entry, &scene).await.len() < 3 {
         assert!(Instant::now() < deadline, "not running on every host");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -3239,7 +3187,7 @@ async fn slots_are_spread_over_hosts(backbone: Backbone) {
     }
     let deadline = Instant::now() + FAILOVER;
     loop {
-        let got = received_by_instance(&backbone, &prefix, &scene).await;
+        let got = received_by_instance(&client, entry, &scene).await;
         if got == expected {
             break;
         }
@@ -3262,6 +3210,7 @@ async fn slots_are_spread_over_hosts(backbone: Backbone) {
 
 #[tokio::test]
 async fn slots_are_spread_over_hosts_on_postgres() {
+    let _turn = common::turn().await;
     let Some(backbone) = postgres() else {
         return;
     };
@@ -3719,6 +3668,7 @@ async fn rows_are_split_over_hosts(backbone: Backbone) {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn rows_are_split_over_hosts_on_postgres() {
+    let _turn = common::turn().await;
     match postgres() {
         Some(backbone) => rows_are_split_over_hosts(backbone).await,
         None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
@@ -3728,6 +3678,7 @@ async fn rows_are_split_over_hosts_on_postgres() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn counts_follow_their_slots_on_postgres() {
+    let _turn = common::turn().await;
     match postgres() {
         Some(backbone) => counts_follow_their_slots(backbone).await,
         None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
@@ -3739,8 +3690,6 @@ async fn counts_follow_their_slots_on_postgres() {
 struct Spread {
     client: reqwest::Client,
     servers: Vec<Server>,
-    prefix: String,
-    backbone: Backbone,
     _dirs: Vec<tempfile::TempDir>,
     _dropped: flwrs_core::testing::Cleanup,
 }
@@ -3784,8 +3733,6 @@ impl Spread {
         Self {
             client,
             servers,
-            prefix,
-            backbone,
             _dirs: dirs,
             _dropped: dropped,
         }
@@ -3845,7 +3792,7 @@ impl Spread {
 
     /// Events each live instance's nodes of `scene` received, as reported.
     async fn received(&self, scene: &str) -> std::collections::BTreeMap<String, u64> {
-        received_by_instance(&self.backbone, &self.prefix, scene).await
+        received_by_instance(&self.client, self.entry(), scene).await
     }
 }
 
@@ -3956,6 +3903,7 @@ async fn slots_move_by_load(backbone: Backbone) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn slots_move_by_load_on_postgres() {
+    let _turn = common::turn().await;
     match postgres() {
         Some(backbone) => slots_move_by_load(backbone).await,
         None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
@@ -4102,6 +4050,7 @@ async fn a_killed_hosts_slots_go_on(backbone: Backbone) {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_killed_hosts_slots_go_on_on_postgres() {
+    let _turn = common::turn().await;
     match postgres() {
         Some(backbone) => a_killed_hosts_slots_go_on(backbone).await,
         None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
@@ -4191,39 +4140,20 @@ async fn running_everywhere(
     ids: &[String],
     nodes: u64,
 ) -> Option<()> {
-    use flwrs_core::postgres::tokio_postgres;
-    let (client, connection) = tokio_postgres::connect(&spread.backbone.url, tokio_postgres::NoTls)
-        .await
-        .ok()?;
-    tokio::spawn(connection);
-    let rows = client
-        .query(
-            &format!(
-                "SELECT instance_id, report::text FROM \"{}_cluster\".status_reports",
-                spread.prefix
-            ),
-            &[],
-        )
-        .await
-        .ok()?;
-    let mut up = 0;
-    for row in rows {
-        let (id, report): (String, String) = (row.get(0), row.get(1));
-        if !ids.contains(&id) {
-            continue;
-        }
-        let report: Value = serde_json::from_str(&report).ok()?;
-        let running =
-            report["scenes"].as_array().into_iter().flatten().any(|s| {
-                s["scene_id"] == json!(scene) && s["running_nodes"].as_u64() == Some(nodes)
-            });
-        up += usize::from(running);
-    }
+    let rows = scene_by_instance(&spread.client, spread.entry(), scene).await;
+    let up = ids
+        .iter()
+        .filter(|id| {
+            rows.get(*id)
+                .is_some_and(|r| r["running_nodes"].as_u64() == Some(nodes))
+        })
+        .count();
     (up == ids.len()).then_some(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mqtt_messages_are_shared_between_hosts_on_postgres() {
+    let _turn = common::turn().await;
     match postgres() {
         Some(backbone) => mqtt_messages_are_shared_between_hosts(backbone).await,
         None => eprintln!("skipped: FLWRS_TEST_POSTGRES isn't set"),
@@ -4267,13 +4197,13 @@ async fn cool_chain(
     let mut ports = vec![];
     for (i, dir) in dirs.iter().enumerate() {
         let port = free_port();
-        let mut config =
-            cluster_config(port, backbone, prefix, Some(&format!("node-{i}"))).replace(
+        let mut config = cluster_config(port, backbone, prefix, Some(&format!("node-{i}")))
+            .replace(
                 "[plugins]\n",
                 &format!("[plugins]\nstate_schema_prefix = \"{prefix}_state\"\n"),
             )
             .replace("[hub]\n", &format!("[hub]\n{hub}"))
-                + extra;
+            + extra;
         if let Some(broker) = broker {
             config = config.replace(
                 "[director]\n",
@@ -4558,7 +4488,7 @@ async fn keyed_nodes_split_by_key(backbone: Backbone, broker: Option<Broker>) {
         &client,
         json!({"launch": "local", "replicas": {"min": 3},
             "delivery": {"type": "keyed", "partitions": 8, "key": ["seq"]}}),
-            "",
+        "",
     )
     .await;
     // Six keys, five events each, sent key after key in rounds.
@@ -5020,10 +4950,18 @@ async fn cool_pipelines_run_on_every_instance(backbone: Backbone, broker: Option
         .await;
     }
     let logged = until_logged(&client, &servers, &scene_id, sink, "all logged", |l| {
-        l.iter().map(Vec::len).sum::<usize>() >= labels.len()
+        // Every label, not a count: a redelivery under load mustn't stand
+        // in for one still on its way.
+        labels
+            .iter()
+            .all(|label| l.iter().flatten().any(|x| x == label))
     })
     .await;
-    eprintln!("all {} logged {:?} after the first was sent", labels.len(), sent.elapsed());
+    eprintln!(
+        "all {} logged {:?} after the first was sent",
+        labels.len(),
+        sent.elapsed()
+    );
     let mut all: Vec<&String> = logged.iter().flatten().collect();
     all.sort();
     let mut expected: Vec<&String> = labels.iter().collect();
@@ -5251,18 +5189,21 @@ macro_rules! cool_on_databases {
         #[cfg(unix)]
         #[tokio::test(flavor = "multi_thread")]
         async fn $postgres() {
+            let _turn = common::turn().await;
             cool_on(postgres(), "FLWRS_TEST_POSTGRES", None, $test).await;
         }
 
         #[cfg(unix)]
         #[tokio::test(flavor = "multi_thread")]
         async fn $mysql() {
+            let _turn = common::turn().await;
             cool_on(mysql("FLWRS_TEST_MYSQL"), "FLWRS_TEST_MYSQL", None, $test).await;
         }
 
         #[cfg(unix)]
         #[tokio::test(flavor = "multi_thread")]
         async fn $mariadb() {
+            let _turn = common::turn().await;
             cool_on(
                 mysql("FLWRS_TEST_MARIADB"),
                 "FLWRS_TEST_MARIADB",
@@ -5281,12 +5222,14 @@ macro_rules! cool_on_brokers {
         #[cfg(unix)]
         #[tokio::test(flavor = "multi_thread")]
         async fn $nats() {
+            let _turn = common::turn().await;
             cool_on(postgres(), "FLWRS_TEST_POSTGRES", Some(nats()), $test).await;
         }
 
         #[cfg(unix)]
         #[tokio::test(flavor = "multi_thread")]
         async fn $kafka() {
+            let _turn = common::turn().await;
             cool_on(postgres(), "FLWRS_TEST_POSTGRES", Some(kafka()), $test).await;
         }
     };

@@ -11,6 +11,7 @@ pub(crate) fn encode_header(event: &DataEvent) -> Vec<u8> {
     FrameHeader {
         metadata: event.metadata.clone(),
         attempt: event.attempt,
+        blob: event.blob,
         ..Default::default()
     }
     .encode_to_vec()
@@ -24,5 +25,6 @@ pub(crate) fn decode(header: &[u8], body: Vec<u8>) -> Option<DataEvent> {
         body: body.into(),
         metadata: header.metadata,
         attempt: header.attempt,
+        blob: header.blob,
     })
 }

@@ -8,8 +8,10 @@
 
 use crate::settings::{Mode, Settings, Write};
 use flwrs_codec::formats::Codec;
-use flwrs_codec::stream::{append_chunk, encode_batch};
+use flwrs_codec::stream::{FileFormat, append_chunk, encode_batch};
+use flwrs_plugin::plugin::blob::Blobs;
 use flwrs_plugin::schema::payload::{FieldDefinition, field_type::Enum as FieldType};
+use flwrs_plugin_kit::binary::BinaryError;
 use flwrs_plugin_kit::storage::template::Context;
 use flwrs_plugin_kit::storage::{Appender, Location, StorageError, Written, check_key};
 use flwrs_types::value::Value;
@@ -48,6 +50,15 @@ impl From<StorageError> for Failure {
     }
 }
 
+impl From<BinaryError> for Failure {
+    fn from(e: BinaryError) -> Self {
+        Failure {
+            retry: e.retryable,
+            message: e.message,
+        }
+    }
+}
+
 /// What a path is made from besides the payload.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Meta<'a> {
@@ -66,6 +77,9 @@ pub struct Engine {
     record: FieldDefinition,
     spool: PathBuf,
     inner: tokio::sync::Mutex<Inner>,
+    /// The plugin's blobs: content given as a blob reference is read
+    /// through them.
+    blobs: parking_lot::Mutex<Blobs>,
 }
 
 #[derive(Default)]
@@ -126,7 +140,24 @@ impl Engine {
             record,
             spool,
             inner: tokio::sync::Mutex::new(inner),
+            blobs: parking_lot::Mutex::new(Blobs::default()),
         })
+    }
+
+    /// The plugin's blobs (from its `InitializeRequest`).
+    pub fn set_blobs(&self, blobs: Blobs) {
+        *self.blobs.lock() = blobs;
+    }
+
+    /// A content field's bytes, a blob reference read through the hub.
+    async fn content(&self, value: &Value, field: &str) -> Result<Vec<u8>, Failure> {
+        match content(value, field)? {
+            Content::Data(data) => Ok(data),
+            Content::Blob(r) => {
+                let blobs = self.blobs.lock().clone();
+                Ok(blobs.read(&r).await.map_err(BinaryError::from)?)
+            }
+        }
     }
 
     /// Writes (or spools) one event.
@@ -149,7 +180,10 @@ impl Engine {
         }
         match self.settings.mode {
             Mode::PerEvent => {
-                let data = self.one(value)?;
+                let data = match &self.settings.write {
+                    Write::Content { field, .. } => self.content(value, field).await?,
+                    Write::Record { format } => self.one(format, value)?,
+                };
                 match self
                     .location
                     .put(&key, data, self.settings.if_exists)
@@ -165,28 +199,30 @@ impl Engine {
         }
     }
 
-    /// One event's bytes, as a whole file.
-    fn one(&self, value: &Value) -> Result<Vec<u8>, Failure> {
-        match &self.settings.write {
-            Write::Content { field, .. } => content(value, field),
-            Write::Record { format } => {
-                let value = &ordered(value.clone(), &self.fields);
-                let encoded = match &format.codec {
-                    // Row formats: a file of one row.
-                    Codec::Sheet(_) | Codec::Parquet(_) => {
-                        encode_batch(format, vec![value.clone()], &self.fields)
-                    }
-                    _ if format.json_lines => {
-                        encode_batch(format, vec![value.clone()], &self.fields)
-                    }
-                    codec => codec.encode(value, &self.fields),
-                };
-                encoded.map_err(|e| Failure::final_(e.message))
+    /// One record's bytes, as a whole file.
+    fn one(&self, format: &FileFormat, value: &Value) -> Result<Vec<u8>, Failure> {
+        let value = &ordered(value.clone(), &self.fields);
+        let encoded = match &format.codec {
+            // Row formats: a file of one row.
+            Codec::Sheet(_) | Codec::Parquet(_) => {
+                encode_batch(format, vec![value.clone()], &self.fields)
             }
-        }
+            _ if format.json_lines => encode_batch(format, vec![value.clone()], &self.fields),
+            codec => codec.encode(value, &self.fields),
+        };
+        encoded.map_err(|e| Failure::final_(e.message))
     }
 
     async fn append(&self, key: &str, value: &Value) -> Result<(), Failure> {
+        // Content read first: a blob isn't read while the files are locked.
+        let content = match &self.settings.write {
+            Write::Content { field, .. } => {
+                let mut data = self.content(value, field).await?;
+                data.extend_from_slice(&self.settings.separator);
+                Some(data)
+            }
+            Write::Record { .. } => None,
+        };
         let mut inner = self.inner.lock().await;
         let at = match inner.open.iter().position(|(k, _)| k == key) {
             Some(i) => {
@@ -204,13 +240,10 @@ impl Engine {
             }
         };
         let appender = &mut inner.open[at].1;
-        let data = match &self.settings.write {
-            Write::Content { field, .. } => {
-                let mut data = content(value, field)?;
-                data.extend_from_slice(&self.settings.separator);
-                data
-            }
-            Write::Record { format } => {
+        let data = match (&self.settings.write, content) {
+            (_, Some(data)) => data,
+            (Write::Content { .. }, None) => unreachable!("read above"),
+            (Write::Record { format }, None) => {
                 let columns: Vec<String> = self.fields.iter().map(|f| f.key.clone()).collect();
                 let value = ordered(value.clone(), &self.fields);
                 append_chunk(format, &value, &columns, appender.is_empty())
@@ -469,17 +502,24 @@ fn ordered_field(value: Value, def: &FieldDefinition) -> Value {
     }
 }
 
-/// A content field's bytes.
-fn content(value: &Value, field: &str) -> Result<Vec<u8>, Failure> {
+/// A content field's value: bytes, or a blob to read.
+enum Content {
+    Data(Vec<u8>),
+    Blob(flwrs_plugin::schema::payload::BlobRef),
+}
+
+/// A content field's bytes (BYTES or STRING), or its blob reference.
+fn content(value: &Value, field: &str) -> Result<Content, Failure> {
     let Value::Object(fields) = value else {
         return Err(Failure::final_("the payload isn't an object"));
     };
     match fields.iter().find(|(k, _)| k == field).map(|(_, v)| v) {
-        Some(Value::Bytes(b)) => Ok(b.clone()),
-        Some(Value::String(s)) => Ok(s.clone().into_bytes()),
+        Some(Value::Bytes(b)) => Ok(Content::Data(b.clone())),
+        Some(Value::String(s)) => Ok(Content::Data(s.clone().into_bytes())),
+        Some(Value::Blob(r)) => Ok(Content::Blob(r.clone())),
         None | Some(Value::Null) => Err(Failure::final_(format!("the event has no {field}"))),
         Some(other) => Err(Failure::final_(format!(
-            "{field} is a {}, not bytes or text",
+            "{field} is a {}, not bytes, text or a blob",
             other.type_name()
         ))),
     }

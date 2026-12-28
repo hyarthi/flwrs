@@ -37,6 +37,8 @@ pub(crate) mod gossip;
 #[cfg(feature = "cluster")]
 pub(crate) mod locations;
 #[cfg(feature = "cluster")]
+pub(crate) mod orchestration;
+#[cfg(feature = "cluster")]
 pub(crate) mod orders;
 #[cfg(feature = "cluster")]
 pub(crate) mod packages;
@@ -44,6 +46,8 @@ pub(crate) mod packages;
 pub(crate) mod proxy;
 #[cfg(feature = "cluster")]
 pub(crate) mod redirect;
+#[cfg(feature = "cluster")]
+pub(crate) mod role;
 #[cfg(feature = "cluster")]
 pub(crate) mod runtime;
 #[cfg(feature = "cluster")]
@@ -131,6 +135,9 @@ pub(crate) async fn init() -> Result<(), String> {
     if let Some(settings) = &settings {
         // Every server log line from here on names this instance.
         flwrs_core::logging::set_tag(&settings.instance_id);
+        if let Some(path) = &settings.labels_file {
+            read_labels_file(path);
+        }
         // Before any store is opened: an instance that stalls inside a
         // transaction gives its locks up about when its leases run out.
         flwrs_core::store::limit_idle_transactions(settings.lease_ttl);
@@ -245,12 +252,91 @@ pub(crate) fn instance_id() -> Option<&'static str> {
         .map(|s| s.instance_id.as_str())
 }
 
-/// In cluster mode: this instance's id and labels (`[cluster] labels`).
+/// In cluster mode: this instance's id and labels (`[cluster] labels`,
+/// the labels file's, `FLWRS_LABELS`').
 pub(crate) fn identity() -> Option<(String, std::collections::BTreeMap<String, String>)> {
     SETTINGS
         .get()
         .and_then(Option::as_ref)
-        .map(|s| (s.instance_id.clone(), s.labels.clone()))
+        .map(|s| (s.instance_id.clone(), s.merged_labels(&file_labels())))
+}
+
+/// The labels file's contents and labels, as last read.
+static FILE_LABELS: parking_lot::Mutex<
+    Option<(String, std::collections::BTreeMap<String, String>)>,
+> = parking_lot::Mutex::new(None);
+
+/// The labels in `[cluster] labels_file`, as last read (none without one).
+pub(crate) fn file_labels() -> std::collections::BTreeMap<String, String> {
+    FILE_LABELS
+        .lock()
+        .as_ref()
+        .map(|(_, l)| l.clone())
+        .unwrap_or_default()
+}
+
+#[cfg(feature = "cluster")]
+/// Reads the labels file again: whether its labels changed. A missing or
+/// unreadable file has no labels (a WARN when it was there before).
+fn read_labels_file(path: &std::path::Path) -> bool {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!(
+                    "Cluster: can't read the labels file {}: {e}",
+                    path.display()
+                );
+            }
+            String::new()
+        }
+    };
+    let mut last = FILE_LABELS.lock();
+    if last.as_ref().is_some_and(|(t, _)| *t == text) {
+        return false;
+    }
+    let (labels, skipped) = config::parse_labels_file(&text);
+    for why in skipped {
+        log::warn!("Cluster: labels file {}: skipped {why}", path.display());
+    }
+    let changed = last.as_ref().is_none_or(|(_, l)| *l != labels);
+    *last = Some((text, labels));
+    changed
+}
+
+/// How often the labels file is read again (Kubernetes updates a mounted
+/// one within about a minute of a change).
+#[cfg(feature = "cluster")]
+const LABELS_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Reads the labels file every [`LABELS_EVERY`]; a change goes out with
+/// the capabilities (placement goes by them).
+#[cfg(feature = "cluster")]
+fn watch_labels(rt: &'static runtime::Runtime, shutdown: tokio_util::sync::CancellationToken) {
+    let Some(path) = rt.settings().labels_file.clone() else {
+        return;
+    };
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(LABELS_EVERY);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = every.tick() => {}
+            }
+            let read = {
+                let path = path.clone();
+                tokio::task::spawn_blocking(move || read_labels_file(&path)).await
+            };
+            if read.unwrap_or(false) {
+                log::info!(
+                    "Cluster: labels now {:?}",
+                    rt.settings().merged_labels(&file_labels())
+                );
+                crate::modules::capabilities::declarations_changed();
+            }
+        }
+    });
 }
 
 /// Whether the cluster database answers: `None` with cluster mode off.
@@ -270,6 +356,37 @@ pub(crate) fn runtime() -> Option<&'static runtime::Runtime> {
 
 /// The scenes this instance runs (id → its lease's epoch), as they change:
 /// `None` with cluster mode off, where it runs every enabled scene.
+/// Scenes the change log said changed (here or elsewhere), for what
+/// follows only some of them: the director's scenes, the redirector's
+/// index. A receiver that lags takes it as [`SceneChange::All`].
+#[derive(Debug, Clone)]
+#[cfg_attr(
+    not(feature = "cluster"),
+    allow(dead_code, reason = "cluster mode's change log")
+)]
+pub(crate) enum SceneChange {
+    Some(std::sync::Arc<std::collections::BTreeSet<String>>),
+    All,
+}
+
+static SCENE_CHANGES: std::sync::LazyLock<tokio::sync::broadcast::Sender<SceneChange>> =
+    std::sync::LazyLock::new(|| tokio::sync::broadcast::channel(256).0);
+
+/// Every later scene change the change log names (cluster mode).
+pub(crate) fn scene_changes() -> tokio::sync::broadcast::Receiver<SceneChange> {
+    SCENE_CHANGES.subscribe()
+}
+
+/// What a read of the change log found in the main database's changes.
+#[cfg(feature = "cluster")]
+pub(crate) fn changes_read(
+    scenes: Option<&std::collections::BTreeSet<String>>,
+    plugins: bool,
+    probes: bool,
+) {
+    feed::wake(scenes, plugins, probes);
+}
+
 pub(crate) fn ownership()
 -> Option<tokio::sync::watch::Receiver<std::collections::BTreeMap<String, i64>>> {
     #[cfg(feature = "cluster")]
@@ -310,9 +427,7 @@ pub(crate) fn optional_move(scene_id: &str) -> Option<String> {
     if let Some(rt) = RUNTIME.get() {
         let me = rt.settings().instance_id.as_str();
         return rt
-            .assignments()
-            .into_iter()
-            .find(|a| a.scene_id == scene_id)
+            .assignment_of(scene_id)
             .filter(|a| {
                 a.cause.as_deref() == Some(assign::REBALANCE)
                     && a.abandonable
@@ -417,9 +532,7 @@ pub(crate) fn assignment(scene_id: &str) -> Option<(Option<String>, Option<Strin
     #[cfg(feature = "cluster")]
     if let Some(rt) = RUNTIME.get() {
         return rt
-            .assignments()
-            .into_iter()
-            .find(|a| a.scene_id == scene_id)
+            .assignment_of(scene_id)
             .map(|a| (a.instance_id, a.problem));
     }
     let _ = scene_id;
@@ -444,15 +557,24 @@ pub(crate) fn replica_instances(scene_id: &str, node_id: &str) -> Vec<String> {
     #[cfg(feature = "cluster")]
     if let Some(rt) = RUNTIME.get() {
         return rt
-            .assignments()
-            .into_iter()
-            .find(|a| a.scene_id == scene_id)
+            .assignment_of(scene_id)
             .and_then(|a| a.replicas.into_iter().find(|r| r.node_id == node_id))
             .map(|r| r.instances)
             .unwrap_or_default();
     }
     let _ = (scene_id, node_id);
     vec![]
+}
+
+/// Nudges the other instances running replicas of a cool scene's node:
+/// rows were added to (or given back to) its shared queue. Nothing off
+/// cluster mode.
+pub(crate) async fn nudge_replicas(scene_id: &str, node_id: &str) {
+    #[cfg(feature = "cluster")]
+    if let Some(rt) = RUNTIME.get() {
+        rt.nudge(scene_id, node_id).await;
+    }
+    let _ = (scene_id, node_id);
 }
 
 /// The cool scenes this instance runs replicas of, and their nodes with a
@@ -516,11 +638,7 @@ pub(crate) fn slots_watch()
 pub(crate) fn slot_host(scene_id: &str, slot: u32) -> Option<String> {
     #[cfg(feature = "cluster")]
     if let Some(rt) = RUNTIME.get() {
-        let map = rt
-            .assignments()
-            .into_iter()
-            .find(|a| a.scene_id == scene_id)?
-            .slot_map();
+        let map = rt.assignment_of(scene_id)?.slot_map();
         return crate::modules::slots::host_of(&map, slot).map(str::to_string);
     }
     let _ = (scene_id, slot);
@@ -547,10 +665,7 @@ const PEER_LOOKUP: std::time::Duration = std::time::Duration::from_secs(2);
 pub(crate) async fn node_peer(scene_id: &str, node_id: &str) -> Option<forward::Peer> {
     let rt = RUNTIME.get()?;
     let me = &rt.settings().instance_id;
-    let cool = rt
-        .assignments()
-        .into_iter()
-        .find(|a| a.scene_id == scene_id && a.is_cool());
+    let cool = rt.assignment_of(scene_id).filter(|a| a.is_cool());
     let Some(a) = cool else {
         return scene_peer(scene_id).await;
     };
@@ -598,11 +713,7 @@ pub(crate) async fn scene_peer(scene_id: &str) -> Option<forward::Peer> {
     let holder = tokio::time::timeout(PEER_LOOKUP, rt.backbone().slot_holder(scene_id, 0)).await;
     let owner = match holder {
         Ok(Ok(Some(holder))) => holder.owner,
-        Ok(Ok(None)) => rt
-            .assignments()
-            .into_iter()
-            .find(|a| a.scene_id == scene_id)
-            .and_then(|a| a.instance_id)?,
+        Ok(Ok(None)) => rt.assignment_of(scene_id).and_then(|a| a.instance_id)?,
         Ok(Err(err)) => {
             log::debug!("Cluster mode: who runs scene {scene_id}? {err}");
             return None;
@@ -725,6 +836,39 @@ pub(crate) async fn scene_slots(
 }
 
 /// Whether this instance is the assigner now (never with cluster mode off).
+/// Follows whether this instance holds the assigner role (never changes
+/// without cluster mode).
+pub(crate) struct RoleWatch {
+    #[cfg(feature = "cluster")]
+    status: Option<tokio::sync::watch::Receiver<runtime::Status>>,
+}
+
+/// A [`RoleWatch`] from now on.
+pub(crate) fn role_watch() -> RoleWatch {
+    RoleWatch {
+        #[cfg(feature = "cluster")]
+        status: RUNTIME.get().map(|rt| rt.status_watch()),
+    }
+}
+
+impl RoleWatch {
+    /// Waits until this instance takes or loses the assigner role; `None`
+    /// once the runtime is gone.
+    pub(crate) async fn changed(&mut self) -> Option<()> {
+        #[cfg(feature = "cluster")]
+        if let Some(rx) = &mut self.status {
+            let was = rx.borrow_and_update().assigner;
+            loop {
+                rx.changed().await.ok()?;
+                if rx.borrow_and_update().assigner != was {
+                    return Some(());
+                }
+            }
+        }
+        std::future::pending().await
+    }
+}
+
 pub(crate) fn is_assigner() -> bool {
     #[cfg(feature = "cluster")]
     if let Some(rt) = RUNTIME.get() {
@@ -814,9 +958,8 @@ pub(crate) fn moved_away(scene_id: &str, age: std::time::Duration) -> bool {
             return false;
         }
         let me = &rt.settings().instance_id;
-        return rt.assignments().into_iter().any(|a| {
-            a.scene_id == scene_id
-                && a.instance_id.as_ref().is_some_and(|to| to != me)
+        return rt.assignment_of(scene_id).is_some_and(|a| {
+            a.instance_id.as_ref().is_some_and(|to| to != me)
                 && a.assign_time
                     .as_deref()
                     .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
@@ -833,6 +976,16 @@ pub(crate) fn moved_away(scene_id: &str, age: std::time::Duration) -> bool {
 /// The assigner's work: while this instance holds the assigner lease, it
 /// places every enabled scene (`assign.rs`) when scenes, plugins or members
 /// change, and every `check_every`; written fenced by the lease's epoch.
+/// How long the assigner waits after something changed before a round, so
+/// a burst of changes (edits, members, plugins) makes one round.
+#[cfg(feature = "cluster")]
+const ROUND_QUIET: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The least time between two rounds' starts: under steady changes, rounds
+/// (each reading the enabled scenes) don't run back to back.
+#[cfg(feature = "cluster")]
+const ROUND_SPACING: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[cfg(feature = "cluster")]
 fn assign_scenes(rt: &'static runtime::Runtime, shutdown: tokio_util::sync::CancellationToken) {
     tokio::spawn(async move {
@@ -844,6 +997,7 @@ fn assign_scenes(rt: &'static runtime::Runtime, shutdown: tokio_util::sync::Canc
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let warn = crate::modules::rate_limit::RateLimit::new(std::time::Duration::from_secs(60));
         let mut rounds = Rounds::default();
+        let mut last_round: Option<tokio::time::Instant> = None;
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => return,
@@ -853,20 +1007,53 @@ fn assign_scenes(rt: &'static runtime::Runtime, shutdown: tokio_util::sync::Canc
                 r = scenes.changed() => if r.is_err() { return },
                 r = plugins.changed() => if r.is_err() { return },
             }
+            // What changes while it waits is part of this round.
+            let quiet = tokio::time::Instant::now() + ROUND_QUIET;
+            let start = last_round.map_or(quiet, |t| (t + ROUND_SPACING).max(quiet));
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep_until(start) => {}
+            }
+            status.borrow_and_update();
+            view.borrow_and_update();
+            scenes.borrow_and_update();
+            plugins.borrow_and_update();
+            last_round = Some(tokio::time::Instant::now());
             let me = rt.status();
             let Some(epoch) = me.assigner_epoch else {
                 // Another assigner's; started over if this one takes it.
                 rounds = Rounds::default();
                 FIGURES.lock().imbalance = None;
+                orchestration::reset();
                 continue;
             };
-            if let Err(e) = assign_once(rt, &me.incarnation, epoch, &mut rounds).await
+            let round = assign_once(rt, &me.incarnation, epoch, &mut rounds);
+            if let Err(e) = orchestration::measured(round).await
                 && warn.allow()
             {
                 log::warn!("Cluster: couldn't assign scenes: {e}");
             }
         }
     });
+}
+
+/// What the assigner's work costs this instance, at least its reserve.
+#[cfg(feature = "cluster")]
+fn own_load(rt: &runtime::Runtime) -> balance::Load {
+    let reserve = rt.settings().assigner_reserve;
+    capacity().map_or_else(Default::default, |c| {
+        orchestration::load(orchestration::cores(), reserve, c)
+    })
+}
+
+/// Runs work only the assigner does (or a single server), counting the time
+/// it takes as the role's.
+pub(crate) async fn as_assigner<T>(work: impl Future<Output = T>) -> T {
+    #[cfg(feature = "cluster")]
+    if RUNTIME.get().is_some() {
+        return orchestration::measured(work).await;
+    }
+    work.await
 }
 
 /// What the assigner remembers between rounds, for rebalancing.
@@ -883,6 +1070,9 @@ struct Rounds {
     written: Option<(assign::RebalanceState, std::time::Instant)>,
     /// Cool scenes' nodes scaled by their backlogs.
     scaler: autoscale::Scaler,
+    /// Each enabled scene's tunnel broadcast ids, as last placed (`None`
+    /// before the first round of this role).
+    tunnels: Option<std::collections::HashMap<String, std::collections::BTreeSet<String>>>,
 }
 
 #[cfg(feature = "cluster")]
@@ -902,6 +1092,87 @@ impl Rounds {
             self.over_since = None;
         }
     }
+}
+
+#[cfg(feature = "cluster")]
+/// The scenes whose tunnel broadcast ids changed since the last round
+/// (enabled, disabled, or edited), and the ids they had or have now;
+/// `last` becomes the current ids. Nothing on the role's first round.
+fn retunnelled(
+    needs: &[crate::modules::scene::placement::Needs],
+    last: &mut Option<std::collections::HashMap<String, std::collections::BTreeSet<String>>>,
+) -> (
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+) {
+    let now: std::collections::HashMap<String, std::collections::BTreeSet<String>> = needs
+        .iter()
+        .map(|n| (n.scene_id.clone(), n.tunnels.iter().cloned().collect()))
+        .collect();
+    let mut scenes = std::collections::BTreeSet::new();
+    let mut ids = std::collections::BTreeSet::new();
+    if let Some(before) = last.as_ref() {
+        let empty = std::collections::BTreeSet::new();
+        for scene in before.keys().chain(now.keys()) {
+            let (was, is) = (
+                before.get(scene).unwrap_or(&empty),
+                now.get(scene).unwrap_or(&empty),
+            );
+            if was != is {
+                scenes.insert(scene.clone());
+                ids.extend(was.symmetric_difference(is).cloned());
+            }
+        }
+    }
+    *last = Some(now);
+    (scenes, ids)
+}
+
+#[cfg(feature = "cluster")]
+/// The instances running scenes that share a tunnel broadcast id with a
+/// scene `decision` places or removes, or with a scene whose ids changed
+/// (`retunnelled`: those scenes, and the ids they gained or lost), as
+/// placed after it (the changed scenes' own instances are told anyway).
+fn tunnel_partners(
+    needs: &[crate::modules::scene::placement::Needs],
+    current: &[backbone::Assignment],
+    decision: &assign::Decision,
+    retunnelled: &(
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeSet<String>,
+    ),
+) -> std::collections::BTreeSet<String> {
+    let changed: std::collections::BTreeSet<&str> = decision
+        .set
+        .iter()
+        .map(|a| a.scene_id.as_str())
+        .chain(decision.remove.iter().map(String::as_str))
+        .chain(retunnelled.0.iter().map(String::as_str))
+        .collect();
+    let ids: std::collections::BTreeSet<&str> = needs
+        .iter()
+        .filter(|n| changed.contains(n.scene_id.as_str()))
+        .flat_map(|n| n.tunnels.iter().map(String::as_str))
+        .chain(retunnelled.1.iter().map(String::as_str))
+        .collect();
+    if ids.is_empty() {
+        return Default::default();
+    }
+    let placed = |scene: &str| {
+        decision
+            .set
+            .iter()
+            .find(|a| a.scene_id == scene)
+            .or_else(|| current.iter().find(|a| a.scene_id == scene))
+            .map(runtime::instances_of)
+            .unwrap_or_default()
+    };
+    needs
+        .iter()
+        .filter(|n| !changed.contains(n.scene_id.as_str()))
+        .filter(|n| n.tunnels.iter().any(|t| ids.contains(t.as_str())))
+        .flat_map(|n| placed(&n.scene_id))
+        .collect()
 }
 
 /// How many recent moves are kept.
@@ -960,17 +1231,12 @@ async fn scale(
         return asked;
     }
     let fresh = status::STALE_AFTER.as_millis() as i64;
-    let reports: Vec<serde_json::Value> = match rt.backbone().status_reports().await {
-        Ok(rows) => rows
-            .into_iter()
-            .filter(|r| r.age_ms <= fresh)
-            .map(|r| r.report)
-            .collect(),
-        Err(e) => {
-            log::debug!("Cluster: the status reports didn't read, so nothing scales: {e}");
-            vec![]
-        }
-    };
+    let reports: Vec<serde_json::Value> = status::reports(rt)
+        .await
+        .into_iter()
+        .filter(|r| r.age_ms <= fresh)
+        .map(|r| r.report)
+        .collect();
     let backlogs = autoscale::backlogs(&reports);
     let settings = &rt.settings().autoscale;
     let now = std::time::Instant::now();
@@ -1033,13 +1299,18 @@ async fn assign_once(
         .placement_needs()
         .await
         .map_err(|e| e.to_string())?;
+    let retunnelled = retunnelled(&needs, &mut rounds.tunnels);
     let view = rt.view();
     let taints = rt.backbone().taints().await.map_err(|e| e.to_string())?;
+    let own = orchestration::Orchestration {
+        instance_id: rt.settings().instance_id.clone(),
+        load: own_load(rt),
+    };
     let members: Vec<assign::Candidate> = view
         .members
         .iter()
         .filter(|(id, _)| view.active.contains(id))
-        .filter_map(|(id, caps)| candidate(id, caps, &taints))
+        .filter_map(|(id, caps)| candidate(id, caps, &taints, Some(&own)))
         .collect();
     let current = rt
         .backbone()
@@ -1108,7 +1379,26 @@ async fn assign_once(
     let ordered = b.move_orders().await.map_err(|e| e.to_string())?;
     let pins = b.pins().await.map_err(|e| e.to_string())?;
     let orders = orders::Orders::read(&ordered, &pins, settings.sustain);
-    let mut decision = assign::plan(&planned, &members, &needs, &known, &rebalance, &orders);
+    // Off the runtime's workers: a round placing thousands of scenes takes
+    // seconds (heartbeats run on the same runtime).
+    let mut decision = {
+        let (planned, members, needs, known, rebalance, orders) = (
+            planned.clone(),
+            members.clone(),
+            needs.clone(),
+            known.clone(),
+            rebalance,
+            orders,
+        );
+        tokio::task::spawn_blocking(move || {
+            let start = std::time::Instant::now();
+            let decision = assign::plan(&planned, &members, &needs, &known, &rebalance, &orders);
+            orchestration::spent(start.elapsed());
+            decision
+        })
+        .await
+        .map_err(|e| format!("the placement round failed: {e}"))?
+    };
     assign::include_changes(&mut decision, &planned, &current);
     FIGURES.lock().imbalance = decision.imbalance.as_ref().map(|i| i.spread);
     let over = decision
@@ -1189,10 +1479,17 @@ async fn assign_once(
                 }
                 let extra = rounds.recent.len().saturating_sub(RECENT_MOVES);
                 rounds.recent.drain(..extra);
-                rt.committed();
+                // The instances running the changed scenes' tunnel partners
+                // hear of it at once too (a push sink sends to its sources
+                // wherever they run).
+                rt.committed_telling(tunnel_partners(&needs, &current, &decision, &retunnelled));
             }
             None => log::info!("Cluster: no longer the assigner; assignments not written"),
         }
+    } else if !retunnelled.0.is_empty() {
+        // Nothing placed, but a scene's tunnels changed: its partners'
+        // instances read the log now (a push sink finds a new source).
+        rt.tell(tunnel_partners(&needs, &current, &decision, &retunnelled));
     }
     if written {
         for (scene, why) in &decision.refused {
@@ -1226,6 +1523,7 @@ async fn assign_once(
         sustained,
         planned: if applied { vec![] } else { decision.moves },
         recent: rounds.recent.clone(),
+        orchestration: Some(own),
     };
     let due = rounds
         .written
@@ -1290,8 +1588,10 @@ fn candidate(
     id: &str,
     caps: &serde_json::Value,
     set: &[backbone::TaintRow],
+    orchestration: Option<&orchestration::Orchestration>,
 ) -> Option<assign::Candidate> {
     Some(assign::Candidate {
+        base: orchestration::Orchestration::on(orchestration, id),
         id: id.to_string(),
         caps: read_caps(caps)?,
         features: read_features(caps),
@@ -1655,14 +1955,14 @@ fn sweep_caches(shutdown: tokio_util::sync::CancellationToken) {
     tokio::spawn(async move {
         let mut every = tokio::time::interval(COLLECT_EVERY);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Not on every scene change: copies a scene no longer names wait
+        // for the timer (or a plugin change), and nothing reads them meanwhile.
         let mut changes = crate::modules::plugin::service().changes();
-        let mut scene_changes = crate::modules::scene::service().changes();
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => return,
                 _ = every.tick() => {}
                 changed = changes.changed() => if changed.is_err() { return },
-                changed = scene_changes.changed() => if changed.is_err() { return },
             }
             crate::modules::shared_packages::sweep().await;
             crate::modules::shared_files::sweep().await;
@@ -1676,61 +1976,112 @@ fn sweep_caches(shutdown: tokio_util::sync::CancellationToken) {
 #[cfg(feature = "cluster")]
 mod feed {
     use crate::storage::Topic;
-    use std::collections::BTreeMap;
     use std::sync::OnceLock;
 
-    /// The bump per topic (`Topic::All` last), for the cluster schema.
-    static BUMPS: OnceLock<[String; 4]> = OnceLock::new();
+    /// Which backend and schema the cluster database is in.
+    static TARGET: OnceLock<(Backend, String)> = OnceLock::new();
+
+    #[derive(Clone, Copy)]
+    enum Backend {
+        Postgres,
+        Mysql,
+    }
 
     /// Sets the main database's commit hook (before anything writes).
     pub(super) fn install(db: &flwrs_core::db::Database) {
-        let Some(bumps) = bumps(db) else {
-            return;
+        let target = match db {
+            flwrs_core::db::Database::Postgres(db) => (Backend::Postgres, db.schema.clone()),
+            flwrs_core::db::Database::Mysql(db) => (Backend::Mysql, db.schema.clone()),
+            // Never shared.
+            flwrs_core::db::Database::SQLite(_) => return,
         };
-        let _ = BUMPS.set(bumps);
+        let _ = TARGET.set(target);
         crate::storage::set_feed(crate::storage::Feed { bump, committed });
     }
 
-    /// The bump per topic for the cluster database `db` (`None` for SQLite,
-    /// which is never shared).
-    fn bumps(db: &flwrs_core::db::Database) -> Option<[String; 4]> {
-        let statement = |topics: &[&str]| -> Option<String> {
-            let list = topics
-                .iter()
-                .map(|t| format!("'{t}'"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            Some(match db {
-                flwrs_core::db::Database::Postgres(db) => format!(
-                    "WITH bumped AS (UPDATE \"{s}\".feed SET version = version + 1 WHERE topic IN ({list})) \
-                     UPDATE \"{s}\".changes SET version = version + 1 WHERE id = 1",
-                    s = db.schema
-                ),
-                flwrs_core::db::Database::Mysql(db) => format!(
-                    "UPDATE \"{s}\".feed f, \"{s}\".changes c \
-                     SET f.version = f.version + 1, c.version = c.version + 1 \
-                     WHERE f.topic IN ({list}) AND c.id = 1",
-                    s = db.schema
-                ),
-                flwrs_core::db::Database::SQLite(_) => return None,
-            })
-        };
-        let all = [Topic::Scenes, Topic::Plugins, Topic::Probes, Topic::All]
-            .map(|t| statement(t.names()));
-        let [Some(a), Some(b), Some(c), Some(d)] = all else {
-            return None;
-        };
-        Some([a, b, c, d])
+    /// An item the log may name as it is (ids are ULIDs; anything else is
+    /// logged as "anything in the topic").
+    fn plain(item: &str) -> bool {
+        !item.is_empty()
+            && item.len() <= 512
+            && item
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.:/".contains(&b))
     }
 
-    fn bump(topic: Topic) -> &'static str {
-        let bumps = BUMPS.get().expect("set before the hook");
-        &bumps[match topic {
-            Topic::Scenes => 0,
-            Topic::Plugins => 1,
-            Topic::Probes => 2,
-            Topic::All => 3,
-        }]
+    /// The log rows for a transaction of `topic` that touched `touched`.
+    pub(super) fn rows(
+        topic: Topic,
+        touched: &crate::storage::Touched,
+    ) -> Vec<(&'static str, Option<String>)> {
+        let mut rows = vec![];
+        for name in topic.names() {
+            if *name == "scenes"
+                && !touched.unknown
+                && !touched.scenes.is_empty()
+                && touched.scenes.iter().all(|s| plain(s))
+            {
+                rows.extend(touched.scenes.iter().map(|s| (*name, Some(s.clone()))));
+            } else {
+                rows.push((*name, None));
+            }
+        }
+        rows
+    }
+
+    /// The statements counting a transaction (run just before it commits):
+    /// the change counter (its row lock orders the versions), the topics'
+    /// counters, and the change log's rows at the new version.
+    fn bump(topic: Topic, touched: &crate::storage::Touched) -> Vec<String> {
+        let (backend, schema) = TARGET.get().expect("set before the hook");
+        statements(*backend, schema, topic, touched)
+    }
+
+    fn statements(
+        backend: Backend,
+        schema: &str,
+        topic: Topic,
+        touched: &crate::storage::Touched,
+    ) -> Vec<String> {
+        let topics = topic
+            .names()
+            .iter()
+            .map(|t| format!("'{t}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let s = schema;
+        let literal = |item: &Option<String>| match item {
+            Some(i) => format!("'{i}'"),
+            None => "NULL".to_string(),
+        };
+        let rows = rows(topic, touched);
+        let values = match backend {
+            Backend::Postgres => format!(
+                "(VALUES {}) AS x(t, i)",
+                rows.iter()
+                    .map(|(t, i)| format!("('{t}', {}::text)", literal(i)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Backend::Mysql => format!(
+                "({}) AS x",
+                rows.iter()
+                    .map(|(t, i)| format!(
+                        "SELECT '{t}' AS t, CAST({} AS CHAR(512)) AS i",
+                        literal(i)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(" UNION ALL ")
+            ),
+        };
+        vec![
+            format!("UPDATE \"{s}\".changes SET version = version + 1 WHERE id = 1"),
+            format!("UPDATE \"{s}\".feed SET version = version + 1 WHERE topic IN ({topics})"),
+            format!(
+                "INSERT INTO \"{s}\".change_log (version, topic, item) \
+                 SELECT c.version, x.t, x.i FROM \"{s}\".changes c, {values} WHERE c.id = 1"
+            ),
+        ]
     }
 
     fn committed() {
@@ -1739,46 +2090,36 @@ mod feed {
         }
     }
 
-    /// Wakes what shows a topic when its counter moves (the first read
-    /// only sets where it stands).
-    pub(super) fn follow(mut feed: tokio::sync::watch::Receiver<BTreeMap<String, i64>>) {
-        tokio::spawn(async move {
-            let mut seen: Option<BTreeMap<String, i64>> = None;
-            loop {
-                let now = feed.borrow_and_update().clone();
-                if let Some(seen) = &seen {
-                    for topic in moved(seen, &now) {
-                        wake(topic);
-                    }
-                }
-                if !now.is_empty() {
-                    seen = Some(now);
-                }
-                if feed.changed().await.is_err() {
-                    return;
+    /// Wakes what shows the main database's changes the change log named:
+    /// scenes (`None`: any), plugins, probes.
+    pub(super) fn wake(
+        scenes: Option<&std::collections::BTreeSet<String>>,
+        plugins: bool,
+        probes: bool,
+    ) {
+        match scenes {
+            None => {
+                log::debug!("Cluster: scenes changed");
+                let _ = super::SCENE_CHANGES.send(super::SceneChange::All);
+                if let Some(scenes) = crate::modules::scene::try_service() {
+                    scenes.changed_elsewhere();
                 }
             }
-        });
-    }
-
-    /// The topics whose counters differ.
-    pub(super) fn moved<'a>(
-        seen: &BTreeMap<String, i64>,
-        now: &'a BTreeMap<String, i64>,
-    ) -> Vec<&'a str> {
-        now.iter()
-            .filter(|(topic, version)| seen.get(*topic) != Some(version))
-            .map(|(topic, _)| topic.as_str())
-            .collect()
-    }
-
-    fn wake(topic: &str) {
-        log::debug!("Cluster: \"{topic}\" changed");
-        match topic {
-            "scenes" => crate::modules::scene::service().changed_elsewhere(),
-            "plugins" => crate::modules::plugin::service().changed_elsewhere(),
-            "probes" => crate::modules::capabilities::uploads_changed(),
-            _ => {}
+            Some(ids) if !ids.is_empty() => {
+                log::debug!("Cluster: {} scene(s) changed", ids.len());
+                let _ = super::SCENE_CHANGES
+                    .send(super::SceneChange::Some(std::sync::Arc::new(ids.clone())));
+                if let Some(scenes) = crate::modules::scene::try_service() {
+                    scenes.changed_elsewhere();
+                }
+            }
+            Some(_) => {}
+        }
+        if plugins && let Some(registry) = crate::modules::plugin::try_service() {
+            registry.changed_elsewhere();
+        }
+        if probes {
+            crate::modules::capabilities::uploads_changed();
         }
     }
 
@@ -1787,23 +2128,43 @@ mod feed {
         use super::*;
 
         #[test]
-        fn moved_topics() {
-            let map = |v: &[(&str, i64)]| -> BTreeMap<String, i64> {
-                v.iter().map(|(k, n)| (k.to_string(), *n)).collect()
+        fn rows_name_the_touched_scenes() {
+            let touched = |ids: &[&str], unknown| crate::storage::Touched {
+                scenes: ids.iter().map(|s| s.to_string()).collect(),
+                unknown,
             };
-            let seen = map(&[("scenes", 1), ("plugins", 4)]);
-            let now = map(&[("scenes", 2), ("plugins", 4), ("probes", 0)]);
-            assert_eq!(moved(&seen, &now), ["probes", "scenes"]);
+            let some = |s: &str| Some(s.to_string());
+            assert_eq!(
+                rows(Topic::Scenes, &touched(&["a", "b"], false)),
+                [("scenes", some("a")), ("scenes", some("b"))]
+            );
+            // Nothing named, something unnamed, or an odd id: anything.
+            for t in [
+                touched(&[], false),
+                touched(&["a"], true),
+                touched(&["a'b"], false),
+            ] {
+                assert_eq!(rows(Topic::Scenes, &t), [("scenes", None)]);
+            }
+            assert_eq!(
+                rows(Topic::All, &touched(&["a"], false)),
+                [("scenes", some("a")), ("plugins", None), ("probes", None)]
+            );
+            assert_eq!(
+                rows(Topic::Plugins, &touched(&["a"], false)),
+                [("plugins", None)]
+            );
         }
 
         /// The bumps run in another schema's transaction (as the main
         /// database's do): committed, they move the topics' counters and
-        /// the change counter; rolled back, nothing.
+        /// the change counter and log their rows; rolled back, nothing.
         #[tokio::test]
         async fn bumps_move_the_counters_with_the_transaction() {
             let migrations = || crate::db::cluster_migrations().unwrap();
             let mut ran = 0;
             if let Some(store) = flwrs_core::postgres::test_store() {
+                use flwrs_core::postgres::GenericClient;
                 let (name, _drop) = flwrs_core::postgres::test_schema(&store);
                 let (other_name, _drop_other) = flwrs_core::postgres::test_schema(&store);
                 let cluster = flwrs_core::db::build_db_in_postgres(
@@ -1818,16 +2179,17 @@ mod feed {
                 let other = flwrs_core::postgres::open(&store, &other_name)
                     .await
                     .unwrap();
-                let bumps = bumps(&cluster).unwrap();
-                let run = async |statement: &str, commit: bool| {
+                let run = async |statements: Vec<String>, commit: bool| {
                     let mut c = other.get().await.unwrap();
                     let tx = c.transaction().await.unwrap();
-                    tx.batch_execute(statement).await.unwrap();
+                    for statement in statements {
+                        tx.batch_execute(&statement).await.unwrap();
+                    }
                     if commit {
                         tx.commit().await.unwrap();
                     }
                 };
-                check("postgres", &cluster, &bumps, run).await;
+                check("postgres", &cluster, Backend::Postgres, &name, run).await;
                 ran += 1;
             }
             for var in ["FLWRS_TEST_MYSQL", "FLWRS_TEST_MARIADB"] {
@@ -1841,17 +2203,18 @@ mod feed {
                         .await
                         .unwrap();
                 let other = flwrs_core::mysql::open(&store, &other_name).await.unwrap();
-                let bumps = bumps(&cluster).unwrap();
-                let run = async |statement: &str, commit: bool| {
-                    use flwrs_core::mysql::mysql_async::prelude::Queryable;
+                let run = async |statements: Vec<String>, commit: bool| {
+                    use flwrs_core::mysql::Queryable;
                     let mut c = other.get().await.unwrap();
                     c.query_drop("START TRANSACTION").await.unwrap();
-                    c.query_drop(statement).await.unwrap();
+                    for statement in statements {
+                        c.query_drop(statement).await.unwrap();
+                    }
                     c.query_drop(if commit { "COMMIT" } else { "ROLLBACK" })
                         .await
                         .unwrap();
                 };
-                check(var, &cluster, &bumps, run).await;
+                check(var, &cluster, Backend::Mysql, &name, run).await;
                 ran += 1;
             }
             if ran == 0 {
@@ -1862,8 +2225,9 @@ mod feed {
         async fn check(
             label: &str,
             cluster: &flwrs_core::db::Database,
-            bumps: &[String; 4],
-            run: impl AsyncFn(&str, bool),
+            backend: Backend,
+            schema: &str,
+            run: impl AsyncFn(Vec<String>, bool),
         ) {
             let backbone = super::super::backbone::of(cluster).unwrap();
             let read = async || {
@@ -1872,28 +2236,61 @@ mod feed {
                     backbone.version().await.unwrap(),
                 )
             };
+            let touched = |ids: &[&str]| crate::storage::Touched {
+                scenes: ids.iter().map(|s| s.to_string()).collect(),
+                unknown: false,
+            };
             let (feed, version) = read().await;
             assert_eq!(
                 feed.values().copied().collect::<Vec<_>>(),
                 [0, 0, 0],
                 "{label}"
             );
-            run(&bumps[0], true).await; // scenes
+            run(
+                statements(backend, schema, Topic::Scenes, &touched(&["s1", "s2"])),
+                true,
+            )
+            .await;
             let (feed, v1) = read().await;
             assert_eq!(
                 (feed["scenes"], feed["plugins"], v1),
                 (1, 0, version + 1),
                 "{label}"
             );
-            run(&bumps[3], true).await; // all: the change counter once
+            run(statements(backend, schema, Topic::All, &touched(&[])), true).await;
             let (feed, v2) = read().await;
             assert_eq!(
                 (feed["scenes"], feed["plugins"], feed["probes"], v2),
                 (2, 1, 1, v1 + 1),
                 "{label}"
             );
-            run(&bumps[1], false).await; // rolled back
+            run(
+                statements(backend, schema, Topic::Plugins, &touched(&[])),
+                false,
+            )
+            .await;
             assert_eq!(read().await, (feed, v2), "{label}");
+            // The log: each version's rows.
+            let tail = backbone.changes_since(version, 100).await.unwrap();
+            assert!(!tail.has_gap(version), "{label}");
+            let rows: Vec<(i64, String, Option<String>)> = tail
+                .rows
+                .into_iter()
+                .map(|r| (r.version, r.topic, r.item))
+                .collect();
+            let row = |v: i64, t: &str, i: Option<&str>| (v, t.to_string(), i.map(str::to_string));
+            assert_eq!(
+                rows,
+                [
+                    row(v1, "scenes", Some("s1")),
+                    row(v1, "scenes", Some("s2")),
+                    row(v2, "scenes", None),
+                    row(v2, "plugins", None),
+                    row(v2, "probes", None),
+                ],
+                "{label}"
+            );
+            assert_eq!(tail.version, v2, "{label}");
         }
     }
 }
@@ -1910,7 +2307,6 @@ impl flwrs_core::registry::Service for Member {
         shutdown: tokio_util::sync::CancellationToken,
     ) -> Result<(), flwrs_core::registry::RegistryError> {
         if let Some(rt) = RUNTIME.get() {
-            feed::follow(rt.feed());
             let hub = crate::modules::hub::get();
             hub.set_redirector(std::sync::Arc::new(redirect::ClusterRedirector::new(
                 rt,
@@ -1931,6 +2327,7 @@ impl flwrs_core::registry::Service for Member {
                 ));
             }
             status::report(rt, shutdown.clone());
+            watch_labels(rt, shutdown.clone());
             collect_files(rt, shutdown.clone());
             sweep_caches(shutdown.clone());
             assign_scenes(rt, shutdown.clone());
@@ -1948,6 +2345,41 @@ impl flwrs_core::registry::Service for Member {
 /// How often the assigner takes the status reports in for the scenes' loads.
 #[cfg(feature = "cluster")]
 const LOADS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A scene's load is written again only when its figures moved by more
+/// than this share, or after [`LOADS_REFRESH`]: most scenes' figures barely
+/// move, and rewriting every scene's row every round was most of the
+/// assigner's writes.
+#[cfg(feature = "cluster")]
+const LOADS_MOVED: f64 = 0.1;
+
+/// The longest a measured scene's load goes unwritten (a new assigner
+/// seeds from them).
+#[cfg(feature = "cluster")]
+const LOADS_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether two figures' JSON differ by more than [`LOADS_MOVED`]: numbers
+/// compared relatively (tiny ones as equal), everything else exactly.
+#[cfg(feature = "cluster")]
+fn loads_moved(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => {
+            let (x, y) = (x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0));
+            let diff = (x - y).abs();
+            diff > 1e-3 && diff > LOADS_MOVED * x.abs().max(y.abs())
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() != y.len()
+                || x.iter()
+                    .any(|(k, v)| y.get(k).is_none_or(|w| loads_moved(v, w)))
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() != y.len() || x.iter().zip(y).any(|(v, w)| loads_moved(v, w))
+        }
+        _ => a != b,
+    }
+}
 
 /// A scene's load not written for this long goes (gone, or long stopped).
 #[cfg(feature = "cluster")]
@@ -1967,6 +2399,11 @@ fn track_loads(rt: &'static runtime::Runtime, shutdown: tokio_util::sync::Cancel
     tokio::spawn(async move {
         let mut tracker = balance::Tracker::default();
         let mut seeded = false;
+        // What was last written per scene, and when.
+        let mut written: std::collections::HashMap<
+            String,
+            (serde_json::Value, tokio::time::Instant),
+        > = Default::default();
         let start = tokio::time::Instant::now();
         let mut pruned: Option<tokio::time::Instant> = None;
         let mut every = tokio::time::interval(LOADS_EVERY);
@@ -1981,6 +2418,7 @@ fn track_loads(rt: &'static runtime::Runtime, shutdown: tokio_util::sync::Cancel
                 // from the database again if it takes the role back.
                 tracker = balance::Tracker::default();
                 seeded = false;
+                written.clear();
                 continue;
             }
             let b = rt.backbone().clone();
@@ -1997,10 +2435,8 @@ fn track_loads(rt: &'static runtime::Runtime, shutdown: tokio_util::sync::Cancel
                     _ => continue,
                 }
             }
-            let Ok(Ok(reports)) = tokio::time::timeout(CALL, b.status_reports()).await else {
-                continue;
-            };
-            let fresh = 3 * status::REPORT_EVERY.as_millis() as i64;
+            let reports = status::reports(rt).await;
+            let fresh = status::STALE_AFTER.as_millis() as i64;
             let reports: Vec<(String, i64, serde_json::Value)> = reports
                 .into_iter()
                 .filter(|r| r.age_ms < fresh)
@@ -2033,15 +2469,34 @@ fn track_loads(rt: &'static runtime::Runtime, shutdown: tokio_util::sync::Cancel
                 tracker.retain(|id| enabled.contains(id));
             }
             let figures = tracker.figures();
+            let now = tokio::time::Instant::now();
             let measured: Vec<(String, serde_json::Value)> = samples
                 .iter()
                 .filter_map(|s| {
                     let f = figures.get(&s.scene_id)?;
                     Some((s.scene_id.clone(), serde_json::to_value(f).ok()?))
                 })
+                .filter(|(id, f)| {
+                    written.get(id).is_none_or(|(last, at)| {
+                        now.duration_since(*at) >= LOADS_REFRESH || loads_moved(last, f)
+                    })
+                })
                 .collect();
-            if let Ok(Err(e)) = tokio::time::timeout(CALL, b.put_loads(&measured)).await {
-                log::debug!("Cluster: couldn't keep the scenes' loads: {e}");
+            if !measured.is_empty() {
+                match tokio::time::timeout(CALL, b.put_loads(&measured)).await {
+                    Ok(Ok(())) => {
+                        for (id, f) in measured {
+                            written.insert(id, (f, now));
+                        }
+                    }
+                    Ok(Err(e)) => log::debug!("Cluster: couldn't keep the scenes' loads: {e}"),
+                    Err(_) => log::debug!("Cluster: couldn't keep the scenes' loads in time"),
+                }
+            }
+            if !assignments.is_empty() {
+                let enabled: std::collections::HashSet<&str> =
+                    assignments.iter().map(|a| a.scene_id.as_str()).collect();
+                written.retain(|id, _| enabled.contains(id.as_str()));
             }
             if pruned.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
                 pruned = Some(tokio::time::Instant::now());
@@ -2082,7 +2537,13 @@ fn measure_load(rt: &'static runtime::Runtime, shutdown: tokio_util::sync::Cance
                         .map(|s| loads.get(s).copied())
                         .collect()
                 };
-                let load = balance::instance_load(held.iter().map(Option::as_ref), capacity()?);
+                let base = if rt.status().assigner {
+                    own_load(rt)
+                } else {
+                    balance::Load::default()
+                };
+                let load =
+                    balance::instance_load(base, held.iter().map(Option::as_ref), capacity()?);
                 Some(load_shares(&load))
             });
             FIGURES.lock().load = load;
@@ -2177,6 +2638,14 @@ fn capabilities() -> tokio::sync::watch::Receiver<serde_json::Value> {
                 serde_json::to_value(crate::modules::server_config::api::features())
                     .unwrap_or_default(),
             );
+            if let Some(s) = SETTINGS.get().and_then(Option::as_ref)
+                && s.assigner != config::AssignerRole::Allow
+            {
+                map.insert(
+                    "assigner".into(),
+                    serde_json::to_value(s.assigner).unwrap_or_default(),
+                );
+            }
             if let Some(s) = SETTINGS.get().and_then(Option::as_ref)
                 && !s.taints.is_empty()
             {
@@ -2353,6 +2822,132 @@ fn store_uses() -> Vec<StoreUse> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A scene's tunnels changed: it and the ids it gained or lost; none on
+    /// the role's first round.
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn retunnelled_scenes_are_found() {
+        use crate::modules::scene::placement::Needs;
+        let needs = |scene: &str, tunnels: &[&str]| Needs {
+            scene_id: scene.into(),
+            tunnels: tunnels.iter().map(|t| t.to_string()).collect(),
+            ..Default::default()
+        };
+        let set = |v: &[&str]| {
+            v.iter()
+                .map(|s| s.to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let mut last = None;
+        let first = super::retunnelled(&[needs("sink", &["t1"])], &mut last);
+        assert_eq!(
+            first,
+            (set(&[]), set(&[])),
+            "first round: nothing to compare"
+        );
+        let same = super::retunnelled(&[needs("sink", &["t1"])], &mut last);
+        assert_eq!(same, (set(&[]), set(&[])));
+        // A source enabled with t1, the sink losing t2 it never had.
+        let added = super::retunnelled(
+            &[needs("sink", &["t1"]), needs("source", &["t1"])],
+            &mut last,
+        );
+        assert_eq!(added, (set(&["source"]), set(&["t1"])));
+        // The source edited to t2, then disabled.
+        let edited = super::retunnelled(
+            &[needs("sink", &["t1"]), needs("source", &["t2"])],
+            &mut last,
+        );
+        assert_eq!(edited, (set(&["source"]), set(&["t1", "t2"])));
+        let gone = super::retunnelled(&[needs("sink", &["t1"])], &mut last);
+        assert_eq!(gone, (set(&["source"]), set(&["t2"])));
+        // The sink's instance is told when the source was added: its
+        // partners are those sharing t1.
+        let current = [backbone::Assignment {
+            scene_id: "sink".into(),
+            instance_id: Some("b".into()),
+            ..Default::default()
+        }];
+        let told = super::tunnel_partners(
+            &[needs("sink", &["t1"]), needs("source", &["t1"])],
+            &current,
+            &Default::default(),
+            &added,
+        );
+        assert_eq!(told.into_iter().collect::<Vec<_>>(), ["b"]);
+    }
+
+    /// A scene placed or moved: the instances running scenes that share a
+    /// tunnel with it are told too, as placed after the decision.
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn tunnel_partners_are_told() {
+        use crate::modules::scene::placement::Needs;
+        let needs = |scene: &str, tunnels: &[&str]| Needs {
+            scene_id: scene.into(),
+            tunnels: tunnels.iter().map(|t| t.to_string()).collect(),
+            ..Default::default()
+        };
+        let on = |scene: &str, instance: &str| backbone::Assignment {
+            scene_id: scene.into(),
+            instance_id: Some(instance.into()),
+            ..Default::default()
+        };
+        let all = [
+            needs("source", &["t1"]),
+            needs("sink", &["t1", "t2"]),
+            needs("other", &["t2"]),
+            needs("alone", &["t9"]),
+        ];
+        let current = [
+            on("source", "a"),
+            on("sink", "b"),
+            on("other", "c"),
+            on("alone", "d"),
+        ];
+        let told = |set: Vec<backbone::Assignment>, remove: Vec<String>| {
+            let decision = assign::Decision {
+                set,
+                remove,
+                ..Default::default()
+            };
+            super::tunnel_partners(&all, &current, &decision, &Default::default())
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        // The source moves to e: the sink's instance.
+        assert_eq!(told(vec![on("source", "e")], vec![]), ["b"]);
+        // The sink moves: both its partners'.
+        assert_eq!(told(vec![on("sink", "e")], vec![]), ["a", "c"]);
+        // The sink and its source move together: other's only, and the
+        // source as placed now isn't listed (it's told as a changed scene).
+        assert_eq!(
+            told(vec![on("sink", "e"), on("source", "f")], vec![]),
+            ["c"]
+        );
+        // Removed (disabled): its partners hear of it.
+        assert_eq!(told(vec![], vec!["other".into()]), ["b"]);
+        // No tunnel: nobody more.
+        assert!(told(vec![on("alone", "e")], vec![]).is_empty());
+    }
+
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn loads_are_written_when_they_move() {
+        use serde_json::json;
+        let a = json!({"cpu_cores": 1.0, "events_per_second": 1000, "hosts": [{"x": 5}]});
+        assert!(!super::loads_moved(&a, &a));
+        let close = json!({"cpu_cores": 1.05, "events_per_second": 950, "hosts": [{"x": 5}]});
+        assert!(!super::loads_moved(&a, &close));
+        let far = json!({"cpu_cores": 1.5, "events_per_second": 1000, "hosts": [{"x": 5}]});
+        assert!(super::loads_moved(&a, &far));
+        let host =
+            json!({"cpu_cores": 1.0, "events_per_second": 1000, "hosts": [{"x": 5}, {"x": 1}]});
+        assert!(super::loads_moved(&a, &host));
+        // Tiny figures (idle scenes) don't count as moving.
+        assert!(!super::loads_moved(&json!(0.0001), &json!(0.0003)));
+    }
 
     /// Only what autoscaling asked for, as far as it was placed.
     #[cfg(feature = "cluster")]

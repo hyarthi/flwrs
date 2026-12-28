@@ -3,6 +3,7 @@
     { "key": "channel", "description": "The channel to broadcast on (allowed_channels); empty: default_channel", "type": "STRING" },
     { "key": "event", "description": "The event type (SSE event:, the WebSocket envelope's event)", "type": "STRING" },
     { "key": "data", "description": "The event's data", "type": "BYTES" },
+    { "key": "data_blob", "description": "The event's data as a blob reference, used instead of data (not with it)", "type": "BLOB_REF" },
     { "key": "content_type", "description": "The data's media type (e.g. application/json)", "type": "STRING" }
   ]
 }

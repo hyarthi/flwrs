@@ -258,6 +258,8 @@ fn canonical(v: &FieldValue) -> Vec<u8> {
         None => vec![],
         Some(Value::String(s)) => s.as_bytes().to_vec(),
         Some(Value::Bytes(b)) => b.clone(),
+        // The blob's contents stand for it (copies of it key alike).
+        Some(Value::BlobRef(r)) => super::blob::key(r).into_bytes(),
         Some(_) => match integer(v) {
             Some(n) => n.to_string().into_bytes(),
             None => json(v).to_string().into_bytes(),
@@ -298,6 +300,7 @@ fn json(v: &FieldValue) -> serde_json::Value {
         Some(Value::PackedI64(p)) => list(p.values.iter().map(|n| J::from(*n)).collect()),
         Some(Value::PackedU32(p)) => list(p.values.iter().map(|n| J::from(*n)).collect()),
         Some(Value::PackedU64(p)) => list(p.values.iter().map(|n| J::from(*n)).collect()),
+        Some(Value::BlobRef(r)) => super::blob::to_json(r),
     }
 }
 

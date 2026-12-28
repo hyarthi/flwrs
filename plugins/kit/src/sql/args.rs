@@ -142,6 +142,18 @@ pub fn connection_schema() -> Json {
                     "type": "integer", "minimum": 1, "default": 10000,
                     "x-flwrs-advanced": true
                 },
+                "pooler": {
+                    "title": "Through a pooler",
+                    "type": "boolean", "default": false,
+                    "description": "The URL is a pooler's that lends connections per transaction (PgBouncer 1.21 or newer, pool_mode = transaction, max_prepared_statements above 0): the plugin then keeps the statement timeout itself (cancelling what runs longer). Worth it with many nodes on one server; a few do better without.",
+                    "x-flwrs-advanced": true
+                },
+                "direct_url": {
+                    "title": "Direct URL",
+                    "type": "string", "minLength": 1,
+                    "description": "With a pooler: the server's own URL, for what needs a session of its own: notifications (LISTEN) and the change stream.",
+                    "x-flwrs-advanced": true
+                },
                 "statement_timeout_ms": {
                     "title": "Statement timeout (ms)",
                     "type": "integer", "minimum": 0, "default": 30000,
@@ -184,6 +196,18 @@ pub fn connection_schema() -> Json {
                 "connect_timeout_ms": {
                     "title": "Connect timeout (ms)",
                     "type": "integer", "minimum": 1, "default": 10000,
+                    "x-flwrs-advanced": true
+                },
+                "pooler": {
+                    "title": "Through a pooler",
+                    "type": "boolean", "default": false,
+                    "description": "The URL is ProxySQL's: the plugin then keeps the statement timeout itself (every statement, not only SELECTs), so ProxySQL can share its connections. Worth it with many nodes on one server; a few do better without.",
+                    "x-flwrs-advanced": true
+                },
+                "direct_url": {
+                    "title": "Direct URL",
+                    "type": "string", "minLength": 1,
+                    "description": "With a pooler: the server's own URL, for the change stream.",
                     "x-flwrs-advanced": true
                 },
                 "statement_timeout_ms": {

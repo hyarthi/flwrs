@@ -280,13 +280,30 @@ pub(crate) fn shares(scenes: u64, total: Load, capacity: &Capacity) -> InstanceL
     }
 }
 
+/// [`shares`]' largest share alone (the assigner asks for millions).
+pub(crate) fn dominant(scenes: u64, total: &Load, capacity: &Capacity) -> f64 {
+    [
+        (scenes as f64, capacity.max_scenes.map(|v| v as f64)),
+        (total.nodes, capacity.max_nodes.map(|v| v as f64)),
+        (total.events_per_second, Some(capacity.events_per_second)),
+        (total.bytes_per_second, Some(capacity.bytes_per_second)),
+        (total.cpu_cores, Some(capacity.cores)),
+        (total.memory_bytes, Some(capacity.memory_bytes as f64)),
+    ]
+    .into_iter()
+    .filter_map(|(used, of)| of.filter(|v| v.is_finite() && *v > 0.0).map(|of| used / of))
+    .max_by(f64::total_cmp)
+    .unwrap_or(0.0)
+}
+
 /// Sums the loads of `scenes` (those without a figure count as their scene
-/// alone) against `capacity`.
+/// alone), and `base` beside them, against `capacity`.
 pub(crate) fn instance_load<'a>(
+    base: Load,
     scenes: impl IntoIterator<Item = Option<&'a Load>>,
     capacity: &Capacity,
 ) -> InstanceLoad {
-    let mut total = Load::default();
+    let mut total = base;
     let mut count = 0;
     for load in scenes {
         count += 1;
@@ -837,7 +854,7 @@ mod tests {
             cpu_cores: 1.0,
             ..Default::default()
         };
-        let l = instance_load([Some(&a), Some(&a), None], &capacity());
+        let l = instance_load(Load::default(), [Some(&a), Some(&a), None], &capacity());
         assert_eq!(l.scenes, 3);
         assert_eq!(l.total.nodes, 4.0);
         assert_eq!(l.shares[&Dimension::Cpu], 0.5);

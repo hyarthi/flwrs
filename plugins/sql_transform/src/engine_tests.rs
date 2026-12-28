@@ -13,7 +13,7 @@ use serde_json::{Value as Json, json};
 fn engine_args(query: &str, extra: Json) -> Option<Json> {
     let config = test_config()?;
     let mut args = json!({
-        "connection": {"type": "postgres", "url": config.url, "tls": "disable"},
+        "connection": config.test_json(),
         "query": query,
         "in_schema": {"fields": [{"key": "n", "type": "I64"}]},
     });
@@ -265,7 +265,7 @@ async fn mysql_modes_errors_and_metadata() {
     for (server, config, _drop) in flwrs_plugin_kit::sql::mysql::test_configs().await {
         let args = |query: &str, extra: Json| {
             let mut args = json!({
-                "connection": {"type": "mysql", "url": config.url, "tls": "disable"},
+                "connection": config.test_json(),
                 "query": query,
                 "in_schema": {"fields": [{"key": "n", "type": "I64"}]},
             });

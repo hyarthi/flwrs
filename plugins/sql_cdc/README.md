@@ -114,6 +114,10 @@ with another row image it hasn't, and the column is null, with a WARN.
 | `snapshot` | Send the rows the tables already have before the changes (off). |
 | `snapshot_chunk` | Rows read at a time in the snapshot (1000). |
 
+The stream needs the server itself, never a pooler (PgBouncer, ProxySQL).
+With `pooler` on in the connection, the plugin uses its `direct_url` for
+everything.
+
 ### The initial snapshot
 
 With `snapshot: true`, each table's rows are sent first, one event per row

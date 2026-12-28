@@ -12,7 +12,7 @@
 
 use super::columns::Column;
 use super::params::{self, Placeholders};
-use super::{Credentials, Described, MysqlConfig, SqlError, TlsMode};
+use super::{Credentials, Described, MysqlConfig, SqlError, TlsMode, bounded};
 use flwrs_plugin::schema::payload::{FieldDefinition, field_type::Enum as FieldType};
 use flwrs_types::value::Value;
 use mysql_async::consts::{ColumnFlags, ColumnType};
@@ -62,6 +62,8 @@ pub(crate) fn retryable_code(code: u16) -> bool {
             | 1969 // MariaDB: max_statement_time exceeded
             | 3024 // MySQL: max_execution_time exceeded
             | 4031 // MySQL: disconnected for inactivity
+            | 2006 | 2013 // ProxySQL: lost its connection to the server
+            | 9001 // ProxySQL: no server connection free in time
     )
 }
 
@@ -69,6 +71,8 @@ pub(crate) fn retryable_code(code: u16) -> bool {
 pub struct Mysql {
     opts: Box<OptsBuilder>,
     statement_timeout_ms: u64,
+    /// `url` is a pooler's: the statement timeout is kept here.
+    pooler: bool,
     connect_timeout: Duration,
     /// The pool, made on first use: (pool, whether the server is MariaDB).
     pool: OnceCell<(Pool, bool)>,
@@ -107,7 +111,10 @@ impl Mysql {
         let mut opts = OptsBuilder::from_opts(url)
             .pool_opts(
                 PoolOpts::default()
-                    .with_constraints(PoolConstraints::new(0, max).expect("0 ≤ max")),
+                    .with_constraints(PoolConstraints::new(0, max).expect("0 ≤ max"))
+                    // mysql_async's default (0) keeps no idle connection above
+                    // the minimum: each statement would connect again.
+                    .with_inactive_connection_ttl(std::time::Duration::from_secs(60)),
             )
             // UPDATE counts the rows it matched, as other databases do.
             .client_found_rows(true)
@@ -144,6 +151,7 @@ impl Mysql {
         Ok(Mysql {
             opts: Box::new(opts),
             statement_timeout_ms: config.statement_timeout_ms.unwrap_or(30_000),
+            pooler: config.pooler,
             connect_timeout: Duration::from_millis(config.connect_timeout_ms.unwrap_or(10_000)),
             pool: OnceCell::new(),
             label,
@@ -175,6 +183,17 @@ impl Mysql {
                     .query_first("SELECT VERSION()")
                     .await
                     .map_err(|e| error(&e))?;
+                // ProxySQL answers this one itself.
+                let comment: Option<String> = probe
+                    .query_first("SELECT @@version_comment LIMIT 1")
+                    .await
+                    .unwrap_or_default();
+                if !self.pooler && comment.is_some_and(|c| c.contains("ProxySQL")) {
+                    log::warn!(
+                        "{}: this is ProxySQL: turn on the connection's pooler setting (the statement timeout set per session may keep ProxySQL from sharing its connections)",
+                        self.label
+                    );
+                }
                 let _ = probe.disconnect().await;
                 let mariadb = version.unwrap_or_default().contains("MariaDB");
                 let ms = self.statement_timeout_ms;
@@ -183,10 +202,12 @@ impl Mysql {
                 } else {
                     format!("SET SESSION max_execution_time = {ms}")
                 };
-                let opts = (*self.opts).clone().setup(vec![
-                    "SET SESSION time_zone = '+00:00'".to_string(),
-                    timeout,
-                ]);
+                // ProxySQL keeps the time zone per client.
+                let mut setup = vec!["SET SESSION time_zone = '+00:00'".to_string()];
+                if !self.pooler {
+                    setup.push(timeout);
+                }
+                let opts = (*self.opts).clone().setup(setup);
                 Ok::<_, SqlError>((Pool::new(opts), mariadb))
             })
             .await?;
@@ -210,7 +231,30 @@ impl Mysql {
         self.open((*self.opts).clone()).await
     }
 
-    /// A pooled connection.
+    /// The statement timeout, when it's kept here.
+    pub(crate) fn own_timeout(&self) -> Option<Duration> {
+        (self.pooler && self.statement_timeout_ms > 0)
+            .then(|| Duration::from_millis(self.statement_timeout_ms))
+    }
+
+    pub(crate) fn watch(&self, conn: &Conn) -> Watch {
+        Watch {
+            id: conn.id(),
+            opts: self.opts.clone(),
+        }
+    }
+
+    /// Closes a connection instead of giving it back to the pool.
+    pub(crate) async fn close(&self, conn: Conn) {
+        let _ = tokio::time::timeout(super::STOP_WAIT, conn.disconnect()).await;
+    }
+
+    pub(crate) async fn lease(&self) -> Result<Conn, SqlError> {
+        self.conn().await
+    }
+
+    /// A pooled connection (behind a pooler, what runs on it has no
+    /// statement timeout).
     pub async fn conn(&self) -> Result<Conn, SqlError> {
         let pool = self.pool().await?;
         tokio::time::timeout(self.connect_timeout + WAIT_TIMEOUT, pool.get_conn())
@@ -264,8 +308,9 @@ impl Mysql {
         columns: &[Column],
     ) -> Result<Vec<Vec<Value>>, SqlError> {
         let params = bind(&params)?;
-        let mut conn = self.conn().await?;
-        let rows: Vec<mysql_async::Row> = conn.exec(sql, params).await.map_err(|e| error(&e))?;
+        let rows: Vec<mysql_async::Row> = bounded!(self, 1, |c| async {
+            c.exec(sql, params).await.map_err(|e| error(&e))
+        })?;
         rows.into_iter()
             .map(|row| {
                 row.unwrap()
@@ -284,23 +329,52 @@ impl Mysql {
     /// `sql` with `params`: the rows it changed.
     pub async fn execute(&self, sql: &str, params: Vec<Value>) -> Result<u64, SqlError> {
         let params = bind(&params)?;
-        let mut conn = self.conn().await?;
-        conn.exec_drop(sql, params).await.map_err(|e| error(&e))?;
-        Ok(conn.affected_rows())
+        bounded!(self, 1, |c| async {
+            c.exec_drop(sql, params).await.map_err(|e| error(&e))?;
+            Ok(c.affected_rows())
+        })
     }
 
     /// `sql` once per parameter list, in one transaction.
     pub async fn execute_all(&self, sql: &str, batch: Vec<Vec<Value>>) -> Result<(), SqlError> {
         let batch: Vec<_> = batch.iter().map(|p| bind(p)).collect::<Result<_, _>>()?;
-        let mut conn = self.conn().await?;
-        let mut tx = conn
-            .start_transaction(TxOpts::default())
-            .await
-            .map_err(|e| error(&e))?;
-        for params in batch {
-            tx.exec_drop(sql, params).await.map_err(|e| error(&e))?;
+        bounded!(self, batch.len() + 2, |c| async {
+            let mut tx = c
+                .start_transaction(TxOpts::default())
+                .await
+                .map_err(|e| error(&e))?;
+            for params in batch {
+                tx.exec_drop(sql, params).await.map_err(|e| error(&e))?;
+            }
+            tx.commit().await.map_err(|e| error(&e))
+        })
+    }
+}
+
+/// Stops the statement a connection runs ([`Mysql::watch`]).
+pub(crate) struct Watch {
+    /// The connection's id, as whoever we talk to numbers it (ProxySQL
+    /// takes `KILL QUERY` with its own).
+    id: u32,
+    opts: Box<OptsBuilder>,
+}
+
+impl Watch {
+    /// Kills the statement from a connection of its own (the server
+    /// wouldn't notice this one closing before the statement's end, and
+    /// would commit it).
+    pub(crate) async fn stop(self) {
+        // Given, so it isn't asked for them while connecting: behind
+        // ProxySQL that would take a server connection, which this
+        // statement may hold the last of.
+        let opts = self
+            .opts
+            .max_allowed_packet(Some(1 << 20))
+            .wait_timeout(Some(60));
+        if let Ok(mut other) = Conn::new(opts).await {
+            let _ = other.query_drop(format!("KILL QUERY {}", self.id)).await;
+            let _ = other.disconnect().await;
         }
-        tx.commit().await.map_err(|e| error(&e))
     }
 }
 
@@ -573,15 +647,26 @@ pub async fn test_database(url: &str) -> (MysqlConfig, super::testing::Cleanup) 
         .await
         .expect("a test database");
     let _ = conn.disconnect().await;
-    let mut parsed = url::Url::parse(url).expect("a MySQL URL");
-    parsed.set_path(&format!("/{name}"));
+    let named = |url: &str| {
+        let mut parsed = url::Url::parse(url).expect("a MySQL URL");
+        parsed.set_path(&format!("/{name}"));
+        parsed.to_string()
+    };
+    // Through ProxySQL when the variable's `_DIRECT` names the server itself.
+    let direct_url = ["FLWRS_TEST_MYSQL", "FLWRS_TEST_MARIADB"]
+        .iter()
+        .filter(|var| std::env::var(var).is_ok_and(|v| v == url))
+        .find_map(|var| std::env::var(format!("{var}_DIRECT")).ok())
+        .map(|direct| named(&direct));
     (
         MysqlConfig {
-            url: parsed.to_string(),
+            url: named(url),
             tls: TlsMode::Disable,
             max_connections: None,
             connect_timeout_ms: None,
             statement_timeout_ms: None,
+            pooler: direct_url.is_some(),
+            direct_url,
         },
         drop_later(url, &name),
     )

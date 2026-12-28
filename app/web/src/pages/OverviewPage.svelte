@@ -9,7 +9,8 @@
   import Page from '../components/Page.svelte';
   import TimeCharts, { RATE_CHART, USE_CHART } from '../components/overview/TimeCharts.svelte';
   import UsageMeters from '../components/overview/UsageMeters.svelte';
-  import { instancePath } from '../lib/cluster.svelte';
+  import { age, instancePath, refreshInstance } from '../lib/cluster.svelte';
+  import RefreshButton from '../components/cluster/RefreshButton.svelte';
   import { openStream } from '../lib/stream.svelte';
   import { formatRate } from '../lib/scenes';
   import { formatShare, History, share, type OverviewEvent, type Sample } from '../lib/overview';
@@ -112,7 +113,7 @@
       </div>
       <table class="table">
         <thead>
-          <tr><th>Instance</th><th>Scenes</th><th title="Plugin processes connected to its hub, local and remote">Plugin connections</th><th>Queue budget</th><th>Spool disk</th><th>Reported</th></tr>
+          <tr><th>Instance</th><th>Scenes</th><th title="Plugin processes connected to its hub, local and remote">Plugin connections</th><th>Queue budget</th><th>Spool disk</th><th>Last updated</th></tr>
         </thead>
         <tbody>
           {#each overview.instances.rows as i (i.instance_id)}
@@ -123,8 +124,11 @@
               <td class="mono small">{formatShare(share(i.queued_memory))}</td>
               <td class="mono small">{formatBytes(i.spill_disk.used_bytes)}</td>
               <td class="small">
-                {#if i.stale}<span class="badge warn" title="Its last report is old: it may be down or unable to reach the cluster database">{Math.round(i.age_ms / 1000)} s ago</span>
-                {:else}<span class="muted">{i.age_ms < 1000 ? 'now' : `${Math.round(i.age_ms / 1000)} s ago`}</span>{/if}
+                <span class="reported">
+                  {#if i.stale}<span class="badge warn" title="Its last report is old: it may be down or unable to reach the cluster database">{age(i.age_ms)}</span>
+                  {:else}<span class="muted" title="Instances report every 10 s">{age(i.age_ms)}</span>{/if}
+                  <RefreshButton label={`Refresh ${i.instance_id}'s figures`} refresh={() => refreshInstance(i.instance_id)} />
+                </span>
               </td>
             </tr>
           {:else}
@@ -171,6 +175,11 @@
 </Page>
 
 <style>
+  .reported {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+  }
   .live {
     display: inline-flex;
     align-items: center;

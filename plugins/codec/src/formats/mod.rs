@@ -216,6 +216,22 @@ impl std::fmt::Debug for Codec {
 }
 
 impl Codec {
+    /// The media type of its documents (an encoded document's blob).
+    pub fn media_type(&self) -> &'static str {
+        match self {
+            Codec::Text(Format::Json) => "application/json",
+            Codec::Text(Format::Yaml) => "application/yaml",
+            Codec::Text(Format::Msgpack) => "application/vnd.msgpack",
+            Codec::Text(Format::Csv(_)) => "text/csv",
+            Codec::Text(Format::Xml(_)) => "application/xml",
+            Codec::Sheet(_) => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            Codec::Parquet(_) => "application/vnd.apache.parquet",
+            Codec::Avro(_, AvroFraming::Container) => "application/avro",
+            Codec::Avro(..) => "avro/binary",
+            Codec::Protobuf(..) => "application/x-protobuf",
+        }
+    }
+
     /// Its documents are binary: never a STRING field.
     pub fn is_binary(&self) -> bool {
         matches!(

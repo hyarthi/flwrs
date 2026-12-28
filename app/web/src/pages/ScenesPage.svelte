@@ -6,6 +6,8 @@
   import Workflow from '@lucide/svelte/icons/workflow';
   import X from '@lucide/svelte/icons/x';
   import ModeMark from '../components/scene/ModeMark.svelte';
+  import RefreshButton from '../components/cluster/RefreshButton.svelte';
+  import { age, cluster, refreshScene } from '../lib/cluster.svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import Page from '../components/Page.svelte';
   import Switch from '../components/Switch.svelte';
@@ -35,6 +37,8 @@
   let rows = $state<SceneRow[] | null>(null);
   let listError = $state<string | null>(null);
   const status = new SvelteMap<string, SceneSummary>();
+  /** The last status event's time (ms), what statuses' ages count from. */
+  let now = $state(0);
   const rateTracker = new Rates();
   let rates = $state(new Map<string, number>());
 
@@ -49,6 +53,7 @@
       listError = null;
     },
     status: (event: StatusEvent) => {
+      now = event.time;
       status.clear();
       for (const s of event.scenes) status.set(s.scene_id, s);
       rateTracker.update(event);
@@ -229,6 +234,7 @@
               <th>State</th>
               <th>Graph</th>
               <th class="num">Events</th>
+              {#if cluster.instanceId}<th title="Statuses come from the instances' reports, written every 10 s">Last updated</th>{/if}
               <th>Checks</th>
               <th>Enabled</th>
               <th><span class="sr-only">Actions</span></th>
@@ -245,6 +251,20 @@
                 <td><span class="badge {state.tone}" title={state.detail}>{state.label}</span></td>
                 <td class="muted">{row.nodes} {row.nodes === 1 ? 'node' : 'nodes'} · {row.edges} {row.edges === 1 ? 'edge' : 'edges'}</td>
                 <td class="num">{status.get(row.id)?.state === 'RUNNING' || (status.get(row.id)?.state === 'WAITING' && status.get(row.id)?.nodes) ? formatRate(rates.get(row.id)) : '—'}</td>
+                {#if cluster.instanceId}
+                  {@const s = status.get(row.id)}
+                  <td class="small">
+                    {#if row.enabled || s}
+                      <span class="reported">
+                        {#if s?.sample_time}
+                          {#if s.stale}<span class="badge warn" title="Its instance's last report is old: it may be down or unable to reach the cluster database">{age(now - s.sample_time)}</span>
+                          {:else}<span class="muted">{age(now - s.sample_time)}</span>{/if}
+                        {:else}<span class="muted">—</span>{/if}
+                        <RefreshButton label={`Refresh ${row.name}'s status`} refresh={() => refreshScene(row.id)} />
+                      </span>
+                    {/if}
+                  </td>
+                {/if}
                 <td>
                   {#if row.problems.length}
                     <span class="badge danger" title={row.problems.join('\n')}>
@@ -281,7 +301,7 @@
                 </td>
               </tr>
             {:else}
-              <tr><td colspan="7" class="muted">No scene matches “{list.query}”.</td></tr>
+              <tr><td colspan={cluster.instanceId ? 8 : 7} class="muted">No scene matches “{list.query}”.</td></tr>
             {/each}
           </tbody>
         </table>
@@ -333,6 +353,11 @@
 {/if}
 
 <style>
+  .reported {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+  }
   .named {
     display: inline-flex;
     align-items: center;

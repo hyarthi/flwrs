@@ -3,6 +3,7 @@
 //! fields. A library for its two programs: the plugin (`main.rs`) and its
 //! configurator (`bin/config.rs`, the node's payload schemas).
 
+pub mod blobs;
 pub mod configure;
 pub mod engine;
 pub mod ops;

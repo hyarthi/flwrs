@@ -1,0 +1,13 @@
+# Messages given as blobs (`payload_blob`), read from the hub's store and
+# published (tests/trellis.rs checks what a subscriber received).
+name = "publishes blobs"
+launch_args = "v5.json"
+
+[[steps]]
+send = "payloads/blob.json"
+expect_ack = "ack"
+
+# payload and payload_blob both set: refused for good.
+[[steps]]
+send = "payloads/blob_and_bytes.json"
+expect_ack = { nack = { retryable = false } }

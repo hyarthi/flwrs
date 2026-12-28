@@ -1,0 +1,11 @@
+{
+  "location": { "type": "local", "root": "${dir}" },
+  "read": "content",
+  "binary_as": "blob",
+  "max_content_bytes": 16,
+  "trigger": "interval",
+  "interval": "200ms",
+  "min_age": "0s",
+  "include": ["*.bin"],
+  "on_error": "emit"
+}

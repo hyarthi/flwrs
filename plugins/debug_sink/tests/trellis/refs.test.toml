@@ -1,0 +1,7 @@
+# keep_blobs off: only the references are kept.
+name = "keeps blob references only"
+launch_args = "refs.json"
+
+[[steps]]
+send = "payloads/text_blob.json"
+expect_ack = "ack"

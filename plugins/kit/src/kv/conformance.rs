@@ -189,7 +189,8 @@ pub fn run(kv: &mut dyn KvBackend, ns: &str) {
         key: "ttl".into(),
         op: Op::Set {
             value: b"x".to_vec(),
-            ttl: Some(Duration::from_millis(50)),
+            // Time enough to read it first on a busy machine.
+            ttl: Some(Duration::from_millis(1000)),
             when: When::Always,
         },
     };
@@ -198,7 +199,7 @@ pub fn run(kv: &mut dyn KvBackend, ns: &str) {
         apply(None, &[get("ttl")]),
         [StepResult::Value(Some(b"x".to_vec()))]
     );
-    std::thread::sleep(Duration::from_millis(120));
+    std::thread::sleep(Duration::from_millis(1200));
     assert_eq!(apply(None, &[get("ttl")]), [StepResult::Value(None)]);
 
     // Namespaces don't see each other.

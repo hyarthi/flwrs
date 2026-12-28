@@ -67,6 +67,7 @@ async fn run(args: Args) -> ExitCode {
         broadcaster,
         ack_mode: settings.broadcast.ack_mode,
         server: Some(server),
+        blobs: Default::default(),
     };
     let config = SinkRunnerConfig::new(
         args.bootstrap.id.clone(),

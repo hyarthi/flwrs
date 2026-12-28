@@ -52,6 +52,11 @@ pub(crate) fn flow_defaults() -> (u32, u64) {
     (config.credit_window, config.credit_bytes)
 }
 
+/// `[hub] max_event_bytes` (`None` before [`init`]).
+pub(crate) fn max_event_bytes() -> Option<usize> {
+    HUB.get().map(|h| h.config().max_event_bytes)
+}
+
 /// The hub bound at start-up. Panics if [`init`] hasn't run.
 pub(crate) fn get() -> &'static Hub {
     HUB.get().expect("hub is initialised at start-up")

@@ -19,6 +19,15 @@ pub(crate) struct TargetGraph {
     pub edges: Vec<TargetEdge>,
 }
 
+impl TargetGraph {
+    fn settings(&self) -> SceneSettings<'_> {
+        SceneSettings {
+            defaults: &self.defaults,
+            groups: &self.groups,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct TargetNode {
     pub id: String,
@@ -508,7 +517,7 @@ impl Service {
                 add_key(keys, key, &id)?;
                 let ui = layout(&input)?.map(Position::to_json);
                 let prepared = self
-                    .prepare_node(Store::Live, scene_id, &id, input, None, &target.defaults)
+                    .prepare_node(Store::Live, scene_id, &id, input, None, target.settings())
                     .await?;
                 let mut node = target_node(&id, prepared, vec![]);
                 node.ui = ui;
@@ -540,7 +549,7 @@ impl Service {
                         &id,
                         input,
                         Some(&existing),
-                        &target.defaults,
+                        target.settings(),
                     )
                     .await?;
                 let files = std::mem::take(&mut target.nodes[index].uploads);

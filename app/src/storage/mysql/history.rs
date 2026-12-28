@@ -7,7 +7,8 @@
 use super::rows::{at, col};
 use super::{Result, all, exec, now, one, opt, v};
 use chrono::NaiveDateTime;
-use flwrs_core::mysql::mysql_async::{Conn, Row, Value};
+use flwrs_core::mysql::Conn;
+use flwrs_core::mysql::mysql_async::{Row, Value};
 use flwrs_core::store::StoreError;
 use serde_json::{Value as Json, json};
 
@@ -29,7 +30,7 @@ pub(super) async fn history_snapshot(c: &mut Conn, scene_id: &str) -> Result<Str
     let draft = opt(
         c,
         "SELECT base_revision, \"name\", max_hops, defaults, \"groups\", base_hash, conflict \
-         FROM scene_drafts WHERE scene_id = ?",
+         FROM ~.scene_drafts WHERE scene_id = ?",
         vec![v(scene_id)],
         |r| {
             Ok(json!({
@@ -47,7 +48,7 @@ pub(super) async fn history_snapshot(c: &mut Conn, scene_id: &str) -> Result<Str
     .unwrap_or(Json::Null);
     let nodes = all(
         c,
-        "SELECT * FROM scene_draft_nodes WHERE scene_id = ? ORDER BY create_time, id",
+        "SELECT * FROM ~.scene_draft_nodes WHERE scene_id = ? ORDER BY create_time, id",
         vec![v(scene_id)],
         |r| {
             Ok(json!({
@@ -69,7 +70,7 @@ pub(super) async fn history_snapshot(c: &mut Conn, scene_id: &str) -> Result<Str
     .await?;
     let edges = all(
         c,
-        "SELECT * FROM scene_draft_edges WHERE scene_id = ? ORDER BY create_time, id",
+        "SELECT * FROM ~.scene_draft_edges WHERE scene_id = ? ORDER BY create_time, id",
         vec![v(scene_id)],
         |r| {
             Ok(json!({
@@ -90,7 +91,7 @@ pub(super) async fn history_snapshot(c: &mut Conn, scene_id: &str) -> Result<Str
     .await?;
     let uploads = all(
         c,
-        "SELECT u.* FROM scene_draft_node_uploads u JOIN scene_draft_nodes n ON n.id = u.node_id \
+        "SELECT u.* FROM ~.scene_draft_node_uploads u JOIN ~.scene_draft_nodes n ON n.id = u.node_id \
          WHERE n.scene_id = ? ORDER BY u.node_id, u.\"name\"",
         vec![v(scene_id)],
         |r| {
@@ -112,7 +113,7 @@ pub(super) async fn history_snapshot(c: &mut Conn, scene_id: &str) -> Result<Str
 pub(super) async fn history_at(c: &mut Conn, scene_id: &str) -> Result<i64> {
     one(
         c,
-        "SELECT history_at FROM scene_drafts WHERE scene_id = ?",
+        "SELECT history_at FROM ~.scene_drafts WHERE scene_id = ?",
         vec![v(scene_id)],
         |r| at(r, 0),
     )
@@ -123,7 +124,7 @@ pub(super) async fn history_at(c: &mut Conn, scene_id: &str) -> Result<i64> {
 pub(super) async fn history_set_at(c: &mut Conn, scene_id: &str, seq: i64) -> Result<()> {
     exec(
         c,
-        "UPDATE scene_drafts SET history_at = ? WHERE scene_id = ?",
+        "UPDATE ~.scene_drafts SET history_at = ? WHERE scene_id = ?",
         vec![v(seq), v(scene_id)],
     )
     .await?;
@@ -138,7 +139,7 @@ pub(super) async fn history_state(
 ) -> Result<Option<(String, Option<String>, String)>> {
     opt(
         c,
-        "SELECT snapshot, undo_group, label FROM scene_draft_history WHERE scene_id = ? AND seq = ?",
+        "SELECT snapshot, undo_group, label FROM ~.scene_draft_history WHERE scene_id = ? AND seq = ?",
         vec![v(scene_id), v(seq)],
         |r| Ok((at(r, 0)?, at(r, 1)?, at(r, 2)?)),
     )
@@ -149,7 +150,7 @@ pub(super) async fn history_state(
 pub(super) async fn history_drop_after(c: &mut Conn, scene_id: &str, at: i64) -> Result<()> {
     exec(
         c,
-        "DELETE FROM scene_draft_history WHERE scene_id = ? AND seq > ?",
+        "DELETE FROM ~.scene_draft_history WHERE scene_id = ? AND seq > ?",
         vec![v(scene_id), v(at)],
     )
     .await?;
@@ -160,7 +161,7 @@ pub(super) async fn history_drop_after(c: &mut Conn, scene_id: &str, at: i64) ->
 pub(super) async fn history_delete(c: &mut Conn, scene_id: &str, seq: i64) -> Result<()> {
     exec(
         c,
-        "DELETE FROM scene_draft_history WHERE scene_id = ? AND seq = ?",
+        "DELETE FROM ~.scene_draft_history WHERE scene_id = ? AND seq = ?",
         vec![v(scene_id), v(seq)],
     )
     .await?;
@@ -196,7 +197,7 @@ pub(super) async fn history_insert(
 ) -> Result<()> {
     exec(
         c,
-        "INSERT INTO scene_draft_history (scene_id, seq, label, undo_group, snapshot, \"size\", create_time) \
+        "INSERT INTO ~.scene_draft_history (scene_id, seq, label, undo_group, snapshot, \"size\", create_time) \
          VALUES (?, ?, ?, ?, ?, ?, ?)",
         vec![
             v(scene_id),
@@ -213,7 +214,7 @@ pub(super) async fn history_insert(
     for u in list(&parsed, "uploads") {
         exec(
             c,
-            "INSERT INTO scene_draft_history_uploads (scene_id, seq, \"name\", sha256) VALUES (?, ?, ?, ?)",
+            "INSERT INTO ~.scene_draft_history_uploads (scene_id, seq, \"name\", sha256) VALUES (?, ?, ?, ?)",
             vec![v(scene_id), v(seq), field(u, "name"), field(u, "sha256")],
         )
         .await?;
@@ -232,7 +233,7 @@ pub(super) async fn history_trim(
 ) -> Result<()> {
     exec(
         c,
-        "DELETE FROM scene_draft_history WHERE scene_id = ? AND seq <= ?",
+        "DELETE FROM ~.scene_draft_history WHERE scene_id = ? AND seq <= ?",
         vec![v(scene_id), v(at_seq - max_steps)],
     )
     .await?;
@@ -240,7 +241,7 @@ pub(super) async fn history_trim(
         let (total, oldest): (i64, i64) = one(
             c,
             "SELECT CAST(COALESCE(SUM(\"size\"), 0) AS SIGNED), COALESCE(MIN(seq), 0) \
-             FROM scene_draft_history WHERE scene_id = ?",
+             FROM ~.scene_draft_history WHERE scene_id = ?",
             vec![v(scene_id)],
             |r| Ok((at(r, 0)?, at(r, 1)?)),
         )
@@ -256,7 +257,7 @@ pub(super) async fn history_trim(
 pub(super) async fn history_has_before(c: &mut Conn, scene_id: &str, at_seq: i64) -> Result<bool> {
     one(
         c,
-        "SELECT EXISTS (SELECT 1 FROM scene_draft_history WHERE scene_id = ? AND seq < ?)",
+        "SELECT EXISTS (SELECT 1 FROM ~.scene_draft_history WHERE scene_id = ? AND seq < ?)",
         vec![v(scene_id), v(at_seq)],
         |r| at(r, 0),
     )
@@ -271,7 +272,7 @@ pub(super) async fn history_label(
 ) -> Result<Option<String>> {
     opt(
         c,
-        "SELECT label FROM scene_draft_history WHERE scene_id = ? AND seq = ?",
+        "SELECT label FROM ~.scene_draft_history WHERE scene_id = ? AND seq = ?",
         vec![v(scene_id), v(seq)],
         |r| at(r, 0),
     )
@@ -286,9 +287,9 @@ pub(super) async fn history_next(
     back: bool,
 ) -> Result<Option<(i64, String)>> {
     let sql = if back {
-        "SELECT seq, snapshot FROM scene_draft_history WHERE scene_id = ? AND seq < ? ORDER BY seq DESC LIMIT 1"
+        "SELECT seq, snapshot FROM ~.scene_draft_history WHERE scene_id = ? AND seq < ? ORDER BY seq DESC LIMIT 1"
     } else {
-        "SELECT seq, snapshot FROM scene_draft_history WHERE scene_id = ? AND seq > ? ORDER BY seq LIMIT 1"
+        "SELECT seq, snapshot FROM ~.scene_draft_history WHERE scene_id = ? AND seq > ? ORDER BY seq LIMIT 1"
     };
     opt(c, sql, vec![v(scene_id), v(at_seq)], |r| {
         Ok((at(r, 0)?, at(r, 1)?))
@@ -301,7 +302,7 @@ pub(super) async fn history_next(
 pub(super) async fn history_moved(c: &mut Conn, scene_id: &str, seq: i64) -> Result<()> {
     exec(
         c,
-        "UPDATE scene_drafts SET history_at = ?, update_time = ?, submit_state = NULL, \
+        "UPDATE ~.scene_drafts SET history_at = ?, update_time = ?, submit_state = NULL, \
              submit_problems = NULL, submit_message = NULL, submit_time = NULL, submit_id = NULL \
          WHERE scene_id = ?",
         vec![v(seq), now(), v(scene_id)],
@@ -317,13 +318,13 @@ pub(super) async fn history_restore(c: &mut Conn, scene_id: &str, snapshot: &str
     // A node's edges and uploads go with it (cascade).
     exec(
         c,
-        "DELETE FROM scene_draft_edges WHERE scene_id = ?",
+        "DELETE FROM ~.scene_draft_edges WHERE scene_id = ?",
         vec![v(scene_id)],
     )
     .await?;
     exec(
         c,
-        "DELETE FROM scene_draft_nodes WHERE scene_id = ?",
+        "DELETE FROM ~.scene_draft_nodes WHERE scene_id = ?",
         vec![v(scene_id)],
     )
     .await?;
@@ -334,7 +335,7 @@ pub(super) async fn history_restore(c: &mut Conn, scene_id: &str, snapshot: &str
     };
     exec(
         c,
-        "UPDATE scene_drafts SET base_revision = ?, \"name\" = ?, max_hops = ?, defaults = ?, \
+        "UPDATE ~.scene_drafts SET base_revision = ?, \"name\" = ?, max_hops = ?, defaults = ?, \
              \"groups\" = ?, base_hash = ?, conflict = ? WHERE scene_id = ?",
         vec![
             field(d, "base_revision"),
@@ -351,7 +352,7 @@ pub(super) async fn history_restore(c: &mut Conn, scene_id: &str, snapshot: &str
     for n in list(&s, "nodes") {
         exec(
             c,
-            "INSERT INTO scene_draft_nodes (id, \"name\", scene_id, \"type\", plugin_id, plugin_version, \
+            "INSERT INTO ~.scene_draft_nodes (id, \"name\", scene_id, \"type\", plugin_id, plugin_version, \
                  config, create_time, update_time, base_hash, removed, conflict, ui) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             vec![
@@ -375,7 +376,7 @@ pub(super) async fn history_restore(c: &mut Conn, scene_id: &str, snapshot: &str
     for e in list(&s, "edges") {
         exec(
             c,
-            "INSERT INTO scene_draft_edges (id, \"name\", scene_id, source_node_id, target_node_id, mapping, \
+            "INSERT INTO ~.scene_draft_edges (id, \"name\", scene_id, source_node_id, target_node_id, mapping, \
                  create_time, update_time, base_hash, removed, conflict, ui) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             vec![
@@ -398,7 +399,7 @@ pub(super) async fn history_restore(c: &mut Conn, scene_id: &str, snapshot: &str
     for u in list(&s, "uploads") {
         exec(
             c,
-            "INSERT INTO scene_draft_node_uploads (node_id, \"name\", sha256, \"size\", create_time) \
+            "INSERT INTO ~.scene_draft_node_uploads (node_id, \"name\", sha256, \"size\", create_time) \
              VALUES (?, ?, ?, ?, ?)",
             vec![
                 field(u, "node_id"),
@@ -413,14 +414,14 @@ pub(super) async fn history_restore(c: &mut Conn, scene_id: &str, snapshot: &str
     // Layout is shared with live: nodes and edges there move back too.
     exec(
         c,
-        "UPDATE scene_nodes n JOIN scene_draft_nodes d ON d.id = n.id SET n.ui = d.ui \
+        "UPDATE ~.scene_nodes n JOIN ~.scene_draft_nodes d ON d.id = n.id SET n.ui = d.ui \
          WHERE n.scene_id = ? AND d.scene_id = ?",
         vec![v(scene_id), v(scene_id)],
     )
     .await?;
     exec(
         c,
-        "UPDATE scene_edges l JOIN scene_draft_edges d ON d.id = l.id SET l.ui = d.ui \
+        "UPDATE ~.scene_edges l JOIN ~.scene_draft_edges d ON d.id = l.id SET l.ui = d.ui \
          WHERE l.scene_id = ? AND d.scene_id = ?",
         vec![v(scene_id), v(scene_id)],
     )

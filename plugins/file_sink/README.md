@@ -48,6 +48,14 @@ not a shared folder.
 `content`), BYTES, or STRING with `as_text`. The node's input is that field
 plus the top-level fields the path reads (as text).
 
+`binary_as: blob` declares the content field a blob reference (`BLOB_REF`)
+instead of BYTES: the bytes stay in the server's blob store until the node
+reads them to write the file, so a large file doesn't travel in the event
+(or wait in its queue) on the way. Whatever it declares, the node takes
+BYTES, STRING or a blob reference in the field (an unmapped edge passes
+values as their producer made them). With `as_text` the field is STRING
+and `binary_as` isn't set.
+
 `write: record`: the event is a record, encoded in `format` with its options
 (`csv`, `xml`, `spreadsheet`, `parquet`, `avro`, `protobuf`, `proto_files`:
 as for the codec transform; `json_lines`: JSON one value per line). The
@@ -86,7 +94,9 @@ supports it (`conditional_writes`), else it looks first.
 At least once: an event is acknowledged once written (or spooled). A failure
 that may pass (a full disk, an I/O error) is a retryable NACK, so the hub
 sends the event again; one that won't (a missing field, a path that can't be
-made, `if_exists: fail`) is final. A redelivered event is written again:
+made, `if_exists: fail`) is final. A blob that can't be read because of the
+connection to the server is retryable; one the server refuses (gone) is
+final. A redelivered event is written again:
 `per_event` with `overwrite` writes the same file, `append` adds it twice.
 Events are written one at a time, in order.
 

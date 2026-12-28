@@ -1,0 +1,3 @@
+name = "binary_as blob: the body (as sent) is declared as a blob"
+launch_args = "blobs.json"
+values = "expected/blobs.values.json"

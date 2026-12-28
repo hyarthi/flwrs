@@ -1,7 +1,8 @@
-//! A database in a MySQL / MariaDB store: a pool working in the feature's
-//! own database (`[db.<name>] schema`, default `flwrs_<name>`), and the
-//! migrator's target. Migrations run under a named lock (`GET_LOCK`), so
-//! servers sharing the database never migrate at once.
+//! A database in a MySQL / MariaDB store: the store's pool, for the
+//! feature's own database (`[db.<name>] schema`, default `flwrs_<name>`),
+//! and the migrator's target. Migrations run on a connection of their own,
+//! working in the database (so the scripts name tables plainly), under a
+//! named lock (`GET_LOCK`), so servers sharing it never migrate at once.
 //!
 //! MySQL commits each schema change (DDL) on its own, so a migration script
 //! isn't one transaction there: a script that fails halfway leaves what it
@@ -11,9 +12,7 @@
 use crate::db::DbError;
 use crate::db::migrations::{MigrationDef, Version};
 use crate::db::migrator::{MigrationState, Target};
-use crate::mysql::Pool;
-use crate::mysql::mysql_async::Conn;
-use crate::mysql::mysql_async::prelude::Queryable;
+use crate::mysql::{Conn, Pool, Queryable};
 use crate::store::{MysqlStore, StoreError};
 use rust_embed::Embed;
 use std::str;
@@ -44,8 +43,7 @@ pub(crate) async fn build_db(
         .map(MigrationDef::version)
         .max()
         .unwrap_or_default();
-    let pool = crate::mysql::open(store, database).await?;
-    let mut conn = pool.get().await?;
+    let mut conn = crate::mysql::open_direct(store, database).await?;
     let lock = format!("flwrs-migrate:{database}");
     // Waits as long as another server migrates (a day at most).
     let got: Option<i64> = conn
@@ -72,8 +70,9 @@ pub(crate) async fn build_db(
         .await;
     migrated?;
     unlocked.map_err(StoreError::from)?;
+    drop(target);
     Ok(Database {
-        pool,
+        pool: crate::mysql::open(store, database).await?,
         schema: database.to_string(),
         known,
     })
@@ -90,7 +89,8 @@ impl Database {
     }
 }
 
-/// The migrator's view of the database: one connection, holding the lock.
+/// The migrator's view of the database: one connection (holding the lock,
+/// to migrate).
 pub(crate) struct MysqlTarget {
     id: String,
     conn: Mutex<Conn>,
@@ -114,7 +114,7 @@ impl MysqlTarget {
             .exec_first(
                 format!(
                     "SELECT version_major, version_minor, version_patch, build_number \
-                     FROM migrations WHERE state = ?{filter} \
+                     FROM ~.migrations WHERE state = ?{filter} \
                      ORDER BY version_major DESC, version_minor DESC, version_patch DESC, build_number DESC \
                      LIMIT 1"
                 ),

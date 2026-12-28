@@ -1,0 +1,29 @@
+{
+  "schema": {
+    "type": "object",
+    "required": ["name", "file"],
+    "properties": {
+      "name": { "type": "string" },
+      "file": {
+        "type": "object",
+        "required": ["blob"],
+        "properties": {
+          "blob": {
+            "type": "object",
+            "required": ["id", "size"],
+            "properties": {
+              "size": { "type": "integer", "maximum": 16 }
+            }
+          }
+        }
+      }
+    }
+  },
+  "payload_schema": {
+    "fields": [
+      { "key": "name", "type": "STRING" },
+      { "key": "file", "type": "BLOB_REF" }
+    ]
+  },
+  "on_invalid": "annotate"
+}

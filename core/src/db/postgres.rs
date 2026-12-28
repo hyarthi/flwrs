@@ -1,12 +1,13 @@
-//! A database in a Postgres store: a pool working in the database's schema
-//! (`[db.<name>] schema`, default `flwrs_<name>`), and the migrator's
-//! target. Migrations run under a session advisory lock, so servers sharing
-//! the schema never migrate at once.
+//! A database in a Postgres store: the store's pool, for the database's
+//! schema (`[db.<name>] schema`, default `flwrs_<name>`), and the migrator's
+//! target. Migrations run on a connection of their own, working in the
+//! schema (so the scripts name tables plainly), under a session advisory
+//! lock, so servers sharing the schema never migrate at once.
 
 use crate::db::DbError;
 use crate::db::migrations::{MigrationDef, Version};
 use crate::db::migrator::{MigrationState, Target};
-use crate::postgres::deadpool_postgres::{Object, Pool};
+use crate::postgres::{Client, GenericClient, Pool};
 use crate::store::{PostgresStore, StoreError};
 use chrono::Local;
 use rust_embed::Embed;
@@ -49,8 +50,7 @@ pub(crate) async fn build_db(
         .map(MigrationDef::version)
         .max()
         .unwrap_or_default();
-    let pool = crate::postgres::open(store, schema).await?;
-    let client = pool.get().await.map_err(StoreError::from)?;
+    let client = crate::postgres::open_direct(store, schema).await?;
     client
         .batch_execute(MIGRATE_LOCK)
         .await
@@ -64,8 +64,7 @@ pub(crate) async fn build_db(
         migrator.migrate_up(&target, schema_version).await
     }
     .await;
-    // Released either way (a dropped connection would release it too, but
-    // the pool keeps connections).
+    // Released either way (closing the connection would too, a moment later).
     let unlocked = target
         .client
         .lock()
@@ -74,8 +73,9 @@ pub(crate) async fn build_db(
         .await;
     migrated?;
     unlocked.map_err(StoreError::from)?;
+    drop(target);
     Ok(Database {
-        pool,
+        pool: crate::postgres::open(store, schema).await?,
         schema: schema.to_string(),
         known,
     })
@@ -84,7 +84,7 @@ pub(crate) async fn build_db(
 impl Database {
     /// The migrator's view of it on a pooled connection (no lock: reads).
     pub(crate) async fn target(&self) -> Result<PgTarget, DbError> {
-        let client = self.pool.get().await.map_err(StoreError::from)?;
+        let client = self.pool.get().await?;
         Ok(PgTarget {
             id: self.schema.clone(),
             client: Mutex::new(client),
@@ -92,10 +92,11 @@ impl Database {
     }
 }
 
-/// The migrator's view of the database: one connection, holding the lock.
+/// The migrator's view of the database: one connection (holding the lock,
+/// to migrate).
 pub(crate) struct PgTarget {
     id: String,
-    client: Mutex<Object>,
+    client: Mutex<Client>,
 }
 
 fn pg(e: crate::postgres::tokio_postgres::Error) -> DbError {
@@ -116,7 +117,7 @@ impl PgTarget {
             .query_opt(
                 &format!(
                     "SELECT version_major, version_minor, version_patch, build_number \
-                     FROM migrations WHERE state = $1{filter} \
+                     FROM ~.migrations WHERE state = $1{filter} \
                      ORDER BY version_major DESC, version_minor DESC, version_patch DESC, build_number DESC \
                      LIMIT 1"
                 ),

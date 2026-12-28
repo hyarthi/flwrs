@@ -9,8 +9,8 @@
 //! `PluginPayload` instead (exact control over the encoding).
 
 use flwrs_plugin::schema::payload::{
-    ArrayValue, Field, FieldDefinition, FieldValue, MapValue, PackedF32, PackedF64, PackedI32,
-    PackedI64, PackedU32, PackedU64, PluginPayload, SchemaDefinition,
+    ArrayValue, BlobRef, Field, FieldDefinition, FieldValue, MapValue, PackedF32, PackedF64,
+    PackedI32, PackedI64, PackedU32, PackedU64, PluginPayload, SchemaDefinition,
     field_type::Enum as FieldType, field_value::Value,
 };
 use serde_json::{Map, Value as Json};
@@ -49,6 +49,7 @@ fn sample_value(def: &FieldDefinition, depth: usize) -> FieldValue {
         FieldType::Bool => Some(Value::Bool(true)),
         FieldType::Datetime => Some(Value::DateTime(Default::default())),
         FieldType::Bytes => Some(Value::Bytes(b"conformance".to_vec())),
+        FieldType::BlobRef => Some(Value::BlobRef(inline_blob(b"conformance"))),
         FieldType::Array => def
             .nested_type_definition
             .as_deref()
@@ -195,6 +196,26 @@ fn value_from(
             serde_json::from_value(json.clone())
                 .map_err(|e| format!("{at}: not an RFC 3339 datetime: {e}"))?,
         ),
+        FieldType::BlobRef => Value::BlobRef(match json.as_object() {
+            Some(o) if o.len() == 1 && o.contains_key("blob_text") => inline_blob(
+                o["blob_text"]
+                    .as_str()
+                    .ok_or_else(|| format!("{at}: blob_text isn't a string"))?
+                    .as_bytes(),
+            ),
+            Some(o) if o.len() == 1 && o.contains_key("blob_bytes") => {
+                let Json::Array(items) = &o["blob_bytes"] else {
+                    return Err(format!("{at}: blob_bytes isn't an array of 0..=255"));
+                };
+                let bytes = items
+                    .iter()
+                    .map(|b| b.as_u64().and_then(|b| u8::try_from(b).ok()))
+                    .collect::<Option<Vec<u8>>>()
+                    .ok_or_else(|| format!("{at}: blob_bytes isn't an array of 0..=255"))?;
+                inline_blob(&bytes)
+            }
+            _ => flwrs_plugin::plugin::blob::from_json(json).map_err(|e| format!("{at}: {e}"))?,
+        }),
         FieldType::Bytes => match json {
             Json::String(s) => Value::Bytes(s.as_bytes().to_vec()),
             Json::Array(items) => Value::Bytes(
@@ -297,6 +318,56 @@ fn value_from(
 
 /// A payload → plain JSON (the format of payload files). BYTES become a
 /// string when they're valid UTF-8, else an array of numbers.
+/// The id prefix of a blob reference that carries its contents itself: what
+/// payload files write as `{"blob_text": "…"}` or `{"blob_bytes": [..]}`.
+/// The fake hub stores such contents as a blob before an event goes out
+/// ([`map_blobs`]), and outputs' blobs are read back into this form before
+/// they're compared, so files never name a blob by its id.
+const INLINE: &str = "trellis-inline:";
+
+/// A reference holding `data` itself (see [`INLINE`]).
+pub(crate) fn inline_blob(data: &[u8]) -> BlobRef {
+    let mut id = String::with_capacity(INLINE.len() + data.len() * 2);
+    id.push_str(INLINE);
+    for b in data {
+        id.push_str(&format!("{b:02x}"));
+    }
+    BlobRef {
+        id,
+        size: data.len() as u64,
+        ..Default::default()
+    }
+}
+
+/// The contents of a reference made by [`inline_blob`].
+pub(crate) fn inline_contents(r: &BlobRef) -> Option<Vec<u8>> {
+    let hex = r.id.strip_prefix(INLINE)?;
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| {
+            hex.get(i..i + 2)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        })
+        .collect()
+}
+
+/// Every blob reference in a payload, nested ones too, through `f`.
+pub(crate) fn map_blobs(payload: &mut PluginPayload, f: &mut dyn FnMut(&mut BlobRef)) {
+    fn walk(value: &mut FieldValue, f: &mut dyn FnMut(&mut BlobRef)) {
+        match &mut value.value {
+            Some(Value::BlobRef(r)) => f(r),
+            Some(Value::Array(a)) => a.value.iter_mut().for_each(|v| walk(v, f)),
+            Some(Value::Map(m) | Value::Object(m)) => m.value.values_mut().for_each(|v| walk(v, f)),
+            _ => {}
+        }
+    }
+    for field in &mut payload.fields {
+        if let Some(value) = &mut field.value {
+            walk(value, f);
+        }
+    }
+}
+
 pub fn to_plain(payload: &PluginPayload) -> Json {
     Json::Object(
         payload
@@ -340,6 +411,13 @@ fn plain(value: &FieldValue) -> Json {
             Err(_) => Json::from(b.clone()),
         },
         Value::Array(a) => Json::Array(a.value.iter().map(plain).collect()),
+        Value::BlobRef(r) => match inline_contents(r) {
+            Some(data) => match String::from_utf8(data) {
+                Ok(text) => serde_json::json!({ "blob_text": text }),
+                Err(e) => serde_json::json!({ "blob_bytes": e.into_bytes() }),
+            },
+            None => flwrs_plugin::plugin::blob::to_json(r),
+        },
         Value::Map(m) | Value::Object(m) => map(m),
         Value::PackedF32(p) => {
             Json::from(p.values.iter().map(|v| f64::from(*v)).collect::<Vec<_>>())
@@ -396,6 +474,7 @@ fn check_value(value: &FieldValue, def: &FieldDefinition, at: &str, problems: &m
         Value::PackedI64(_) => FieldType::PackedI64,
         Value::PackedU32(_) => FieldType::PackedU32,
         Value::PackedU64(_) => FieldType::PackedU64,
+        Value::BlobRef(_) => FieldType::BlobRef,
     };
     if actual != expected {
         problems.push(format!(
@@ -607,6 +686,34 @@ mod tests {
             ]}"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn blobs_are_written_by_their_contents() {
+        let schema = parse_json(
+            r#"{"fields": [{"key": "doc", "type": "BLOB_REF"}, {"key": "bin", "type": "BLOB_REF"}]}"#,
+        )
+        .unwrap();
+        let json = json!({"doc": {"blob_text": "hello"}, "bin": {"blob_bytes": [0, 255]}});
+        let mut payload = from_plain(&json, &schema).unwrap();
+        assert_eq!(to_plain(&payload), json);
+        // Sent: stored as blobs; read back: the same contents again.
+        let mut blobs = crate::blobs::MemBlobs::default();
+        blobs.stage(&mut payload);
+        let Some(Value::BlobRef(r)) = &payload.fields[0].value.as_ref().unwrap().value else {
+            panic!()
+        };
+        assert!(inline_contents(r).is_none(), "a real blob: {r:?}");
+        assert_eq!(r.size, 5);
+        blobs.inline(&mut payload);
+        assert_eq!(to_plain(&payload), json);
+        // A reference by id stays one.
+        let by_id = json!({"doc": {"blob": {"id": "x", "size": 1}}});
+        assert_eq!(
+            to_plain(&from_plain(&by_id, &schema).unwrap())["doc"],
+            by_id["doc"]
+        );
+        assert!(from_plain(&json!({"doc": {"blob_bytes": [256]}}), &schema).is_err());
     }
 
     #[test]

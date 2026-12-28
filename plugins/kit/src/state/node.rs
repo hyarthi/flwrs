@@ -27,6 +27,8 @@
 
 use super::{Commit, Committed, Page, Rules, Tables};
 use crate::configurator::Problem;
+#[cfg(any(feature = "node-state-postgres", feature = "node-state-mysql"))]
+use crate::sql::bounded;
 use crate::sql::{ConnectionConfig, Credentials, SqlError};
 use flwrs_plugin::plugin::core::InitializeRequest;
 use flwrs_plugin::plugin::fence::Fence;
@@ -426,17 +428,19 @@ impl Db {
                 match &self.conn {
                     #[cfg(feature = "node-state-postgres")]
                     DbConn::Postgres(p) => {
-                        let mut c = p.client().await?;
-                        super::postgres::ensure(&mut c, t, create, "", &self.node_id)
-                            .await
-                            .map_err(pg)
+                        bounded!(p, 20, |c| async {
+                            super::postgres::ensure(&mut c, t, create, "", &self.node_id)
+                                .await
+                                .map_err(pg)
+                        })
                     }
                     #[cfg(feature = "node-state-mysql")]
                     DbConn::Mysql(m) => {
-                        let mut c = m.conn().await?;
-                        super::mysql::ensure(&mut c, t, create, "", &self.node_id)
-                            .await
-                            .map_err(my)
+                        bounded!(m, 20, |c| async {
+                            super::mysql::ensure(&mut c, t, create, "", &self.node_id)
+                                .await
+                                .map_err(my)
+                        })
                     }
                     #[cfg(not(any(
                         feature = "node-state-postgres",
@@ -455,13 +459,15 @@ impl Db {
         match &self.conn {
             #[cfg(feature = "node-state-postgres")]
             DbConn::Postgres(p) => {
-                let c = p.client().await?;
-                super::postgres::get(&c, t, keys, now).await.map_err(pg)
+                bounded!(p, 1, |c| async {
+                    super::postgres::get(&c, t, keys, now).await.map_err(pg)
+                })
             }
             #[cfg(feature = "node-state-mysql")]
             DbConn::Mysql(m) => {
-                let mut c = m.conn().await?;
-                super::mysql::get(&mut c, t, keys, now).await.map_err(my)
+                bounded!(m, 1, |c| async {
+                    super::mysql::get(&mut c, t, keys, now).await.map_err(my)
+                })
             }
             #[cfg(not(any(feature = "node-state-postgres", feature = "node-state-mysql")))]
             DbConn::None(never) => match *never {},
@@ -474,17 +480,19 @@ impl Db {
         match &self.conn {
             #[cfg(feature = "node-state-postgres")]
             DbConn::Postgres(p) => {
-                let c = p.client().await?;
-                super::postgres::scan(&c, t, from, to, limit, now)
-                    .await
-                    .map_err(pg)
+                bounded!(p, 1, |c| async {
+                    super::postgres::scan(&c, t, from, to, limit, now)
+                        .await
+                        .map_err(pg)
+                })
             }
             #[cfg(feature = "node-state-mysql")]
             DbConn::Mysql(m) => {
-                let mut c = m.conn().await?;
-                super::mysql::scan(&mut c, t, from, to, limit, now)
-                    .await
-                    .map_err(my)
+                bounded!(m, 1, |c| async {
+                    super::mysql::scan(&mut c, t, from, to, limit, now)
+                        .await
+                        .map_err(my)
+                })
             }
             #[cfg(not(any(feature = "node-state-postgres", feature = "node-state-mysql")))]
             DbConn::None(never) => match *never {},
@@ -497,15 +505,17 @@ impl Db {
         match &self.conn {
             #[cfg(feature = "node-state-postgres")]
             DbConn::Postgres(p) => {
-                let c = p.client().await?;
-                super::postgres::outbox(&c, t, id, oldest).await.map_err(pg)
+                bounded!(p, 1, |c| async {
+                    super::postgres::outbox(&c, t, id, oldest).await.map_err(pg)
+                })
             }
             #[cfg(feature = "node-state-mysql")]
             DbConn::Mysql(m) => {
-                let mut c = m.conn().await?;
-                super::mysql::outbox(&mut c, t, id, oldest)
-                    .await
-                    .map_err(my)
+                bounded!(m, 1, |c| async {
+                    super::mysql::outbox(&mut c, t, id, oldest)
+                        .await
+                        .map_err(my)
+                })
             }
             #[cfg(not(any(feature = "node-state-postgres", feature = "node-state-mysql")))]
             DbConn::None(never) => match *never {},
@@ -523,15 +533,13 @@ impl Db {
             let t = &self.tables;
             let standing = match &self.conn {
                 #[cfg(feature = "node-state-postgres")]
-                DbConn::Postgres(p) => {
-                    let c = p.client().await?;
-                    super::postgres::claim(&c, t, epoch).await.map_err(pg)?
-                }
+                DbConn::Postgres(p) => bounded!(p, 2, |c| async {
+                    super::postgres::claim(&c, t, epoch).await.map_err(pg)
+                })?,
                 #[cfg(feature = "node-state-mysql")]
-                DbConn::Mysql(m) => {
-                    let mut c = m.conn().await?;
-                    super::mysql::claim(&mut c, t, epoch).await.map_err(my)?
-                }
+                DbConn::Mysql(m) => bounded!(m, 2, |c| async {
+                    super::mysql::claim(&mut c, t, epoch).await.map_err(my)
+                })?,
                 #[cfg(not(any(feature = "node-state-postgres", feature = "node-state-mysql")))]
                 DbConn::None(never) => match *never {},
             };
@@ -555,19 +563,17 @@ impl Db {
         let t = &self.tables;
         let committed = match &self.conn {
             #[cfg(feature = "node-state-postgres")]
-            DbConn::Postgres(p) => {
-                let mut c = p.client().await?;
+            DbConn::Postgres(p) => bounded!(p, 20, |c| async {
                 super::postgres::commit(&mut c, t, fence, commit, rules, now)
                     .await
-                    .map_err(pg)?
-            }
+                    .map_err(pg)
+            })?,
             #[cfg(feature = "node-state-mysql")]
-            DbConn::Mysql(m) => {
-                let mut c = m.conn().await?;
+            DbConn::Mysql(m) => bounded!(m, 20, |c| async {
                 super::mysql::commit(&mut c, t, fence, commit, rules, now)
                     .await
-                    .map_err(my)?
-            }
+                    .map_err(my)
+            })?,
             #[cfg(not(any(feature = "node-state-postgres", feature = "node-state-mysql")))]
             DbConn::None(never) => match *never {},
         };
@@ -827,6 +833,12 @@ pub fn database_schema() -> Json {
     let mut connection = crate::sql::args::connection_schema_for(&["postgres", "mysql"]);
     if let Some(o) = connection.as_object_mut() {
         o.retain(|k, _| !k.starts_with("x-flwrs-"));
+    }
+    // State needs no session of its own.
+    for variant in connection["oneOf"].as_array_mut().into_iter().flatten() {
+        if let Some(properties) = variant["properties"].as_object_mut() {
+            properties.remove("direct_url");
+        }
     }
     json!({
         "title": "Database",

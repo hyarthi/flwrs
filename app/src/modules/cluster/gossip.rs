@@ -10,6 +10,12 @@
 //! Layout: `FLWG` · format byte (1) · counter (i64, big-endian) · sender id
 //! length (u8) · sender id · tag (32 bytes, over everything before it).
 //!
+//! Format 2 is a nudge: rows were added to (or given back to) a cool
+//! node's shared queue, so its replicas on the receiving instance lease
+//! now rather than at their next poll. `FLWG` · 2 · sender id length (u8)
+//! · sender id · scene id length (u8) · scene id · node id length (u8) ·
+//! node id · tag. A trigger too: a lost one costs a poll's wait.
+//!
 //! Instances of different versions share a cluster during an upgrade: a
 //! correctly signed datagram of a format this build doesn't know (a newer
 //! one's) is taken as a notice of some change ([`Received::Changed`]), never
@@ -21,6 +27,7 @@ use tokio::net::UdpSocket;
 
 const MAGIC: &[u8; 4] = b"FLWG";
 const FORMAT: u8 = 1;
+const NUDGE: u8 = 2;
 const TAG_LEN: usize = 32;
 /// The largest datagram read: this format's are under 300 bytes; newer
 /// formats' up to this still verify.
@@ -31,6 +38,8 @@ const MAX_LEN: usize = 2048;
 pub(crate) enum Received {
     /// Signed by a member.
     Notice { sender: String, version: i64 },
+    /// A member's nudge: `node` of `scene` has rows to lease.
+    Nudge { scene: String, node: String },
     /// Signed by a member, in a format this build doesn't know (a newer
     /// version's): something changed, read again.
     Changed,
@@ -79,6 +88,26 @@ impl Gossip {
         failed
     }
 
+    /// Nudges `targets` (`host:port`) about `node` of `scene`; never waits
+    /// for an answer, failures are only logged (at DEBUG).
+    pub(crate) async fn nudge(&self, scene: &str, node: &str, targets: &[String]) {
+        let Some(datagram) = encode_nudge(&self.key, &self.me, scene, node) else {
+            return;
+        };
+        for target in targets {
+            let sent = match tokio::net::lookup_host(target.as_str()).await {
+                Ok(mut addrs) => match addrs.next() {
+                    Some(addr) => self.socket.send_to(&datagram, addr).await.map(|_| ()),
+                    None => Err(std::io::Error::other("no address")),
+                },
+                Err(e) => Err(e),
+            };
+            if let Err(e) = sent {
+                log::debug!("Cluster: nudge not sent to {target}: {e}");
+            }
+        }
+    }
+
     /// The next datagram (its own notices are skipped).
     pub(crate) async fn recv(&self) -> std::io::Result<Received> {
         let mut buf = [0u8; MAX_LEN + 1];
@@ -92,6 +121,8 @@ impl Gossip {
                 Decoded::Notice(sender, version) => {
                     return Ok(Received::Notice { sender, version });
                 }
+                Decoded::Nudge(sender, _, _) if sender == self.me => continue,
+                Decoded::Nudge(_, scene, node) => return Ok(Received::Nudge { scene, node }),
                 Decoded::OtherFormat => return Ok(Received::Changed),
                 Decoded::Refused => return Ok(Received::Refused(from)),
             }
@@ -112,11 +143,31 @@ fn encode(key: &hmac::Key, me: &str, version: i64) -> Vec<u8> {
     out
 }
 
+/// A nudge datagram (`None` when an id is longer than 255 bytes: scene
+/// and node ids are ULIDs, so never).
+fn encode_nudge(key: &hmac::Key, me: &str, scene: &str, node: &str) -> Option<Vec<u8>> {
+    let id = &me.as_bytes()[..me.len().min(255)];
+    let (scene, node) = (scene.as_bytes(), node.as_bytes());
+    let len = |b: &[u8]| u8::try_from(b.len()).ok();
+    let mut out = Vec::with_capacity(4 + 1 + 3 + id.len() + scene.len() + node.len() + TAG_LEN);
+    out.extend_from_slice(MAGIC);
+    out.push(NUDGE);
+    for part in [id, scene, node] {
+        out.push(len(part)?);
+        out.extend_from_slice(part);
+    }
+    let tag = hmac::sign(key, &out);
+    out.extend_from_slice(tag.as_ref());
+    Some(out)
+}
+
 /// What a datagram is.
 #[derive(Debug, PartialEq)]
 enum Decoded {
     /// Well-formed and correctly signed: the sender and counter.
     Notice(String, i64),
+    /// A nudge: the sender, scene and node.
+    Nudge(String, String, String),
     /// Correctly signed, another format.
     OtherFormat,
     Refused,
@@ -135,6 +186,10 @@ fn decode(key: &hmac::Key, datagram: &[u8]) -> Decoded {
             Some((sender, version)) => Decoded::Notice(sender, version),
             None => Decoded::Refused,
         },
+        Some((&NUDGE, rest)) => match nudge(rest) {
+            Some((sender, scene, node)) => Decoded::Nudge(sender, scene, node),
+            None => Decoded::Refused,
+        },
         Some(_) => Decoded::OtherFormat,
         None => Decoded::Refused,
     }
@@ -149,6 +204,23 @@ fn notice(rest: &[u8]) -> Option<(String, i64)> {
         return None;
     }
     Some((String::from_utf8(id.to_vec()).ok()?, version))
+}
+
+/// Format 2 after its byte: the sender, scene and node.
+fn nudge(mut rest: &[u8]) -> Option<(String, String, String)> {
+    let mut parts = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let (&len, tail) = rest.split_first()?;
+        let (part, tail) = tail.split_at_checked(usize::from(len))?;
+        parts.push(String::from_utf8(part.to_vec()).ok()?);
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        return None;
+    }
+    let node = parts.pop()?;
+    let scene = parts.pop()?;
+    Some((parts.pop()?, scene, node))
 }
 
 #[cfg(test)]
@@ -184,13 +256,30 @@ mod tests {
         assert_eq!(decode(&key, b""), Decoded::Refused);
     }
 
+    #[test]
+    fn nudges_round_trip_and_tampering_is_refused() {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, SECRET);
+        let datagram = encode_nudge(&key, "node-1", "scene-a", "node-b").unwrap();
+        assert_eq!(
+            decode(&key, &datagram),
+            Decoded::Nudge("node-1".into(), "scene-a".into(), "node-b".into())
+        );
+        for i in 0..datagram.len() {
+            let mut bad = datagram.clone();
+            bad[i] ^= 1;
+            assert_eq!(decode(&key, &bad), Decoded::Refused, "byte {i} flipped");
+        }
+        let other = hmac::Key::new(hmac::HMAC_SHA256, b"another secret, 16+");
+        assert_eq!(decode(&other, &datagram), Decoded::Refused);
+    }
+
     /// A newer version's format, signed: a change, not a forgery.
     #[test]
     fn a_signed_datagram_of_another_format_is_a_change() {
         let key = hmac::Key::new(hmac::HMAC_SHA256, SECRET);
         let mut newer = MAGIC.to_vec();
-        newer.push(2);
-        newer.extend_from_slice(b"whatever format 2 carries, of any length");
+        newer.push(9);
+        newer.extend_from_slice(b"whatever format 9 carries, of any length");
         let tag = hmac::sign(&key, &newer);
         newer.extend_from_slice(tag.as_ref());
         assert_eq!(decode(&key, &newer), Decoded::OtherFormat);

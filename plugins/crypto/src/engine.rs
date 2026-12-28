@@ -1,11 +1,16 @@
 //! Runs the steps on each event.
 
+use crate::blobs::BlobStore;
+use crate::configure::content_type;
 use crate::ops::{self, AEAD_KEY_BYTES, Encoding};
 use crate::settings::{Action, Input, Keys, OnError, OnInvalid, Part, Settings, Step};
-use flwrs_plugin::schema::payload::{PluginPayload, SchemaDefinition};
+use flwrs_plugin::schema::payload::field_type::Enum as FieldType;
+use flwrs_plugin::schema::payload::{BlobRef, PluginPayload, SchemaDefinition};
+use flwrs_plugin_kit::binary::BinaryError;
 use flwrs_types::value::{self, Value};
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// What became of an event.
 #[derive(Debug, PartialEq)]
@@ -15,10 +20,14 @@ pub enum Outcome {
     Dropped(String),
     /// Refused: a final NACK with the reason.
     Refused(String),
+    /// Not now: a retryable NACK (a blob the hub couldn't read or make).
+    Retry(String),
 }
 
 /// Why a step stopped.
 enum Stop {
+    /// A blob that couldn't be read for now: whatever `on_error` says.
+    Retry(String),
     /// A failure: `on_error` decides.
     Failed(String),
     /// A signature that doesn't match: the step's `on_invalid` decides.
@@ -34,6 +43,9 @@ pub struct Engine {
     output: SchemaDefinition,
     /// The fields the steps write: left out of an error output.
     written: BTreeSet<String>,
+    /// The media type of what the last step writing a field writes there
+    /// (for its blob, `binary_as: blob`).
+    content_types: BTreeMap<String, &'static str>,
 }
 
 impl Engine {
@@ -76,6 +88,11 @@ impl Engine {
             .iter()
             .filter_map(|s| s.output.clone())
             .collect();
+        let content_types = settings
+            .steps
+            .iter()
+            .filter_map(|s| Some((s.output.clone()?, content_type(s))))
+            .collect();
         Ok(Self {
             steps: settings.steps,
             keys,
@@ -84,15 +101,27 @@ impl Engine {
             max_output_bytes: settings.max_output_bytes,
             output,
             written,
+            content_types,
         })
     }
 
-    pub fn process(&self, payload: &PluginPayload) -> Outcome {
+    /// An event's outcome. Blob references in the input are read where a
+    /// step reads them (each once per event); the steps keep their results
+    /// as bytes, so a later step reads an earlier one's without the store,
+    /// and the out schema's BLOB_REF fields are made into blobs at the end.
+    pub fn process(&self, payload: &PluginPayload, store: &dyn BlobStore) -> Outcome {
         let input = Value::from_payload(payload);
         let mut current = input.clone();
+        let reader = Reader {
+            store,
+            cache: RefCell::default(),
+        };
         for (i, step) in self.steps.iter().enumerate() {
-            match self.run(step, &mut current) {
+            match self.run(step, &mut current, &reader) {
                 Ok(()) => {}
+                Err(Stop::Retry(why)) => {
+                    return Outcome::Retry(format!("{}: {why}", step.label(i)));
+                }
                 Err(Stop::Invalid(why, OnInvalid::Drop)) => {
                     return Outcome::Dropped(format!("{}: {why}", step.label(i)));
                 }
@@ -100,16 +129,28 @@ impl Engine {
                     return Outcome::Refused(format!("{}: {why}", step.label(i)));
                 }
                 Err(Stop::Failed(why)) => {
-                    let why = format!("{}: {why}", step.label(i));
-                    return match self.on_error {
-                        OnError::Nack => Outcome::Refused(why),
-                        OnError::Drop => Outcome::Dropped(why),
-                        OnError::Emit => self.shaped(self.error_output(input, why)),
-                    };
+                    return self.failed(input, format!("{}: {why}", step.label(i)), store);
                 }
             }
         }
-        self.shaped(current)
+        match self.shaped(current, store) {
+            Ok(outcome) => outcome,
+            Err(e) if e.retryable => Outcome::Retry(format!("making the output: {e}")),
+            Err(e) => self.failed(input, format!("making the output: {e}"), store),
+        }
+    }
+
+    /// A failure, as `on_error` says.
+    fn failed(&self, input: Value, why: String, store: &dyn BlobStore) -> Outcome {
+        match self.on_error {
+            OnError::Nack => Outcome::Refused(why),
+            OnError::Drop => Outcome::Dropped(why),
+            OnError::Emit => match self.shaped(self.error_output(input, why), store) {
+                Ok(outcome) => outcome,
+                Err(e) if e.retryable => Outcome::Retry(format!("making the error output: {e}")),
+                Err(e) => Outcome::Refused(format!("making the error output: {e}")),
+            },
+        }
     }
 
     /// The input without the fields the steps write, and the message.
@@ -125,23 +166,50 @@ impl Engine {
         Value::Object(fields)
     }
 
-    fn shaped(&self, value: Value) -> Outcome {
-        match value::coerce_payload(value, &self.output).and_then(Value::into_payload) {
-            Ok(p) => Outcome::Out(p),
-            Err(e) => Outcome::Refused(format!("the output doesn't fit the out schema: {e}")),
+    /// The output shaped to the out schema; bytes in its top-level
+    /// BLOB_REF fields made into blobs first.
+    fn shaped(&self, value: Value, store: &dyn BlobStore) -> Result<Outcome, BinaryError> {
+        let Value::Object(mut fields) = value else {
+            unreachable!("payloads are objects")
+        };
+        for (key, v) in &mut fields {
+            let blob = self
+                .output
+                .fields
+                .iter()
+                .any(|f| f.key == *key && f.r#type() == FieldType::BlobRef);
+            let data = match v {
+                Value::Bytes(b) if blob => std::mem::take(b),
+                Value::String(s) if blob => std::mem::take(s).into_bytes(),
+                _ => continue,
+            };
+            let media = self
+                .content_types
+                .get(key)
+                .copied()
+                .unwrap_or("application/octet-stream");
+            *v = Value::Blob(store.create(data, media)?);
         }
+        Ok(
+            match value::coerce_payload(Value::Object(fields), &self.output)
+                .and_then(Value::into_payload)
+            {
+                Ok(p) => Outcome::Out(p),
+                Err(e) => Outcome::Refused(format!("the output doesn't fit the out schema: {e}")),
+            },
+        )
     }
 
-    fn run(&self, step: &Step, current: &mut Value) -> Result<(), Stop> {
+    fn run(&self, step: &Step, current: &mut Value, reader: &Reader) -> Result<(), Stop> {
         let failed = Stop::Failed;
         // The input; a missing (or null) single input writes null.
         let single = |current: &Value| -> Result<Option<Vec<u8>>, Stop> {
             match &step.input[..] {
-                [Part::Value(input)] => match read(input, current).map_err(failed)? {
+                [Part::Value(input)] => match read(input, current, reader)? {
                     None => Ok(None),
                     Some(bytes) => Ok(Some(bytes.into_owned())),
                 },
-                parts => joined(parts, current).map(Some).map_err(failed),
+                parts => joined(parts, current, reader).map(Some),
             }
         };
         let result: Option<Value> = match &step.action {
@@ -178,7 +246,7 @@ impl Engine {
                 let verdict = match signature.get(current) {
                     None | Some(Value::Null) => Err("no signature".to_string()),
                     Some(given) => {
-                        let given = bytes_of(given).map_err(failed)?;
+                        let given = bytes_of(given, reader)?;
                         let given = match given.strip_prefix(prefix.as_bytes()) {
                             Some(rest) => Ok(rest),
                             None => Err(format!("the signature doesn't start with {prefix:?}")),
@@ -204,7 +272,7 @@ impl Engine {
             } => match single(current)? {
                 None => None,
                 Some(plain) => {
-                    let aad = joined(aad, current).map_err(failed)?;
+                    let aad = joined(aad, current, reader)?;
                     let sealed = ops::encrypt(*algorithm, &self.keys.0[key], &plain, &aad)
                         .map_err(failed)?;
                     Some(written(step.encoding, sealed, ""))
@@ -218,7 +286,7 @@ impl Engine {
                 None => None,
                 Some(text) => {
                     let sealed = step.encoding.decode(&text).map_err(failed)?;
-                    let aad = joined(aad, current).map_err(failed)?;
+                    let aad = joined(aad, current, reader)?;
                     let mut plain = None;
                     for key in self.candidates(keys.as_deref(), true) {
                         if let Some(p) =
@@ -310,37 +378,66 @@ fn written(encoding: Encoding, bytes: Vec<u8>, prefix: &str) -> Value {
     }
 }
 
-/// A value's bytes: BYTES as they are, STRING as UTF-8, anything else as its
-/// JSON text.
-fn bytes_of(value: &Value) -> Result<Cow<'_, [u8]>, String> {
+/// Reads the blobs an event's steps read, each once.
+struct Reader<'s> {
+    store: &'s dyn BlobStore,
+    cache: RefCell<HashMap<String, Vec<u8>>>,
+}
+
+impl Reader<'_> {
+    fn blob(&self, blob: &BlobRef) -> Result<Vec<u8>, Stop> {
+        if let Some(data) = self.cache.borrow().get(&blob.id) {
+            return Ok(data.clone());
+        }
+        let data = self.store.read(blob).map_err(|e| match e.retryable {
+            true => Stop::Retry(e.message),
+            false => Stop::Failed(e.message),
+        })?;
+        self.cache
+            .borrow_mut()
+            .insert(blob.id.clone(), data.clone());
+        Ok(data)
+    }
+}
+
+/// A value's bytes: BYTES as they are, STRING as UTF-8, a BLOB_REF read,
+/// anything else as its JSON text (in which a blob is its reference).
+fn bytes_of<'a>(value: &'a Value, reader: &Reader) -> Result<Cow<'a, [u8]>, Stop> {
     match value {
         Value::Bytes(b) => Ok(Cow::Borrowed(b)),
         Value::String(s) => Ok(Cow::Borrowed(s.as_bytes())),
-        other => flwrs_types::json::encode(other).map(|t| Cow::Owned(t.into_bytes())),
+        Value::Blob(r) => reader.blob(r).map(Cow::Owned),
+        other => flwrs_types::json::encode(other)
+            .map(|t| Cow::Owned(t.into_bytes()))
+            .map_err(Stop::Failed),
     }
 }
 
 /// An input's bytes; `None` when the field is missing or null.
-fn read<'a>(input: &Input, current: &'a Value) -> Result<Option<Cow<'a, [u8]>>, String> {
+fn read<'a>(
+    input: &Input,
+    current: &'a Value,
+    reader: &Reader,
+) -> Result<Option<Cow<'a, [u8]>>, Stop> {
     match input {
-        Input::Whole => bytes_of(current).map(|b| Some(Cow::Owned(b.into_owned()))),
+        Input::Whole => bytes_of(current, reader).map(|b| Some(Cow::Owned(b.into_owned()))),
         Input::Path(path) => match path.get(current) {
             None | Some(Value::Null) => Ok(None),
-            Some(v) => bytes_of(v).map(Some),
+            Some(v) => bytes_of(v, reader).map(Some),
         },
     }
 }
 
 /// Parts joined (a missing field is an error: a signed message must be
 /// whole).
-fn joined(parts: &[Part], current: &Value) -> Result<Vec<u8>, String> {
+fn joined(parts: &[Part], current: &Value, reader: &Reader) -> Result<Vec<u8>, Stop> {
     let mut out = vec![];
     for part in parts {
         match part {
             Part::Text(t) => out.extend_from_slice(t.as_bytes()),
-            Part::Value(input) => match read(input, current)? {
+            Part::Value(input) => match read(input, current, reader)? {
                 Some(bytes) => out.extend_from_slice(&bytes),
-                None => return Err(format!("{input}: missing")),
+                None => return Err(Stop::Failed(format!("{input}: missing"))),
             },
         }
     }
@@ -361,10 +458,18 @@ fn set(current: &mut Value, key: &str, value: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blobs::Memory;
     use crate::configure;
     use crate::settings::Form;
     use base64::Engine as _;
     use serde_json::{Value as Json, json};
+
+    impl Engine {
+        /// [`Engine::process`] with an empty in-memory blob store.
+        fn process_plain(&self, payload: &PluginPayload) -> Outcome {
+            self.process(payload, &Memory::default())
+        }
+    }
 
     /// An engine as the plugin builds one: configured, then the keys given.
     fn engine(args: Json) -> Engine {
@@ -423,18 +528,18 @@ mod tests {
         let good = payload(json!({"data": "Hello, World!", "headers": {
             "x-hub-signature-256": "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17"}}));
         assert_eq!(
-            out(e.process(&good))["data"],
+            out(e.process_plain(&good))["data"],
             json!(base64::engine::general_purpose::STANDARD.encode("Hello, World!"))
         );
         let bad = payload(json!({"data": "Hello, World?", "headers": {
             "x-hub-signature-256": "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17"}}));
         assert_eq!(
-            e.process(&bad),
+            e.process_plain(&bad),
             Outcome::Dropped("steps[0] (verify): the signature doesn't match".into())
         );
         let none = payload(json!({"data": "x", "headers": {}}));
         assert_eq!(
-            e.process(&none),
+            e.process_plain(&none),
             Outcome::Dropped("steps[0] (verify): no signature".into())
         );
     }
@@ -454,7 +559,7 @@ mod tests {
         }));
         // Slack's documented example.
         let body = "token=xyzz0WbapA4vBCDEFasx0q6G&team_id=T1DC2JH3J&team_domain=testteamnow&channel_id=G8PSS9T3V&channel_name=foobar&user_id=U2CERLKJA&user_name=roadrunner&command=%2Fwebhook-collect&text=&response_url=https%3A%2F%2Fhooks.slack.com%2Fcommands%2FT1DC2JH3J%2F397700885554%2F96rGlfmibIGlgcZRskXaIFfN&trigger_id=398738663015.47445629121.803a0bc887a14d10d2c447fce8b6703c";
-        let signed = out(sign.process(&payload(json!({"data": body, "ts": "1531420618"}))));
+        let signed = out(sign.process_plain(&payload(json!({"data": body, "ts": "1531420618"}))));
         assert_eq!(
             signed["sig"],
             "v0=a2114d57b48eac39b9ad189dd8316235a7b4a8d21a10bd27519666489c69b503"
@@ -466,9 +571,9 @@ mod tests {
             "keys": {"slack": "8f742231b10e8888abcd99yyyzzz85a5"}
         }));
         let good = payload(json!({"data": body, "ts": "1531420618", "sig": signed["sig"]}));
-        assert_eq!(out(verify.process(&good))["valid"], true);
+        assert_eq!(out(verify.process_plain(&good))["valid"], true);
         let late = payload(json!({"data": body, "ts": "1531420619", "sig": signed["sig"]}));
-        assert_eq!(out(verify.process(&late))["valid"], false);
+        assert_eq!(out(verify.process_plain(&late))["valid"], false);
     }
 
     #[test]
@@ -483,7 +588,7 @@ mod tests {
             "keys": {"k1": key}
         }));
         let text = "a long text, again and again, ".repeat(50);
-        let sealed = out(forward.process(&payload(json!({"data": text, "id": "e-1"}))));
+        let sealed = out(forward.process_plain(&payload(json!({"data": text, "id": "e-1"}))));
         let backward_args = |aad: &str| {
             json!({
                 "in_schema": {"fields": [{"key": "data", "type": "STRING"}, {"key": "id", "type": "STRING"}]},
@@ -496,10 +601,11 @@ mod tests {
             })
         };
         let back = engine(backward_args("nack"));
-        let opened = out(back.process(&payload(json!({"data": sealed["data"], "id": "e-1"}))));
+        let opened =
+            out(back.process_plain(&payload(json!({"data": sealed["data"], "id": "e-1"}))));
         assert_eq!(opened["data"], text);
         // Another id: the associated data doesn't match.
-        let e = back.process(&payload(json!({"data": sealed["data"], "id": "e-2"})));
+        let e = back.process_plain(&payload(json!({"data": sealed["data"], "id": "e-2"})));
         let Outcome::Refused(why) = e else {
             panic!("{e:?}")
         };
@@ -509,7 +615,7 @@ mod tests {
         );
         // Emitted as an error: the written fields left out.
         let emit = engine(backward_args("emit"));
-        let failed = out(emit.process(&payload(json!({"data": "bm9wZQ==", "id": "e-1"}))));
+        let failed = out(emit.process_plain(&payload(json!({"data": "bm9wZQ==", "id": "e-1"}))));
         assert_eq!(failed["data"], Json::Null);
         assert_eq!(failed["id"], "e-1");
         assert!(
@@ -532,7 +638,7 @@ mod tests {
                 {"op": "decode", "input": "data", "output": "again", "encoding": "hex", "as_text": true}
             ]
         }));
-        let o = out(e.process(&payload(json!({"data": "123456789", "n": 42}))));
+        let o = out(e.process_plain(&payload(json!({"data": "123456789", "n": 42}))));
         assert_eq!(o["sha"], "FeKw08M4keuw8e9gnsQZQgwg4yDOlMZfvIwzEkSOsiU");
         assert_eq!(o["crc"], 0xcbf43926u32);
         assert_eq!(
@@ -545,14 +651,14 @@ mod tests {
         // with any field.
         let whole = o["whole"].as_str().unwrap().to_string();
         assert_eq!(whole.len(), 64);
-        let other = out(e.process(&payload(json!({"data": "123456789", "n": 43}))));
+        let other = out(e.process_plain(&payload(json!({"data": "123456789", "n": 43}))));
         assert_ne!(other["whole"], whole);
         assert_eq!(
-            out(e.process(&payload(json!({"data": "123456789", "n": 42}))))["whole"],
+            out(e.process_plain(&payload(json!({"data": "123456789", "n": 42}))))["whole"],
             whole
         );
         // A missing input writes null.
-        let o = out(e.process(&payload(json!({"n": 1}))));
+        let o = out(e.process_plain(&payload(json!({"n": 1}))));
         assert_eq!(o["sha"], Json::Null);
     }
 
@@ -566,7 +672,7 @@ mod tests {
         let bomb = Value::Object(vec![("data".into(), Value::Bytes(bomb))])
             .into_payload()
             .unwrap();
-        let Outcome::Refused(why) = e.process(&bomb) else {
+        let Outcome::Refused(why) = e.process_plain(&bomb) else {
             panic!()
         };
         assert!(why.contains("more than 1000 bytes"), "{why}");
@@ -592,6 +698,122 @@ mod tests {
                 "steps[1] (hmac): no key \"h\" in keys",
                 "steps[2] (decrypt): no 32-byte key in keys"
             ]
+        );
+    }
+
+    fn object(fields: Vec<(&str, Value)>) -> PluginPayload {
+        Value::Object(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
+            .into_payload()
+            .unwrap()
+    }
+
+    fn field(p: &PluginPayload, key: &str) -> Value {
+        let Value::Object(fields) = Value::from_payload(p) else {
+            panic!()
+        };
+        fields.into_iter().find(|(k, _)| k == key).unwrap().1
+    }
+
+    #[test]
+    fn blobs_are_read_and_made() {
+        let e = engine(json!({
+            "steps": [
+                {"op": "compress", "input": "data", "output": "packed", "algorithm": "zstd"},
+                {"op": "hash", "input": "packed", "output": "sha", "encoding": "bytes"},
+                {"op": "hash", "input": "data", "output": "hex"}
+            ],
+            "binary_as": "blob"
+        }));
+        let store = Memory::default();
+        let text = "a blob of text, ".repeat(100);
+        let data = store.put(text.as_bytes());
+        let Outcome::Out(p) = e.process(&object(vec![("data", Value::Blob(data.clone()))]), &store)
+        else {
+            panic!()
+        };
+        // The input's reference goes on as it is.
+        assert_eq!(field(&p, "data"), Value::Blob(data));
+        // The compressed bytes in a new blob, typed; the hash read them in
+        // memory, not from the store.
+        let Value::Blob(packed) = field(&p, "packed") else {
+            panic!()
+        };
+        let (bytes, media) = store.get(&packed.id);
+        assert_eq!(media, "application/zstd");
+        assert_eq!(
+            ops::decompress(ops::Compression::Zstd, &bytes, 1 << 20).unwrap(),
+            text.as_bytes()
+        );
+        let Value::Blob(sha) = field(&p, "sha") else {
+            panic!()
+        };
+        let (digest, _) = store.get(&sha.id);
+        assert_eq!(digest, ops::hash(ops::HashAlgorithm::Sha256, &bytes).0);
+        assert_eq!(
+            field(&p, "hex"),
+            Value::String(hex::encode(
+                ops::hash(ops::HashAlgorithm::Sha256, text.as_bytes()).0
+            ))
+        );
+        // Bytes where a BLOB_REF is declared are taken, and go on as a blob.
+        let Outcome::Out(p) = e.process(
+            &object(vec![("data", Value::Bytes(b"abc".to_vec()))]),
+            &store,
+        ) else {
+            panic!()
+        };
+        let Value::Blob(made) = field(&p, "data") else {
+            panic!()
+        };
+        assert_eq!(
+            store.get(&made.id),
+            (b"abc".to_vec(), "application/octet-stream".into())
+        );
+    }
+
+    #[test]
+    fn blob_failures_are_retried_or_go_by_on_error() {
+        let e = engine(json!({
+            "steps": [{"op": "hash", "input": "data", "output": "hex"}],
+            "binary_as": "blob",
+            "on_error": "drop"
+        }));
+        let event = object(vec![(
+            "data",
+            Value::Blob(BlobRef {
+                id: "gone".into(),
+                size: 3,
+                ..Default::default()
+            }),
+        )]);
+        let store = |retryable| Memory {
+            fail: Some(BinaryError {
+                message: "blob: no".into(),
+                retryable,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            e.process(&event, &store(true)),
+            Outcome::Retry("steps[0] (hash): blob: no".into())
+        );
+        assert_eq!(
+            e.process(&event, &store(false)),
+            Outcome::Dropped("steps[0] (hash): blob: no".into())
+        );
+        // Making the output's blob.
+        let e = engine(json!({
+            "steps": [{"op": "compress", "input": "data"}],
+            "binary_as": "blob"
+        }));
+        let event = object(vec![("data", Value::Bytes(b"abc".to_vec()))]);
+        assert_eq!(
+            e.process(&event, &store(true)),
+            Outcome::Retry("making the output: blob: no".into())
+        );
+        assert_eq!(
+            e.process(&event, &store(false)),
+            Outcome::Refused("making the output: blob: no".into())
         );
     }
 }

@@ -407,3 +407,42 @@ async fn a_batch_upload_that_fails_resumes_with_the_same_file() {
         0
     );
 }
+
+#[tokio::test]
+async fn blob_content_is_read_through_the_hub() {
+    let blob = Value::Blob(flwrs_plugin::schema::payload::BlobRef {
+        id: "x".into(),
+        size: 2,
+        ..Default::default()
+    });
+    let payload = Value::Object(vec![
+        ("name".into(), Value::String("a".into())),
+        ("content".into(), blob),
+    ]);
+    // binary_as blob declares it; bytes are still taken.
+    let f = fixture(json!({"path": "{name}", "binary_as": "blob"}));
+    f.engine
+        .consume(
+            &Value::Object(vec![
+                ("name".into(), Value::String("b".into())),
+                ("content".into(), Value::Bytes(b"hi".to_vec())),
+            ]),
+            Meta::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.read("b"), "hi");
+    // No hub here (the plugin's stopping): a failure for good, nothing written.
+    for f in [
+        f,
+        fixture(json!({"path": "{name}", "mode": "append", "separator": "\n"})),
+    ] {
+        let e = f
+            .engine
+            .consume(&payload, Meta::default())
+            .await
+            .unwrap_err();
+        assert!(e.message.starts_with("blob:") && !e.retry, "{e:?}");
+        assert!(!f.files().contains(&"a".to_string()), "{:?}", f.files());
+    }
+}

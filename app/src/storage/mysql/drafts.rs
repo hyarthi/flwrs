@@ -7,7 +7,7 @@ use crate::storage::{DraftRow, RowKind, RowMeta, Store};
 
 use super::rows;
 use super::{DraftTable, Result, TableNames, all, exec, json_text, now, opt, time, v};
-use flwrs_core::mysql::mysql_async::Conn;
+use flwrs_core::mysql::Conn;
 use flwrs_core::store::StoreError;
 use flwrs_types::groups::Group;
 
@@ -19,7 +19,7 @@ pub(super) async fn clear_submit(c: &mut Conn, scene_id: &str) -> Result<u64> {
     exec(
         c,
         &format!(
-            "UPDATE scene_drafts SET {CLEAR_SUBMIT} WHERE scene_id = ? AND submit_state IS NOT NULL"
+            "UPDATE ~.scene_drafts SET {CLEAR_SUBMIT} WHERE scene_id = ? AND submit_state IS NOT NULL"
         ),
         vec![v(scene_id)],
     )
@@ -29,7 +29,7 @@ pub(super) async fn clear_submit(c: &mut Conn, scene_id: &str) -> Result<u64> {
 pub(super) async fn mark_waiting(c: &mut Conn, scene_id: &str, id: &str) -> Result<()> {
     exec(
         c,
-        "UPDATE scene_drafts SET submit_state = 'WAITING', submit_problems = '[]', \
+        "UPDATE ~.scene_drafts SET submit_state = 'WAITING', submit_problems = '[]', \
              submit_message = NULL, submit_time = ?, submit_id = ? WHERE scene_id = ?",
         vec![now(), v(id), v(scene_id)],
     )
@@ -46,7 +46,7 @@ pub(super) async fn set_wait_problems(
 ) -> Result<()> {
     exec(
         c,
-        "UPDATE scene_drafts SET submit_problems = ? WHERE scene_id = ? AND submit_id = ?",
+        "UPDATE ~.scene_drafts SET submit_problems = ? WHERE scene_id = ? AND submit_id = ?",
         vec![v(problems), v(scene_id), v(id)],
     )
     .await?;
@@ -63,7 +63,7 @@ pub(super) async fn mark_failed(
 ) -> Result<()> {
     exec(
         c,
-        "UPDATE scene_drafts SET submit_state = 'FAILED', submit_problems = ?, submit_message = ?, \
+        "UPDATE ~.scene_drafts SET submit_state = 'FAILED', submit_problems = ?, submit_message = ?, \
              submit_time = ?, submit_id = NULL WHERE scene_id = ? AND submit_id = ?",
         vec![v(problems), v(message), now(), v(scene_id), v(id)],
     )
@@ -75,7 +75,7 @@ pub(super) async fn mark_failed(
 pub(super) async fn fail_all_waiting(c: &mut Conn, message: &str) -> Result<u64> {
     exec(
         c,
-        "UPDATE scene_drafts SET submit_state = 'FAILED', submit_message = ?, submit_time = ?, \
+        "UPDATE ~.scene_drafts SET submit_state = 'FAILED', submit_message = ?, submit_time = ?, \
              submit_id = NULL WHERE submit_state = 'WAITING'",
         vec![v(message), now()],
     )
@@ -85,7 +85,7 @@ pub(super) async fn fail_all_waiting(c: &mut Conn, message: &str) -> Result<u64>
 pub(super) async fn get(c: &mut Conn, scene_id: &str) -> Result<Option<DraftRow>> {
     opt(
         c,
-        "SELECT * FROM scene_drafts WHERE scene_id = ?",
+        "SELECT * FROM ~.scene_drafts WHERE scene_id = ?",
         vec![v(scene_id)],
         rows::draft,
     )
@@ -97,7 +97,7 @@ pub(super) async fn insert(c: &mut Conn, scene: &Scene, base_hash: &str) -> Resu
     let t = now();
     exec(
         c,
-        "INSERT INTO scene_drafts (scene_id, base_revision, \"name\", max_hops, defaults, \"groups\", \
+        "INSERT INTO ~.scene_drafts (scene_id, base_revision, \"name\", max_hops, defaults, \"groups\", \
              base_hash, create_time, update_time) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         vec![
@@ -120,7 +120,7 @@ pub(super) async fn insert(c: &mut Conn, scene: &Scene, base_hash: &str) -> Resu
 pub(super) async fn touched(c: &mut Conn, scene_id: &str) -> Result<()> {
     exec(
         c,
-        &format!("UPDATE scene_drafts SET update_time = ?, {CLEAR_SUBMIT} WHERE scene_id = ?"),
+        &format!("UPDATE ~.scene_drafts SET update_time = ?, {CLEAR_SUBMIT} WHERE scene_id = ?"),
         vec![now(), v(scene_id)],
     )
     .await?;
@@ -138,7 +138,7 @@ pub(super) async fn set_settings(
     exec(
         c,
         &format!(
-            "UPDATE scene_drafts SET \"name\" = ?, max_hops = ?, defaults = ?, \"groups\" = ?, \
+            "UPDATE ~.scene_drafts SET \"name\" = ?, max_hops = ?, defaults = ?, \"groups\" = ?, \
                  update_time = ?, {CLEAR_SUBMIT} WHERE scene_id = ?"
         ),
         vec![
@@ -163,7 +163,7 @@ pub(super) async fn set_settings_meta(
 ) -> Result<()> {
     exec(
         c,
-        "UPDATE scene_drafts SET base_hash = ?, conflict = ? WHERE scene_id = ?",
+        "UPDATE ~.scene_drafts SET base_hash = ?, conflict = ? WHERE scene_id = ?",
         vec![v(base_hash), v(conflict), v(scene_id)],
     )
     .await?;
@@ -173,7 +173,7 @@ pub(super) async fn set_settings_meta(
 pub(super) async fn set_base_revision(c: &mut Conn, scene_id: &str, revision: i64) -> Result<()> {
     exec(
         c,
-        "UPDATE scene_drafts SET base_revision = ? WHERE scene_id = ?",
+        "UPDATE ~.scene_drafts SET base_revision = ? WHERE scene_id = ?",
         vec![v(revision), v(scene_id)],
     )
     .await?;
@@ -184,7 +184,7 @@ pub(super) async fn set_base_revision(c: &mut Conn, scene_id: &str, revision: i6
 pub(super) async fn delete(c: &mut Conn, scene_id: &str) -> Result<u64> {
     exec(
         c,
-        "DELETE FROM scene_drafts WHERE scene_id = ?",
+        "DELETE FROM ~.scene_drafts WHERE scene_id = ?",
         vec![v(scene_id)],
     )
     .await
@@ -195,7 +195,7 @@ pub(super) async fn delete(c: &mut Conn, scene_id: &str) -> Result<u64> {
 pub(super) async fn all_nodes(c: &mut Conn, scene_id: &str) -> Result<Vec<(NodeRow, RowMeta)>> {
     all(
         c,
-        "SELECT * FROM scene_draft_nodes WHERE scene_id = ? ORDER BY create_time, id",
+        "SELECT * FROM ~.scene_draft_nodes WHERE scene_id = ? ORDER BY create_time, id",
         vec![v(scene_id)],
         |r| Ok((rows::node(r)?, rows::row_meta(r)?)),
     )
@@ -205,7 +205,7 @@ pub(super) async fn all_nodes(c: &mut Conn, scene_id: &str) -> Result<Vec<(NodeR
 pub(super) async fn all_edges(c: &mut Conn, scene_id: &str) -> Result<Vec<(EdgeRow, RowMeta)>> {
     all(
         c,
-        "SELECT * FROM scene_draft_edges WHERE scene_id = ? ORDER BY create_time, id",
+        "SELECT * FROM ~.scene_draft_edges WHERE scene_id = ? ORDER BY create_time, id",
         vec![v(scene_id)],
         |r| Ok((rows::edge(r)?, rows::row_meta(r)?)),
     )
@@ -262,7 +262,7 @@ pub(super) async fn delete_row(c: &mut Conn, kind: RowKind, id: &str) -> Result<
 pub(super) async fn put_node(c: &mut Conn, row: &NodeRow, meta: &RowMeta) -> Result<()> {
     exec(
         c,
-        "INSERT INTO scene_draft_nodes (id, \"name\", scene_id, \"type\", plugin_id, plugin_version, config, \
+        "INSERT INTO ~.scene_draft_nodes (id, \"name\", scene_id, \"type\", plugin_id, plugin_version, config, \
              create_time, update_time, base_hash, removed, conflict, ui) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON DUPLICATE KEY UPDATE \"name\" = VALUES(\"name\"), \"type\" = VALUES(\"type\"), \
@@ -294,7 +294,7 @@ pub(super) async fn put_node(c: &mut Conn, row: &NodeRow, meta: &RowMeta) -> Res
 pub(super) async fn put_edge(c: &mut Conn, row: &EdgeRow, meta: &RowMeta) -> Result<()> {
     exec(
         c,
-        "INSERT INTO scene_draft_edges (id, \"name\", scene_id, source_node_id, target_node_id, mapping, \
+        "INSERT INTO ~.scene_draft_edges (id, \"name\", scene_id, source_node_id, target_node_id, mapping, \
              create_time, update_time, base_hash, removed, conflict, ui) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON DUPLICATE KEY UPDATE \"name\" = VALUES(\"name\"), \
@@ -359,7 +359,7 @@ pub(super) async fn replace_uploads(
 pub(super) async fn all_uploads(c: &mut Conn, scene_id: &str) -> Result<Vec<NodeUpload>> {
     all(
         c,
-        "SELECT u.* FROM scene_draft_node_uploads u JOIN scene_draft_nodes n ON n.id = u.node_id \
+        "SELECT u.* FROM ~.scene_draft_node_uploads u JOIN ~.scene_draft_nodes n ON n.id = u.node_id \
          WHERE n.scene_id = ? ORDER BY u.node_id, u.\"name\"",
         vec![v(scene_id)],
         rows::upload,

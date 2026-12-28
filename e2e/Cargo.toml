@@ -25,3 +25,9 @@ flwrs-core = { workspace = true, features = ["postgres", "mysql", "nats", "kafka
 # No doc examples to run: rustdoc would still take seconds per crate.
 doctest = false
 test = false # the tests are in tests/
+
+# A measurement of what the cluster's bookkeeping costs its database, run on
+# request only (see the file).
+[[test]]
+name = "cluster_load"
+test = false

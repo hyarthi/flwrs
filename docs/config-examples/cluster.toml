@@ -39,6 +39,8 @@ secret_file = "/run/secrets/flwrs-cluster"   # the same on every instance (or FL
 labels = { zone = "a" }
 # taints = [{ key = "gpu", effect = "no_schedule" }]   # only scenes tolerating it come here
 # lease_ttl = "15s"; lease_renew_every = "5s"; check_every = "5s"; drain_timeout = "60s"
+# assigner = "avoid"         # or "never": keep the assigner's work off this instance (default "allow")
+# assigner_reserve = 0.2     # while it's the assigner, count at least 20 % of it as used
 
 [cluster.internal]           # UDP and TCP: change notices, plugins passed through
 port = 7402

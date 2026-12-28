@@ -375,6 +375,9 @@ pub(crate) enum Purpose {
     /// Events of a partitioned scene for the slots the answering instance
     /// runs (`director::partition::forward`).
     Events { scene_id: String },
+    /// Push tunnels' events for their sources running on the answering
+    /// instance (`director::tunnel_remote`).
+    Tunnel,
 }
 
 /// A plugin passed through: what the opener knows of it.
@@ -539,6 +542,9 @@ async fn answer(mut stream: TcpStream, hub: &Hub, secret: &[u8], me: &str) -> io
         Purpose::Events { scene_id } => {
             return crate::modules::director::partition::forward::serve(stream, keys, &scene_id)
                 .await;
+        }
+        Purpose::Tunnel => {
+            return crate::modules::director::tunnel_remote::serve(stream, keys).await;
         }
     };
     let initialize = open.initialize()?;

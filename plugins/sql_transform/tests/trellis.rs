@@ -34,7 +34,8 @@ struct Db {
 
 impl Db {
     async fn new() -> Option<Db> {
-        let Some(config) = test_config() else {
+        // (The test files name no pooler.)
+        let Some(config) = test_config().and_then(|c| c.direct()) else {
             eprintln!("FLWRS_TEST_POSTGRES isn't set: skipped");
             return None;
         };
@@ -91,9 +92,12 @@ async fn follows_the_plugin_protocol() {
         .unwrap()
         .replace("${pg}", &db.url)
         .replace("${schema}", &db.schema);
-    let target = target()
-        .with_launch_args(serde_json::from_str(&text).unwrap())
-        .unwrap();
+    let mut args: serde_json::Value = serde_json::from_str(&text).unwrap();
+    // The plugin itself through a pooler, when the tests have one.
+    if let Some(config) = test_config().filter(|c| c.pooler) {
+        args["connection"] = config.test_json();
+    }
+    let target = target().with_launch_args(args).unwrap();
     let results = Audit::new(target).run().await;
     db.drop().await;
     assert!(

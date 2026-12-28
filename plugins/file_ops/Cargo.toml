@@ -27,7 +27,7 @@ path = "src/bin/config.rs"
 
 [dependencies]
 flwrs-plugin = { workspace = true, features = ["cli", "tls"] } # TLS for remote use
-flwrs-plugin-kit = { workspace = true, features = ["storage", "storage-s3", "storage-gcs", "storage-azure"] }
+flwrs-plugin-kit = { workspace = true, features = ["storage", "storage-s3", "storage-gcs", "storage-azure", "binary"] } # binary: bytes or blob references
 flwrs-types.workspace = true # values, dot paths
 pbjson-types.workspace = true # datetimes
 tokio.workspace = true

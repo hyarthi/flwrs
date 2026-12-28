@@ -13,6 +13,7 @@ use std::path::Path;
 /// The codec's settings this plugin fills in itself (or that don't apply
 /// to one record).
 const FILLED: &[&str] = &[
+    "binary_as",
     "mode",
     "input",
     "output",

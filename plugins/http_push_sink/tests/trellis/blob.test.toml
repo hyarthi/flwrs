@@ -1,0 +1,19 @@
+# Data by blob reference (data_blob): read from the hub's blob store and
+# broadcast; an event setting data too is refused for good. The stimulus in
+# tests/trellis.rs reads the channel back with a long poll.
+name = "data from blobs"
+launch_args = "buffered.json"
+
+[[steps]]
+wait_ms = 500
+
+[[steps]]
+send = "payloads/bin-blob.json"
+expect_ack = "ack"
+
+[[steps]]
+send = "payloads/bin-both.json"
+expect_ack = { nack = { retryable = false } }
+
+[[steps]]
+stimulus = true

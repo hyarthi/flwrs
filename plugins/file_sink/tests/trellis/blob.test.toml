@@ -1,0 +1,12 @@
+# Content as blob references, written under `${dir}` (made by
+# tests/trellis.rs, which checks the files afterwards).
+name = "blob references written as files"
+launch_args = "blob.json"
+
+[[steps]]
+send = "payloads/blob_text.json"
+expect_ack = "ack"
+
+[[steps]]
+send = "payloads/blob_bytes.json"
+expect_ack = "ack"

@@ -754,6 +754,8 @@ fn canonical(v: &Value) -> Vec<u8> {
     match v {
         Value::String(s) => s.as_bytes().to_vec(),
         Value::Bytes(b) => b.clone(),
+        // As the SDK keys one: its content (SHA-256 in hex), else its id.
+        Value::Blob(b) => flwrs_plugin::plugin::blob::key(b).into_bytes(),
         Value::Null => vec![],
         v => match integer(v) {
             Some(n) => n.to_string().into_bytes(),

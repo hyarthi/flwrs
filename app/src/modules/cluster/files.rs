@@ -31,6 +31,13 @@ pub(crate) struct SharedFiles {
     fetching: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
+impl SharedFiles {
+    /// The location itself (the blob store keeps blobs in it).
+    pub(crate) fn location(&self) -> Arc<dyn Location> {
+        self.location.clone()
+    }
+}
+
 fn key(stored: &str) -> String {
     format!("{UPLOADS}/{stored}")
 }

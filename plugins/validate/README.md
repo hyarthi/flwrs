@@ -22,6 +22,22 @@ The codec plugin has the same check as a step after decoding (its `validate` set
 
 An event is checked in its JSON form, as edge mappings and the codec write it: integers as numbers, BYTES as base64 text, DATETIME as RFC 3339 text (so `format: date-time` holds), packed arrays as arrays. Fields **without a value are left out**, so an optional property can be missing (`required` still refuses it), and a field of type `"number"` isn't refused for being null.
 
+A `BLOB_REF` field (a reference to bytes in the server's blob store: a file, an image, a document) is checked as its reference, never its bytes, which aren't read: `{"blob": {"id": "…", "size": 1234, "sha256": "…", "content_type": "image/png"}}`, `sha256` (64 hex digits) and `content_type` only when the reference has them. So a schema can limit a file's size or type:
+
+```yaml
+file:
+  type: object
+  required: [blob]
+  properties:
+    blob:
+      type: object
+      properties:
+        size: { maximum: 10485760 }
+        content_type: { enum: [image/png, image/jpeg] }
+```
+
+The configurator can't tell such a property from an ordinary object, so a node with blob fields declares `payload_schema` (the field's type `BLOB_REF`). To check a blob's contents, decode it first (the codec plugin reads blobs).
+
 When the node is typed from the JSON Schema, the fields come in name order, with the types the HTTP and WebSocket sources use for JSON Schema: `integer` is `I64`, `number` `F64`, `string` with `format: date-time` a `DATETIME`, `contentEncoding: base64` `BYTES`, arrays and objects as theirs. A property the schema names but a declared `payload_schema` lacks gets a warning: it's always missing.
 
 ## Example

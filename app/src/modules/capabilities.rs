@@ -194,6 +194,13 @@ pub(crate) fn uploads_changed() {
     }
 }
 
+/// What the config declares changed (cluster mode's labels): the report is
+/// made again.
+#[cfg_attr(not(feature = "cluster"), allow(dead_code, reason = "cluster labels"))]
+pub(crate) fn declarations_changed() {
+    uploads_changed();
+}
+
 /// Runs a package's own probes (from where it's unpacked) on top of this
 /// machine's capabilities: what an install checks the package's targets
 /// against. Problems are warnings: a probe that fails adds nothing.
@@ -593,7 +600,10 @@ fn detect_and_declare(settings: &Settings) -> (Capabilities, BTreeMap<String, St
     let mut declared = settings.declared.clone();
     #[cfg(feature = "cluster")]
     if let Some(rt) = crate::modules::cluster::runtime() {
-        for (k, v) in &rt.settings().labels {
+        let labels = rt
+            .settings()
+            .merged_labels(&crate::modules::cluster::file_labels());
+        for (k, v) in &labels {
             declared
                 .labels
                 .entry(k.clone())

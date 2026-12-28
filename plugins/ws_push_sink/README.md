@@ -4,7 +4,7 @@ A WebSocket server that broadcasts events to connected clients: each client conn
 
 ## Events in
 
-The same as the HTTP push sink: `channel`, `event`, `data` (BYTES), `content_type`.
+The same as the HTTP push sink: `channel`, `event`, `data` (BYTES), `data_blob` (BLOB_REF: the data as a reference to the server's blob store, used instead of `data`; an event setting both is refused for good), `content_type` (empty: a blob's own media type). `data` takes a blob reference too (from an unmapped edge). A blob that can't be read is refused, retryable when the connection to the server is the cause.
 
 ## Settings
 
@@ -50,4 +50,4 @@ Binary 7.9 MB, package 3.0 MB.
 
 ## Tests
 
-`cargo test -p flwrs-ws-push-sink`: frames, the package files, and `tests/trellis.rs` (tokio-tungstenite clients): the audit (`buffered`), `delivered` (a held event refused after the timeout and gone from the ring, one acked once a client got it, one held until a late client came), and `envelope` frames with a 3-event ring: auth (401), a stale id (gap + ring), resuming after an id, a counted gap, binary data as base64, a channel not allowed (404), Origins (403 / allowed).
+`cargo test -p flwrs-ws-push-sink`: frames, the package files, and `tests/trellis.rs` (tokio-tungstenite clients): the audit (`buffered`), `delivered` (a held event refused after the timeout and gone from the ring, one acked once a client got it, one held until a late client came), and `envelope` frames with a 3-event ring: auth (401), a stale id (gap + ring), resuming after an id, a counted gap, binary data as base64, a channel not allowed (404), Origins (403 / allowed); `blob.test.toml`: data from a blob, read back by a client, and an event with both `data` and `data_blob` refused.

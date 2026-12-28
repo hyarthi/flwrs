@@ -39,9 +39,15 @@ pub fn out_schema(settings: &Settings, record: Option<Vec<FieldDefinition>>) -> 
     ];
     match &settings.read {
         Read::Metadata => {}
-        Read::Content { as_text, .. } => fields.push(field(
+        Read::Content {
+            as_text, binary_as, ..
+        } => fields.push(field(
             "content",
-            if *as_text { T::String } else { T::Bytes },
+            if *as_text {
+                T::String
+            } else {
+                binary_as.field_type()
+            },
             "The file's content",
         )),
         Read::Lines { .. } => {

@@ -84,7 +84,7 @@ pub(crate) fn summary(problems: &[String]) -> Option<String> {
 
 /// Whether this server writes the stored checks: a single server, or a
 /// cluster's assigner.
-fn may_check() -> bool {
+pub(super) fn may_check() -> bool {
     !crate::modules::cluster::enabled() || crate::modules::cluster::is_assigner()
 }
 
@@ -316,12 +316,11 @@ impl Service {
     }
 
     /// What every check depends on beyond the scenes and plugins: this
-    /// machine's capabilities, and in a cluster its live members'.
-    fn machines_stamp(&self) -> String {
-        let members = crate::modules::cluster::placement()
-            .map(|p| format!("{:?} {:?}", p.members, p.features))
-            .unwrap_or_default();
-        format!("{:?} {members}", self.plugins.host_capabilities())
+    /// machine's capabilities, and in a cluster the kinds of machine among
+    /// its live members (`kinds`).
+    fn machines_stamp(&self, cluster: Option<&crate::modules::cluster::Placement>) -> String {
+        let members = cluster.map(|p| kinds(p, &self.label_names.lock()));
+        format!("{:?} {members:?}", self.plugins.host_capabilities())
     }
 
     /// Keeps the stored checks up to date (started once at start-up).
@@ -336,11 +335,8 @@ impl Service {
                 scenes.borrow_and_update();
                 plugins.borrow_and_update();
                 if may_check() {
-                    let now = self.machines_stamp();
-                    if now != machines {
-                        machines = now;
-                        full = true;
-                    }
+                    let cluster = crate::modules::cluster::placement();
+                    full |= self.machines_stamp(cluster.as_ref()) != machines;
                     let round = async {
                         let now = self.plugin_stamps().await?;
                         let changed: Vec<String> = match &stamps {
@@ -355,13 +351,16 @@ impl Service {
                         let written = self.recheck_round(full, &changed).await?;
                         Ok::<_, ServiceError>((now, written))
                     };
-                    match round.await {
+                    match crate::modules::cluster::as_assigner(round).await {
                         Ok((now, written)) => {
                             if full {
                                 log::debug!("Scene checks: {written} checks written");
                             }
                             stamps = Some(now);
                             full = false;
+                            // The same machines, by the labels the checks
+                            // just asked for too.
+                            machines = self.machines_stamp(cluster.as_ref());
                         }
                         Err(e) => log::warn!("Scene checks: a round failed: {e}"),
                     }
@@ -382,9 +381,57 @@ impl Service {
     }
 }
 
+/// The kinds of machine among the live members, each once: whether a scene
+/// can run somewhere depends only on them, not on which members or how many
+/// there are, so members that come and go beside others like them recheck
+/// nothing. Labels count only where scenes ask for them (`names`: a pod's
+/// name would make every member a kind of its own). A stored message may so
+/// go on naming a member that left, until the scene's next check.
+fn kinds(
+    cluster: &crate::modules::cluster::Placement,
+    names: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    cluster
+        .members
+        .iter()
+        .map(|(id, caps)| {
+            let mut caps = caps.clone();
+            caps.labels.retain(|name, _| names.contains(name));
+            format!("{caps:?} {:?}", cluster.features.get(id))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn members_alike_are_one_kind() {
+        use flwrs_plugin::package::Capabilities;
+        let cluster = |members: &[(&str, &str)]| crate::modules::cluster::Placement {
+            members: members
+                .iter()
+                .map(|(id, zone)| {
+                    let mut caps = Capabilities::of_platform("linux", "x86_64");
+                    caps.labels.insert("pod".into(), id.to_string());
+                    caps.labels.insert("zone".into(), zone.to_string());
+                    (id.to_string(), caps)
+                })
+                .collect(),
+            features: members
+                .iter()
+                .map(|(id, _)| (id.to_string(), BTreeSet::new()))
+                .collect(),
+        };
+        let names = BTreeSet::from(["zone".to_string()]);
+        let two = kinds(&cluster(&[("a", "1"), ("b", "2")]), &names);
+        assert_eq!(two.len(), 2);
+        let more = cluster(&[("b", "2"), ("c", "1"), ("d", "1")]);
+        assert_eq!(kinds(&more, &names), two);
+        assert_ne!(kinds(&cluster(&[("a", "1")]), &names), two);
+        assert_eq!(kinds(&more, &BTreeSet::new()).len(), 1);
+    }
 
     #[test]
     fn paths_find_what_contains_them_and_what_they_contain() {

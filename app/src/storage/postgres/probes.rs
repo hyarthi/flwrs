@@ -21,7 +21,7 @@ fn probe(r: &Row) -> Result<ProbeRow> {
 pub(super) async fn list(c: &impl Client) -> Result<Vec<ProbeRow>> {
     all(
         c,
-        &format!("SELECT {COLUMNS} FROM probes ORDER BY \"name\""),
+        &format!("SELECT {COLUMNS} FROM ~.probes ORDER BY \"name\""),
         &[],
         probe,
     )
@@ -31,7 +31,7 @@ pub(super) async fn list(c: &impl Client) -> Result<Vec<ProbeRow>> {
 pub(super) async fn get(c: &impl Client, name: &str) -> Result<(ProbeRow, Vec<u8>)> {
     one(
         c,
-        &format!("SELECT {COLUMNS}, content FROM probes WHERE \"name\" = $1"),
+        &format!("SELECT {COLUMNS}, content FROM ~.probes WHERE \"name\" = $1"),
         &[&name],
         |r| Ok((probe(r)?, r.try_get("content")?)),
     )
@@ -44,7 +44,7 @@ pub(super) async fn put(c: &impl Client, p: &NewProbe<'_>) -> Result<ProbeRow> {
     one(
         c,
         &format!(
-            "INSERT INTO probes (\"name\", os, arch, content, sha256, \"size\", create_time, update_time) \
+            "INSERT INTO ~.probes (\"name\", os, arch, content, sha256, \"size\", create_time, update_time) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $7) \
              ON CONFLICT (\"name\") DO UPDATE SET os = $2, arch = $3, content = $4, sha256 = $5, \
                  \"size\" = $6, update_time = $7 \
@@ -57,5 +57,5 @@ pub(super) async fn put(c: &impl Client, p: &NewProbe<'_>) -> Result<ProbeRow> {
 }
 
 pub(super) async fn delete(c: &impl Client, name: &str) -> Result<u64> {
-    exec(c, "DELETE FROM probes WHERE \"name\" = $1", &[&name]).await
+    exec(c, "DELETE FROM ~.probes WHERE \"name\" = $1", &[&name]).await
 }

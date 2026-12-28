@@ -94,6 +94,8 @@ impl FakeHub {
             max_unacked: 16,
             fence: 0,
             max_unacked_bytes: 0,
+            max_event_bytes: 0,
+            blob_fallback: false,
         })
         .await;
     }

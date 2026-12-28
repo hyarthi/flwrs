@@ -165,6 +165,15 @@ fn capabilities_extra(value: Option<&toml::Value>) -> Vec<String> {
     config.resolve().err().unwrap_or_default()
 }
 
+fn blobs_extra(value: Option<&toml::Value>) -> Vec<String> {
+    let Some(Ok(config)) =
+        value.map(|v| v.clone().try_into::<crate::modules::blobs::BlobsConfig>())
+    else {
+        return vec![]; // absent, or reported by `parse`
+    };
+    config.problems()
+}
+
 fn auth_extra(value: Option<&toml::Value>) -> Vec<String> {
     let config: crate::modules::auth::config::AuthConfig = match value {
         None => return vec![],
@@ -412,6 +421,16 @@ pub(crate) fn sections() -> &'static [Section] {
                 schema: schema::<scene::config::ScenesConfig>,
                 parse: parse::<scene::config::ScenesConfig>,
                 extra: none,
+                secrets: &[],
+                locked: &[],
+            },
+            Section {
+                key: "blobs",
+                title: "Blobs",
+                summary: "Events and payload fields too large to send whole: where they're kept, for how long, and whether scenes fall back to them by default.",
+                schema: schema::<crate::modules::blobs::BlobsConfig>,
+                parse: parse::<crate::modules::blobs::BlobsConfig>,
+                extra: blobs_extra,
                 secrets: &[],
                 locked: &[],
             },

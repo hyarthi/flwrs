@@ -12,7 +12,8 @@ fn target() -> Target {
         .with_executable(env!("CARGO_BIN_EXE_flwrs-http-sink"))
 }
 
-/// A tiny HTTP server: `/ok` → 200, `/busy` → 503, anything else → 400.
+/// A tiny HTTP server: `/ok` → 200, `/busy` → 503, `/body` → 200 when the
+/// body is `from a blob`, anything else → 400.
 async fn mock_server() -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -28,8 +29,26 @@ async fn mock_server() -> u16 {
                         Ok(n) => request.extend_from_slice(&buf[..n]),
                     }
                 }
-                let line = String::from_utf8_lossy(&request);
-                let status = if line.starts_with("POST /ok ") {
+                let head_end = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let line = String::from_utf8_lossy(&request[..head_end]).to_string();
+                let length = line
+                    .lines()
+                    .find_map(|l| {
+                        let (name, value) = l.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                let mut body = request[head_end..].to_vec();
+                while body.len() < length {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => body.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let status = if line.starts_with("POST /ok ")
+                    || (line.starts_with("POST /body ") && body == b"from a blob")
+                {
                     "200 OK"
                 } else if line.starts_with("POST /busy ") {
                     "503 Service Unavailable"
@@ -60,6 +79,20 @@ async fn acks_and_nacks_by_http_outcome() {
     let port = mock_server().await;
     let mut tester = Tester::new(target()).var("mock", port.to_string());
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/trellis/delivery.test.toml");
+    let result = tester.run_file(&file).await;
+    assert_eq!(
+        result.outcome,
+        Outcome::Pass,
+        "{}",
+        flwrs_trellis::testing::report(std::slice::from_ref(&result))
+    );
+}
+
+#[tokio::test]
+async fn sends_bodies_from_blobs() {
+    let port = mock_server().await;
+    let mut tester = Tester::new(target()).var("mock", port.to_string());
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/trellis/blob.test.toml");
     let result = tester.run_file(&file).await;
     assert_eq!(
         result.outcome,

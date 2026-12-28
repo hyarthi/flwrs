@@ -5,6 +5,7 @@ pub(crate) const URL_KEY: &str = "url";
 pub(crate) const METHOD_KEY: &str = "method";
 pub(crate) const HEADERS_KEY: &str = "headers";
 pub(crate) const BODY_KEY: &str = "body";
+pub(crate) const BODY_BLOB_KEY: &str = "body_blob";
 
 pub(crate) fn build_schema() -> SchemaDefinition {
     SchemaDefinition::new().with_fields(vec![
@@ -31,5 +32,11 @@ pub(crate) fn build_schema() -> SchemaDefinition {
             .with_key(BODY_KEY.into())
             .with_description("HTTP body".into())
             .with_type(FieldType::Bytes),
+        FieldDefinition::new()
+            .with_key(BODY_BLOB_KEY.into())
+            .with_description(
+                "HTTP body as a blob reference, used instead of body (not with it)".into(),
+            )
+            .with_type(FieldType::BlobRef),
     ])
 }

@@ -85,6 +85,11 @@ pub struct PostgresStore {
     /// Where to connect: a URL (`postgres://user@host:5432/database`) or
     /// libpq's `key=value` form. A password may be in it, or below.
     pub url: String,
+    /// The server itself, when `url` goes through a pooler (PgBouncer in
+    /// transaction mode, 1.21 or newer): what needs a session of its own
+    /// (migrations) connects here. Same form, password and TLS as `url`.
+    #[serde(default)]
+    pub direct_url: Option<String>,
     /// The password, unless the URL has it (or `password_file`).
     #[serde(default)]
     pub password: Option<String>,
@@ -108,7 +113,8 @@ pub struct PostgresStore {
     #[serde(default)]
     #[schema(value_type = Option<String>)]
     pub client_key: Option<PathBuf>,
-    /// Connections per feature using the store (the main DB, the queues).
+    /// The most connections this server opens to the store, shared by every
+    /// feature using it (the main DB, the queues, …). At least 2.
     #[serde(default = "PostgresStore::default_max_connections")]
     pub max_connections: usize,
     /// How long to wait for a connection to open.
@@ -118,7 +124,7 @@ pub struct PostgresStore {
 
 impl PostgresStore {
     fn default_max_connections() -> usize {
-        10
+        20
     }
 
     fn default_connect_timeout_ms() -> u64 {
@@ -129,6 +135,7 @@ impl PostgresStore {
     pub fn at(url: &str) -> Self {
         Self {
             url: url.to_string(),
+            direct_url: None,
             password: None,
             password_file: None,
             tls: PostgresTls::default(),
@@ -149,8 +156,13 @@ impl PostgresStore {
 #[serde(deny_unknown_fields)]
 pub struct MysqlStore {
     /// Where to connect: `mysql://user@host:3306`. A password may be in it,
-    /// or below; a database in it is only where the connection starts.
+    /// or below; a database in it isn't used.
     pub url: String,
+    /// The server itself, when `url` goes through a pooler (ProxySQL): what
+    /// needs a session of its own (migrations, named locks) connects here.
+    /// Same form, password and TLS as `url`.
+    #[serde(default)]
+    pub direct_url: Option<String>,
     /// The password, unless the URL has it (or `password_file`).
     #[serde(default)]
     pub password: Option<String>,
@@ -174,7 +186,8 @@ pub struct MysqlStore {
     #[serde(default)]
     #[schema(value_type = Option<String>)]
     pub client_key: Option<PathBuf>,
-    /// Connections per feature using the store (the main DB, the queues).
+    /// The most connections this server opens to the store, shared by every
+    /// feature using it (the main DB, the queues, …). At least 2.
     #[serde(default = "PostgresStore::default_max_connections")]
     pub max_connections: usize,
     /// How long to wait for a connection to open.
@@ -187,6 +200,7 @@ impl MysqlStore {
     pub fn at(url: &str) -> Self {
         Self {
             url: url.to_string(),
+            direct_url: None,
             password: None,
             password_file: None,
             tls: PostgresTls::default(),

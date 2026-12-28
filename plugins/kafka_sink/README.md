@@ -16,10 +16,18 @@ Foundation. This plugin isn't endorsed by it.
 | `partition` | I32 | Null: by the key's hash (spread without a key) |
 | `headers` | ARRAY of `{key, value}` | In order; a key may repeat; a value may be null |
 | `timestamp` | DATETIME | Null: when it's sent |
-| `value` | BYTES (STRING with `value_as_text`), or a typed record with a codec | Null: a tombstone |
+| `value` | BYTES (STRING with `value_as_text`, BLOB_REF with `binary_as: blob`), or a typed record with a codec | Null: a tombstone |
 
 With a `codec`, `value` is a record the codec encodes. The configurator
 works out the node's in schema from the settings.
+
+**Blobs.** With `binary_as: blob` (default `bytes`; not with
+`value_as_text` or a codec), `value` is declared a blob reference
+(`BLOB_REF`): large values stay in the server's blob store until the sink
+reads them. Whatever it declares, a value that comes as a blob reference is
+read from the hub and written as the record's bytes (a null value is still a
+tombstone). A read that may work later is NACKed retryably, a blob the hub no
+longer has for good; the brokers' size limit applies as to any value.
 
 ## Settings
 
@@ -55,7 +63,8 @@ runs on several instances): a restarted node's producer fences its previous
 one, whose open transaction is aborted. Consumers reading `read_committed`
 (the Kafka source's default) see the records once committed.
 
-**Values:** `key_as_text`, `value_as_text`, and `codec`: the
+**Values:** `key_as_text`, `value_as_text`, `binary_as` (`bytes` or
+`blob`: how `value` is declared without a codec), and `codec`: the
 [codec plugin](../codec/README.md)'s settings for encoding each value:
 `format` (`json`, `yaml`, `msgpack`, `csv`, `xml`, `avro`, `protobuf`), its
 options (`csv`, `xml`, `avro`, `protobuf`, `registry` for the Confluent

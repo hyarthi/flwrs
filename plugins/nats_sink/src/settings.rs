@@ -6,6 +6,7 @@ use clap::Parser;
 use flwrs_plugin::cli::{Bootstrap, read_json};
 use flwrs_plugin::schema::payload::SchemaDefinition;
 use flwrs_plugin::schema::rules;
+use flwrs_plugin_kit::binary::BinaryAs;
 use flwrs_plugin_kit::nats::async_nats::HeaderMap;
 use flwrs_plugin_kit::nats::codec::{CodecArgs, CodecUploads};
 use flwrs_plugin_kit::nats::subject::{self, Allowed};
@@ -67,6 +68,9 @@ pub struct Args {
     /// Without a codec: data is text (STRING) instead of bytes
     #[arg(long)]
     pub as_text: bool,
+    /// bytes, or blob: data is declared a blob reference (without a codec)
+    #[arg(long, default_value = "bytes")]
+    pub binary_as: String,
     /// Events handled at once
     #[arg(long, default_value_t = 64)]
     pub max_in_flight: u32,
@@ -91,6 +95,7 @@ impl Args {
         out.insert("request_timeout_ms".into(), json!(self.request_timeout_ms));
         out.insert("fire_and_forget".into(), json!(self.fire_and_forget));
         out.insert("as_text".into(), json!(self.as_text));
+        out.insert("binary_as".into(), json!(self.binary_as));
         out.insert("max_in_flight".into(), json!(self.max_in_flight));
         for (key, value) in [
             ("subject", &self.subject),
@@ -198,6 +203,8 @@ struct Own {
     fire_and_forget: bool,
     #[serde(default)]
     as_text: bool,
+    #[serde(default)]
+    binary_as: BinaryAs,
     #[serde(default = "default_in_flight")]
     max_in_flight: u32,
     codec: Option<Json>,
@@ -231,6 +238,9 @@ pub struct Settings {
     /// publish, reply: wait for the server.
     pub flush: bool,
     pub as_text: bool,
+    /// How data is declared without a codec (`blob`: a reference). Either
+    /// is taken at run time.
+    pub binary_as: BinaryAs,
     pub max_in_flight: usize,
     pub codec: Option<Json>,
     pub uploads: CodecUploads,
@@ -363,6 +373,16 @@ impl Form {
         if o.codec.is_some() && o.as_text {
             problems.push("as_text: without a codec (the codec has its own)".into());
         }
+        if o.binary_as == BinaryAs::Blob {
+            if o.codec.is_some() {
+                problems.push(
+                    "binary_as: blob is for data without a codec (the codec encodes a record)"
+                        .into(),
+                );
+            } else if o.as_text {
+                problems.push("as_text and binary_as blob: data is one or the other".into());
+            }
+        }
         if o.codec.is_none() {
             problems.extend(self.uploads.unused());
         }
@@ -395,6 +415,7 @@ impl Form {
                 request_timeout: Duration::from_millis(o.request_timeout_ms),
                 flush: !o.fire_and_forget,
                 as_text: o.as_text,
+                binary_as: o.binary_as,
                 max_in_flight: o.max_in_flight as usize,
                 codec: o.codec,
                 uploads: self.uploads,
@@ -424,6 +445,16 @@ mod tests {
         assert_eq!(s.operation, Operation::Update);
         check(json!({"url": "nats://a", "mode": "request", "request_timeout_ms": 100})).unwrap();
         check(json!({"url": "nats://a", "mode": "reply", "fire_and_forget": true})).unwrap();
+        let s =
+            check(json!({"url": "nats://a", "mode": "object", "bucket": "b", "binary_as": "blob"}))
+                .unwrap();
+        assert_eq!(s.binary_as, BinaryAs::Blob);
+        let e =
+            check(json!({"url": "nats://a", "binary_as": "blob", "as_text": true})).unwrap_err();
+        assert!(e.iter().any(|p| p.contains("one or the other")), "{e:?}");
+        let e = check(json!({"url": "nats://a", "binary_as": "blob", "codec": {"format": "json"}}))
+            .unwrap_err();
+        assert!(e.iter().any(|p| p.contains("without a codec")), "{e:?}");
     }
 
     #[test]

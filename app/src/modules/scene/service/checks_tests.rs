@@ -252,6 +252,63 @@ async fn problems_and_states_need_attention() {
         (counts.running, counts.failed, counts.not_running),
         (1, 0, 2)
     );
+    // Unchanged rows aren't written again, and a row removed behind its
+    // back (another instance took the scene, then stopped it) comes back
+    // only with a refresh.
+    let remove = || async {
+        f.service
+            .conn()
+            .await
+            .unwrap()
+            .delete_state(&ok.id, "")
+            .await
+            .unwrap();
+    };
+    remove().await;
+    let running = || async { f.service.state_counts().await.unwrap().running };
+    f.service
+        .report_states(&[summary(&ok.id, SceneState::Running, 2)], &mut last, false)
+        .await
+        .unwrap();
+    assert_eq!(running().await, 0, "not written: unchanged");
+    f.service
+        .report_states(&[summary(&ok.id, SceneState::Running, 2)], &mut last, true)
+        .await
+        .unwrap();
+    assert_eq!(running().await, 1, "a refresh repairs it");
+    // In a cluster a row is one live instance's: another doesn't take it,
+    // unless its instance is gone.
+    {
+        let mut conn = f.service.conn().await.unwrap();
+        let row = |instance: &str| crate::storage::StateRow {
+            scene_id: ok.id.clone(),
+            instance_id: instance.into(),
+            state: "RUNNING".into(),
+            level: None,
+            reason: None,
+        };
+        let both = Some(vec!["a".to_string(), "b".to_string()]);
+        assert!(
+            conn.put_state(&row("b"), both.clone()).await.unwrap(),
+            "taken over: \"\" isn't live"
+        );
+        assert!(
+            !conn.put_state(&row("a"), both.clone()).await.unwrap(),
+            "b's, b live"
+        );
+        assert!(conn.put_state(&row("b"), both).await.unwrap(), "its own");
+        assert!(
+            conn.put_state(&row("a"), Some(vec!["a".to_string()]))
+                .await
+                .unwrap(),
+            "b's, b gone"
+        );
+        assert_eq!(conn.states_of("a").await.unwrap().len(), 1);
+        assert!(
+            conn.put_state(&row(""), None).await.unwrap(),
+            "a single server's"
+        );
+    }
     // Deleting a scene takes its rows with it.
     f.service.delete_scene(&broken.id).await.unwrap();
     let (_, total) = f

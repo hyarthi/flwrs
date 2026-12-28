@@ -21,9 +21,16 @@ pub struct Settings {
     pub max_payload_bytes: u32,
     pub text_search: TextSearch,
     pub log_events: bool,
+    /// Blob references' contents kept with the event (else the reference
+    /// alone).
+    pub keep_blobs: bool,
     /// The node's payload schema (empty: whatever arrives).
     pub in_schema: SchemaDefinition,
 }
+
+/// The environment variable `keep_blobs` comes in (`true` / `false`; unset:
+/// true). A flag can't say false: an unset boolean setting means its default.
+pub const KEEP_BLOBS_ENV: &str = "KEEP_BLOBS";
 
 /// The shortest file period.
 const MIN_PARTITION_MS: i64 = 60_000;
@@ -60,6 +67,14 @@ impl Settings {
                 }
             },
         };
+        let keep_blobs = match std::env::var(KEEP_BLOBS_ENV).ok().as_deref() {
+            None | Some("" | "true") => true,
+            Some("false") => false,
+            Some(other) => {
+                problems.push(format!("{KEEP_BLOBS_ENV}: true or false, not {other:?}"));
+                true
+            }
+        };
         if !problems.is_empty() {
             return Err(problems);
         }
@@ -72,6 +87,7 @@ impl Settings {
             max_payload_bytes: args.max_payload_bytes,
             text_search: args.text_search,
             log_events: args.log_events,
+            keep_blobs,
             in_schema,
         })
     }

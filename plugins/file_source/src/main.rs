@@ -210,6 +210,15 @@ mod package_tests {
         assert_eq!(from_schema, from_cli);
     }
 
+    /// `binary_as` is the kit's setting.
+    #[test]
+    fn binary_as_is_the_kits() {
+        assert_eq!(
+            json("schema/launch_args.json")["properties"]["binary_as"],
+            flwrs_plugin_kit::binary::BinaryAs::schema_property()
+        );
+    }
+
     /// Settings the schema accepts are parsed back by the plugin, and the
     /// test settings fit the schema.
     #[test]
@@ -220,7 +229,9 @@ mod package_tests {
         let manifest: Manifest = serde_json::from_value(json("manifest.json")).unwrap();
         let schema = json("schema/launch_args.json");
         let validator = jsonschema::validator_for(&schema).unwrap();
-        for file in ["audit", "records", "lines", "sample", "unknown", "s3"] {
+        for file in [
+            "audit", "records", "lines", "sample", "unknown", "s3", "blob",
+        ] {
             let args = json(&format!("tests/trellis/{file}.json"));
             assert!(
                 validator.is_valid(&args),

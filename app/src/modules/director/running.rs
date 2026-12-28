@@ -426,6 +426,24 @@ impl Plan {
                     ),
                 }
             }
+            if !mappings.contains_key(&edge.id) {
+                // Unmapped: references the target doesn't declare converted.
+                let schema = |id: &str, out: bool| {
+                    specs.iter().find(|s| s.node_id == id).and_then(|s| {
+                        if out {
+                            s.out_schema.as_ref()
+                        } else {
+                            s.in_schema.as_ref()
+                        }
+                    })
+                };
+                if let Some(pass) = mapping::blob_pass(Schemas {
+                    source: schema(&edge.source_node_id, true),
+                    target: schema(&edge.target_node_id, false),
+                }) {
+                    mappings.insert(edge.id.clone(), pass);
+                }
+            }
         }
         let node_ids: Vec<&str> = snapshot.nodes.iter().map(|n| n.id.as_str()).collect();
         let pairs: Vec<(&str, &str)> = snapshot
@@ -504,6 +522,12 @@ impl Plan {
                     when_full,
                     block_timeout: spec.queue.block_timeout,
                     max_evictions: spec.queue.max_evictions,
+                    blob_over: (spec.blob_fallback && crate::modules::blobs::get().is_some()).then(
+                        || {
+                            let hub = crate::modules::hub::max_event_bytes().unwrap_or(usize::MAX);
+                            spec.max_event_bytes.map_or(hub, |n| n.min(hub))
+                        },
+                    ),
                 });
                 let key = NodeKey {
                     plugin_id: plugin.id.clone(),
@@ -2348,7 +2372,7 @@ async fn route(mut r: Router) {
                 commits.retain(|c| !c.is_finished());
                 r.emitted.fetch_add(1, Ordering::Relaxed);
                 r.emitted_bytes.fetch_add(relayed.size as u64, Ordering::Relaxed);
-                let routing = route_event(&r, &logs, relayed.event, relayed.size).await;
+                let routing = route_event(&r, &logs, relayed.event, relayed.size, false).await;
                 commits.push(tokio::spawn(async move {
                     // Dropped by a target's policy or over the hop limit is
                     // still done with; only a failed store (here or on
@@ -2361,7 +2385,7 @@ async fn route(mut r: Router) {
             Some(injected) = r.injects.recv() => {
                 commits.retain(|c| !c.is_finished());
                 r.injected.fetch_add(1, Ordering::Relaxed);
-                let routing = route_event(&r, &logs, injected.event, injected.size).await;
+                let routing = route_event(&r, &logs, injected.event, injected.size, true).await;
                 commits.push(tokio::spawn(report_injected(routing, injected.report)));
                 continue;
             }
@@ -2377,7 +2401,7 @@ async fn route(mut r: Router) {
             } => {
                 r.emitted.fetch_add(1, Ordering::Relaxed);
                 r.emitted_bytes.fetch_add(size as u64, Ordering::Relaxed);
-                let routing = route_event(&r, &logs, event, size).await;
+                let routing = route_event(&r, &logs, event, size, true).await;
                 if routing.settled() {
                     r.producer.routed(conn_id, seq, routing.outcome).await;
                 } else {
@@ -2459,8 +2483,16 @@ async fn recv_relayed(relays: &mut Option<mpsc::Receiver<Relayed>>) -> Option<Re
 }
 
 /// Routes one event; returns what to tell the producer, and the commits of
-/// durable targets to wait for first.
-async fn route_event(r: &Router, logs: &RouteLogs, event: DataEvent, size: usize) -> Routing {
+/// durable targets to wait for first. `owned`: a blob event's blob is the
+/// router's to hand on or delete (a producer's; not a relayed event's, which
+/// its own queue entry or log keeps).
+async fn route_event(
+    r: &Router,
+    logs: &RouteLogs,
+    event: DataEvent,
+    size: usize,
+    owned: bool,
+) -> Routing {
     // One table per event: the one in effect now (a reload swaps it).
     let routes = r.routes.borrow().clone();
     // A transform's output carries its input's metadata (attached by the hub).
@@ -2518,8 +2550,21 @@ async fn route_event(r: &Router, logs: &RouteLogs, event: DataEvent, size: usize
             counts: RouteCounts::default(),
         };
     }
-    // Decoded only if an edge maps it, or its key is read.
+    // Decoded only if an edge maps it, or its key is read. A blob event's
+    // payload is fetched first, if anything needs it.
     let mut decoded: Option<Result<PluginPayload, String>> = None;
+    if event.blob
+        && ((meta.partition_hash.is_none()
+            && !matches!(*routes.key, crate::modules::slots::KeySource::None))
+            || routes
+                .targets
+                .iter()
+                .any(|t| t.mapping.is_some() || t.key.is_some()))
+    {
+        decoded = Some(event.payload_of().await);
+    }
+    // Whether the input's blob went to a target (else it's deleted after).
+    let mut blob_taken = !(event.blob && owned);
     // A partitioned scene: the event's slot, from its trace's key or its
     // producer's; one another host runs is forwarded there.
     let mut forward_to: Option<u32> = None;
@@ -2548,6 +2593,8 @@ async fn route_event(r: &Router, logs: &RouteLogs, event: DataEvent, size: usize
     }
     let mut parts: Vec<Part> = vec![];
     let (mut accepted, mut dropped, mut failed, mut filtered) = (0usize, 0usize, 0usize, 0usize);
+    // Drops for size: the event would never fit there, so it's not sent again.
+    let mut dropped_for_size = 0usize;
     let mut tickets = vec![];
     for target in &routes.targets {
         // A keyed node's own key, read from what it gets (as mapped).
@@ -2561,12 +2608,51 @@ async fn route_event(r: &Router, logs: &RouteLogs, event: DataEvent, size: usize
                         rekeyed = key_of(k, payload, &meta, &r.tag, &logs.key);
                     }
                 }
-                (event.body.clone(), size)
+                if event.blob && blob_taken {
+                    // The blob went to another target already (or isn't
+                    // ours): this one gets a copy of its own.
+                    match crate::modules::blobs::own_copy(&event).await {
+                        Ok(copy) => {
+                            let n = copy.size();
+                            (copy.body, n)
+                        }
+                        Err(err) => {
+                            failed += 1;
+                            if logs.mapping.allow() {
+                                log::warn!(
+                                    "{} couldn't copy a blob event for node {}, skipped: {err}",
+                                    r.tag,
+                                    target.node_id
+                                );
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    blob_taken = true;
+                    (event.body.clone(), size)
+                }
             }
             Some(mapping) => {
                 let input =
                     decoded.get_or_insert_with(|| event.payload().map_err(|e| e.to_string()));
                 let mapped = match input {
+                    // References to turn into bytes (or back): on a blocking
+                    // thread, where the store can be waited on.
+                    Ok(input) if mapping.uses_blobs() => {
+                        match crate::modules::blobs::BlockingIo::new() {
+                            Some(io) => {
+                                let (mapping, input, meta) =
+                                    (mapping.clone(), input.clone(), meta.clone());
+                                tokio::task::spawn_blocking(move || {
+                                    mapping.apply_with_blobs(&input, Some(&meta), &io)
+                                })
+                                .await
+                                .unwrap_or_else(|e| Err(format!("the mapping failed: {e}")))
+                            }
+                            None => mapping.apply(input, Some(&meta)),
+                        }
+                    }
                     Ok(input) => mapping.apply(input, Some(&meta)).map_err(|e| e.to_string()),
                     Err(err) => Err(format!("undecodable event: {err}")),
                 };
@@ -2628,6 +2714,7 @@ async fn route_event(r: &Router, logs: &RouteLogs, event: DataEvent, size: usize
             body,
             metadata: Some(metadata),
             attempt: 1,
+            blob: event.blob && target.mapping.is_none(),
         };
         if forward_to.is_some() {
             accepted += 1;
@@ -2654,6 +2741,7 @@ async fn route_event(r: &Router, logs: &RouteLogs, event: DataEvent, size: usize
             Pushed::Queued => accepted += 1,
             Pushed::Dropped(reason) => {
                 dropped += 1;
+                dropped_for_size += usize::from(reason.is_size());
                 if reason != DropReason::Closed
                     && let Some(event) = kept
                 {
@@ -2668,7 +2756,16 @@ async fn route_event(r: &Router, logs: &RouteLogs, event: DataEvent, size: usize
                     failure.event = Some(event);
                     r.catchers.report(failure);
                 }
-                if reason == DropReason::Oversized {
+                if reason == DropReason::TooLargeForStore {
+                    if logs.oversized.allow() {
+                        log::warn!(
+                            "{} dropped an event of {} bytes for node {}: larger than its queue's store takes (a broker's message limit)",
+                            r.tag,
+                            size,
+                            target.node_id
+                        );
+                    }
+                } else if reason == DropReason::Oversized {
                     if logs.oversized.allow() {
                         log::warn!(
                             "{} dropped an event of {} bytes for node {}: larger than the hub's memory limit ([hub] max_inflight_bytes)",
@@ -2687,10 +2784,14 @@ async fn route_event(r: &Router, logs: &RouteLogs, event: DataEvent, size: usize
             }
         }
     }
+    if !blob_taken {
+        // No target took the producer's blob as it is (mapped, filtered).
+        crate::modules::blobs::release(&event);
+    }
     let outcome = if dropped > 0 {
         Routed::Rejected {
             reason: format!("dropped by {dropped} of {} targets", routes.targets.len()),
-            retry: true,
+            retry: dropped_for_size < dropped,
         }
     } else if failed > 0 && accepted == 0 {
         Routed::Rejected {
@@ -2889,7 +2990,15 @@ async fn send(d: &mut Deliverer, flight: &mut InFlight, item: Queued, dead_log: 
             d.queue.requeue(item);
             let _ = tokio::time::timeout(Duration::from_millis(100), d.status.changed()).await;
         }
-        Err(err) => log::error!("{} couldn't deliver an event: {err}", d.tag),
+        // It can never go to this plugin (a blob event, a plugin without
+        // BLOB_REF): a dead letter at once.
+        Err(err) => {
+            if dead_log.allow() {
+                log::warn!("{} couldn't deliver an event: {err}", d.tag);
+            }
+            report_dead_letter(d, &item, err.to_string());
+            d.queue.dead_letter(item);
+        }
     }
 }
 

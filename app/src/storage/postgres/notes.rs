@@ -28,7 +28,7 @@ pub(super) async fn upload_hashes(
 pub(super) async fn clear_run_notes(c: &impl Client, node_id: &str, key: &str) -> Result<()> {
     exec(
         c,
-        "DELETE FROM scene_node_configure_warnings WHERE node_id = $1 AND args_key = $2",
+        "DELETE FROM ~.scene_node_configure_warnings WHERE node_id = $1 AND args_key = $2",
         &[&node_id, &key],
     )
     .await?;
@@ -44,7 +44,7 @@ pub(super) async fn put_run_warnings(
 ) -> Result<()> {
     exec(
         c,
-        "INSERT INTO scene_node_configure_warnings (node_id, args_key, warnings, run_time) \
+        "INSERT INTO ~.scene_node_configure_warnings (node_id, args_key, warnings, run_time) \
          VALUES ($1, $2, $3, $4) \
          ON CONFLICT (node_id, args_key) DO UPDATE SET warnings = excluded.warnings, \
              errors = '[]', run_time = excluded.run_time",
@@ -63,7 +63,7 @@ pub(super) async fn put_run_refusal(
 ) -> Result<()> {
     exec(
         c,
-        "INSERT INTO scene_node_configure_warnings (node_id, args_key, warnings, errors, run_time) \
+        "INSERT INTO ~.scene_node_configure_warnings (node_id, args_key, warnings, errors, run_time) \
          VALUES ($1, $2, '[]', $3, $4) \
          ON CONFLICT (node_id, args_key) DO UPDATE SET warnings = '[]', \
              errors = excluded.errors, run_time = excluded.run_time",
@@ -77,8 +77,8 @@ pub(super) async fn put_run_refusal(
 pub(super) async fn keep_recent_runs(c: &impl Client, node_id: &str, runs: i64) -> Result<()> {
     exec(
         c,
-        "DELETE FROM scene_node_configure_warnings WHERE node_id = $1 AND args_key NOT IN \
-         (SELECT args_key FROM scene_node_configure_warnings WHERE node_id = $1 \
+        "DELETE FROM ~.scene_node_configure_warnings WHERE node_id = $1 AND args_key NOT IN \
+         (SELECT args_key FROM ~.scene_node_configure_warnings WHERE node_id = $1 \
           ORDER BY run_time DESC LIMIT $2)",
         &[&node_id, &runs],
     )
@@ -94,7 +94,7 @@ pub(super) async fn run_notes(
 ) -> Result<Option<RunNotes>> {
     opt(
         c,
-        "SELECT warnings, errors, run_time FROM scene_node_configure_warnings \
+        "SELECT warnings, errors, run_time FROM ~.scene_node_configure_warnings \
          WHERE node_id = $1 AND args_key = $2",
         &[&node_id, &key],
         |r| {
@@ -114,8 +114,8 @@ pub(super) async fn run_notes(
 pub(super) async fn forget_run_notes(c: &impl Client) -> Result<()> {
     exec(
         c,
-        "DELETE FROM scene_node_configure_warnings WHERE node_id NOT IN \
-         (SELECT id FROM scene_nodes UNION SELECT id FROM scene_draft_nodes)",
+        "DELETE FROM ~.scene_node_configure_warnings WHERE node_id NOT IN \
+         (SELECT id FROM ~.scene_nodes UNION SELECT id FROM ~.scene_draft_nodes)",
         &[],
     )
     .await?;

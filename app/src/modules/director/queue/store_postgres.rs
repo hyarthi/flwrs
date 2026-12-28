@@ -40,8 +40,8 @@ use super::store::{
 use crate::modules::director::config::QueueTables;
 use crate::modules::hub::wire::DataEvent;
 use async_trait::async_trait;
-use flwrs_core::postgres::deadpool_postgres::{GenericClient, Pool};
 use flwrs_core::postgres::tokio_postgres::types::ToSql;
+use flwrs_core::postgres::{GenericClient, Pool};
 use flwrs_core::store::{PostgresStore, StoreError};
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -49,8 +49,8 @@ use tokio::sync::OnceCell;
 
 /// The registry (and the sequence), whatever the layout.
 const REGISTRY: &str = "
-CREATE SEQUENCE IF NOT EXISTS queue_seq;
-CREATE TABLE IF NOT EXISTS queues (
+CREATE SEQUENCE IF NOT EXISTS ~.queue_seq;
+CREATE TABLE IF NOT EXISTS ~.queues (
     id         BIGINT  GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     store      TEXT    NOT NULL,
     scene_id   TEXT    NOT NULL,
@@ -58,11 +58,11 @@ CREATE TABLE IF NOT EXISTS queues (
     durable    BOOLEAN NOT NULL,
     layout     TEXT    NOT NULL DEFAULT 'shared' CHECK (layout IN ('shared', 'per_queue'))
 );
-ALTER TABLE queues ADD COLUMN IF NOT EXISTS layout TEXT NOT NULL DEFAULT 'shared'
+ALTER TABLE ~.queues ADD COLUMN IF NOT EXISTS layout TEXT NOT NULL DEFAULT 'shared'
     CHECK (layout IN ('shared', 'per_queue'));
-ALTER TABLE queues ADD COLUMN IF NOT EXISTS owner TEXT;
-CREATE INDEX IF NOT EXISTS queues__node_idx ON queues (store, scene_id, node_id);
-CREATE TABLE IF NOT EXISTS pull_queues (
+ALTER TABLE ~.queues ADD COLUMN IF NOT EXISTS owner TEXT;
+CREATE INDEX IF NOT EXISTS queues__node_idx ON ~.queues (store, scene_id, node_id);
+CREATE TABLE IF NOT EXISTS ~.pull_queues (
     id       BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     store    TEXT   NOT NULL,
     scene_id TEXT   NOT NULL,
@@ -70,20 +70,26 @@ CREATE TABLE IF NOT EXISTS pull_queues (
     layout   TEXT   NOT NULL CHECK (layout IN ('shared', 'per_queue')),
     UNIQUE (store, scene_id, node_id)
 );
-CREATE TABLE IF NOT EXISTS pull_fences (
-    queue_id BIGINT  NOT NULL REFERENCES pull_queues (id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS ~.pull_fences (
+    queue_id BIGINT  NOT NULL REFERENCES ~.pull_queues (id) ON DELETE CASCADE,
     part     INTEGER NOT NULL,
     epoch    BIGINT  NOT NULL,
     PRIMARY KEY (queue_id, part)
 );
-CREATE TABLE IF NOT EXISTS pull_readers (
-    queue_id BIGINT NOT NULL REFERENCES pull_queues (id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS ~.pull_readers (
+    queue_id BIGINT NOT NULL REFERENCES ~.pull_queues (id) ON DELETE CASCADE,
     reader      TEXT        NOT NULL,
     seq         BIGINT      NOT NULL,
     update_time TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (queue_id, reader)
 );
-CREATE TABLE IF NOT EXISTS slot_fences (
+CREATE TABLE IF NOT EXISTS ~.pull_depths (
+    queue_id   BIGINT      NOT NULL PRIMARY KEY REFERENCES ~.pull_queues (id) ON DELETE CASCADE,
+    events     BIGINT      NOT NULL DEFAULT 0,
+    bytes      BIGINT      NOT NULL DEFAULT 0,
+    count_time TIMESTAMPTZ NOT NULL DEFAULT '1970-01-01T00:00:00Z'
+);
+CREATE TABLE IF NOT EXISTS ~.slot_fences (
     store    TEXT    NOT NULL,
     scene_id TEXT    NOT NULL,
     slot     INTEGER NOT NULL,
@@ -95,9 +101,9 @@ CREATE TABLE IF NOT EXISTS slot_fences (
 /// The shared layout's tables: what a role without the right to create
 /// tables needs made for it beforehand (with [`REGISTRY`]).
 pub(crate) const SHARED_TABLES: &str = "
-CREATE TABLE IF NOT EXISTS durable_events (
-    queue_id     BIGINT  NOT NULL REFERENCES queues (id) ON DELETE CASCADE,
-    seq          BIGINT  NOT NULL DEFAULT nextval('queue_seq'),
+CREATE TABLE IF NOT EXISTS ~.durable_events (
+    queue_id     BIGINT  NOT NULL REFERENCES ~.queues (id) ON DELETE CASCADE,
+    seq          BIGINT  NOT NULL DEFAULT nextval('~.queue_seq'),
     enqueue_time BIGINT  NOT NULL,
     size         BIGINT  NOT NULL,
     header       BYTEA   NOT NULL,
@@ -105,9 +111,9 @@ CREATE TABLE IF NOT EXISTS durable_events (
     slot         INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (queue_id, seq)
 );
-CREATE UNLOGGED TABLE IF NOT EXISTS spill_events (
+CREATE UNLOGGED TABLE IF NOT EXISTS ~.spill_events (
     queue_id     BIGINT  NOT NULL,
-    seq          BIGINT  NOT NULL DEFAULT nextval('queue_seq'),
+    seq          BIGINT  NOT NULL DEFAULT nextval('~.queue_seq'),
     enqueue_time BIGINT  NOT NULL,
     size         BIGINT  NOT NULL,
     header       BYTEA   NOT NULL,
@@ -115,11 +121,11 @@ CREATE UNLOGGED TABLE IF NOT EXISTS spill_events (
     slot         INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (queue_id, seq)
 );
-ALTER TABLE durable_events ADD COLUMN IF NOT EXISTS slot INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE spill_events ADD COLUMN IF NOT EXISTS slot INTEGER NOT NULL DEFAULT 0;
-CREATE TABLE IF NOT EXISTS pull_events (
-    queue_id     BIGINT      NOT NULL REFERENCES pull_queues (id) ON DELETE CASCADE,
-    seq          BIGINT      NOT NULL DEFAULT nextval('queue_seq'),
+ALTER TABLE ~.durable_events ADD COLUMN IF NOT EXISTS slot INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE ~.spill_events ADD COLUMN IF NOT EXISTS slot INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS ~.pull_events (
+    queue_id     BIGINT      NOT NULL REFERENCES ~.pull_queues (id) ON DELETE CASCADE,
+    seq          BIGINT      NOT NULL DEFAULT nextval('~.queue_seq'),
     enqueue_time BIGINT      NOT NULL,
     size         BIGINT      NOT NULL,
     header       BYTEA       NOT NULL,
@@ -138,7 +144,7 @@ const COMPACT_BYTES: i64 = 1024 * 1024;
 
 /// Serializes `init` across servers sharing the schema.
 const INIT_LOCK: &str =
-    "SELECT pg_advisory_xact_lock(hashtextextended('flwrs-queues:' || current_schema(), 0))";
+    "SELECT pg_advisory_xact_lock(hashtextextended('flwrs-queues:~schema~', 0))";
 
 fn pg(e: impl Into<StoreError>) -> StoreError {
     e.into()
@@ -174,7 +180,7 @@ async fn claim(
         Fencing::Epoch(epoch) => {
             let mut slots: Vec<i32> = c
                 .query(
-                    "SELECT slot FROM slot_fences WHERE store = $1 AND scene_id = $2",
+                    "SELECT slot FROM ~.slot_fences WHERE store = $1 AND scene_id = $2",
                     &[&store, &scene],
                 )
                 .await
@@ -208,7 +214,7 @@ async fn claim_slots(
     let (numbers, epochs): (Vec<i32>, Vec<i64>) = slots.iter().copied().unzip();
     let now: Vec<(i32, i64)> = c
         .query(
-            "INSERT INTO slot_fences (store, scene_id, slot, epoch) \
+            "INSERT INTO ~.slot_fences (store, scene_id, slot, epoch) \
              SELECT $1, $2, s, e FROM unnest($3::int[], $4::bigint[]) AS t(s, e) ORDER BY s \
              ON CONFLICT (store, scene_id, slot) DO UPDATE SET epoch = GREATEST(slot_fences.epoch, EXCLUDED.epoch) \
              RETURNING slot, epoch",
@@ -235,7 +241,7 @@ async fn check(
     let numbers: Vec<i32> = slots.iter().map(|(s, _)| *s).collect();
     let now: Vec<(i32, i64)> = c
         .query(
-            "SELECT slot, epoch FROM slot_fences WHERE store = $1 AND scene_id = $2 AND slot = ANY($3) \
+            "SELECT slot, epoch FROM ~.slot_fences WHERE store = $1 AND scene_id = $2 AND slot = ANY($3) \
              ORDER BY slot FOR SHARE",
             &[&key.store, &key.scene, &numbers],
         )
@@ -265,7 +271,12 @@ impl Place {
         }
     }
 
+    /// Its table, as SQL names it (in the queues' schema).
     fn table(&self) -> String {
+        format!("~.{}", self.table_name())
+    }
+
+    fn table_name(&self) -> String {
         match (self.per_queue, self.durable) {
             (true, _) => format!("queue_{}", self.id),
             (false, true) => "durable_events".to_string(),
@@ -317,7 +328,7 @@ impl Place {
         let unlogged = if self.durable { "" } else { "UNLOGGED " };
         c.batch_execute(&format!(
             "CREATE {unlogged}TABLE {table} (
-                seq          BIGINT PRIMARY KEY DEFAULT nextval('queue_seq'),
+                seq          BIGINT PRIMARY KEY DEFAULT nextval('~.queue_seq'),
                 enqueue_time BIGINT NOT NULL,
                 size         BIGINT NOT NULL,
                 header       BYTEA  NOT NULL,
@@ -365,7 +376,7 @@ impl Place {
             .await
             .map_err(pg)?
         };
-        c.execute("DELETE FROM queues WHERE id = $1", &[&self.id])
+        c.execute("DELETE FROM ~.queues WHERE id = $1", &[&self.id])
             .await
             .map_err(pg)?;
         Ok(n)
@@ -415,7 +426,7 @@ impl PostgresQueues {
         let places: Vec<Place> = tx
             .query(
                 &format!(
-                    "SELECT id, durable, layout FROM queues WHERE store = $1 AND {filter} \
+                    "SELECT id, durable, layout FROM ~.queues WHERE store = $1 AND {filter} \
                      ORDER BY id FOR UPDATE"
                 ),
                 params,
@@ -438,13 +449,14 @@ impl PostgresQueues {
     async fn shared_tables_exist(&self, c: &impl GenericClient) -> Result<bool, StoreError> {
         let row = c
             .query_one(
-                "SELECT to_regclass('queue_seq') IS NOT NULL \
-                     AND to_regclass('durable_events') IS NOT NULL AND to_regclass('spill_events') IS NOT NULL \
-                     AND to_regclass('slot_fences') IS NOT NULL \
-                     AND to_regclass('pull_queues') IS NOT NULL AND to_regclass('pull_events') IS NOT NULL \
-                     AND to_regclass('pull_fences') IS NOT NULL AND to_regclass('pull_readers') IS NOT NULL \
+                "SELECT to_regclass('~.queue_seq') IS NOT NULL \
+                     AND to_regclass('~.durable_events') IS NOT NULL AND to_regclass('~.spill_events') IS NOT NULL \
+                     AND to_regclass('~.slot_fences') IS NOT NULL \
+                     AND to_regclass('~.pull_queues') IS NOT NULL AND to_regclass('~.pull_events') IS NOT NULL \
+                     AND to_regclass('~.pull_fences') IS NOT NULL AND to_regclass('~.pull_readers') IS NOT NULL \
+                     AND to_regclass('~.pull_depths') IS NOT NULL \
                      AND (SELECT COUNT(*) = 4 FROM information_schema.columns \
-                         WHERE table_schema = current_schema() AND ( \
+                         WHERE table_schema = '~schema~' AND ( \
                              (table_name = 'queues' AND column_name IN ('layout', 'owner')) \
                              OR (table_name = 'durable_events' AND column_name = 'slot') \
                              OR (table_name = 'pull_events' AND column_name = 'part')))",
@@ -490,7 +502,7 @@ impl QueueBackend for PostgresQueues {
         }
         // Spill events whose queue is gone (a server killed mid-close).
         tx.batch_execute(
-            "DELETE FROM spill_events s WHERE NOT EXISTS (SELECT 1 FROM queues q WHERE q.id = s.queue_id)",
+            "DELETE FROM ~.spill_events s WHERE NOT EXISTS (SELECT 1 FROM ~.queues q WHERE q.id = s.queue_id)",
         )
         .await
         .map_err(pg)?;
@@ -515,7 +527,7 @@ impl QueueBackend for PostgresQueues {
             let client = self.pool().await?.get().await.map_err(pg)?;
             client
                 .execute(
-                    "DELETE FROM slot_fences WHERE store = $1 AND NOT (scene_id = ANY($2))",
+                    "DELETE FROM ~.slot_fences WHERE store = $1 AND NOT (scene_id = ANY($2))",
                     &[&self.name, &live],
                 )
                 .await
@@ -584,7 +596,7 @@ impl QueueBackend for PostgresQueues {
         let owner: Option<&str> = queue.spread.then_some(()).and(queue.owner.as_deref());
         let existing: Vec<Place> = if adopt {
             tx.query(
-                "SELECT id, durable, layout FROM queues \
+                "SELECT id, durable, layout FROM ~.queues \
                  WHERE store = $1 AND scene_id = $2 AND node_id = $3 AND durable = $4 \
                      AND ($5::text IS NULL OR owner = $5) \
                  ORDER BY id FOR UPDATE",
@@ -607,7 +619,7 @@ impl QueueBackend for PostgresQueues {
             _ => {
                 let id: i64 = tx
                     .query_one(
-                        "INSERT INTO queues (store, scene_id, node_id, durable, layout, owner) \
+                        "INSERT INTO ~.queues (store, scene_id, node_id, durable, layout, owner) \
                          VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
                         &[
                             &self.name,
@@ -627,7 +639,7 @@ impl QueueBackend for PostgresQueues {
                         "store \"{}\": can't create queue table {} in schema {} ({err}); \
                          [director] queue_tables = \"shared\" needs no new tables",
                         self.name,
-                        place.table(),
+                        place.table_name(),
                         self.schema
                     ))
                 })?;
@@ -699,7 +711,7 @@ impl QueueBackend for PostgresQueues {
         let client = self.pool().await?.get().await.map_err(pg)?;
         let rows = client
             .query(
-                "SELECT id, scene_id, node_id, durable, owner, layout FROM queues \
+                "SELECT id, scene_id, node_id, durable, owner, layout FROM ~.queues \
                  WHERE store = $1 ORDER BY id",
                 &[&self.name],
             )
@@ -731,7 +743,7 @@ impl QueueBackend for PostgresQueues {
         }
         let fences = client
             .query(
-                "SELECT scene_id, slot, epoch FROM slot_fences WHERE store = $1 ORDER BY scene_id, slot",
+                "SELECT scene_id, slot, epoch FROM ~.slot_fences WHERE store = $1 ORDER BY scene_id, slot",
                 &[&self.name],
             )
             .await
@@ -761,7 +773,7 @@ impl QueueBackend for PostgresQueues {
             let client = self.pool().await?.get().await.map_err(pg)?;
             client
                 .execute(
-                    "DELETE FROM slot_fences f \
+                    "DELETE FROM ~.slot_fences f \
                      USING unnest($2::text[], $3::int[], $4::bigint[]) AS g(scene_id, slot, epoch) \
                      WHERE f.store = $1 AND f.scene_id = g.scene_id AND f.slot = g.slot AND f.epoch = g.epoch",
                     &[&self.name, &scenes, &slots, &epochs],
@@ -783,7 +795,7 @@ impl QueueBackend for PostgresQueues {
             let client = self.pool().await?.get().await.map_err(pg)?;
             client
                 .execute(
-                    "DELETE FROM slot_fences WHERE store = $1 AND scene_id = $2",
+                    "DELETE FROM ~.slot_fences WHERE store = $1 AND scene_id = $2",
                     &[&self.name, &scene],
                 )
                 .await
@@ -897,7 +909,7 @@ impl PostgresQueue {
             let numbers: Vec<i32> = slots.iter().map(|(s, _)| *s).collect();
             let now: Vec<(i32, i64)> = c
                 .query(
-                    "SELECT slot, epoch FROM slot_fences WHERE store = $1 AND scene_id = $2 AND slot = ANY($3)",
+                    "SELECT slot, epoch FROM ~.slot_fences WHERE store = $1 AND scene_id = $2 AND slot = ANY($3)",
                     &[&key.store, &key.scene, &numbers],
                 )
                 .await
@@ -1104,7 +1116,7 @@ impl QueueStore for PostgresQueue {
         self.check_fence(&tx, slots).await?;
         let others: Vec<Place> = tx
             .query(
-                "SELECT id, durable, layout FROM queues \
+                "SELECT id, durable, layout FROM ~.queues \
                  WHERE store = $1 AND scene_id = $2 AND node_id = $3 AND durable AND id <> $4 \
                  ORDER BY id FOR UPDATE",
                 &[&self.store_name, &self.scene, &self.node, &self.place.id],
@@ -1214,8 +1226,8 @@ mod tests {
         client
             .query(
                 "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE n.nspname = current_schema() AND c.relkind = 'r' AND c.relname LIKE 'pull\\_%' \
-                 AND c.relname NOT IN ('pull_queues', 'pull_events', 'pull_fences', 'pull_readers') \
+                 WHERE n.nspname = '~schema~' AND c.relkind = 'r' AND c.relname LIKE 'pull\\_%' \
+                 AND c.relname NOT IN ('pull_queues', 'pull_events', 'pull_fences', 'pull_readers', 'pull_depths') \
                  ORDER BY c.relname",
                 &[],
             )
@@ -1232,7 +1244,7 @@ mod tests {
         client
             .query(
                 "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE n.nspname = current_schema() AND c.relkind = 'r' AND c.relname LIKE 'queue\\_%' \
+                 WHERE n.nspname = '~schema~' AND c.relkind = 'r' AND c.relname LIKE 'queue\\_%' \
                  ORDER BY c.relname",
                 &[],
             )
@@ -1333,7 +1345,7 @@ mod tests {
             .query(
                 "SELECT c.relname, c.relpersistence::text, obj_description(c.oid, 'pg_class') \
                  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE n.nspname = current_schema() AND c.relname = ANY($1) ORDER BY c.relname",
+                 WHERE n.nspname = '~schema~' AND c.relname = ANY($1) ORDER BY c.relname",
                 &[&tables],
             )
             .await
@@ -1372,7 +1384,7 @@ mod tests {
             async move {
                 let client = q.pool().await.unwrap().get().await.unwrap();
                 let size: i64 = client
-                    .query_one(&format!("SELECT pg_total_relation_size('{table}')"), &[])
+                    .query_one(&format!("SELECT pg_total_relation_size('~.{table}')"), &[])
                     .await
                     .unwrap()
                     .get(0);
@@ -1551,8 +1563,10 @@ mod tests {
             .find("CREATE SCHEMA flwrs_queues;")
             .expect("the README's script");
         let script = &readme[start..start + readme[start..].find("```").unwrap()];
-        let admin = flwrs_core::postgres::open(&store, "public").await.unwrap();
-        let client = admin.get().await.unwrap();
+        // Its `SET search_path` is for the session: one of our own.
+        let client = flwrs_core::postgres::open_direct(&store, "public")
+            .await
+            .unwrap();
         client
             .batch_execute(&format!("CREATE ROLE {role} LOGIN PASSWORD 'pw';"))
             .await

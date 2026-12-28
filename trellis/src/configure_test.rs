@@ -91,7 +91,7 @@ pub struct ConfigureTestFile {
     #[serde(default)]
     pub releasing: Vec<ReleasingNode>,
     /// What a configurator declaring `machines` is told (`[[machines]]`:
-    /// `instance`, `here`, `capabilities`); default: this machine.
+    /// `instance`, `count`, `instances`, `here`, `capabilities`); default: this machine.
     pub machines: Option<Vec<flwrs_plugin::package::configure::Machine>>,
 }
 

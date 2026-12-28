@@ -26,7 +26,7 @@ swagger-ui = ["dep:utoipa-swagger-ui"]
 
 [dependencies]
 flwrs-plugin = { workspace = true, features = ["cli", "tls"] }
-flwrs-plugin-kit = { workspace = true, features = ["http"] }
+flwrs-plugin-kit = { workspace = true, features = ["http", "binary"] }
 flwrs-types.workspace = true
 axum.workspace = true
 tokio.workspace = true

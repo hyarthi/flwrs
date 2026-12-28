@@ -1,5 +1,8 @@
-//! The SDK's `Transform`, around the engine.
+//! The SDK's `Transform`, around the engine. Blobs are read and made
+//! through the hub in place (`block_in_place`: the runtime has at least two
+//! threads).
 
+use crate::blobs::Hub;
 use crate::engine::{Engine, Outcome};
 use flwrs_plugin::plugin::core::{InboundEvent, InitializeRequest};
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, TransformError};
@@ -14,6 +17,8 @@ pub struct Crypto {
     pub engine: Engine,
     pub input: SchemaDefinition,
     pub output: SchemaDefinition,
+    /// The hub's blob store (set in `initialize`).
+    pub blobs: Hub,
 }
 
 impl Transform for Crypto {
@@ -23,11 +28,13 @@ impl Transform for Crypto {
         _: LogLevel,
         _: LocalSink,
     ) -> Result<InitializeRequest, InitializeError> {
-        Ok(InitializeRequest::new()
+        let request = InitializeRequest::new()
             .with_id(plugin_id)
             .with_version(VERSION.to_string())
             .with_in_schema(self.input.clone().into())
-            .with_out_schema(self.output.clone().into()))
+            .with_out_schema(self.output.clone().into());
+        self.blobs = Hub(request.blobs());
+        Ok(request)
     }
 
     fn shutdown(&mut self) -> Result<(), ShutdownError> {
@@ -39,13 +46,14 @@ impl Transform for Crypto {
     }
 
     fn process_event(&mut self, event: InboundEvent) -> Result<Vec<PluginPayload>, TransformError> {
-        match self.engine.process(&event.payload) {
+        match self.engine.process(&event.payload, &self.blobs) {
             Outcome::Out(p) => Ok(vec![p]),
             Outcome::Dropped(why) => {
                 log::warn!("dropped: {why}");
                 Ok(vec![])
             }
             Outcome::Refused(why) => Err(TransformError::new(why)),
+            Outcome::Retry(why) => Err(TransformError::retryable(why)),
         }
     }
 }

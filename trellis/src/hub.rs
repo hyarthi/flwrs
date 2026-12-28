@@ -38,6 +38,11 @@ pub(crate) struct Fixture {
     /// The ownership epoch accepted connections get (`InitializeResponse.fence`;
     /// 0 = no fencing, as on a single server).
     pub fence: u64,
+    /// Blobs (`BLOB_REF`): kept across the plugin's restarts.
+    pub blobs: Arc<parking_lot::Mutex<crate::blobs::MemBlobs>>,
+    /// With `BLOB_REF`: the event size limit accepted connections get, with
+    /// the blob fallback allowed (`None`: no limit, no fallback).
+    pub blob_limit: Option<u64>,
 }
 
 impl Fixture {
@@ -63,6 +68,8 @@ impl Fixture {
             spawned: Instant::now(),
             state: Default::default(),
             fence: 0,
+            blobs: Default::default(),
+            blob_limit: None,
         })
     }
 
@@ -79,6 +86,8 @@ impl Fixture {
             spawned: Instant::now(),
             state: Default::default(),
             fence: 0,
+            blobs: Default::default(),
+            blob_limit: None,
         })
     }
 
@@ -183,6 +192,12 @@ impl Fixture {
             caps.push(Capability::State as i32);
             conn.reader.state = Some((self.state.clone(), init.state.unwrap_or_default()));
         }
+        let blobs = reservations && has(Capability::BlobRef);
+        if blobs {
+            caps.push(Capability::BlobRef as i32);
+            conn.reader.blobs = Some(self.blobs.clone());
+            conn.writer.blobs = Some(self.blobs.clone());
+        }
         conn.writer
             .send(&InitializeResponse {
                 protocol_version: PROTOCOL_VERSION,
@@ -195,6 +210,8 @@ impl Fixture {
                 },
                 fence: self.fence,
                 max_unacked_bytes: 0,
+                max_event_bytes: self.blob_limit.filter(|_| blobs).unwrap_or(0),
+                blob_fallback: blobs && self.blob_limit.is_some(),
             })
             .await?;
         Ok((conn, init, negotiated))
@@ -326,9 +343,11 @@ impl Conn {
                 grants: false,
                 reserved: vec![],
                 state: None,
+                blobs: None,
             },
             writer: ConnWriter {
                 stream: writer,
+                blobs: None,
                 next_seq: 1,
             },
         }
@@ -351,10 +370,16 @@ pub(crate) struct ConnReader {
         Arc<parking_lot::Mutex<crate::state::MemState>>,
         flwrs_plugin::schema::protocol::StateOptions,
     )>,
+    /// With `BLOB_REF` enabled: the store that answers its blob requests and
+    /// reads its blob events back.
+    blobs: Option<Arc<parking_lot::Mutex<crate::blobs::MemBlobs>>>,
 }
 
 pub(crate) struct ConnWriter {
     stream: Arc<Mutex<OwnedWriteHalf>>,
+    /// With `BLOB_REF` enabled: where blob values of payloads it sends are
+    /// stored first ([`crate::blobs::MemBlobs::stage`]).
+    blobs: Option<Arc<parking_lot::Mutex<crate::blobs::MemBlobs>>>,
     /// Next seq for an event the fake hub sends.
     next_seq: u64,
 }
@@ -395,6 +420,22 @@ impl ConnWriter {
         Ok(frame.0)
     }
 
+    /// Sends an event as a blob (`BLOB_REF`): its body kept in `blobs`, the
+    /// frame naming it. Returns its seq.
+    pub(crate) async fn send_blob_event(
+        &mut self,
+        payload: PluginPayload,
+        event_id: &str,
+        blobs: &parking_lot::Mutex<crate::blobs::MemBlobs>,
+    ) -> Result<u64, String> {
+        let (seq, mut header, body) = self.event_parts(payload, event_id, 1);
+        let blob = blobs.lock().put(body);
+        header.blob = true;
+        self.raw(&encode_frame(&header, &blob.encode_to_vec()))
+            .await?;
+        Ok(seq)
+    }
+
     /// An encoded event frame with the next seq, for sending later.
     pub fn event_frame(
         &mut self,
@@ -402,6 +443,21 @@ impl ConnWriter {
         event_id: &str,
         attempt: u32,
     ) -> (u64, Vec<u8>) {
+        let (seq, header, body) = self.event_parts(payload, event_id, attempt);
+        (seq, encode_frame(&header, &body))
+    }
+
+    /// An event's header (with the next seq) and body.
+    fn event_parts(
+        &mut self,
+        payload: PluginPayload,
+        event_id: &str,
+        attempt: u32,
+    ) -> (u64, FrameHeader, Vec<u8>) {
+        let mut payload = payload;
+        if let Some(blobs) = &self.blobs {
+            blobs.lock().stage(&mut payload);
+        }
         let seq = self.next_seq;
         self.next_seq += 1;
         let header = FrameHeader {
@@ -422,7 +478,7 @@ impl ConnWriter {
             payload: Some(payload),
         }
         .encode_to_vec();
-        (seq, encode_frame(&header, &body))
+        (seq, header, body)
     }
 }
 
@@ -444,6 +500,30 @@ impl ConnReader {
                         .write_all(&encode_message(&answer))
                         .await
                         .map_err(|e| format!("writing to the plugin: {e}"))?;
+                }
+                Some(frame)
+                    if self.blobs.is_some() && crate::blobs::MemBlobs::is_request(frame.code()) =>
+                {
+                    let answer = self
+                        .blobs
+                        .as_ref()
+                        .expect("checked")
+                        .lock()
+                        .answer(&frame)?;
+                    if let Some(answer) = answer {
+                        self.writer
+                            .lock()
+                            .await
+                            .write_all(&answer)
+                            .await
+                            .map_err(|e| format!("writing to the plugin: {e}"))?;
+                    }
+                }
+                Some(frame) if frame.code() == MsgCode::Event && frame.header.blob => {
+                    let Some(blobs) = &self.blobs else {
+                        return Err("a blob event without BLOB_REF".into());
+                    };
+                    return blobs.lock().resolve(frame).map(Some);
                 }
                 Some(frame) if self.grants && frame.code() == MsgCode::Reserve => {
                     self.grant(decode::<Reserve>(&frame)?).await?;

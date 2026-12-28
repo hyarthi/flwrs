@@ -127,7 +127,8 @@ async fn sink_lifecycle_with_acks_and_nacks() {
             Capability::Acks as i32,
             Capability::Credits as i32,
             Capability::CreditBytes as i32,
-            Capability::Redirect as i32
+            Capability::Redirect as i32,
+            Capability::BlobRef as i32
         ]
     );
     assert_eq!(init.max_unacked, DEFAULT_MAX_UNACKED);

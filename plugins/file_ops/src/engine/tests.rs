@@ -164,3 +164,42 @@ async fn too_many_entries() {
     };
     assert!(message.contains("max_entries"), "{message}");
 }
+
+#[tokio::test]
+async fn blobs_go_through_the_hub() {
+    // binary_as blob: a read makes a blob, which needs the hub (none here:
+    // the plugin's stopping, a failure for good).
+    let mut f = fixture(json!({"binary_as": "blob", "steps": [
+        {"op": "write", "path": "{name}", "from": "data"},
+        {"op": "read", "path": "{name}", "output": "content"}
+    ]}));
+    let Outcome::Refused { message, retry } = f.run(json!({"name": "a", "data": "hi"})).await
+    else {
+        panic!()
+    };
+    assert!(
+        !retry && message.starts_with("steps[1] (read): blob:"),
+        "{message}"
+    );
+    assert_eq!(f.file("a").as_deref(), Some("hi"));
+    // A write from a blob reference reads it through the hub.
+    let mut f = fixture(json!({"steps": [
+        {"op": "write", "path": "{name}", "from": "data"}
+    ]}));
+    let payload = Value::Object(vec![
+        ("name".into(), Value::String("b".into())),
+        (
+            "data".into(),
+            Value::Blob(flwrs_plugin::schema::payload::BlobRef {
+                id: "x".into(),
+                size: 2,
+                ..Default::default()
+            }),
+        ),
+    ]);
+    let Outcome::Refused { message, .. } = f.engine.process(payload, Meta::default()).await else {
+        panic!()
+    };
+    assert!(message.starts_with("steps[0] (write): blob:"), "{message}");
+    assert!(f.file("b").is_none());
+}

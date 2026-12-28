@@ -1,0 +1,14 @@
+{
+  "location": { "type": "local", "root": "${dir}" },
+  "binary_as": "blob",
+  "in_schema": { "fields": [
+    { "key": "name", "type": "STRING" },
+    { "key": "data", "type": "BLOB_REF" }
+  ] },
+  "steps": [
+    { "op": "write", "path": "in/{name}", "from": "data", "output": "written" },
+    { "op": "read", "path": "in/{name}", "output": "data" },
+    { "op": "read", "path": "in/{name}", "as_text": true, "output": "text" }
+  ],
+  "on_error": "emit"
+}

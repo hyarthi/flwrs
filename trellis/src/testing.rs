@@ -39,8 +39,7 @@ use crate::stimulus::{
 use crate::target::Target;
 use flwrs_plugin::schema::payload::{PluginPayload, SchemaDefinition};
 use flwrs_plugin::schema::protocol::{
-    Ack, Credit, ErrorEvent, Event, LogEvent, Nack, Ping, Pong, Shutdown,
-    msg_code::Enum as MsgCode,
+    Ack, Credit, ErrorEvent, Event, LogEvent, Nack, Ping, Pong, Shutdown, msg_code::Enum as MsgCode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -978,10 +977,13 @@ impl Session {
             match frame.code() {
                 MsgCode::Event if self.target.produces() => {
                     let event: Event = decode(&frame)?;
+                    let mut payload = event.payload.unwrap_or_default();
+                    // Blob values as payload files write them (their contents).
+                    self.fixture.blobs.lock().inline(&mut payload);
                     self.outputs.push(Output {
                         step: self.step,
                         input_seq: frame.header.input_seq,
-                        payload: event.payload.unwrap_or_default(),
+                        payload,
                     });
                     if self.negotiated.credits && self.return_credit {
                         self.conn

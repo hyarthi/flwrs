@@ -35,7 +35,7 @@ use crate::modules::plugin::service::{
 use crate::modules::reservations::{self, Declared, ResourceType, Scope};
 use crate::modules::scene::graph;
 use crate::modules::scene::groups::{self as scene_groups, Member, NodeDevice, NodeThreads, Split};
-use crate::modules::scene::placement::{self, Needs, Selector, nowhere};
+use crate::modules::scene::placement::{self, Needs, nowhere};
 pub(crate) use crate::storage::Store;
 use crate::storage::{EdgeValues, MainStore, NodeValues, Ops, StoreError, Topic};
 use chrono::Local;
@@ -43,7 +43,7 @@ use flwrs_plugin::package::configure::{self, Configured};
 use flwrs_plugin::schema::payload::SchemaDefinition;
 use flwrs_types::groups::{self, Group};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use thiserror::Error;
 use ulid::Ulid;
 
@@ -338,6 +338,13 @@ pub(crate) struct Edge {
     pub update_time: chrono::DateTime<Local>,
 }
 
+/// The scene's settings a node is saved under.
+#[derive(Clone, Copy)]
+pub(super) struct SceneSettings<'a> {
+    pub defaults: &'a SceneDefaults,
+    pub groups: &'a [Group],
+}
+
 /// What the director runs: a scene, its graph, and the registry entries of
 /// the plugins its nodes use (a missing entry means the plugin isn't registered).
 #[derive(Debug, Clone)]
@@ -448,6 +455,21 @@ pub(crate) struct Service {
     submit_waits: parking_lot::Mutex<HashMap<String, draft::submit::SubmitWait>>,
     /// What the director runs (for pre-flight checks' `releasing`).
     running: parking_lot::Mutex<preflight::RunningScenes>,
+    /// Enabled scenes' placement needs as [`Service::placement_needs`] last
+    /// worked them out, by scene: kept while the scene's revision and the
+    /// plugin registry's change counter stay, so the assigner's rounds read
+    /// only the scenes that changed.
+    needs_cache: parking_lot::Mutex<HashMap<String, CachedNeeds>>,
+    /// The label names scenes' needs asked for so far: only these tell
+    /// instances apart for the stored checks (`checks.rs`).
+    label_names: parking_lot::Mutex<BTreeSet<String>>,
+}
+
+/// A scene's placement needs, and what they were worked out from.
+struct CachedNeeds {
+    revision: i64,
+    plugins: u64,
+    needs: Needs,
 }
 
 type Conn = Box<dyn Ops>;
@@ -597,6 +619,8 @@ impl Service {
             lock: ChangeLock::new(),
             preflight_retry: Default::default(),
             submit_waits: Default::default(),
+            needs_cache: Default::default(),
+            label_names: Default::default(),
             running: Default::default(),
         }
     }
@@ -1171,6 +1195,7 @@ impl Service {
     ) -> Result<Needs, ServiceError> {
         let mut needs = Needs {
             scene_id: scene_id.to_string(),
+            selectors: placement::selectors(groups),
             ..Needs::default()
         };
         for g in groups {
@@ -1178,14 +1203,6 @@ impl Service {
                 continue;
             };
             let weight = p.weight.unwrap_or(1);
-            if !p.labels.is_empty() {
-                needs.selectors.push(Selector {
-                    group: g.id.clone(),
-                    labels: p.labels.clone(),
-                    required: p.required,
-                    weight,
-                });
-            }
             needs.tolerations.extend(p.tolerations.iter().cloned());
             if !p.apart_from.is_empty() {
                 needs.apart.push(placement::Apart {
@@ -1303,6 +1320,7 @@ impl Service {
                     .insert(node.plugin_id.clone(), std::sync::Arc::new(manifest));
             }
         }
+        self.label_names.lock().extend(needs.label_names());
         Ok(needs)
     }
 
@@ -1440,27 +1458,60 @@ impl Service {
         &self,
         conn: &mut (impl Ops + ?Sized),
     ) -> Result<Vec<Needs>, ServiceError> {
+        // Read before the scenes: a registry change meanwhile leaves the
+        // needs under the older counter, so they're worked out again.
+        let plugins = *self.plugins.changes().borrow();
+        let scenes: Vec<Scene> = conn
+            .all_scenes()
+            .await?
+            .into_iter()
+            .filter(|s| s.enabled)
+            .collect();
         let mut out = vec![];
-        for id in conn.enabled_scene_ids().await? {
-            let Ok(scene) = conn.get_scene(&id).await else {
-                continue; // deleted meanwhile
-            };
+        for scene in &scenes {
+            let id = &scene.id;
+            if let Some(cached) = self.needs_cache.lock().get(id)
+                && cached.revision == scene.revision
+                && cached.plugins == plugins
+            {
+                out.push(cached.needs.clone());
+                continue;
+            }
             let mut needs = self
-                .needs_in(conn, Store::Live, &id, &scene.groups, None)
+                .needs_in(conn, Store::Live, id, &scene.groups, None)
                 .await?;
             if scene.defaults.is_cool() {
-                needs.cool = Some(
-                    self.cool_needs_in(conn, Store::Live, &id, &scene.groups, &scene.defaults)
-                        .await?,
-                );
+                let nodes = self
+                    .cool_needs_in(conn, Store::Live, id, &scene.groups, &scene.defaults)
+                    .await?;
+                // Nothing to replicate (no nodes, or error catches only):
+                // placed as a hot scene, on one instance, where its catches
+                // run (the director keeps them in a cool scene's plan).
+                if !nodes.is_empty() {
+                    needs.cool = Some(nodes);
+                }
             }
             needs.tags = scene.defaults.tags.iter().cloned().collect();
             needs.layout = crate::modules::slots::Layout::of(scene.defaults.partitioning.as_ref());
             needs.mobility = self
-                .mobility_in(conn, Store::Live, &id, &scene.defaults)
+                .mobility_in(conn, Store::Live, id, &scene.defaults)
                 .await?;
+            // The graph read is at least as new as `revision` (read first):
+            // a change meanwhile has a later revision and is read again.
+            self.needs_cache.lock().insert(
+                id.clone(),
+                CachedNeeds {
+                    revision: scene.revision,
+                    plugins,
+                    needs: needs.clone(),
+                },
+            );
             out.push(needs);
         }
+        let enabled: HashSet<&str> = scenes.iter().map(|s| s.id.as_str()).collect();
+        self.needs_cache
+            .lock()
+            .retain(|id, _| enabled.contains(id.as_str()));
         Ok(out)
     }
 
@@ -2022,19 +2073,26 @@ impl Service {
         Ok(out)
     }
 
-    /// Every scene's revision and whether it's enabled: what a running
-    /// scene's reload depends on (cluster mode: changes made elsewhere).
+    /// These scenes' revisions and whether they're enabled (gone ones left
+    /// out): what a running scene's reload depends on (cluster mode: changes
+    /// made elsewhere).
     #[cfg_attr(not(feature = "cluster"), allow(dead_code, reason = "cluster mode"))]
-    pub(crate) async fn scene_versions(
+    pub(crate) async fn scene_versions_of(
         &self,
+        ids: &[String],
     ) -> Result<HashMap<String, (i64, bool)>, ServiceError> {
         let mut conn = self.conn().await?;
-        Ok(conn
-            .all_scenes()
-            .await?
-            .into_iter()
-            .map(|s| (s.id, (s.revision, s.enabled)))
-            .collect())
+        let mut out = HashMap::new();
+        for id in ids {
+            match conn.get_scene(id).await {
+                Ok(s) => {
+                    out.insert(s.id, (s.revision, s.enabled));
+                }
+                Err(StoreError::NotFound) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(out)
     }
 
     pub(crate) async fn enabled_scene_ids(&self) -> Result<Vec<String>, ServiceError> {
@@ -2179,10 +2237,7 @@ impl Service {
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
         let scene = conn.get_scene(scene_id).await.map_err(not_found("scene"))?;
-        let defaults = match store {
-            Store::Live => scene.defaults.clone(),
-            Store::Draft => self.ensure_draft(&mut *conn, &scene).await?.defaults,
-        };
+        let (defaults, groups) = self.settings_of(&mut *conn, store, &scene).await?;
         let existing: Option<Node> = match id {
             Some(id) => Some(
                 conn.get_node(store, scene_id, id)
@@ -2198,7 +2253,17 @@ impl Service {
             p.check().map_err(|e| ServiceError::Invalid(vec![e]))?;
         }
         let prepared = self
-            .prepare_node(store, scene_id, &id, input, existing.as_ref(), &defaults)
+            .prepare_node(
+                store,
+                scene_id,
+                &id,
+                input,
+                existing.as_ref(),
+                SceneSettings {
+                    defaults: &defaults,
+                    groups: &groups,
+                },
+            )
             .await?;
         // A change of where the node keeps its state: against what live has
         // (a draft's change reaches it on submit).
@@ -2704,6 +2769,23 @@ impl Service {
         Ok(())
     }
 
+    /// The scene's defaults and groups, live or its draft's (started from
+    /// live if there's none).
+    async fn settings_of(
+        &self,
+        conn: &mut (impl Ops + ?Sized),
+        store: Store,
+        scene: &Scene,
+    ) -> Result<(SceneDefaults, Vec<Group>), ServiceError> {
+        Ok(match store {
+            Store::Live => (scene.defaults.clone(), scene.groups.clone()),
+            Store::Draft => {
+                let row = self.ensure_draft(conn, scene).await?;
+                (row.defaults, row.groups)
+            }
+        })
+    }
+
     /// Validates a node request against its plugin. `existing` is the node
     /// being updated: a remote node's token and its launch-args secrets are
     /// kept if the request omits them.
@@ -2720,8 +2802,9 @@ impl Service {
         node_id: &str,
         input: NodeInput,
         existing: Option<&Node>,
-        defaults: &SceneDefaults,
+        scene: SceneSettings<'_>,
     ) -> Result<PreparedNode, ServiceError> {
+        let SceneSettings { defaults, groups } = scene;
         let lenient = store == Store::Draft;
         let mut errors = vec![];
         let name = optional_name(input.name, &mut errors);
@@ -2837,7 +2920,7 @@ impl Service {
             && !incomplete
         {
             match self
-                .configure(store, node_id, plugin, config, existing)
+                .configure(store, node_id, plugin, config, existing, groups)
                 .await?
             {
                 // The configurator's own errors are the answer.
@@ -2895,6 +2978,7 @@ impl Service {
         plugin: &Plugin,
         config: &mut NodeConfig,
         existing: Option<&Node>,
+        groups: &[Group],
     ) -> Result<Result<Configure, Vec<String>>, ServiceError> {
         // A remote node runs its configurator at its endpoint, if it has one;
         // without one, it sets the configured fields itself.
@@ -2939,10 +3023,14 @@ impl Service {
             config.launch_args = stored.config.launch_args.clone();
             return Ok(Ok(Configure::Kept));
         }
-        let mut conn = self.conn().await?;
-        let uploads =
-            configurator::uploads(&mut *conn, store, &self.files.files_dir, node_id).await?;
-        drop(conn);
+        // The save holds a connection meanwhile; fetching files needs none.
+        let rows = self
+            .db
+            .lookup()
+            .await?
+            .upload_hashes(store, node_id)
+            .await?;
+        let uploads = configurator::local_files(&self.files.files_dir, rows).await?;
         // A file the settings name may not be uploaded yet (a new node can't
         // have uploads): the configurator runs once it is (`put_upload`);
         // meanwhile the node lacks its configured settings (a `check` problem).
@@ -2965,6 +3053,7 @@ impl Service {
                 &config.launch_args,
                 uploads,
                 remote.as_ref(),
+                groups,
             )
             .await
         {
@@ -2989,10 +3078,14 @@ impl Service {
         launch_args: &Value,
         uploads: HashMap<String, std::path::PathBuf>,
         remote: Option<&crate::modules::node_config::RemoteConfigurator>,
+        groups: &[Group],
     ) -> Result<Configured, Vec<String>> {
         let limits = self.configure_limits();
         let ran = match remote {
-            None => configurator::run(package, launch_args, node_id, uploads, &limits).await,
+            None => {
+                let required = placement::selectors(groups);
+                configurator::run(package, launch_args, node_id, uploads, &limits, &required).await
+            }
             #[cfg(feature = "remote")]
             Some(remote) => {
                 let allowed = &self.plugins.config().remote_configurator_urls;
@@ -3085,10 +3178,7 @@ impl Service {
         let _guard = self.lock.lock().await;
         let mut conn = self.conn().await?;
         let scene = conn.get_scene(scene_id).await.map_err(not_found("scene"))?;
-        let defaults = match store {
-            Store::Live => scene.defaults.clone(),
-            Store::Draft => self.ensure_draft(&mut *conn, &scene).await?.defaults,
-        };
+        let (defaults, groups) = self.settings_of(&mut *conn, store, &scene).await?;
         let node: Node = conn
             .get_node(store, scene_id, id)
             .await
@@ -3128,6 +3218,7 @@ impl Service {
                 &node.config.launch_args,
                 uploads,
                 remote.as_ref(),
+                &groups,
             )
             .await
             .map_err(ServiceError::Invalid)?;
@@ -3709,13 +3800,21 @@ pub(super) async fn unchanged_since(
 /// Where the scene can't run: on a single server, the required labels this
 /// server hasn't (its plugins are checked per node); in a cluster, when no
 /// live instance meets every need at once.
+static NO_FEATURES: BTreeSet<String> = BTreeSet::new();
+
 fn placement_problem(
     needs: &Needs,
     here: &flwrs_plugin::package::Capabilities,
     placement: Option<&crate::modules::cluster::Placement>,
 ) -> Option<String> {
     match placement.filter(|p| !p.members.is_empty()) {
-        Some(placement) => nowhere(needs, &placement.members, Some(&placement.features)),
+        Some(placement) => nowhere(
+            needs,
+            placement.members.iter().map(|(id, caps)| {
+                let features = placement.features.get(id).unwrap_or(&NO_FEATURES);
+                (id.as_str(), caps, Some(features))
+            }),
+        ),
         None => {
             let unmet: Vec<String> = needs
                 .selectors

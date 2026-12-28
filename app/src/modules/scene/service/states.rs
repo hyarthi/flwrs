@@ -2,17 +2,19 @@
 //! instance's director reports its own scenes (`watch_states`), writing
 //! only what changed, so the overview counts and pages them by queries
 //! instead of asking every scene.
+//!
+//! In a cluster a scene's row is one live instance's at a time: a write
+//! doesn't take a row another live instance holds (`put_state`'s `alive`),
+//! and isn't taken as written then (tried again at the next report). So
+//! after a move the old owner can't overwrite the new owner's row late; it
+//! removes only its own when its scene stops there, and the new owner's
+//! next report writes it.
 
 use super::{Service, ServiceError};
 use crate::modules::director::handle::{SceneState, SceneSummary};
 use crate::storage::{Alive, AttentionRow, PageQuery, StateCounts, StateRow};
 use std::collections::HashMap;
 use std::time::Duration;
-
-/// Own rows written again this often, whatever changed: in a cluster, a
-/// scene's row is its latest reporter's, so after a move the new owner's
-/// must win over one the old owner wrote late.
-const REFRESH: Duration = Duration::from_secs(30);
 
 /// A scene's row as its instance's director sees it; `None`: stopped (no
 /// row).
@@ -65,6 +67,18 @@ fn me() -> &'static str {
     crate::modules::cluster::instance_id().unwrap_or_default()
 }
 
+/// Whether this instance writes `scene_id`'s row: a scene on several
+/// instances (spread over hosts, or a cool scene's replicas) is written by
+/// its main one (the host of its slot 0) only, so they don't take the row
+/// from each other in turn. Any instance while there's no assignment (a
+/// single server, or not read yet).
+fn writes_for(scene_id: &str) -> bool {
+    match crate::modules::cluster::slot_host(scene_id, 0) {
+        Some(host) => Some(host.as_str()) == crate::modules::cluster::instance_id(),
+        None => true,
+    }
+}
+
 /// Whose rows count: every row on a single server, the live instances' in
 /// a cluster (a dead one's scenes are taken as not running).
 fn alive() -> Alive {
@@ -95,7 +109,8 @@ impl Service {
     }
 
     /// Writes the changes in `summaries` (this instance's director's) to
-    /// the stored states; `last` holds what was written before.
+    /// the stored states; `last` holds what was written before (`refresh`:
+    /// read again first, after a failure).
     pub(crate) async fn report_states(
         &self,
         summaries: &[SceneSummary],
@@ -105,19 +120,33 @@ impl Service {
         let me = me();
         let now: HashMap<String, StateRow> = summaries
             .iter()
+            .filter(|s| writes_for(&s.scene_id))
             .filter_map(|s| state_row(s, me))
             .map(|r| (r.scene_id.clone(), r))
             .collect();
         let mut conn = self.conn().await?;
-        for (id, row) in &now {
-            if refresh || last.get(id) != Some(row) {
-                conn.put_state(row).await?;
+        if refresh {
+            // What's stored is what was written: rows another instance took
+            // over or removed are written again below.
+            *last = conn
+                .states_of(me)
+                .await?
+                .into_iter()
+                .map(|r| (r.scene_id.clone(), r))
+                .collect();
+        }
+        let alive = alive();
+        let mut written = HashMap::with_capacity(now.len());
+        for (id, row) in now {
+            let kept = last.get(&id) == Some(&row);
+            if kept || conn.put_state(&row, alive.clone()).await? {
+                written.insert(id, row);
             }
         }
-        for id in last.keys().filter(|id| !now.contains_key(*id)) {
+        for id in last.keys().filter(|id| !written.contains_key(*id)) {
             conn.delete_state(id, me).await?;
         }
-        *last = now;
+        *last = written;
         Ok(())
     }
 
@@ -135,7 +164,6 @@ impl Service {
             let mut last = HashMap::new();
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut refreshed = tokio::time::Instant::now();
             let mut failed = false;
             loop {
                 ticker.tick().await;
@@ -144,12 +172,8 @@ impl Service {
                 else {
                     continue;
                 };
-                let refresh = failed || refreshed.elapsed() >= REFRESH;
-                if refresh {
-                    refreshed = tokio::time::Instant::now();
-                }
                 match self
-                    .report_states(&overview.scenes, &mut last, refresh)
+                    .report_states(&overview.scenes, &mut last, failed)
                     .await
                 {
                     Ok(()) => failed = false,

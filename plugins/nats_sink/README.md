@@ -11,10 +11,20 @@ Sends each event to [NATS](https://nats.io), in one of six modes:
 | `reply` | the answer to a request (the event's `reply` subject, e.g. from the NATS source) | as `publish` |
 | `request` | a request | once it's answered |
 
-Data is the event's `data` field: bytes (BYTES), text (`as_text`: STRING), or a typed
-record encoded by a **codec** (the codec plugin's formats: JSON, YAML, MessagePack,
-CSV, XML, Avro, Protobuf, also through a schema registry). The node's in schema is
-written by the plugin's configurator from these settings.
+Data is the event's `data` field: bytes (BYTES), text (`as_text`: STRING), a blob
+(`binary_as: blob`: BLOB_REF), or a typed record encoded by a **codec** (the codec
+plugin's formats: JSON, YAML, MessagePack, CSV, XML, Avro, Protobuf, also through a
+schema registry). The node's in schema is written by the plugin's configurator from
+these settings.
+
+**Blobs.** With `binary_as: blob` (default `bytes`; not with `as_text` or a codec),
+`data` is declared a blob reference: large data stays in the server's blob store
+until the sink reads it. Whatever it declares, data that comes as a blob reference
+is read from the hub before it's sent, in every mode; the object store (which sends
+an object in chunks) suits large blobs best. In the other modes a blob larger than
+the server takes in a message (its `max_payload`) is refused for good before it's
+read. A read that may work later is NACKed retryably, a blob the hub no longer has
+for good.
 
 ## Settings
 
@@ -38,6 +48,7 @@ The connection (group *NATS connection*): `url` (servers, comma-separated),
 | `request_timeout_ms` | request | how long to wait for the reply (5 s) |
 | `fire_and_forget` | publish, reply | acknowledge once written to the connection |
 | `as_text` | all | data as text |
+| `binary_as` | all | `bytes` (default) or `blob`: data declared a blob reference (without a codec) |
 | `max_in_flight` | all | events sent at once (64); 1 keeps them in order |
 | `codec` | all | the codec plugin's settings but `mode`, `input`, `output`, `keep`, `schemas` (the plugin encodes the record in `data`); its files are the uploads `codec_sample`, `codec_proto_files`, `codec_registry_ca`, and `codec_registry_secret` (env `CODEC_REGISTRY_SECRET`) |
 
@@ -61,7 +72,7 @@ answered with a service error (`Nats-Service-Error` header). Failures that won't
 pass are NACKed for good: a subject outside `allowed_subjects`, a wrong
 `expected_last_sequence`, a `create` of a key that has a value, an `update` at
 another revision, a message over the server's size limit, data the codec can't
-encode.
+encode, a blob the hub no longer has.
 
 A redelivered event may be sent twice in `publish`, `reply`, `kv` and `object`
 modes; in `jetstream` mode the event id makes the stream keep it once.

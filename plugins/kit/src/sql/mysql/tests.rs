@@ -255,6 +255,8 @@ async fn refusals_and_transactions() {
                 max_connections: None,
                 connect_timeout_ms: Some(2000),
                 statement_timeout_ms: None,
+                pooler: false,
+                direct_url: None,
             },
             &Credentials::default(),
         )
@@ -296,5 +298,102 @@ async fn tls() {
             .err()
             .unwrap();
         assert!(e.message.contains("ertificate"), "{server}: {e}");
+    }
+}
+
+/// Behind a pooler the plugin keeps the statement timeout itself: a
+/// statement cut off is stopped on the server too, writes included, and the
+/// next one gets a connection that works.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pooled_statement_is_stopped_in_time() {
+    for (server, config, _drop) in test_configs().await {
+        let my = Mysql::connect(
+            &MysqlConfig {
+                pooler: true,
+                statement_timeout_ms: Some(300),
+                max_connections: Some(1),
+                ..config.clone()
+            },
+            &Credentials::default(),
+        )
+        .await
+        .unwrap();
+        my.execute("CREATE TABLE t (a INT)", vec![]).await.unwrap();
+        my.execute("INSERT INTO t VALUES (0)", vec![])
+            .await
+            .unwrap();
+        let value = async |sql: &str| {
+            let d = my.describe_sql(sql).await.unwrap();
+            my.query(&d.sql, vec![], &d.columns).await.unwrap()[0][0].clone()
+        };
+        // A write that waits for another transaction's lock.
+        let other = Mysql::connect(&config, &Credentials::default())
+            .await
+            .unwrap();
+        let mut conn = other.conn().await.unwrap();
+        let mut tx = conn.start_transaction(TxOpts::default()).await.unwrap();
+        tx.query_drop("SELECT a FROM t FOR UPDATE").await.unwrap();
+        let started = std::time::Instant::now();
+        let e = my
+            .execute("UPDATE t SET a = a + 1", vec![])
+            .await
+            .unwrap_err();
+        assert!(e.retryable, "{server}: {e}");
+        assert!(e.message.contains("statement_timeout_ms"), "{server}: {e}");
+        assert!(started.elapsed() < Duration::from_secs(2), "{server}");
+        // Stopped on the server: it doesn't go on once the lock is free.
+        tx.rollback().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let a = value("SELECT a FROM t").await;
+        assert!(matches!(a, Value::I32(0)), "{server}: it ran on: {a:?}");
+        my.execute("DELETE FROM t", vec![]).await.unwrap();
+        // A batch: each statement its own time.
+        let batch = vec![vec![Value::F64(0.2)]; 4];
+        my.execute_all("INSERT INTO t SELECT SLEEP(?)", batch)
+            .await
+            .unwrap();
+        assert_eq!(
+            value("SELECT COUNT(*) FROM t").await,
+            Value::I64(4),
+            "{server}"
+        );
+    }
+}
+
+/// Many clients at once, more than the pooler has server connections
+/// (through ProxySQL; plain connections without it): nothing the plugins do
+/// keeps one to itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn clients_share_a_poolers_connections() {
+    for (server, config, _drop) in test_configs().await {
+        let mut clients = vec![];
+        for _ in 0..12 {
+            clients.push(
+                Mysql::connect(&config, &Credentials::default())
+                    .await
+                    .unwrap(),
+            );
+        }
+        clients[0]
+            .execute("CREATE TABLE t (a BIGINT)", vec![])
+            .await
+            .unwrap();
+        for round in 0..3 {
+            let started = std::time::Instant::now();
+            futures_util::future::try_join_all(clients.iter().map(|my| async {
+                my.execute_all(
+                    "INSERT INTO t VALUES (?)",
+                    vec![vec![Value::I64(1)], vec![Value::I64(2)]],
+                )
+                .await?;
+                let d = my.describe_sql("SELECT @@time_zone AS z").await.unwrap();
+                let rows = my.query(&d.sql, vec![], &d.columns).await?;
+                assert_eq!(rows[0][0], Value::String("+00:00".into()), "{server}");
+                Ok::<_, SqlError>(())
+            }))
+            .await
+            .unwrap_or_else(|e| panic!("{server}, round {round}: {e}"));
+            assert!(started.elapsed() < Duration::from_secs(5), "{server}");
+        }
     }
 }

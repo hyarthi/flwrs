@@ -1,16 +1,28 @@
-//! The server's Postgres connections (feature `postgres`): a pool per
-//! feature using a store (`[stores.<name>] backend = "postgres"`), its
-//! connections set to that feature's schema (`search_path`), TLS through
-//! rustls (aws-lc-rs).
+//! The server's Postgres connections (feature `postgres`): one pool per
+//! store (`[stores.<name>] backend = "postgres"`), shared by the features
+//! using it, TLS through rustls (aws-lc-rs).
 //!
 //! Each feature keeps its tables in its own schema, so features (and
-//! servers) can share a database. Writes that must not interleave take
+//! servers) can share a database. A feature's [`Pool`] is its view of the
+//! store's: the SQL it runs names tables as `~.<table>`, and its schema goes
+//! in there ([`crate::pools`]). Writes that must not interleave take
 //! [`WRITE_LOCK`], a transaction-scoped advisory lock per schema: the same
 //! one-writer-at-a-time rule SQLite gives the SQLite backends.
+//!
+//! Nothing here keeps state in a session, so `url` may name a pooler in
+//! transaction mode. What does need a session (the migrator's lock) uses
+//! [`open_direct`].
 
+use crate::pools::{Registry, Shares, WAIT_TIMEOUT, qualify, size};
 use crate::store::{PostgresStore, PostgresTls, StoreError};
-use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
+use deadpool_postgres::{Manager, ManagerConfig, Object, RecyclingMethod, Runtime};
+use std::borrow::Cow;
+use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio_postgres::types::ToSql;
+use tokio_postgres::{Error, Row, Statement};
 
 pub use deadpool_postgres;
 pub use tokio_postgres;
@@ -104,10 +116,7 @@ pub fn without_nul(json: &str) -> std::borrow::Cow<'_, str> {
 /// Takes the schema's write lock until the transaction ends (run first
 /// thing in a write transaction).
 pub const WRITE_LOCK: &str =
-    "SELECT pg_advisory_xact_lock(hashtextextended('flwrs-write:' || current_schema(), 0))";
-
-/// How long a caller waits for a pooled connection.
-const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+    "SELECT pg_advisory_xact_lock(hashtextextended('flwrs-write:~schema~', 0))";
 
 /// Whether `schema` is a name we use as is in SQL: lowercase letters,
 /// digits and `_`, not starting with a digit, at most 63 bytes.
@@ -120,8 +129,242 @@ pub fn valid_schema(schema: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// A pool of connections to `store`, working in `schema` (created if
-/// missing). The first connection is opened here, so a store that can't be
+/// A store's connections, whichever feature uses them.
+struct Shared {
+    pool: deadpool_postgres::Pool,
+    shares: Shares,
+}
+
+/// The stores' pools, by store and [`crate::store::limit_idle_transactions`].
+static POOLS: Registry<(PostgresStore, Option<Duration>), Shared> = Registry::new();
+
+/// A feature's view of its store's pool: the shared connections, and the
+/// schema its tables are in.
+#[derive(Clone)]
+pub struct Pool {
+    shared: Arc<Shared>,
+    schema: Arc<str>,
+    reserved: bool,
+}
+
+impl Pool {
+    /// A connection (waits at most 30 s for one).
+    pub async fn get(&self) -> Result<Client, StoreError> {
+        let permit =
+            match self.reserved {
+                true => None,
+                false => {
+                    Some(self.shared.shares.common().await.ok_or_else(|| {
+                        StoreError::Unavailable("no free connection in time".into())
+                    })?)
+                }
+            };
+        Ok(Client {
+            object: self.shared.pool.get().await?,
+            schema: self.schema.clone(),
+            _permit: permit,
+        })
+    }
+
+    /// The same, also using the connections kept for work that never waits
+    /// for another one while it holds one (`crate::pools`): the cluster's own
+    /// bookkeeping, short lookups.
+    pub fn reserved(mut self) -> Self {
+        self.reserved = true;
+        self
+    }
+
+    /// The schema its tables are in.
+    pub fn schema(&self) -> &str {
+        &self.schema
+    }
+}
+
+/// SQL text (its tables marked, `~.<table>`), or a statement prepared from it.
+pub trait Sql: Sync {
+    fn resolve(&self, schema: &str) -> Resolved<'_>;
+}
+
+pub enum Resolved<'a> {
+    Text(Cow<'a, str>),
+    Prepared(&'a Statement),
+}
+
+impl Sql for str {
+    fn resolve(&self, schema: &str) -> Resolved<'_> {
+        Resolved::Text(qualify(self, schema))
+    }
+}
+
+impl Sql for String {
+    fn resolve(&self, schema: &str) -> Resolved<'_> {
+        self.as_str().resolve(schema)
+    }
+}
+
+impl Sql for Statement {
+    fn resolve(&self, _schema: &str) -> Resolved<'_> {
+        Resolved::Prepared(self)
+    }
+}
+
+type Params<'a> = &'a [&'a (dyn ToSql + Sync)];
+
+/// Runs statements in a feature's schema: a [`Client`] or a [`Transaction`].
+pub trait GenericClient: Sync {
+    type Raw: deadpool_postgres::GenericClient + Sync;
+
+    /// The connection itself (nothing qualified).
+    fn raw(&self) -> &Self::Raw;
+
+    fn schema(&self) -> &str;
+
+    fn query<S: Sql + ?Sized>(
+        &self,
+        sql: &S,
+        params: Params<'_>,
+    ) -> impl Future<Output = Result<Vec<Row>, Error>> + Send {
+        async move {
+            use deadpool_postgres::GenericClient as _;
+            match sql.resolve(self.schema()) {
+                Resolved::Text(sql) => self.raw().query(&*sql, params).await,
+                Resolved::Prepared(s) => self.raw().query(s, params).await,
+            }
+        }
+    }
+
+    fn query_one<S: Sql + ?Sized>(
+        &self,
+        sql: &S,
+        params: Params<'_>,
+    ) -> impl Future<Output = Result<Row, Error>> + Send {
+        async move {
+            use deadpool_postgres::GenericClient as _;
+            match sql.resolve(self.schema()) {
+                Resolved::Text(sql) => self.raw().query_one(&*sql, params).await,
+                Resolved::Prepared(s) => self.raw().query_one(s, params).await,
+            }
+        }
+    }
+
+    fn query_opt<S: Sql + ?Sized>(
+        &self,
+        sql: &S,
+        params: Params<'_>,
+    ) -> impl Future<Output = Result<Option<Row>, Error>> + Send {
+        async move {
+            use deadpool_postgres::GenericClient as _;
+            match sql.resolve(self.schema()) {
+                Resolved::Text(sql) => self.raw().query_opt(&*sql, params).await,
+                Resolved::Prepared(s) => self.raw().query_opt(s, params).await,
+            }
+        }
+    }
+
+    fn execute<S: Sql + ?Sized>(
+        &self,
+        sql: &S,
+        params: Params<'_>,
+    ) -> impl Future<Output = Result<u64, Error>> + Send {
+        async move {
+            use deadpool_postgres::GenericClient as _;
+            match sql.resolve(self.schema()) {
+                Resolved::Text(sql) => self.raw().execute(&*sql, params).await,
+                Resolved::Prepared(s) => self.raw().execute(s, params).await,
+            }
+        }
+    }
+
+    fn batch_execute(&self, sql: &str) -> impl Future<Output = Result<(), Error>> + Send {
+        async move {
+            use deadpool_postgres::GenericClient as _;
+            self.raw().batch_execute(&qualify(sql, self.schema())).await
+        }
+    }
+
+    /// Prepared once per connection (for SQL that doesn't vary).
+    fn prepare_cached(&self, sql: &str) -> impl Future<Output = Result<Statement, Error>> + Send {
+        async move {
+            use deadpool_postgres::GenericClient as _;
+            self.raw()
+                .prepare_cached(&qualify(sql, self.schema()))
+                .await
+        }
+    }
+}
+
+/// A pooled connection, working in a feature's schema.
+pub struct Client {
+    object: Object,
+    schema: Arc<str>,
+    /// Given back after the connection.
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Client {
+    pub async fn transaction(&mut self) -> Result<Transaction<'_>, Error> {
+        Ok(Transaction {
+            tx: self.object.transaction().await?,
+            schema: self.schema.clone(),
+        })
+    }
+
+    /// The connection itself, for code that names its schemas.
+    pub fn raw_mut(&mut self) -> &mut Object {
+        &mut self.object
+    }
+}
+
+impl GenericClient for Client {
+    type Raw = Object;
+
+    fn raw(&self) -> &Object {
+        &self.object
+    }
+
+    fn schema(&self) -> &str {
+        &self.schema
+    }
+}
+
+/// A transaction (undone when it's dropped without [`commit`](Self::commit)).
+pub struct Transaction<'a> {
+    tx: deadpool_postgres::Transaction<'a>,
+    schema: Arc<str>,
+}
+
+impl Transaction<'_> {
+    /// A savepoint.
+    pub async fn transaction(&mut self) -> Result<Transaction<'_>, Error> {
+        Ok(Transaction {
+            tx: self.tx.transaction().await?,
+            schema: self.schema.clone(),
+        })
+    }
+
+    pub async fn commit(self) -> Result<(), Error> {
+        self.tx.commit().await
+    }
+
+    pub async fn rollback(self) -> Result<(), Error> {
+        self.tx.rollback().await
+    }
+}
+
+impl<'a> GenericClient for Transaction<'a> {
+    type Raw = deadpool_postgres::Transaction<'a>;
+
+    fn raw(&self) -> &Self::Raw {
+        &self.tx
+    }
+
+    fn schema(&self) -> &str {
+        &self.schema
+    }
+}
+
+/// `store`'s pool as a feature with its tables in `schema` (created if
+/// missing) uses it. A connection is taken here, so a store that can't be
 /// reached fails now.
 pub async fn open(store: &PostgresStore, schema: &str) -> Result<Pool, StoreError> {
     open_limited(store, schema, crate::store::idle_transaction_limit()).await
@@ -134,13 +377,102 @@ async fn open_limited(
     schema: &str,
     idle: Option<Duration>,
 ) -> Result<Pool, StoreError> {
-    if !valid_schema(schema) {
-        return Err(StoreError::other(format!(
-            "schema \"{schema}\": use lowercase letters, digits and '_'"
-        )));
+    check_schema(schema)?;
+    let mut new = false;
+    let shared = POOLS.get_or_make((store.clone(), idle), || {
+        new = true;
+        // A pooler refuses session settings in the connection's start.
+        let options = match (idle, &store.direct_url) {
+            (Some(idle), None) => idle_option(idle),
+            _ => String::new(),
+        };
+        let max = size(store.max_connections);
+        Ok::<_, StoreError>(Shared {
+            pool: build(store, &store.url, options, max)?,
+            shares: Shares::new(max),
+        })
+    })?;
+    let pool = Pool {
+        shared,
+        schema: schema.into(),
+        reserved: false,
+    };
+    let client = pool.get().await?;
+    if new && let (Some(idle), Some(_)) = (idle, &store.direct_url) {
+        warn_unlimited(&client, idle).await?;
     }
-    let mut config: tokio_postgres::Config = store
-        .url
+    ensure_schema(&client, schema).await?;
+    drop(client);
+    Ok(pool)
+}
+
+/// One connection of our own to the server itself (not through a pooler:
+/// `direct_url`), its session working in `schema` (created if missing):
+/// for what needs a session. Closed when dropped.
+pub async fn open_direct(store: &PostgresStore, schema: &str) -> Result<Client, StoreError> {
+    check_schema(schema)?;
+    let mut options = format!("-c search_path={schema}");
+    if let Some(idle) = crate::store::idle_transaction_limit() {
+        options = format!("{options} {}", idle_option(idle));
+    }
+    let url = store.direct_url.as_deref().unwrap_or(&store.url);
+    let pool = build(store, url, options, 1)?;
+    // The pool goes at the end of this call; its connection stays with the
+    // client, which has nowhere to give it back to.
+    let client = Client {
+        object: pool.get().await?,
+        schema: schema.into(),
+        _permit: None,
+    };
+    ensure_schema(&client, schema).await?;
+    Ok(client)
+}
+
+fn check_schema(schema: &str) -> Result<(), StoreError> {
+    if valid_schema(schema) {
+        return Ok(());
+    }
+    Err(StoreError::other(format!(
+        "schema \"{schema}\": use lowercase letters, digits and '_'"
+    )))
+}
+
+fn idle_option(idle: Duration) -> String {
+    format!(
+        "-c idle_in_transaction_session_timeout={}s",
+        idle.as_secs().max(1)
+    )
+}
+
+/// Through a pooler, the limit on idle transactions is the role's to set:
+/// says so when it isn't.
+async fn warn_unlimited(client: &Client, idle: Duration) -> Result<(), StoreError> {
+    let row = client
+        .query_one(
+            "SELECT setting::bigint, current_user::text FROM pg_settings \
+             WHERE name = 'idle_in_transaction_session_timeout'",
+            &[],
+        )
+        .await?;
+    let (now, role): (i64, String) = (row.get(0), row.get(1));
+    let wanted = idle.as_secs().max(1);
+    if now == 0 || now as u128 > u128::from(wanted) * 1000 {
+        log::warn!(
+            "Postgres through a pooler (direct_url is set): sessions idle inside a transaction \
+             aren't ended within {wanted} s, so a stalled instance could keep its locks. Set it \
+             for the role: ALTER ROLE \"{role}\" SET idle_in_transaction_session_timeout = '{wanted}s'"
+        );
+    }
+    Ok(())
+}
+
+fn build(
+    store: &PostgresStore,
+    url: &str,
+    options: String,
+    max: usize,
+) -> Result<deadpool_postgres::Pool, StoreError> {
+    let mut config: tokio_postgres::Config = url
         .parse()
         .map_err(|e| StoreError::other(format!("url: {e}")))?;
     if let Some(password) = password(store)? {
@@ -148,14 +480,10 @@ async fn open_limited(
     }
     config
         .connect_timeout(Duration::from_millis(store.connect_timeout_ms))
-        .application_name("flwrs")
-        .options(match idle {
-            None => format!("-c search_path={schema}"),
-            Some(idle) => format!(
-                "-c search_path={schema} -c idle_in_transaction_session_timeout={}s",
-                idle.as_secs().max(1)
-            ),
-        });
+        .application_name("flwrs");
+    if !options.is_empty() {
+        config.options(options);
+    }
     let manager_config = ManagerConfig {
         recycling_method: RecyclingMethod::Fast,
     };
@@ -170,38 +498,40 @@ async fn open_limited(
             Manager::from_config(config, tls, manager_config)
         }
     };
-    let pool = Pool::builder(manager)
-        .max_size(store.max_connections.max(1))
+    deadpool_postgres::Pool::builder(manager)
+        .max_size(max)
         .wait_timeout(Some(WAIT_TIMEOUT))
         .create_timeout(Some(Duration::from_millis(store.connect_timeout_ms)))
         .runtime(Runtime::Tokio1)
         .build()
-        .map_err(|e| StoreError::Unavailable(e.to_string()))?;
-    let client = pool.get().await?;
-    // Created only when missing: a role may use a schema it can't create.
-    let exists = client
-        .query_opt("SELECT 1 FROM pg_namespace WHERE nspname = $1", &[&schema])
-        .await?
-        .is_some();
-    if !exists {
-        // `IF NOT EXISTS` doesn't cover two servers creating it at once
-        // (both pass the check; the second fails on the catalog's unique
-        // index): that one finds it made.
-        if let Err(e) = client
-            .batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"))
-            .await
-        {
-            let raced = e.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION)
-                && client
-                    .query_opt("SELECT 1 FROM pg_namespace WHERE nspname = $1", &[&schema])
-                    .await?
-                    .is_some();
-            if !raced {
-                return Err(e.into());
-            }
+        .map_err(|e| StoreError::Unavailable(e.to_string()))
+}
+
+/// Created only when missing: a role may use a schema it can't create.
+async fn ensure_schema(client: &Client, schema: &str) -> Result<(), StoreError> {
+    let exists = async || -> Result<bool, StoreError> {
+        Ok(client
+            .query_opt("SELECT 1 FROM pg_namespace WHERE nspname = $1", &[&schema])
+            .await?
+            .is_some())
+    };
+    if exists().await? {
+        return Ok(());
+    }
+    // `IF NOT EXISTS` doesn't cover two servers creating it at once (both
+    // pass the check; the second fails on the catalog's unique index): that
+    // one finds it made.
+    if let Err(e) = client
+        .batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"))
+        .await
+    {
+        let raced = e.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION)
+            && exists().await?;
+        if !raced {
+            return Err(e.into());
         }
     }
-    Ok(pool)
+    Ok(())
 }
 
 /// The configured password: `password`, else `password_file`'s.
@@ -232,18 +562,20 @@ fn tls_config(store: &PostgresStore) -> Result<rustls::ClientConfig, StoreError>
 
 /// Checks that the server answers (a trivial query on a pooled connection).
 pub async fn ping(pool: &Pool) -> Result<(), StoreError> {
-    pool.get().await?.simple_query("SELECT 1").await?;
+    pool.get().await?.batch_execute("SELECT 1").await?;
     Ok(())
 }
 
 /// Tests: the server `FLWRS_TEST_POSTGRES` names (a URL; `tls` off unless
-/// it says `sslmode=require`), if set.
+/// it says `sslmode=require`), if set. `FLWRS_TEST_POSTGRES_DIRECT`: that
+/// one is a pooler, and this the server behind it.
 pub fn test_store() -> Option<PostgresStore> {
     let url = std::env::var("FLWRS_TEST_POSTGRES").ok()?;
     let mut store = PostgresStore::at(&url);
     if !url.contains("sslmode=require") {
         store.tls = PostgresTls::Disable;
     }
+    store.direct_url = std::env::var("FLWRS_TEST_POSTGRES_DIRECT").ok();
     Some(store)
 }
 
@@ -264,10 +596,7 @@ pub fn drop_schema_later(store: &PostgresStore, schema: &str) -> crate::testing:
     let store = store.clone();
     let schema = schema.to_string();
     crate::testing::Cleanup::new(async move {
-        let Ok(pool) = open(&store, "public").await else {
-            return;
-        };
-        let Ok(client) = pool.get().await else {
+        let Ok(client) = open_direct(&store, "public").await else {
             return;
         };
         let _ = client.batch_execute("SET lock_timeout = '2s'").await;
@@ -330,6 +659,9 @@ mod tests {
     #[tokio::test]
     async fn an_idle_transaction_is_ended() {
         let Some(store) = test_store() else { return };
+        if store.direct_url.is_some() {
+            return; // through a pooler, the limit is the role's to set
+        }
         let (schema, _cleanup) = test_schema(&store);
         let pool = open_limited(&store, &schema, Some(Duration::from_secs(1)))
             .await
@@ -368,18 +700,20 @@ mod tests {
         let schema = format!("t_{}", ulid::Ulid::generate().to_string().to_lowercase());
         let pool = open(&store, &schema).await.unwrap();
         let c = pool.get().await.unwrap();
-        c.batch_execute("CREATE TABLE t (id TEXT PRIMARY KEY)")
+        c.batch_execute("CREATE TABLE ~.t (id TEXT PRIMARY KEY)")
             .await
             .unwrap();
         let in_schema: String = c
-            .query_one("SELECT table_schema::text FROM information_schema.tables WHERE table_name = 't' AND table_schema = current_schema()", &[])
+            .query_one("SELECT table_schema::text FROM information_schema.tables WHERE table_name = 't' AND table_schema = '~schema~'", &[])
             .await
             .unwrap()
             .get(0);
         assert_eq!(in_schema, schema);
-        c.execute("INSERT INTO t VALUES ('a')", &[]).await.unwrap();
+        c.execute("INSERT INTO ~.t VALUES ('a')", &[])
+            .await
+            .unwrap();
         let err: StoreError = c
-            .execute("INSERT INTO t VALUES ('a')", &[])
+            .execute("INSERT INTO ~.t VALUES ('a')", &[])
             .await
             .unwrap_err()
             .into();
@@ -392,7 +726,7 @@ mod tests {
         gone.url = "postgres://nobody@127.0.0.1:1/none".into();
         gone.connect_timeout_ms = 500;
         assert!(matches!(
-            open(&gone, "x").await.unwrap_err(),
+            open(&gone, "x").await.err().unwrap(),
             StoreError::Unavailable(_)
         ));
     }

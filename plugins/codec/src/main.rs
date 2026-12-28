@@ -7,12 +7,9 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    // A registry call waits in place: with a registry, at least two
-    // threads, so the connection's other work goes on meanwhile.
-    let threads = match args.registry {
-        Some(_) => args.bootstrap.threads.map(|n| if n == 1 { 2 } else { n }),
-        None => args.bootstrap.threads,
-    };
+    // Blob reads and writes (and registry calls) wait in place: at least
+    // two threads, so the connection's other work goes on meanwhile.
+    let threads = args.bootstrap.threads.map(|n| if n == 1 { 2 } else { n });
     match flwrs_plugin::rt::runtime(threads) {
         Ok(runtime) => runtime.block_on(run(args)),
         Err(e) => {
@@ -140,6 +137,17 @@ mod package_tests {
         assert_eq!(from_schema, from_cli);
     }
 
+    /// `binary_as` is the kit's property (with its place in the form).
+    #[test]
+    fn binary_as_is_the_kits() {
+        let mut property = json("schema/launch_args.json")["properties"]["binary_as"].clone();
+        property.as_object_mut().unwrap().remove("x-flwrs-order");
+        assert_eq!(
+            property,
+            flwrs_plugin_kit::binary::BinaryAs::schema_property()
+        );
+    }
+
     /// Settings valid by the schema are planned like the server plans them,
     /// parsed back by the plugin, and configured.
     #[test]
@@ -156,7 +164,7 @@ mod package_tests {
             "record_schema": {"fields": [{"key": "a", "type": "I64"}]},
             "keep": {"fields": [{"key": "topic", "type": "STRING"}]},
             "validate": {"type": "object"}, "on_error": "emit", "error_field": "problem",
-            "max_records": 50
+            "max_records": 50, "binary_as": "bytes"
         });
         assert!(
             validator.is_valid(&args),
@@ -197,6 +205,7 @@ mod package_tests {
             ("max_records", serde_json::json!(0)),
             ("csv", serde_json::json!({"delimiter": ";;"})),
             ("xml", serde_json::json!({"unknown": 1})),
+            ("binary_as", serde_json::json!("file")),
         ] {
             let mut bad_args = args.clone();
             bad_args[key] = bad;

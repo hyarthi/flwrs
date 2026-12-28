@@ -23,6 +23,7 @@ pub(crate) mod mysql;
 pub(crate) mod postgres;
 
 use crate::modules::slots::SlotRange;
+use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use flwrs_core::store::StoreError;
@@ -224,7 +225,64 @@ pub(crate) fn plan_slots(
     }
 }
 
-/// An instance's last status report.
+/// The scenes in a status report being written: what changed since the
+/// incarnation's last one.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct SceneReports {
+    /// `set` is every scene: whatever is stored goes (an incarnation's
+    /// first report, or when it isn't known what's stored).
+    pub whole: bool,
+    /// Scene id → its summary (a JSON object).
+    pub set: Vec<(String, serde_json::Value)>,
+    pub remove: Vec<String>,
+}
+
+/// [`Backbone::status_reports`]' rows put together: an instance's report
+/// (scene id empty) or one of its scenes'.
+pub(crate) type ReportRow = (
+    String,
+    String,
+    Option<String>,
+    String,
+    Option<i64>,
+    Option<i64>,
+);
+
+/// The reports in `rows` (instance, scene, incarnation, JSON, age, time),
+/// each with its scenes in it, by id.
+pub(crate) fn assemble_reports(rows: Vec<ReportRow>) -> Vec<StatusReport> {
+    let mut reports: BTreeMap<String, StatusReport> = BTreeMap::new();
+    let mut scenes: BTreeMap<String, BTreeMap<String, serde_json::Value>> = BTreeMap::new();
+    for (instance_id, scene_id, incarnation, json, age_ms, time_ms) in rows {
+        let report: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+        if !scene_id.is_empty() {
+            scenes
+                .entry(instance_id)
+                .or_default()
+                .insert(scene_id, report);
+            continue;
+        }
+        reports.insert(
+            instance_id.clone(),
+            StatusReport {
+                instance_id,
+                incarnation: incarnation.unwrap_or_default(),
+                report,
+                age_ms: age_ms.unwrap_or_default(),
+                time_ms: time_ms.unwrap_or_default(),
+            },
+        );
+    }
+    for (id, scenes) in scenes {
+        if let Some(report) = reports.get_mut(&id).and_then(|r| r.report.as_object_mut()) {
+            report.insert("scenes".into(), scenes.into_values().collect());
+        }
+    }
+    reports.into_values().collect()
+}
+
+/// An instance's last status report, its scenes included (`scenes` in
+/// `report`).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct StatusReport {
     pub instance_id: String,
@@ -473,16 +531,120 @@ pub(crate) struct IssueRow {
     pub resolve_time: Option<String>,
 }
 
+/// A `LIKE` pattern for the keys starting with `prefix` (`!` the escape):
+/// a range of the primary key (Postgres: of its pattern index), so only
+/// those rows are read and locked.
+pub(crate) fn like_prefix(prefix: &str) -> String {
+    let mut pattern = String::with_capacity(prefix.len() + 1);
+    for c in prefix.chars() {
+        if matches!(c, '!' | '%' | '_') {
+            pattern.push('!');
+        }
+        pattern.push(c);
+    }
+    pattern.push('%');
+    pattern
+}
+
+/// What a counted change is about, for the change log: a topic and the
+/// item (a scene, an instance, a lease's resource), `None` for anything in
+/// the topic. Topics: `scenes`, `plugins`, `probes` (the main database's,
+/// see `feed_bump`), [`topic::MEMBER`], [`topic::LEASE`],
+/// [`topic::ASSIGNMENT`], [`topic::ORDER`].
+pub(crate) type Logged<'a> = (&'a str, Option<&'a str>);
+
+/// The change log's topics written by the backbone.
+pub(crate) mod topic {
+    /// An instance's row (joined, left, capabilities, draining, taints, or
+    /// its liveness as the assigner saw it flip).
+    pub(crate) const MEMBER: &str = "member";
+    /// A lease taken or released.
+    pub(crate) const LEASE: &str = "lease";
+    /// A scene's assignment written or removed.
+    pub(crate) const ASSIGNMENT: &str = "assignment";
+    /// Operators' orders, pins and moves given up.
+    pub(crate) const ORDER: &str = "order";
+}
+
+/// The log's columns for `logged` (one row at least: a version without
+/// rows would look like a gap).
+pub(crate) fn log_columns(logged: &[Logged<'_>]) -> (Vec<String>, Vec<Option<String>>) {
+    if logged.is_empty() {
+        return (vec![topic::ORDER.to_string()], vec![None]);
+    }
+    logged
+        .iter()
+        .map(|(t, i)| (t.to_string(), i.map(str::to_string)))
+        .unzip()
+}
+
+/// One row of the change log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChangeRow {
+    pub version: i64,
+    pub topic: String,
+    pub item: Option<String>,
+}
+
+/// The change log after a version: its rows in order, the lowest version
+/// still kept (`None`: empty), and the counter now.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ChangeTail {
+    pub rows: Vec<ChangeRow>,
+    pub floor: Option<i64>,
+    pub version: i64,
+}
+
+impl ChangeTail {
+    /// Changes after `after` were pruned before they were read: whoever is
+    /// that far behind reads everything again.
+    pub(crate) fn has_gap(&self, after: i64) -> bool {
+        match self.floor {
+            Some(floor) => floor > after + 1 && self.version > after,
+            None => self.version > after,
+        }
+    }
+}
+
 #[async_trait]
 pub(crate) trait Backbone: Send + Sync {
+    /// The change log's rows of the versions after `after`, at most `limit`
+    /// versions (every version logs a row at least), with the lowest
+    /// version kept and the counter.
+    async fn changes_since(&self, after: i64, limit: u32) -> Result<ChangeTail, StoreError>;
+
+    /// Counts a change that only says something happened (the assigner
+    /// noting members it saw die or come back, a new assigner telling
+    /// everyone to read members again): the counter's new value.
+    async fn note(&self, logged: &[Logged<'_>]) -> Result<i64, StoreError>;
+
+    /// Drops change log rows older than `age` (the newest version is always
+    /// kept); how many went.
+    async fn prune_changes(&self, age: Duration) -> Result<u64, StoreError>;
+
+    /// The instances with these ids, as [`Backbone::members`] has them.
+    async fn members_of(&self, ids: &[String], ttl: Duration)
+    -> Result<Vec<MemberRow>, StoreError>;
+
+    /// The assignments of these scenes (missing ones have none).
+    async fn assignments_of(&self, scene_ids: &[String]) -> Result<Vec<Assignment>, StoreError>;
+
     /// Takes the instance id for `member.incarnation` (marked active,
     /// heartbeat now), unless another incarnation's heartbeat is younger
     /// than `ttl`.
     async fn join(&self, member: &Member, ttl: Duration) -> Result<Joined, StoreError>;
 
-    /// Refreshes the heartbeat: `false` when the id belongs to another
-    /// incarnation now (or left).
-    async fn heartbeat(&self, id: &str, incarnation: &str) -> Result<bool, StoreError>;
+    /// Refreshes the heartbeat and moves the instance row's expiry to `ttl`
+    /// from now, which keeps every lease of this incarnation (leases ride on
+    /// it): `false` when the id belongs to another incarnation now, left, or
+    /// its expiry passed already (its leases may be someone else's by now:
+    /// the instance joins again as a new incarnation).
+    async fn heartbeat(
+        &self,
+        id: &str,
+        incarnation: &str,
+        ttl: Duration,
+    ) -> Result<bool, StoreError>;
 
     /// Replaces what this incarnation's row says it can do: the counter's new
     /// value, or `None` when the row isn't this incarnation's (any more).
@@ -511,11 +673,22 @@ pub(crate) trait Backbone: Send + Sync {
 
     /// The change feed: each topic's counter (bumped by the main database's
     /// write transactions; see `feed_bump`).
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "the change log tells what changed; kept for tests"
+        )
+    )]
     async fn feed(&self) -> Result<std::collections::BTreeMap<String, i64>, StoreError>;
 
-    /// Takes `resource` for `ttl` (or renews it if this incarnation holds
-    /// it): `None` while someone else does, or when the instance's row
-    /// isn't this incarnation's.
+    /// Takes `resource` (kept by the instance's heartbeat; `ttl` only fills
+    /// in the row's informational expiry): the same epoch if this
+    /// incarnation holds it already, `None` while someone else does, or when
+    /// the instance's row isn't this incarnation's or has expired. A lease
+    /// is held while
+    /// its owner's instance row is that incarnation's, not left, and not
+    /// past its expiry.
     async fn acquire(
         &self,
         resource: &str,
@@ -523,16 +696,6 @@ pub(crate) trait Backbone: Send + Sync {
         incarnation: &str,
         ttl: Duration,
     ) -> Result<Option<Grant>, StoreError>;
-
-    /// Extends a held lease: `false` when it's no longer held as `epoch`.
-    async fn renew(
-        &self,
-        resource: &str,
-        id: &str,
-        incarnation: &str,
-        epoch: i64,
-        ttl: Duration,
-    ) -> Result<bool, StoreError>;
 
     /// Frees a held lease: the counter's new value, `None` if it wasn't held.
     // For leases given up while running (scenes handed over); leaving frees
@@ -548,6 +711,18 @@ pub(crate) trait Backbone: Send + Sync {
 
     /// The lease's holder, if it's held and not expired.
     async fn holder(&self, resource: &str) -> Result<Option<Holder>, StoreError>;
+
+    /// Gives a lease this incarnation holds at `epoch` to the instance `to`,
+    /// if that's live and active: it holds it from then on, at the next
+    /// epoch, and finds out when it acquires it. `None`: nothing changed.
+    async fn hand_over(
+        &self,
+        resource: &str,
+        id: &str,
+        incarnation: &str,
+        epoch: i64,
+        to: &str,
+    ) -> Result<Option<i64>, StoreError>;
 
     /// Every held, unexpired lease whose resource starts with `prefix`, by
     /// resource.
@@ -646,16 +821,21 @@ pub(crate) trait Backbone: Send + Sync {
     /// The locations held now (rows that count), by scene, node, location.
     async fn locations(&self) -> Result<Vec<LocationRow>, StoreError>;
 
-    /// Writes this incarnation's status report (a JSON object), replacing
-    /// its last one. Not a change: the counter doesn't move.
+    /// Writes this incarnation's status report: `report` (a JSON object,
+    /// without its scenes) replaces its last one, `scenes` says what changed
+    /// of them. `false`: nothing written, as what's stored isn't this
+    /// incarnation's (or is gone): it reports whole next. Not a change: the
+    /// counter doesn't move.
     async fn report_status(
         &self,
         id: &str,
         incarnation: &str,
         report: &serde_json::Value,
-    ) -> Result<(), StoreError>;
+        scenes: &SceneReports,
+    ) -> Result<bool, StoreError>;
 
-    /// Every instance's last status report, by id, with its age.
+    /// Every instance's last status report, by id, with its age: read in
+    /// one statement, so its scenes are as of its time.
     async fn status_reports(&self) -> Result<Vec<StatusReport>, StoreError>;
 
     /// Records that `id` gave up a move of `scene_id` and keeps running it
@@ -765,12 +945,12 @@ pub(crate) trait Backbone: Send + Sync {
 /// The backbone over the cluster database.
 pub(crate) fn of(db: &flwrs_core::db::Database) -> Result<Arc<dyn Backbone>, StoreError> {
     match db {
-        flwrs_core::db::Database::Postgres(db) => {
-            Ok(Arc::new(postgres::PostgresBackbone::new(db.pool.clone())))
-        }
-        flwrs_core::db::Database::Mysql(db) => {
-            Ok(Arc::new(mysql::MysqlBackbone::new(db.pool.clone())))
-        }
+        flwrs_core::db::Database::Postgres(db) => Ok(Arc::new(postgres::PostgresBackbone::new(
+            db.pool.clone().reserved(),
+        ))),
+        flwrs_core::db::Database::Mysql(db) => Ok(Arc::new(mysql::MysqlBackbone::new(
+            db.pool.clone().reserved(),
+        ))),
         flwrs_core::db::Database::SQLite(_) => Err(StoreError::Refused(
             "the cluster database can't be SQLite".into(),
         )),
@@ -906,8 +1086,11 @@ pub(crate) mod tests {
                 Joined::Held { incarnation, .. } => assert_eq!(incarnation, "a1", "{label}"),
                 other => panic!("{label}: {other:?}"),
             }
-            assert!(b.heartbeat("a", "a1").await.unwrap(), "{label}");
-            assert!(!b.heartbeat("a", "a2").await.unwrap(), "{label}: not a2's");
+            assert!(b.heartbeat("a", "a1", TTL * 20).await.unwrap(), "{label}");
+            assert!(
+                !b.heartbeat("a", "a2", TTL * 20).await.unwrap(),
+                "{label}: not a2's"
+            );
             // Capabilities change: a change others notice; only a1's row.
             let before = b.version().await.unwrap();
             let caps = json!({"os": "test", "labels": {"gpu": "yes"}});
@@ -938,7 +1121,7 @@ pub(crate) mod tests {
                 "{label}"
             );
             assert!(
-                b.heartbeat("a", "a1").await.unwrap(),
+                b.heartbeat("a", "a1", TTL * 20).await.unwrap(),
                 "{label}: still joined"
             );
             assert!(
@@ -961,7 +1144,10 @@ pub(crate) mod tests {
                 )
             })
             .await;
-            assert!(!b.heartbeat("a", "a1").await.unwrap(), "{label}: replaced");
+            assert!(
+                !b.heartbeat("a", "a1", TTL * 20).await.unwrap(),
+                "{label}: replaced"
+            );
             assert_eq!(
                 b.members(TTL).await.unwrap()[0].state,
                 "active",
@@ -973,7 +1159,10 @@ pub(crate) mod tests {
             let members = b.members(TTL).await.unwrap();
             assert_eq!(members[0].state, "left", "{label}");
             assert!(!members[0].alive, "{label}");
-            assert!(!b.heartbeat("a", "a2").await.unwrap(), "{label}: left");
+            assert!(
+                !b.heartbeat("a", "a2", TTL * 20).await.unwrap(),
+                "{label}: left"
+            );
             assert_eq!(
                 b.set_draining("a", true).await.unwrap(),
                 None,
@@ -990,13 +1179,74 @@ pub(crate) mod tests {
         }
     }
 
+    /// Leases ride on their instance's heartbeat: kept while it beats,
+    /// however many, free for others once it stops; a late heartbeat is
+    /// refused (its leases may be others' by then).
+    #[tokio::test]
+    async fn leases_ride_on_the_heartbeat() {
+        for (label, b) in backbones().await {
+            let long = TTL * 20;
+            // a's leases last 3 TTLs between beats.
+            let beat = TTL * 3;
+            b.join(&member("a", "a1"), beat).await.unwrap();
+            b.join(&member("b", "b1"), long).await.unwrap();
+            let g = b.acquire("r", "a", "a1", beat).await.unwrap().unwrap();
+            for i in 0..50 {
+                // Beating as it goes, as a running instance does: the
+                // acquisitions may take a while on a busy machine.
+                if i % 10 == 0 {
+                    assert!(b.heartbeat("a", "a1", beat).await.unwrap(), "{label}");
+                }
+                b.acquire(&format!("m/{i}"), "a", "a1", beat)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            for _ in 0..4 {
+                assert!(b.heartbeat("a", "a1", beat).await.unwrap(), "{label}");
+                tokio::time::sleep(beat / 3).await;
+                assert_eq!(
+                    b.acquire("r", "b", "b1", long).await.unwrap(),
+                    None,
+                    "{label}: kept by the heartbeat"
+                );
+            }
+            assert!(b.heartbeat("a", "a1", beat).await.unwrap(), "{label}");
+            assert_eq!(b.holders("m/").await.unwrap().len(), 50, "{label}");
+            let holder = b.holder("r").await.unwrap().unwrap();
+            assert!(holder.expire_in_ms > 0, "{label}: {holder:?}");
+            // a stops: b takes r at the next epoch.
+            eventually("b takes r", || async {
+                b.acquire("r", "b", "b1", long).await.unwrap().is_some()
+            })
+            .await;
+            assert_eq!(
+                b.holder("r").await.unwrap().unwrap().epoch,
+                g.epoch + 1,
+                "{label}"
+            );
+            assert!(b.holders("m/").await.unwrap().is_empty(), "{label}");
+            // a's late heartbeat and acquisitions are refused.
+            assert!(
+                !b.heartbeat("a", "a1", beat).await.unwrap(),
+                "{label}: lapsed"
+            );
+            assert_eq!(
+                b.acquire("m/0", "a", "a1", beat).await.unwrap(),
+                None,
+                "{label}"
+            );
+            // b's leases outlive a's, beating or not, while its row lasts.
+            assert!(b.heartbeat("b", "b1", long).await.unwrap(), "{label}");
+        }
+    }
+
     #[tokio::test]
     async fn leases_have_epochs() {
         for (label, b) in backbones().await {
-            for (id, inc) in [("a", "a1"), ("b", "b1")] {
-                b.join(&member(id, inc), TTL * 20).await.unwrap();
-            }
             let long = TTL * 20;
+            b.join(&member("a", "a1"), TTL).await.unwrap();
+            b.join(&member("b", "b1"), long).await.unwrap();
             let g = b.acquire("r", "a", "a1", TTL).await.unwrap().unwrap();
             assert_eq!(g.epoch, 1, "{label}");
             assert!(g.version.is_some(), "{label}: a new owner is a change");
@@ -1007,28 +1257,15 @@ pub(crate) mod tests {
             );
             let again = b.acquire("r", "a", "a1", TTL).await.unwrap().unwrap();
             assert_eq!((again.epoch, again.version), (1, None), "{label}: kept");
-            assert!(b.renew("r", "a", "a1", 1, TTL).await.unwrap(), "{label}");
-            assert!(
-                !b.renew("r", "a", "a1", 2, TTL).await.unwrap(),
-                "{label}: wrong epoch"
-            );
-            assert!(
-                !b.renew("r", "b", "b1", 1, TTL).await.unwrap(),
-                "{label}: not b's"
-            );
             let holder = b.holder("r").await.unwrap().unwrap();
             assert_eq!((holder.owner.as_str(), holder.epoch), ("a", 1), "{label}");
-            // a stops renewing: b takes it after expiry, with a new epoch,
-            // and a can't renew any more.
+            // a's heartbeat stops: b takes it after expiry, with a new epoch,
+            // and a can't release it any more.
             eventually("b takes r", || async {
                 b.acquire("r", "b", "b1", long).await.unwrap().is_some()
             })
             .await;
             assert_eq!(b.holder("r").await.unwrap().unwrap().epoch, 2, "{label}");
-            assert!(
-                !b.renew("r", "a", "a1", 1, TTL).await.unwrap(),
-                "{label}: expired"
-            );
             // Release frees it at once.
             assert_eq!(b.release("r", "a", "a1", 1).await.unwrap(), None, "{label}");
             assert!(
@@ -1036,19 +1273,67 @@ pub(crate) mod tests {
                 "{label}"
             );
             assert_eq!(b.holder("r").await.unwrap(), None, "{label}");
-            let g = b.acquire("r", "a", "a1", long).await.unwrap().unwrap();
+            // a joins again (a1's heartbeat is older than TTL).
+            assert!(matches!(
+                b.join(&member("a", "a2"), TTL).await.unwrap(),
+                Joined::Joined { .. }
+            ));
+            assert!(b.heartbeat("a", "a2", long).await.unwrap(), "{label}");
+            let g = b.acquire("r", "a", "a2", long).await.unwrap().unwrap();
             assert_eq!(g.epoch, 3, "{label}");
             // Leaving frees every lease of the incarnation.
-            b.leave("a", "a1").await.unwrap();
+            b.leave("a", "a2").await.unwrap();
             assert_eq!(b.holder("r").await.unwrap(), None, "{label}");
             assert_eq!(
-                b.acquire("r", "a", "a1", long).await.unwrap(),
+                b.acquire("r", "a", "a2", long).await.unwrap(),
                 None,
                 "{label}: a left instance can't take leases"
             );
             // A freed lease keeps its epoch.
             assert_eq!(b.last_epoch("r").await.unwrap(), Some(3), "{label}");
             assert_eq!(b.last_epoch("never").await.unwrap(), None, "{label}");
+        }
+    }
+
+    /// A lease handed over is the other's at once, and nobody can take it in
+    /// between.
+    #[tokio::test]
+    async fn leases_are_handed_over() {
+        for (label, b) in backbones().await {
+            let long = TTL * 20;
+            for id in ["a", "b", "c"] {
+                b.join(&member(id, &format!("{id}1")), long).await.unwrap();
+            }
+            b.acquire("r", "a", "a1", long).await.unwrap().unwrap();
+            // Only by its holder, at its epoch, to a live, active instance.
+            for (id, inc, epoch, to) in [
+                ("b", "b1", 1, "c"),
+                ("a", "a0", 1, "b"),
+                ("a", "a1", 2, "b"),
+                ("a", "a1", 1, "nobody"),
+            ] {
+                let given = b.hand_over("r", id, inc, epoch, to).await.unwrap();
+                assert_eq!(given, None, "{label}: {id}/{inc}@{epoch} to {to}");
+            }
+            b.set_draining("c", true).await.unwrap();
+            let given = b.hand_over("r", "a", "a1", 1, "c").await.unwrap();
+            assert_eq!(given, None, "{label}: draining");
+            let given = b.hand_over("r", "a", "a1", 1, "b").await.unwrap();
+            assert!(given.is_some(), "{label}");
+            let holder = b.holder("r").await.unwrap().unwrap();
+            let holds = (
+                holder.owner.as_str(),
+                holder.incarnation.as_str(),
+                holder.epoch,
+            );
+            assert_eq!(holds, ("b", "b1", 2), "{label}");
+            assert_eq!(
+                b.acquire("r", "a", "a1", long).await.unwrap(),
+                None,
+                "{label}"
+            );
+            let got = b.acquire("r", "b", "b1", long).await.unwrap().unwrap();
+            assert_eq!((got.epoch, got.version), (2, None), "{label}");
         }
     }
 
@@ -1244,13 +1529,6 @@ pub(crate) mod tests {
             assert_eq!(
                 b.slot_holder("s", 5).await.unwrap().map(|h| h.owner),
                 Some("a".into()),
-                "{label}"
-            );
-            // Renewal still works on the parts.
-            assert!(
-                b.renew("scene/s/4-8", "a", "a1", g.epoch, long)
-                    .await
-                    .unwrap(),
                 "{label}"
             );
             // Released, 4-8 goes to b above its epoch.
@@ -1673,15 +1951,14 @@ pub(crate) mod tests {
                 b.join(&member(id, inc), long).await.unwrap();
             }
             let version = b.version().await.unwrap();
-            b.report_status("a", "a1", &serde_json::json!({"n": 1}))
-                .await
-                .unwrap();
-            b.report_status("b", "b1", &serde_json::json!({"n": 2}))
-                .await
-                .unwrap();
-            b.report_status("a", "a1", &serde_json::json!({"n": 3}))
-                .await
-                .unwrap();
+            let whole = SceneReports {
+                whole: true,
+                ..Default::default()
+            };
+            for (id, inc, n) in [("a", "a1", 1), ("b", "b1", 2), ("a", "a1", 3)] {
+                let report = serde_json::json!({"n": n});
+                assert!(b.report_status(id, inc, &report, &whole).await.unwrap());
+            }
             assert_eq!(b.version().await.unwrap(), version, "{label}: no change");
             let reports = b.status_reports().await.unwrap();
             let got: Vec<(&str, &str, i64)> = reports
@@ -1714,6 +1991,156 @@ pub(crate) mod tests {
                 .map(|r| r.instance_id)
                 .collect();
             assert_eq!(left, ["b"], "{label}");
+        }
+    }
+
+    /// A report's scenes: only what's named is written, the rest stays;
+    /// another incarnation's are never added to.
+    #[tokio::test]
+    async fn status_reports_keep_scenes_that_did_not_change() {
+        for (label, b) in backbones().await {
+            let long = TTL * 20;
+            b.join(&member("a", "a1"), long).await.unwrap();
+            b.join(&member("b", "b1"), long).await.unwrap();
+            let some = |whole: bool, set: &[(&str, i64)], remove: &[&str]| SceneReports {
+                whole,
+                set: set
+                    .iter()
+                    .map(|(id, n)| {
+                        (
+                            id.to_string(),
+                            serde_json::json!({"scene_id": id, "emitted": n}),
+                        )
+                    })
+                    .collect(),
+                remove: remove.iter().map(|id| id.to_string()).collect(),
+            };
+            let scenes = async || -> Vec<(String, String, i64)> {
+                let reports = b.status_reports().await.unwrap();
+                reports
+                    .iter()
+                    .flat_map(|r| {
+                        let scenes = r.report["scenes"].as_array().cloned().unwrap_or_default();
+                        scenes.into_iter().map(|s| {
+                            (
+                                r.instance_id.clone(),
+                                s["scene_id"].as_str().unwrap().to_string(),
+                                s["emitted"].as_i64().unwrap(),
+                            )
+                        })
+                    })
+                    .collect()
+            };
+            let is = |got: Vec<(String, String, i64)>, want: &[(&str, &str, i64)]| {
+                let got: Vec<_> = got
+                    .iter()
+                    .map(|(i, s, n)| (i.as_str(), s.as_str(), *n))
+                    .collect();
+                assert_eq!(got, want, "{label}");
+            };
+            let r = serde_json::json!({});
+            // Nothing of it stored: a partial report isn't taken.
+            let partial = some(false, &[("s1", 1)], &[]);
+            assert!(!b.report_status("a", "a1", &r, &partial).await.unwrap());
+            is(scenes().await, &[]);
+            let first = some(true, &[("s1", 1), ("s2", 1), ("s3", 1)], &[]);
+            assert!(b.report_status("a", "a1", &r, &first).await.unwrap());
+            let other = some(true, &[("s1", 7)], &[]);
+            assert!(b.report_status("b", "b1", &r, &other).await.unwrap());
+            // One changed, one gone, one new.
+            let next = some(false, &[("s2", 2), ("s4", 1)], &["s3"]);
+            assert!(b.report_status("a", "a1", &r, &next).await.unwrap());
+            is(
+                scenes().await,
+                &[
+                    ("a", "s1", 1),
+                    ("a", "s2", 2),
+                    ("a", "s4", 1),
+                    ("b", "s1", 7),
+                ],
+            );
+            // Another incarnation: refused until it reports whole.
+            assert!(!b.report_status("a", "a2", &r, &next).await.unwrap());
+            let whole = some(true, &[("s2", 5)], &[]);
+            assert!(b.report_status("a", "a2", &r, &whole).await.unwrap());
+            is(scenes().await, &[("a", "s2", 5), ("b", "s1", 7)]);
+            // Leaving takes its scenes along.
+            b.leave("b", "b1").await.unwrap();
+            is(scenes().await, &[("a", "s2", 5)]);
+            b.prune(std::time::Duration::ZERO).await.unwrap();
+            is(scenes().await, &[]);
+            let again = some(true, &[], &[]);
+            assert!(b.report_status("a", "a2", &r, &again).await.unwrap());
+            is(scenes().await, &[]);
+        }
+    }
+
+    /// The change log: each counted change logs its rows at its version,
+    /// read in order; members and assignments read by id; pruning keeps the
+    /// newest version, and a reader older than what's kept sees a gap.
+    #[tokio::test]
+    async fn changes_are_logged_and_read_by_version() {
+        for (label, b) in backbones().await {
+            let long = TTL * 20;
+            let start = b.version().await.unwrap();
+            b.join(&member("a", "a1"), long).await.unwrap();
+            b.join(&member("b", "b1"), long).await.unwrap();
+            let noted = b
+                .note(&[(topic::MEMBER, Some("a")), (topic::ORDER, None)])
+                .await
+                .unwrap();
+            let tail = b.changes_since(start, 100).await.unwrap();
+            assert!(!tail.has_gap(start), "{label}");
+            assert_eq!(tail.version, noted, "{label}");
+            let rows: Vec<(String, Option<String>)> = tail
+                .rows
+                .iter()
+                .map(|r| (r.topic.clone(), r.item.clone()))
+                .collect();
+            assert!(
+                rows.ends_with(&[("member".into(), Some("a".into())), ("order".into(), None)]),
+                "{label}: {rows:?}"
+            );
+            assert!(
+                tail.rows.windows(2).all(|w| w[0].version <= w[1].version),
+                "{label}: in order"
+            );
+            // Every version from the start has a row: no holes.
+            let versions: std::collections::BTreeSet<i64> =
+                tail.rows.iter().map(|r| r.version).collect();
+            assert_eq!(versions, ((start + 1)..=noted).collect(), "{label}");
+            // A limit reads that many versions.
+            let first = b.changes_since(start, 1).await.unwrap();
+            assert!(first.rows.iter().all(|r| r.version == start + 1), "{label}");
+            // By id.
+            let some = b
+                .members_of(&["b".into(), "nobody".into()], long)
+                .await
+                .unwrap();
+            assert_eq!(
+                some.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+                ["b"],
+                "{label}"
+            );
+            assert!(b.members_of(&[], long).await.unwrap().is_empty(), "{label}");
+            assert!(
+                b.assignments_of(&["s1".into()]).await.unwrap().is_empty(),
+                "{label}"
+            );
+            // Pruning everything older than now keeps the newest version.
+            let pruned = b.prune_changes(Duration::ZERO).await.unwrap();
+            assert!(pruned > 0, "{label}");
+            let after = b.changes_since(start, 100).await.unwrap();
+            assert!(
+                after.has_gap(start),
+                "{label}: an old reader reads everything"
+            );
+            assert_eq!(after.floor, Some(noted), "{label}");
+            assert!(!after.has_gap(noted - 1), "{label}");
+            assert!(
+                !b.changes_since(noted, 100).await.unwrap().has_gap(noted),
+                "{label}"
+            );
         }
     }
 
@@ -1843,7 +2270,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// A replaced incarnation can't renew what it held, even before expiry.
+    /// A replaced incarnation's leases go with it.
     #[tokio::test]
     async fn a_replaced_incarnation_loses_its_leases() {
         for (label, b) in backbones().await {
@@ -1856,8 +2283,10 @@ pub(crate) mod tests {
                 )
             })
             .await;
-            assert!(
-                !b.renew("r", "a", "a1", g.epoch, TTL).await.unwrap(),
+            assert_eq!(b.holder("r").await.unwrap(), None, "{label}");
+            assert_eq!(
+                b.release("r", "a", "a1", g.epoch).await.unwrap(),
+                None,
                 "{label}"
             );
         }

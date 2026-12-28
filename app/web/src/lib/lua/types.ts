@@ -111,6 +111,21 @@ function fieldType(f: SchemaField): LuaType {
       return plain('number');
     case 'OBJECT':
       return schemaType(f.fields ?? []);
+    case 'BLOB_REF':
+      return table(
+        [
+          {
+            name: 'blob',
+            type: table([
+              { name: 'id', type: plain('string') },
+              { name: 'size', type: plain('integer') },
+              { name: 'sha256', type: plain('string (hex)') },
+              { name: 'content_type', type: plain('string') },
+            ]),
+            doc: 'A reference to bytes in the blob store',
+          },
+        ],
+      );
     case 'ARRAY':
       return { kind: 'list', element: f.element ? fieldType(f.element) : plain('any') };
     case 'MAP':

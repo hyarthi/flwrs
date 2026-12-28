@@ -1,6 +1,6 @@
 //! The MQTT sink checked with trellis against an embedded broker (rumqttd):
 //! the protocol audit, publishing over MQTT 5 and 3.1.1 (checked by a
-//! subscriber), and NACKs while the broker is down.
+//! subscriber), messages given as blobs, and NACKs while the broker is down.
 
 use flwrs_trellis::{Audit, Outcome, Target, Tester};
 use std::collections::HashMap;
@@ -187,6 +187,16 @@ async fn publishes_over_mqtt_5_and_3_1_1() {
     // MQTT 5 properties don't exist in 3.1.1: they're left out.
     assert_eq!(got["flwrs/dev/7"].content_type, None);
     assert_eq!(got.len(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn publishes_blobs() {
+    let (_, v5) = start_broker();
+    let received = subscribe(v5).await;
+    run("blob.test.toml", &[("broker", v5.to_string())]).await;
+    let got = wait_for(&received, 1).await;
+    assert_eq!(got["flwrs/dev/10"].payload, "from a blob");
+    assert!(!got.contains_key("flwrs/dev/11"));
 }
 
 #[tokio::test]

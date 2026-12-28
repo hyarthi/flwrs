@@ -70,7 +70,7 @@ pub fn schemas(
     let document_type = if settings.as_text {
         FieldType::String
     } else {
-        FieldType::Bytes
+        settings.binary_as.field_type()
     };
     // The record as one field's value: an object, or a list of row objects.
     let record_as = |key: &str| {
@@ -313,6 +313,33 @@ mod tests {
         .unwrap();
         assert_eq!(keys(&s["in"]), ["n:I64", "name:STRING"]);
         assert_eq!(keys(&s["out"]), ["data:STRING"]);
+    }
+
+    #[test]
+    fn the_document_field_follows_binary_as() {
+        let record = json!({"fields": [{"key": "n", "type": "I64"}]});
+        let (s, _) = run(
+            json!({"format": "json", "binary_as": "blob", "record_schema": record}),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(keys(&s["in"]), ["data:BLOB_REF"]);
+        assert_eq!(keys(&s["out"]), ["n:I64"]);
+        let (s, _) = run(
+            json!({"format": "parquet", "mode": "encode", "binary_as": "blob", "record_schema": record}),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(keys(&s["out"]), ["data:BLOB_REF"]);
+        let e = run(
+            json!({"format": "json", "binary_as": "blob", "as_text": true, "record_schema": record}),
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(
+            e,
+            ["as_text and binary_as blob: a text document is a STRING field (pick one)"]
+        );
     }
 
     #[test]

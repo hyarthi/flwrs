@@ -25,6 +25,7 @@
 //! left, or one of them refuses the plugin, connections go to the configured
 //! hub again.
 
+use crate::plugin::blob::Blobs;
 use crate::plugin::core::{InboundEvent, InputRef};
 use crate::plugin::credits::{Acquire, Credits, Grant};
 use crate::plugin::event_log::EventLog;
@@ -107,6 +108,12 @@ struct Conn {
     state: bool,
     /// The hub enabled SLOTS on this connection.
     slots: bool,
+    /// The hub enabled BLOB_REF on this connection.
+    blobs: bool,
+    /// The largest event body the hub takes (0: not said).
+    max_event_bytes: u64,
+    /// Larger events may go as blobs (with `blobs`).
+    blob_fallback: bool,
     /// Emitted events waiting for the hub's ACK / NACK.
     confirms: HashMap<u64, oneshot::Sender<Confirmation>>,
 }
@@ -146,6 +153,8 @@ pub(crate) struct HubClient {
     state: OnceLock<State>,
     /// The plugin's slots, if it offers the capability.
     slots: OnceLock<Slots>,
+    /// The plugin's blobs (always offered).
+    blobs: OnceLock<Blobs>,
     fence: OnceLock<crate::plugin::fence::Fence>,
     /// The plugin offered REDIRECT in its `Initialize`.
     follows_redirects: AtomicBool,
@@ -188,6 +197,7 @@ impl HubClient {
             reservations: OnceLock::new(),
             state: OnceLock::new(),
             slots: OnceLock::new(),
+            blobs: OnceLock::new(),
             fence: OnceLock::new(),
             follows_redirects: AtomicBool::new(false),
             redirect: parking_lot::Mutex::new(Redirected::default()),
@@ -323,6 +333,9 @@ impl HubClient {
             reservations: false,
             state: false,
             slots: false,
+            blobs: false,
+            max_event_bytes: 0,
+            blob_fallback: false,
             confirms: HashMap::new(),
         });
         self.stage.send_replace(Stage::Down);
@@ -470,6 +483,25 @@ impl HubClient {
             payload: Some(payload),
         }
         .encode_to_vec();
+        // Over the hub's limit, where it allows blobs: the event goes as one.
+        let (body, blob) = match self.blob_limit().await {
+            Some(limit) if body.len() as u64 > limit => {
+                let blobs = self.blobs.get().ok_or_else(not_connected)?;
+                let blob = blobs
+                    .create(&body, crate::plugin::blob::EVENT_TYPE)
+                    .await
+                    .map_err(|e| match e {
+                        crate::plugin::blob::BlobError::Interrupted
+                        | crate::plugin::blob::BlobError::NotOffered => not_connected(),
+                        other => io::Error::other(format!(
+                            "an event of {} bytes couldn't go as a blob: {other}",
+                            body.len()
+                        )),
+                    })?;
+                (blob.encode_to_vec(), true)
+            }
+            _ => (body, false),
+        };
         loop {
             let grant = self.acquire(body.len() as u64).await?;
             let mut guard = self.conn.lock().await;
@@ -496,6 +528,7 @@ impl HubClient {
                 seq,
                 input_seq,
                 slot: slot.filter(|_| conn.slots && input_seq == 0),
+                blob,
                 ..Default::default()
             };
             let result = conn.write(&encode_frame(&header, &body)).await;
@@ -569,6 +602,9 @@ impl HubClient {
                 fence.accepted(response.fence);
             }
             conn.slots = has(Capability::Slots) && self.slots.get().is_some();
+            conn.blobs = has(Capability::BlobRef) && self.blobs.get().is_some();
+            conn.max_event_bytes = response.max_event_bytes;
+            conn.blob_fallback = conn.blobs && response.blob_fallback;
             if let Some(slots) = self.slots.get() {
                 slots.connection_started(conn.slots);
             }
@@ -606,6 +642,96 @@ impl HubClient {
     /// Connects the plugin's fence: it follows each accepted connection's epoch.
     pub(crate) fn attach_fence(&self, fence: crate::plugin::fence::Fence) {
         let _ = self.fence.set(fence);
+    }
+
+    /// Connects the plugin's blobs: its requests go through this client.
+    pub(crate) fn attach_blobs(self: &Arc<Self>, blobs: Blobs) {
+        blobs.attach(self);
+        let _ = self.blobs.set(blobs);
+    }
+
+    /// The size over which an event goes as a blob on the current
+    /// connection: its limit, where the hub allows the fallback.
+    async fn blob_limit(&self) -> Option<u64> {
+        let guard = self.conn.lock().await;
+        guard
+            .as_ref()
+            .filter(|c| c.blob_fallback && c.max_event_bytes > 0)
+            .map(|c| c.max_event_bytes)
+    }
+
+    /// Sends a blob request on the current connection once it's ready.
+    pub(crate) async fn send_blob<M: WireMessage>(
+        &self,
+        msg: &M,
+    ) -> Result<(), crate::plugin::blob::BlobError> {
+        use crate::plugin::blob::BlobError;
+        let mut guard = self.conn.lock().await;
+        if self.stage() < Stage::Ready {
+            return Err(BlobError::Interrupted);
+        }
+        let conn = guard.as_mut().ok_or(BlobError::Interrupted)?;
+        if !conn.blobs {
+            return Err(BlobError::NotOffered);
+        }
+        if conn.write(&encode_message(msg)).await.is_err() {
+            self.drop_conn(&mut guard);
+            return Err(BlobError::Interrupted);
+        }
+        Ok(())
+    }
+
+    /// An event the hub sent as a blob, read into its payload (the runners
+    /// call it before the plugin sees the event). `Err`: why, and whether
+    /// it may work if sent again.
+    pub(crate) async fn resolve(&self, event: &mut InboundEvent) -> Result<(), (String, bool)> {
+        let Some(blob) = event.blob.take() else {
+            return Ok(());
+        };
+        let blobs = self
+            .blobs
+            .get()
+            .ok_or_else(|| ("no blobs".to_string(), true))?;
+        let body = blobs.read(&blob).await.map_err(|e| {
+            (
+                format!("couldn't read the event's blob {}: {e}", blob.id),
+                e.retryable(),
+            )
+        })?;
+        let decoded = Event::decode(body.as_slice()).map_err(|e| {
+            (
+                format!("the event's blob {} doesn't decode: {e}", blob.id),
+                false,
+            )
+        })?;
+        event.payload = decoded.payload.unwrap_or_default();
+        Ok(())
+    }
+
+    /// The hub's answers to blob requests. `Err`: they weren't negotiated.
+    async fn blob_answer(&self, id: u64, frame: &Frame) -> Result<(), String> {
+        let enabled = {
+            let guard = self.conn.lock().await;
+            match guard.as_ref().filter(|c| c.id == id) {
+                Some(conn) => conn.blobs,
+                None => return Ok(()),
+            }
+        };
+        let code = frame.code();
+        if !enabled {
+            return Err(format!(
+                "protocol violation by the hub: {code:?} without BLOB_REF"
+            ));
+        }
+        let Some(blobs) = self.blobs.get() else {
+            return Ok(());
+        };
+        match code {
+            MsgCode::BlobCreated => blobs.created(decode(frame)?),
+            MsgCode::BlobWritten => blobs.written(decode(frame)?),
+            _ => blobs.data(decode(frame)?),
+        }
+        Ok(())
     }
 
     /// Connects the plugin's slots: the hub's claims and releases update it.
@@ -773,6 +899,9 @@ impl HubClient {
         if let Some(state) = self.state.get() {
             state.connection_ended();
         }
+        if let Some(blobs) = self.blobs.get() {
+            blobs.connection_ended();
+        }
     }
 
     async fn add_credit(&self, id: u64, events: u32, bytes: u64) {
@@ -906,7 +1035,10 @@ fn allowed(plugin_type: PluginType, code: MsgCode) -> bool {
         | MsgCode::ReserveResult
         | MsgCode::StateResult
         | MsgCode::SlotClaim
-        | MsgCode::SlotRelease => true,
+        | MsgCode::SlotRelease
+        | MsgCode::BlobCreated
+        | MsgCode::BlobWritten
+        | MsgCode::BlobData => true,
         _ => false,
     }
 }
@@ -1129,6 +1261,10 @@ async fn read_loop(
                     None => None,
                 }
             }
+            MsgCode::BlobCreated | MsgCode::BlobWritten | MsgCode::BlobData => {
+                client.blob_answer(conn_id, &frame).await?;
+                None
+            }
             MsgCode::EventLogCancel => {
                 let cancel: EventLogCancel = decode(&frame)?;
                 if let Some(log) = client.event_log_for(conn_id, "EventLogCancel").await? {
@@ -1139,15 +1275,28 @@ async fn read_loop(
             MsgCode::Event => {
                 seqs.accept(frame.header.seq)
                     .map_err(|err| format!("protocol violation by the hub: {err}"))?;
-                let event: Event = decode(&frame)?;
+                // A blob event: its reference; the runner reads it.
+                let (payload, blob) = if frame.header.blob {
+                    let blob = crate::schema::payload::BlobRef::decode(frame.body.clone())
+                        .map_err(|e| {
+                            format!(
+                                "protocol violation by the hub: an undecodable blob reference: {e}"
+                            )
+                        })?;
+                    (Default::default(), Some(Box::new(blob)))
+                } else {
+                    let event: Event = decode(&frame)?;
+                    (event.payload.unwrap_or_default(), None)
+                };
                 Some(Incoming::Event(InboundEvent {
                     seq: frame.header.seq,
                     attempt: frame.header.attempt.max(1),
                     metadata: frame.header.metadata.clone(),
-                    payload: event.payload.unwrap_or_default(),
+                    payload,
                     slot: frame.header.slot,
                     slot_epoch: frame.header.slot_epoch,
                     conn_id,
+                    blob,
                 }))
             }
             _ => unreachable!("checked by allowed()"),

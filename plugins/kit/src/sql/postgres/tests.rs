@@ -5,8 +5,9 @@ use crate::sql::params::Meta;
 use flwrs_plugin::schema::payload::field_type::Enum as FieldType;
 use pbjson_types::Timestamp;
 
+/// On the server itself: these keep things in their session.
 async fn connect() -> Option<Postgres> {
-    let config = test_config()?;
+    let config = test_config()?.direct().unwrap();
     Some(
         Postgres::connect(&config, &Credentials::default())
             .await
@@ -327,5 +328,125 @@ async fn notifications_are_heard() {
             (n.channel.as_str(), n.payload.as_str()),
             (channel.as_str(), payload)
         );
+    }
+}
+
+/// Behind a pooler the plugin keeps the statement timeout itself: a
+/// statement cut off is cancelled on the server, and the next one gets a
+/// connection that works.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pooled_statement_is_cancelled_in_time() {
+    let Some(config) = test_config() else {
+        return;
+    };
+    let pg = Postgres::connect(
+        &PostgresConfig {
+            pooler: true,
+            statement_timeout_ms: Some(300),
+            max_connections: Some(1),
+            ..config
+        },
+        &Credentials::default(),
+    )
+    .await
+    .unwrap();
+    let mark = super::super::testing::test_name();
+    let started = std::time::Instant::now();
+    let e = pg
+        .query(&format!("SELECT pg_sleep(20), '{mark}'"), &[])
+        .await
+        .unwrap_err();
+    assert!(e.retryable, "{e}");
+    assert!(e.message.contains("statement_timeout_ms"), "{e}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // Gone on the server, well before it would have ended.
+    let running = format!(
+        "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE '%{mark}%' AND pid <> pg_backend_pid()"
+    );
+    loop {
+        if pg.query(&running, &[]).await.unwrap()[0][0] == Value::I64(0) {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "it runs on");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // A batch: each statement its own time.
+    pg.execute_all(
+        "SELECT pg_sleep($1)",
+        (0..4).map(|_| vec![Param(Value::F64(0.2))]).collect(),
+    )
+    .await
+    .unwrap();
+}
+
+/// What only the server itself can do.
+#[test]
+fn a_pooler_needs_a_direct_url_for_sessions() {
+    let mut config = PostgresConfig {
+        url: "postgres://a@pooler/db".into(),
+        pooler: true,
+        ..Default::default()
+    };
+    assert_eq!(config.direct(), None);
+    config.direct_url = Some("postgres://a@db/db".into());
+    let direct = config.direct().unwrap();
+    assert_eq!(direct.url, "postgres://a@db/db");
+    assert!(!direct.pooler);
+    // A search path would reach the pooler's other clients.
+    config.url.push_str("?options=-csearch_path%3Da");
+    let problems = super::super::ConnectionConfig::Postgres(config.clone()).check();
+    assert!(problems[0].contains("no options"), "{problems:?}");
+    config.url = "postgres://a@pooler/db".into();
+    config.pooler = false;
+    assert_eq!(config.direct().unwrap().url, "postgres://a@pooler/db");
+    let problems = super::super::ConnectionConfig::Postgres(config).check();
+    assert!(problems[0].contains("only with pooler"), "{problems:?}");
+}
+
+/// Through PgBouncer (`FLWRS_TEST_POSTGRES_DIRECT` set): without the
+/// setting, an error that names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pooler_not_named_is_explained() {
+    let Some(config) = test_config().filter(|c| c.pooler) else {
+        eprintln!("FLWRS_TEST_POSTGRES_DIRECT isn't set: skipped");
+        return;
+    };
+    let e = Postgres::connect(
+        &PostgresConfig {
+            pooler: false,
+            direct_url: None,
+            ..config
+        },
+        &Credentials::default(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(!e.retryable, "{e}");
+    assert!(e.message.contains("pooler setting"), "{e}");
+}
+
+/// Many clients at once, more than the pooler has server connections
+/// (through PgBouncer; plain connections without it): nothing the plugins
+/// do keeps one to itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn clients_share_a_poolers_connections() {
+    let Some(config) = test_config() else {
+        return;
+    };
+    let clients: Vec<Postgres> = (0..12)
+        .map(|_| Postgres::new(&config, &Credentials::default()).unwrap())
+        .collect();
+    for round in 0..3 {
+        let started = std::time::Instant::now();
+        futures_util::future::join_all(clients.iter().enumerate().map(|(i, pg)| async move {
+            let params = [Param(Value::I64(i as i64))];
+            let rows = pg.query("SELECT $1::int8", &params).await.unwrap();
+            assert_eq!(rows[0][0], Value::I64(i as i64));
+            let batch = (0..2).map(|n| vec![Param(Value::I64(n))]).collect();
+            pg.execute_all("SELECT $1::int8", batch).await.unwrap();
+        }))
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(5), "round {round}");
     }
 }

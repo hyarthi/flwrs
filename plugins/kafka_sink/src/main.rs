@@ -202,6 +202,14 @@ mod package_tests {
         assert!(own.is_subset(&allowed), "{own:?}");
     }
 
+    /// `binary_as` is the kit's setting.
+    #[test]
+    fn binary_as_is_the_kits() {
+        let mut ours = json("schema/launch_args.json")["properties"]["binary_as"].clone();
+        ours.as_object_mut().unwrap().remove("x-flwrs-order");
+        assert_eq!(ours, flwrs_plugin_kit::binary::BinaryAs::schema_property());
+    }
+
     #[test]
     fn launch_args_schema_matches_the_cli() {
         let manifest: Manifest = serde_json::from_value(json("manifest.json")).unwrap();
@@ -251,6 +259,7 @@ mod package_tests {
             "password": "p",
             "allowed_topics": ["orders", "audit-*"],
             "key_as_text": true,
+            "binary_as": "bytes",
             "acks": "all",
             "compression": "zstd",
             "linger_ms": 5,
@@ -301,6 +310,7 @@ mod package_tests {
             serde_json::json!({"bootstrap": "k:1", "acks": "some"}),
             serde_json::json!({"bootstrap": "k:1", "codec": {"format": "parquet"}}),
             serde_json::json!({"bootstrap": "k:1", "max_in_flight": 0}),
+            serde_json::json!({"bootstrap": "k:1", "binary_as": "file"}),
         ] {
             assert!(!validator.is_valid(&bad), "{bad}");
         }

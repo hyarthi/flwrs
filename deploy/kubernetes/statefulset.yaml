@@ -113,6 +113,9 @@ spec:
             - name: secrets
               mountPath: /etc/flwrs/secrets
               readOnly: true
+            - name: podinfo
+              mountPath: /etc/flwrs/podinfo
+              readOnly: true
             - name: data
               mountPath: /data
             - name: tmp
@@ -125,6 +128,14 @@ spec:
           secret:
             secretName: flwrs-secrets
             defaultMode: 0400
+        # The pod's labels, kept up to date by Kubernetes: [cluster]
+        # labels_file (scenes' placement groups select instances by them).
+        - name: podinfo
+          downwardAPI:
+            items:
+              - path: labels
+                fieldRef:
+                  fieldPath: metadata.labels
         # Caches and node folders, this instance's own: what must outlive a
         # pod is in Postgres and [cluster.files]. A volumeClaimTemplate keeps
         # the caches across restarts instead.

@@ -16,6 +16,10 @@ pub(crate) const INSTANCE_ID_ENV: &str = "FLWRS_INSTANCE_ID";
 pub(crate) const SECRET_ENV: &str = "FLWRS_CLUSTER_SECRET";
 /// The advertised host, over `[cluster.internal] advertise` (e.g. a pod's IP).
 pub(crate) const ADVERTISE_ENV: &str = "FLWRS_CLUSTER_ADVERTISE";
+
+/// This instance's labels from its deployment, `name=value,…`: over the
+/// config's and the labels file's.
+pub(crate) const LABELS_ENV: &str = "FLWRS_LABELS";
 /// The longest instance id accepted.
 const MAX_ID_LEN: usize = 128;
 /// The shortest secret accepted.
@@ -48,6 +52,13 @@ pub(crate) struct ClusterConfig {
     /// digits, `.`, `_`, `-` and `/`, values of letters, digits, `.`, `_`
     /// and `-`, at most 63 characters each.
     pub labels: BTreeMap<String, String>,
+    /// A file of more labels, `name="value"` lines (as Kubernetes' downward
+    /// API writes a pod's labels or annotations), over the config's and
+    /// under `FLWRS_LABELS`; read again when it changes, so a relabelled
+    /// pod's scenes are placed by its new labels. Lines that aren't valid
+    /// labels are skipped with a warning; a missing file adds nothing.
+    #[schema(value_type = Option<String>)]
+    pub labels_file: Option<PathBuf>,
     /// What this instance takes only from scenes that tolerate it (their
     /// `placement` groups' `tolerations`): `[{key, value, effect}]`, effect
     /// `no_schedule` (nothing new placed here), `prefer_no_schedule` (only
@@ -86,6 +97,14 @@ pub(crate) struct ClusterConfig {
     /// `[cluster.remote_plugins]`: whether remote plugins may be sent to
     /// this instance directly.
     pub remote_plugins: RemotePluginsConfig,
+    /// Whether this instance may be the assigner (the one that places the
+    /// scenes): `allow`, `avoid` (only while no other instance can) or
+    /// `never` (a cluster of only such instances places nothing).
+    pub assigner: AssignerRole,
+    /// The least share of this instance kept for the assigner's work while
+    /// it's the assigner, 0–1 (1: it counts as full, so scenes go elsewhere
+    /// while others have room). The work's measured CPU time counts anyway.
+    pub assigner_reserve: f64,
     /// `[cluster.capacity]`: what this instance may use, for placing scenes
     /// by load. Unset values are detected.
     pub capacity: CapacityConfig,
@@ -154,6 +173,17 @@ impl AutoscaleConfig {
             scale_down_after: down?,
         })
     }
+}
+
+/// `[cluster] assigner`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AssignerRole {
+    #[default]
+    Allow,
+    /// Only while no other instance can.
+    Avoid,
+    Never,
 }
 
 /// `[cluster.rebalance] mode`.
@@ -343,6 +373,7 @@ impl Default for ClusterConfig {
             secret: None,
             secret_file: None,
             labels: BTreeMap::new(),
+            labels_file: None,
             taints: vec![],
             lease_ttl: "15s".into(),
             lease_renew_every: "5s".into(),
@@ -351,6 +382,8 @@ impl Default for ClusterConfig {
             internal: InternalConfig::default(),
             files: None,
             remote_plugins: RemotePluginsConfig::default(),
+            assigner: AssignerRole::Allow,
+            assigner_reserve: 0.0,
             capacity: CapacityConfig::default(),
             rebalance: RebalanceConfig::default(),
             autoscale: AutoscaleConfig::default(),
@@ -421,7 +454,11 @@ impl Default for RemotePluginsConfig {
 pub(crate) struct ClusterSettings {
     pub instance_id: String,
     pub secret: Vec<u8>,
+    /// The config's labels (`[cluster] labels`).
     pub labels: BTreeMap<String, String>,
+    /// `FLWRS_LABELS`', over the labels file's.
+    pub env_labels: BTreeMap<String, String>,
+    pub labels_file: Option<PathBuf>,
     pub taints: Vec<flwrs_types::groups::Taint>,
     pub lease_ttl: Duration,
     pub renew_every: Duration,
@@ -437,6 +474,9 @@ pub(crate) struct ClusterSettings {
     pub files: FilesSettings,
     /// `[cluster.remote_plugins]` (its host checked not to be blank).
     pub remote_plugins: RemotePluginsConfig,
+    pub assigner: AssignerRole,
+    /// 0–1.
+    pub assigner_reserve: f64,
     /// `[cluster.capacity]`, checked.
     pub capacity: CapacityConfig,
     /// `[cluster.rebalance]`, checked.
@@ -600,6 +640,7 @@ pub(crate) struct Env {
     pub instance_id: Option<String>,
     pub secret: Option<String>,
     pub advertise: Option<String>,
+    pub labels: Option<String>,
 }
 
 impl Env {
@@ -609,6 +650,7 @@ impl Env {
             instance_id: var(INSTANCE_ID_ENV),
             secret: var(SECRET_ENV),
             advertise: var(ADVERTISE_ENV),
+            labels: var(LABELS_ENV),
         }
     }
 }
@@ -653,6 +695,9 @@ impl ClusterConfig {
             );
         }
         problems.extend(self.capacity.problems());
+        if !(0.0..=1.0).contains(&self.assigner_reserve) {
+            problems.push("[cluster] assigner_reserve: a share from 0 to 1".into());
+        }
         let rebalance = self.rebalance.resolve(&mut problems);
         let autoscale = self.autoscale.resolve(&mut problems);
         let id = env.instance_id.map(|v| (INSTANCE_ID_ENV, v)).or_else(|| {
@@ -683,6 +728,14 @@ impl ClusterConfig {
                 ));
             }
         }
+        let env_labels = match env.labels.as_deref().map(parse_label_list) {
+            None => BTreeMap::new(),
+            Some(Ok(labels)) => labels,
+            Some(Err(e)) => {
+                problems.push(format!("{LABELS_ENV}: {e}"));
+                BTreeMap::new()
+            }
+        };
         problems.extend(taint_problems(&self.taints, "[cluster] taints"));
         let mut duration = |key: &str, text: &str| match parse_duration(text) {
             Ok(d) => Some(d),
@@ -812,6 +865,8 @@ impl ClusterConfig {
             instance_id,
             secret,
             labels: self.labels,
+            env_labels,
+            labels_file: self.labels_file,
             taints: self.taints,
             lease_ttl,
             renew_every,
@@ -821,6 +876,8 @@ impl ClusterConfig {
             advertise,
             files,
             remote_plugins,
+            assigner: self.assigner,
+            assigner_reserve: self.assigner_reserve,
             capacity: self.capacity,
             rebalance,
             autoscale,
@@ -898,6 +955,74 @@ pub(crate) fn taint_problems(taints: &[flwrs_types::groups::Taint], from: &str) 
         problems.push(format!("{from}: at most 32"));
     }
     problems
+}
+
+impl ClusterSettings {
+    /// This instance's labels: the config's, then the file's (`file`, as
+    /// last read), then `FLWRS_LABELS`', each over the one before.
+    pub(crate) fn merged_labels(
+        &self,
+        file: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
+        let mut out = self.labels.clone();
+        out.extend(file.iter().map(|(k, v)| (k.clone(), v.clone())));
+        out.extend(self.env_labels.iter().map(|(k, v)| (k.clone(), v.clone())));
+        out
+    }
+}
+
+/// `name=value,…` (`FLWRS_LABELS`): every label valid, else what's wrong.
+pub(crate) fn parse_label_list(text: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (name, value) = part
+            .split_once('=')
+            .ok_or_else(|| format!("\"{part}\" isn't name=value"))?;
+        let (name, value) = (name.trim(), value.trim());
+        if name.is_empty() || !valid_label(name, true) || !valid_label(value, false) {
+            return Err(format!(
+                "\"{name}\" = \"{value}\": names are 1–63 letters, digits, '.', '_', '-' and '/'; values up to 63 letters, digits, '.', '_' and '-'"
+            ));
+        }
+        out.insert(name.to_string(), value.to_string());
+    }
+    Ok(out)
+}
+
+#[cfg_attr(
+    not(feature = "cluster"),
+    allow(dead_code, reason = "cluster mode reads it")
+)]
+/// A labels file's `name="value"` lines (the value quoted as Kubernetes
+/// writes it; unquoted taken as it is) → the labels, and a warning per
+/// line skipped (not a label: e.g. an annotation's long value).
+pub(crate) fn parse_labels_file(text: &str) -> (BTreeMap<String, String>, Vec<String>) {
+    let mut out = BTreeMap::new();
+    let mut skipped = vec![];
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let Some((name, value)) = line.split_once('=') else {
+            skipped.push(format!("\"{line}\" isn't name=\"value\""));
+            continue;
+        };
+        let (name, value) = (name.trim(), value.trim());
+        let value = if value.starts_with('"') {
+            match serde_json::from_str::<String>(value) {
+                Ok(v) => v,
+                Err(_) => {
+                    skipped.push(format!("{name}: its value isn't quoted text"));
+                    continue;
+                }
+            }
+        } else {
+            value.to_string()
+        };
+        if name.is_empty() || !valid_label(name, true) || !valid_label(&value, false) {
+            skipped.push(format!("{name}: not a label (names and values up to 63 letters, digits, '.', '_', '-'; names also '/')"));
+            continue;
+        }
+        out.insert(name.to_string(), value);
+    }
+    (out, skipped)
 }
 
 fn valid_label(text: &str, name: bool) -> bool {
@@ -1059,6 +1184,7 @@ mod tests {
             instance_id: Some("pod-1".into()),
             secret: Some("from-the-environment".into()),
             advertise: Some("10.1.2.3".into()),
+            labels: Some("zone=b, rack=r2".into()),
         };
         let mut config = on(Some("from-config"));
         config.secret = None;
@@ -1067,6 +1193,45 @@ mod tests {
         assert_eq!(s.instance_id, "pod-1");
         assert_eq!(s.secret, b"from-the-environment");
         assert_eq!(s.advertise, "10.1.2.3");
+    }
+
+    /// Labels: the config's, then the file's, then `FLWRS_LABELS`'.
+    #[test]
+    fn labels_come_from_the_config_a_file_and_the_environment() {
+        let mut config = on(Some("a"));
+        config.labels.insert("zone".into(), "a".into());
+        config.labels.insert("tier".into(), "gold".into());
+        config.labels.insert("rack".into(), "r0".into());
+        let env = Env {
+            labels: Some("zone=c".into()),
+            ..Env::default()
+        };
+        let s = config.resolve(env, &shared(), true).unwrap().unwrap();
+        let (file, skipped) = parse_labels_file(concat!(
+            "rack=\"r1\"\n",
+            "zone=\"b\"\n",
+            "app.kubernetes.io/name=\"flwrs\"\n",
+            "kubernetes.io/config.seen=\"2026-12-27T10:00:00.000Z\"\n",
+            "\n",
+            "nonsense\n",
+        ));
+        assert_eq!(skipped.len(), 2, "{skipped:?}");
+        let merged = s.merged_labels(&file);
+        let get = |k: &str| merged.get(k).map(String::as_str);
+        assert_eq!(get("tier"), Some("gold"), "the config's");
+        assert_eq!(get("rack"), Some("r1"), "the file over the config");
+        assert_eq!(get("zone"), Some("c"), "the environment over both");
+        assert_eq!(get("app.kubernetes.io/name"), Some("flwrs"));
+
+        let env = Env {
+            labels: Some("zone=a b".into()),
+            ..Env::default()
+        };
+        let problems = on(Some("a")).resolve(env, &shared(), true).unwrap_err();
+        assert!(
+            problems.iter().any(|p| p.starts_with(LABELS_ENV)),
+            "{problems:?}"
+        );
     }
 
     #[test]

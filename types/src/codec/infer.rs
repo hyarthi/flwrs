@@ -70,7 +70,7 @@ fn of(value: &Value, text: bool) -> Guess {
             other => of(&other, false),
         },
         Value::String(_) => Guess::Text,
-        Value::Bytes(_) => Guess::Bytes,
+        Value::Bytes(_) | Value::Blob(_) => Guess::Bytes,
         Value::Array(items) => Guess::Array(Box::new(
             items
                 .iter()

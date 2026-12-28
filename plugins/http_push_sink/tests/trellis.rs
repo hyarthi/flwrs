@@ -317,6 +317,36 @@ async fn replay_long_polling_and_cors() {
     run("buffered.test.toml", port, stimulus).await;
 }
 
+/// The event whose data came from a blob, read back by a long poll.
+async fn blob_checks(port: u16) -> Result<(), String> {
+    let auth = ("authorization", "Bearer s3cret-token");
+    let (status, _, body) =
+        request(port, "GET", "/poll/bin?cursor=old-0&wait_s=1", &[auth]).await?;
+    let answer: Value = serde_json::from_str(&body).map_err(|e| format!("{e}: {body}"))?;
+    let data: Vec<&str> = answer["events"]
+        .as_array()
+        .ok_or("no events")?
+        .iter()
+        .filter_map(|e| e["data"].as_str())
+        .collect();
+    if status != 200 || data != ["from a blob"] {
+        return Err(format!("blob data: {status} {body}"));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn data_from_blobs() {
+    let port = free_port();
+    let stimulus = move |_: StimulusCtx| {
+        Box::pin(async move {
+            blob_checks(port).await?;
+            Ok(None)
+        }) as Fired
+    };
+    run("blob.test.toml", port, stimulus).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn follows_the_plugin_protocol() {
     let target = target()

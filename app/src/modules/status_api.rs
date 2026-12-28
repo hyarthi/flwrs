@@ -16,7 +16,7 @@ type Director = &'static DirectorHandle;
     path = "",
     operation_id = "server-status",
     summary = "The server at a glance: every scene's state, and memory and disk use",
-    description = "Scenes the director has handled since it started, with node counts; the hub address; the hub-wide queue budget, and the spill memory and disk in use. In cluster mode, the cluster's: every live instance's scenes (each with its `instance_id` and `sample_time`; `stale` when its instance's last report is old), the uses added up, and each instance's own figures in `instances` (reports come every 2 s). Details per scene: `GET /api/scenes/by-id/{id}/status`.",
+    description = "Scenes the director has handled since it started, with node counts; the hub address; the hub-wide queue budget, and the spill memory and disk in use. In cluster mode, the cluster's: every live instance's scenes (each with its `instance_id` and `sample_time`; `stale` when its instance's last report is old), the uses added up, and each instance's own figures in `instances` (asked of them over the internal channel, at most once a second). Details per scene: `GET /api/scenes/by-id/{id}/status`.",
     responses(
         (status = 200, description = "Overview", body = Overview),
         (status = 503, description = "The director isn't answering", body = ErrorBody),
