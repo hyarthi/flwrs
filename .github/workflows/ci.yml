@@ -1,0 +1,21 @@
+# Every push to main runs everything; pull requests a quick subset.
+name: CI
+on:
+  push:
+    branches: [main, ci]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # A newer push replaces a run still going, but on main every commit counts.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+    with:
+      full: ${{ github.event_name != 'pull_request' }}
