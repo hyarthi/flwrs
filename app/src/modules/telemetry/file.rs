@@ -256,7 +256,11 @@ fn close(names: Names, open: &Path, closed: &Path) -> io::Result<()> {
     }
     out.flush()?;
     drop(out); // finishes the gzip stream
-    std::fs::File::open(&tmp)?.sync_all()?;
+    // Open for writing: Windows refuses to flush a file open for reading only.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp)?
+        .sync_all()?;
     std::fs::rename(&tmp, closed)
 }
 

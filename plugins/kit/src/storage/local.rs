@@ -34,6 +34,17 @@ pub fn join_prefix(root: &str, prefix: &str) -> String {
     }
 }
 
+/// Flushes a file written by other means (a copy) to disk.
+fn sync_file(path: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        // Windows flushes only what's open for writing; elsewhere a copy of
+        // a read-only file couldn't be opened so.
+        .write(cfg!(windows))
+        .open(path)?
+        .sync_all()
+}
+
 impl LocalLocation {
     pub fn new(root: PathBuf, follow_links: bool) -> Result<Self> {
         let root = std::path::absolute(&root).map_err(|e| StorageError::io("root", &e))?;
@@ -386,8 +397,7 @@ impl Location for LocalLocation {
             let temp = Self::temp_beside(&target);
             // Moved when on the same file system, else copied.
             if std::fs::rename(&file, &temp).is_err() {
-                let copied = std::fs::copy(&file, &temp)
-                    .and_then(|_| std::fs::File::open(&temp)?.sync_all());
+                let copied = std::fs::copy(&file, &temp).and_then(|_| sync_file(&temp));
                 if let Err(e) = copied {
                     let _ = std::fs::remove_file(&temp);
                     return Err(StorageError::io(&key, &e));

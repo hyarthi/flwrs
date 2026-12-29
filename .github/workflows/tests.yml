@@ -113,7 +113,7 @@ jobs:
       matrix:
         include:
           - { name: Linux arm64, runner: ubuntu-24.04-arm }
-          - { name: macOS arm64, runner: macos-15 }
+          - { name: macOS arm64, runner: macos-26 }
           - { name: Windows x64, runner: windows-2025 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -142,12 +142,22 @@ jobs:
       - run: python3 ci/run.py cargo test --locked -p flwrs-e2e --test builds -- --ignored
       - run: python3 ci/run.py cargo nextest run --locked -p flwrs-e2e --partition count:${{ matrix.part }}/4
 
-  # One result to require: every job above passed (or wasn't asked for).
+  # One result to require. It passes only if every job says it succeeded (the
+  # ones a quick run leaves out: were skipped); any other answer, an unknown
+  # one too, fails it.
   passed:
     name: All tests
     if: always()
     needs: [lint, features, plugins, server, flavours, platforms, e2e]
     runs-on: ubuntu-slim
     steps:
-      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
-        run: exit 1
+      - env:
+          RESULTS: ${{ toJSON(needs) }}
+          FULL: ${{ inputs.full }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS" | tee results.txt
+          echo "::notice title=Results::$(paste -sd' ' results.txt)"
+          allowed='success'
+          [ "$FULL" = true ] || allowed='success|skipped'
+          [ "$(wc -l < results.txt)" -eq 7 ]
+          ! grep -vE ": ($allowed)$" results.txt

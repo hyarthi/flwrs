@@ -229,17 +229,14 @@ impl StateStore for SqliteState {
                 scene_id: scene.clone(),
                 node_id: node.clone(),
             })?;
-            // Closed first: the pool's connections go with its last handle.
-            self.pools.lock().await.remove(&path);
-            for suffix in ["", "-wal", "-shm"] {
-                let mut file = path.clone().into_os_string();
-                file.push(suffix);
-                match std::fs::remove_file(&file) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(file_error(Path::new(&file), e)),
-                }
+            // Closed first: files still open can't be deleted on Windows.
+            let open = self.pools.lock().await.remove(&path);
+            if let Some(pool) = open.as_ref().and_then(|cell| cell.get()) {
+                pool.close();
             }
+            flwrs_core::sqlite::delete_files(&path)
+                .await
+                .map_err(|e| file_error(&path, e))?;
         }
         Ok(())
     }

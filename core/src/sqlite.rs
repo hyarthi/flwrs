@@ -323,6 +323,29 @@ impl Pool {
     }
 }
 
+/// Deletes a database's files (its WAL and shared memory too), whose pool
+/// was closed; none there is fine. Windows deletes no file that's still open,
+/// and a connection in use closes only once it's given back: there, tried
+/// again for a while.
+pub async fn delete_files(file: &Path) -> std::io::Result<()> {
+    let give_up = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut path = file.as_os_str().to_owned();
+        path.push(suffix);
+        loop {
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) if cfg!(windows) && tokio::time::Instant::now() < give_up => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// What an abandoned transaction leaves to undo before the next call.
 enum Undo {
     /// The outermost transaction.

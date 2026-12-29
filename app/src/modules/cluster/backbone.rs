@@ -1245,9 +1245,12 @@ pub(crate) mod tests {
     async fn leases_have_epochs() {
         for (label, b) in backbones().await {
             let long = TTL * 20;
-            b.join(&member("a", "a1"), TTL).await.unwrap();
+            // Long enough for what a does until its heartbeat stops, on a
+            // slow machine too.
+            let short = TTL * 4;
+            b.join(&member("a", "a1"), short).await.unwrap();
             b.join(&member("b", "b1"), long).await.unwrap();
-            let g = b.acquire("r", "a", "a1", TTL).await.unwrap().unwrap();
+            let g = b.acquire("r", "a", "a1", short).await.unwrap().unwrap();
             assert_eq!(g.epoch, 1, "{label}");
             assert!(g.version.is_some(), "{label}: a new owner is a change");
             assert_eq!(
@@ -1255,7 +1258,7 @@ pub(crate) mod tests {
                 None,
                 "{label}"
             );
-            let again = b.acquire("r", "a", "a1", TTL).await.unwrap().unwrap();
+            let again = b.acquire("r", "a", "a1", short).await.unwrap().unwrap();
             assert_eq!((again.epoch, again.version), (1, None), "{label}: kept");
             let holder = b.holder("r").await.unwrap().unwrap();
             assert_eq!((holder.owner.as_str(), holder.epoch), ("a", 1), "{label}");

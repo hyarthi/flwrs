@@ -667,10 +667,8 @@ pub(crate) fn queue_file(spool_dir: &Path, scene: &str, node: &str) -> Option<Pa
 
 /// Deletes a queue file and its WAL companions.
 pub(super) async fn delete_files(file: &Path) {
-    for suffix in ["", "-wal", "-shm"] {
-        let mut path = file.as_os_str().to_owned();
-        path.push(suffix);
-        let _ = tokio::fs::remove_file(PathBuf::from(path)).await;
+    if let Err(err) = flwrs_core::sqlite::delete_files(file).await {
+        log::warn!("Spool: couldn't delete {}: {err}", file.display());
     }
 }
 

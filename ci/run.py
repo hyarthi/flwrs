@@ -78,6 +78,8 @@ def annotate(title, text):
 
 
 def main():
+    # Windows' own encoding lacks characters the tests print.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     process = subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     lines = []
     for raw in process.stdout:
