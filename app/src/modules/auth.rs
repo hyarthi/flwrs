@@ -108,6 +108,25 @@ impl Key {
     }
 }
 
+/// A token of its own for one route, sent as `Authorization: Bearer <token>`
+/// (e.g. the metrics', which must not open the API).
+pub(crate) struct BearerToken([u8; 32]);
+
+impl BearerToken {
+    pub(crate) fn new(token: &str) -> Self {
+        Self(sha256(token.as_bytes()))
+    }
+
+    /// Whether the request carries it.
+    pub(crate) fn is_in(&self, headers: &HeaderMap) -> bool {
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(guard::bearer)
+            .is_some_and(|sent| constant_time_eq(&sha256(sent.as_bytes()), &self.0))
+    }
+}
+
 impl Auth {
     fn new(settings: AuthSettings) -> Self {
         Self {

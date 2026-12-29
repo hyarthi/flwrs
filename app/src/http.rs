@@ -1,7 +1,7 @@
 use crate::modules::api_error::{ApiError, api_error};
 use crate::modules::auth::api::SecuritySchemes;
 use crate::modules::{
-    auth, director, health, hub, lua_api, plugin, scene, server_config, status_api,
+    auth, director, health, hub, lua_api, plugin, scene, server_config, status_api, telemetry,
 };
 use axum::Router;
 use axum::http::StatusCode;
@@ -83,10 +83,14 @@ async fn api_not_found() -> ApiError {
     api_error(StatusCode::NOT_FOUND, "no such API endpoint", vec![])
 }
 
-/// What's served outside `/api`: the API docs, and the web UI (feature
+/// What's served outside `/api`: the API docs, the metrics, and the web UI (feature
 /// `web-ui`) for every other path.
 fn root(swagger_ui: bool) -> Router {
-    let router = docs(swagger_ui);
+    let router = docs(swagger_ui).merge(telemetry::prometheus::router(
+        telemetry::config::TelemetryConfig::read().prometheus,
+        auth::get(),
+        director::handle(),
+    ));
     #[cfg(feature = "web-ui")]
     let router = router.merge(crate::modules::web_ui::router());
     router

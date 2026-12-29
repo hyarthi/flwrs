@@ -50,7 +50,8 @@ How clusters work, what the database must allow, and sizing: [clusters](https://
 ## Configuration
 
 - **`config`** is the server's [config file](https://github.com/hyarthi/flwrs/blob/main/docs/configuration.md) as YAML, merged over what the chart sets (listeners, folders under `/data`, cluster mode). A change restarts the pods.
-- **`secrets`** become files in `/etc/flwrs/secrets`, to name in `config`. The web UI's key (`secret-key`), the token plugin uploads need (`admin-token`) and a cluster's shared secret (`cluster-secret`) are made up at the first install unless you set them. **With `helm template`, Argo CD or Flux's dry runs they'd change each time: set them, or use `existingSecret`**, a Secret of your own with those keys.
+- **`metrics.enabled`** turns `/metrics` on. Each pod answers for itself, so scrape the pods, with the `metrics-token` as a bearer token; `metrics.serviceMonitor.enabled` tells the Prometheus Operator to.
+- **`secrets`** become files in `/etc/flwrs/secrets`, to name in `config`. The web UI's key (`secret-key`), the token plugin uploads need (`admin-token`) and a cluster's shared secret (`cluster-secret`) are made up at the first install unless you set them, and with `metrics.enabled` a token for Prometheus (`metrics-token`). **With `helm template`, Argo CD or Flux's dry runs they'd change each time: set them, or use `existingSecret`**, a Secret of your own with those keys.
 - Every value: [`values.yaml`](https://github.com/hyarthi/flwrs/blob/main/deploy/helm/flwrs/values.yaml).
 
 ## Plugins

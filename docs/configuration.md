@@ -429,7 +429,7 @@ It runs with a clean environment (`PATH` kept, `FLWRS_PROBE_FORMAT=1`) in an emp
 
 ## `[telemetry]`
 
-The server's stats (per node: events, drops, queues, restarts, heartbeats, connections; hub-wide: memory and disk use) exported to a collector or to files. Without an entry, nothing is exported; the status API and the web UI still show the current numbers.
+The server's stats (per node: events, drops, queues, restarts, heartbeats, connections; hub-wide: memory and disk use) exported to a collector or to files, or read by Prometheus. Without an entry, nothing is exported; the status API and the web UI still show the current numbers.
 
 ### `[telemetry.otlp]`
 
@@ -490,6 +490,29 @@ Spans carry `scene.id`, `node.id` and `plugin.id`, the server's also `event.id`,
 **Who sends it on,** for events of recorded traces: the HTTP sink (a header), the MQTT sink (an MQTT 5 user property; 3.1.1 has no place for it), the Kafka sink, the NATS sink and NATS request (a header; the NATS sink not for key-value entries), the WebSocket sink (in the JSON, at its `traceparent_path` setting; off by default), and the push sinks in their JSON envelope (`traceparent`). A `traceparent` the event itself carries is replaced when it's of the same trace, and kept when it's of another.
 
 **What it costs.** Spans never hold up events: they wait in a bounded queue, and are dropped (with a WARN) when the collector can't keep up. An event whose trace isn't recorded costs a few bytes in its header. A recorded one makes about five spans per node, and a few more in the plugin, so keep the rate low where events are many. In a cluster, a hop between instances is timed by both their clocks, so keep them in step (NTP), or spans may seem to start before the one that caused them.
+
+### `[telemetry.prometheus]`
+
+`GET /metrics` on the server's HTTP port, for Prometheus and everything that reads its format (OpenMetrics for clients that accept it, else the text format). Present = on; every build has it. Counters end in `_total`, units are part of the name (`flwrs_node_queue_size_bytes`), and the labels are `scene_id`, `node_id`, `plugin_id` and `plugin_version`. In a cluster every instance reports its own figures: scrape each of them, not a load balancer in front.
+
+Whoever may use the API may read the metrics too ([`[http.auth]`](#httpauth): the secret key, or loopback clients without one). Better give Prometheus a token of its own:
+
+| Key | Default | What it does |
+|---|---|---|
+| `token` | none | A bearer token (16 bytes or more) that opens `/metrics` and nothing else. |
+| `token_file` | none | A file holding the token, instead of `token`. |
+| `public` | `false` | Anyone who reaches the port may read the metrics (ids and figures, no names or payloads). Not together with a token. |
+
+With a wrong setting here (say, a missing `token_file`), the server logs an error and answers only the API's clients.
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: flwrs
+    authorization: { credentials_file: /etc/prometheus/flwrs-token }
+    static_configs:
+      - targets: ["flwrs.example.com:8080"]
+```
 
 ### `[[telemetry.file]]`
 

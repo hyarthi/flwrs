@@ -1091,6 +1091,9 @@ Every list below comes a page at a time (`offset`, `limit` up to 200,
   next occurrence of its kind on that instance opens a new issue. A
   `plugin_unrunnable` issue closed while it still holds comes back when
   what's missing changes or the instance restarts.
+- Prometheus scrapes each instance's own `/metrics`
+  ([`[telemetry.prometheus]`](configuration.md#telemetryprometheus)); no
+  instance answers for the others.
 - Telemetry (`[telemetry]`): `flwrs.cluster.member.up`,
   `flwrs.cluster.members`, `flwrs.cluster.assigner`,
   `flwrs.cluster.scenes.owned`, counters of membership and assigner changes,

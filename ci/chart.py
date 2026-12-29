@@ -171,11 +171,16 @@ def single(image, packages):
         assert "FLWRS_TOKEN=" in plugin, "the ticker's process wasn't found"
         assert key not in plugin and token not in plugin, "a plugin sees the server's secrets"
         # A changed config restarts the pod; the key stays, and so does the scene.
-        install("one", *values, "--set", "config.director.max_hops=20")
+        install("one", *values, "--set", "config.director.max_hops=20,metrics.enabled=true")
         assert secret("one-flwrs", "secret-key") == key, "the upgrade changed the key"
         api.again()
         assert api.call("GET", "/server/info")["max_hops"] == 20
         flowing(api, scene, sink)
+        # Prometheus' token opens the metrics, and nothing else.
+        metrics = secret("one-flwrs", "metrics-token")
+        script = 'for p in metrics api/scenes; do curl -s -o /dev/null -w "%{http_code} " -H "Authorization: Bearer $0" http://127.0.0.1:8080/$p; done'
+        codes = kubectl("exec", "one-flwrs-0", "--", "bash", "-c", script, metrics)
+        assert codes.split() == ["200", "401"], codes
     finally:
         api.close()
     helm("uninstall", "one", "--wait")

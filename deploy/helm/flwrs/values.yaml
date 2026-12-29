@@ -46,7 +46,7 @@ config: {}
   #     secret_file: /etc/flwrs/secrets/files-secret
 
 # Every key of the Secret is a file in /etc/flwrs/secrets. Three have a meaning
-# of their own:
+# of their own (a fourth, metrics-token, with metrics.enabled):
 #   secret-key      what the API and the web UI ask for (16 bytes or more)
 #   admin-token     what plugin uploads need as well
 #   cluster-secret  what a cluster's instances share (16 bytes or more)
@@ -95,6 +95,17 @@ ingress:
         - path: /
           pathType: Prefix
   tls: []
+
+# /metrics for Prometheus: every pod answers for itself, to holders of the
+# Secret's `metrics-token` (which opens nothing else).
+metrics:
+  enabled: false
+  # Has the Prometheus Operator scrape them (it brings the ServiceMonitor type).
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    # What your Prometheus selects ServiceMonitors by, e.g. release: prometheus
+    labels: {}
 
 # In a cluster, scenes are placed by what instances request.
 resources:

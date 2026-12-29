@@ -115,6 +115,11 @@ blobs:
   dir: /data/blobs
 capabilities:
   probes_dir: /opt/flwrs/probes
+{{- if .Values.metrics.enabled }}
+telemetry:
+  prometheus:
+    token_file: /etc/flwrs/secrets/metrics-token
+{{- end }}
 {{- if .Values.cluster.enabled }}
 cluster:
   enabled: true

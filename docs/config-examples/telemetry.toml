@@ -1,5 +1,5 @@
 # The server's stats and traces exported to an OpenTelemetry collector, and the
-# stats kept in local files. Needs the `otel` and `telemetry-file` features (part of `edge` and
+# stats kept in local files and read by Prometheus. Needs the `otel` and `telemetry-file` features (part of `edge` and
 # `full`).
 #
 # Every key: docs/configuration.md ([telemetry])
@@ -20,6 +20,9 @@ service_name = "flwrs"
 [telemetry.traces]
 endpoint = "http://otel-collector:4318/v1/traces"
 sample_rate = 0.01
+
+# GET /metrics, for whoever may use the API; a token of its own: token_file.
+[telemetry.prometheus]
 
 [[telemetry.file]]
 format = "openmetrics"

@@ -23,7 +23,8 @@
 //! ```
 
 use super::{Appender, Format};
-use crate::modules::telemetry::samples::{ALL, Kind, Metric, Samples};
+use crate::modules::telemetry::prometheus::{family, write_head, write_sample};
+use crate::modules::telemetry::samples::{ALL, Samples};
 use async_trait::async_trait;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -56,37 +57,6 @@ impl Format for OpenMetrics {
     }
 }
 
-/// The OpenMetrics unit for one of ours, if it has one.
-fn unit(metric: &Metric) -> Option<&'static str> {
-    match metric.unit {
-        "By" => Some("bytes"),
-        "ms" => Some("milliseconds"),
-        "s" => Some("seconds"),
-        _ => None,
-    }
-}
-
-/// The family name, e.g. `flwrs_node_queue_size_bytes`.
-pub(super) fn family(metric: &Metric) -> String {
-    let mut name = metric.name.replace('.', "_");
-    if let Some(unit) = unit(metric) {
-        name.push('_');
-        name.push_str(unit);
-    }
-    name
-}
-
-fn escape(value: &str, out: &mut String) {
-    for c in value.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            _ => out.push(c),
-        }
-    }
-}
-
 /// Appends one line per sample to its family's part.
 fn encode(samples: &Samples, parts: &mut BTreeMap<String, String>) {
     let millis = samples
@@ -94,31 +64,8 @@ fn encode(samples: &Samples, parts: &mut BTreeMap<String, String>) {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
     for sample in &samples.samples {
-        let family = family(&sample.metric);
-        let out = parts.entry(family.clone()).or_default();
-        out.push_str(&family);
-        if sample.metric.kind == Kind::Counter {
-            out.push_str("_total");
-        }
-        if !sample.labels.is_empty() {
-            out.push('{');
-            for (i, (name, value)) in sample.labels.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&name.replace('.', "_"));
-                out.push_str("=\"");
-                escape(value, out);
-                out.push('"');
-            }
-            out.push('}');
-        }
-        let v = sample.value;
-        if v.fract() == 0.0 && v.abs() < 1e15 {
-            let _ = write!(out, " {v:.0}");
-        } else {
-            let _ = write!(out, " {v}");
-        }
+        let out = parts.entry(family(&sample.metric)).or_default();
+        write_sample(sample, out);
         let _ = writeln!(out, " {}.{:03}", millis / 1_000, millis % 1_000);
     }
 }
@@ -133,15 +80,9 @@ pub(super) fn assemble(dir: &Path, out: &mut dyn Write) -> io::Result<()> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        let kind = match metric.kind {
-            Kind::Counter => "counter",
-            Kind::Gauge => "gauge",
-        };
-        writeln!(out, "# TYPE {family} {kind}")?;
-        if let Some(unit) = unit(metric) {
-            writeln!(out, "# UNIT {family} {unit}")?;
-        }
-        writeln!(out, "# HELP {family} {}", metric.description)?;
+        let mut head = String::new();
+        write_head(metric, true, &mut head);
+        out.write_all(head.as_bytes())?;
         // Group by series (name and labels), keeping each one's time order.
         // A torn last line (a crash) has no timestamp and is left out.
         let mut lines: Vec<(&str, &str)> = text

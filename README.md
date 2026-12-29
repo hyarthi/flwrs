@@ -618,6 +618,7 @@ The same stats can be exported continuously. Sinks are configured in `[telemetry
   ```
 
   Unset keys fall back to the standard `OTEL_*` environment variables (`OTEL_EXPORTER_OTLP_ENDPOINT`, `…_HEADERS`, `…_TIMEOUT`, `OTEL_METRIC_EXPORT_INTERVAL`, `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`). Metrics are named `flwrs.node.events.emitted`, `flwrs.node.queue.depth`, `flwrs.node.heartbeat.rtt`, `flwrs.node.connections.lost.timed_out`, `flwrs.hub.connections.open`, `flwrs.hub.queued_memory.usage` and so on (the full list is `ALL` in `app/src/modules/telemetry/samples.rs`), labelled `scene.id`, `node.id`, `plugin.id`, `plugin.version`; counters are monotonic sums, gauges are gauges. A collector that's unreachable only produces warnings; the server keeps running. gRPC isn't supported (use the collector's HTTP port, 4318).
+- **Prometheus** (`[telemetry.prometheus]`, every build): `GET /metrics` on the server's HTTP port, the same metrics under their Prometheus names (`flwrs_node_events_emitted_total`), open to the API's clients and to a token of its own: see [configuration](docs/configuration.md#telemetryprometheus).
 - **Local files** (`[[telemetry.file]]`, the `telemetry-file` feature): stats written to a folder, one file per time partition (a day by default), in a format that common tools read. Add one entry per format you want; several formats can share a folder.
 
   ```toml

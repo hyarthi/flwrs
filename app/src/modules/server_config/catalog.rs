@@ -208,6 +208,9 @@ fn telemetry_extra(value: Option<&toml::Value>) -> Vec<String> {
     {
         problems.push("traces.sample_rate: must be from 0 to 1".into());
     }
+    if let Some(Err(problem)) = config.prometheus.as_ref().map(|p| p.resolve()) {
+        problems.push(format!("prometheus: {problem}"));
+    }
     problems
 }
 
@@ -463,11 +466,11 @@ pub(crate) fn sections() -> &'static [Section] {
             Section {
                 key: "telemetry",
                 title: "Telemetry",
-                summary: "The server's stats to an OpenTelemetry collector and / or local files.",
+                summary: "The server's stats to an OpenTelemetry collector, to local files, and for Prometheus to read at /metrics.",
                 schema: schema::<telemetry::config::TelemetryConfig>,
                 parse: parse::<telemetry::config::TelemetryConfig>,
                 extra: telemetry_extra,
-                secrets: &["/otlp/headers/*", "/traces/headers/*"],
+                secrets: &["/otlp/headers/*", "/traces/headers/*", "/prometheus/token"],
                 locked: &[],
             },
             Section {

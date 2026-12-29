@@ -1,12 +1,6 @@
 //! A director snapshot as a flat list of samples: what every telemetry sink
 //! writes, whatever its format.
 
-// Used by the sinks; a build with neither has nothing to write.
-#![cfg_attr(
-    not(any(feature = "otel", feature = "telemetry-file")),
-    allow(dead_code)
-)]
-
 use crate::modules::director::handle::{SceneState, StatsSnapshot};
 use crate::modules::supervisor::NodeState;
 use std::time::SystemTime;
@@ -42,8 +36,7 @@ macro_rules! metrics {
             description: $desc,
             float: false $(|| matches!(stringify!($float).as_bytes(), b"float"))?,
         };)*
-        /// Every metric, for sinks that declare them up front (and tests).
-        #[cfg_attr(not(test), allow(dead_code))]
+        /// Every metric, for formats that declare them up front.
         pub(crate) const ALL: &[Metric] = &[$($id),*];
     };
 }
