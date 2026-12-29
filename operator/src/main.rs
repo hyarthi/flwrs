@@ -90,3 +90,22 @@ async fn run(
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    /// The Helm chart's copy; `FLWRS_UPDATE=1` writes it.
+    #[test]
+    fn the_chart_has_these_definitions() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../deploy/helm/flwrs-operator/files/crds.yaml"
+        );
+        if std::env::var_os("FLWRS_UPDATE").is_some() {
+            std::fs::write(path, super::crds()).unwrap();
+        }
+        assert!(
+            std::fs::read_to_string(path).unwrap_or_default() == super::crds(),
+            "{path} is out of date: run this test with FLWRS_UPDATE=1"
+        );
+    }
+}

@@ -44,10 +44,12 @@ jobs:
           if [ "$rust" != "$image" ]; then
             echo "::error::tests run on Rust $rust, but releases would be built with $image (release/Containerfile)"; exit 1
           fi
-          chart=$(sed -n 's/^appVersion: *"\(.*\)"/\1/p' deploy/helm/flwrs/Chart.yaml)
-          if [ "$chart" != "$version" ]; then
-            echo "::error::the workspace's version is $version, but the Helm chart installs $chart (appVersion in deploy/helm/flwrs/Chart.yaml)"; exit 1
-          fi
+          for name in flwrs flwrs-operator; do
+            chart=$(sed -n 's/^appVersion: *"\(.*\)"/\1/p' "deploy/helm/$name/Chart.yaml")
+            if [ "$chart" != "$version" ]; then
+              echo "::error::the workspace's version is $version, but the Helm chart $name installs $chart (appVersion in deploy/helm/$name/Chart.yaml)"; exit 1
+            fi
+          done
           printf 'version=%s\nrust=%s\n' "$version" "$rust" >> "$GITHUB_OUTPUT"
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             if [ "$GITHUB_REF_NAME" != "v$version" ]; then
@@ -217,6 +219,7 @@ jobs:
             target/release-dist/dist/flwrs-edge-*-linux-x86_64.*
             target/release-dist/dist/flwrs-single-*-linux-x86_64.*
             target/release-dist/dist/flwrs-cluster-*-linux-x86_64.*
+            target/release-dist/dist/flwrs-operator-*-nix-musl-x86_64.*
           compression-level: 0
           retention-days: 1
           overwrite: true
@@ -239,6 +242,7 @@ jobs:
             target/release-dist/dist/flwrs-edge-*-nix-musl-x86_64.*
             target/release-dist/dist/flwrs-single-*-nix-musl-x86_64.*
             target/release-dist/dist/flwrs-cluster-*-nix-musl-x86_64.*
+            target/release-dist/dist/flwrs-operator-*-nix-musl-x86_64.*
           compression-level: 0
           retention-days: 1
           overwrite: true
@@ -250,6 +254,7 @@ jobs:
             target/release-dist/dist/flwrs-edge-*-nix-musl-aarch64.*
             target/release-dist/dist/flwrs-single-*-nix-musl-aarch64.*
             target/release-dist/dist/flwrs-cluster-*-nix-musl-aarch64.*
+            target/release-dist/dist/flwrs-operator-*-nix-musl-aarch64.*
           compression-level: 0
           retention-days: 1
           overwrite: true
@@ -294,15 +299,15 @@ jobs:
     needs: bundle
     if: ${{ !cancelled() && needs.bundle.result == 'success' }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { platform: linux-x86_64, runner: ubuntu-24.04, images: single cluster }
+          - { platform: linux-x86_64, runner: ubuntu-24.04, images: single cluster operator }
           - { platform: linux-aarch64, runner: ubuntu-24.04-arm, images: single cluster }
           - { platform: nix-musl-x86_64, runner: ubuntu-24.04, images: edge }
-          - { platform: nix-musl-aarch64, runner: ubuntu-24.04-arm, images: edge }
+          - { platform: nix-musl-aarch64, runner: ubuntu-24.04-arm, images: edge operator }
           - { platform: windows-x86_64, runner: windows-2025 }
           - { platform: windows-aarch64, runner: windows-11-arm }
           - { platform: macos-aarch64, runner: macos-latest }
@@ -328,6 +333,21 @@ jobs:
         env:
           RELEASE_ENGINE: docker
         run: python3 ci/run.py python3 ci/chart.py dist
+      # The operator, installed by its chart. Its cluster starts on the last
+      # release, if there is one, and is upgraded to this one.
+      - if: matrix.platform == 'linux-x86_64'
+        env:
+          RELEASE_ENGINE: docker
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REPOSITORY: ${{ vars.DOCKERHUB_REPOSITORY || 'hyarthi/flwrs' }}
+        run: |
+          last=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName')
+          if [ -n "$last" ]; then
+            export UPGRADE_FROM="docker.io/$REPOSITORY:${last#v}-cluster"
+            docker pull -q "$UPGRADE_FROM"
+          fi
+          python3 ci/run.py python3 ci/kube_operator.py dist
 
   # The draft: files, checksums and their provenance. Publishing it is the
   # maintainer's step.

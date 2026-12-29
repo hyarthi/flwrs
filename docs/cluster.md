@@ -1470,6 +1470,10 @@ to one instance is there for all of them
 installs one server or a cluster (`cluster.enabled`), upgrades it an
 instance at a time, and takes the config as values.
 
+**Kubernetes, with the operator:** its [chart](../deploy/helm/flwrs-operator/README.md)
+installs it once; then clusters are [`FlwrsCluster` resources](../operator/README.md),
+and scenes can be resources beside them.
+
 **Kubernetes, without Helm:** [`deploy/kubernetes/`](../deploy/kubernetes/), applied with
 `kubectl apply -k`: a StatefulSet of three instances, each taking its id
 from its pod's name (`FLWRS_INSTANCE_ID`) and its address from its IP

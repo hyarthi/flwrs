@@ -1,11 +1,12 @@
-# The server images of a published release, on Docker Hub: made from the
+# The server's and the operator's images of a published release, on Docker Hub: made from the
 # release's own files, for amd64 and arm64, each tried on a machine of its kind
 # before any tag names it. Started by publishing a release, or by hand on a
 # release's tag: that makes them again on today's base images.
 #
 # Needs an environment `docker-hub` with the secret DOCKERHUB_TOKEN (an access
 # token that may read and write) and the variable DOCKERHUB_USERNAME; the
-# variable DOCKERHUB_REPOSITORY names another repository than hyarthi/flwrs.
+# variable DOCKERHUB_REPOSITORY names another repository than hyarthi/flwrs. The
+# operator's is the same name with -operator.
 name: Publish images
 on:
   release:
@@ -55,9 +56,10 @@ jobs:
             --pattern "flwrs-edge-$version-nix-musl-$ARCH.tar.gz" \
             --pattern "flwrs-single-$version-linux-$ARCH.tar.gz" \
             --pattern "flwrs-cluster-$version-linux-$ARCH.tar.gz" \
+            --pattern "flwrs-operator-$version-nix-musl-$ARCH.tar.gz" \
             --pattern "flwrs-plugins-$version-nix-musl-$ARCH.tar.gz" \
             --pattern "flwrs-plugins-$version-linux-$ARCH.tar.gz"
-          [ "$(ls dist | wc -l)" -eq 5 ]
+          [ "$(ls dist | wc -l)" -eq 6 ]
           for file in dist/*; do
             gh attestation verify "$file" --repo "$GH_REPO" --signer-workflow "$GH_REPO/.github/workflows/release.yml"
           done
@@ -122,6 +124,14 @@ jobs:
             echo "$server=$digest" >> "$GITHUB_OUTPUT"
             echo "::notice title=$version-$server::$REPOSITORY@$digest"
           done
+          image=$image-operator
+          tags=(-t "$image:$version")
+          if [ "$latest" = "$TAG" ]; then tags+=(-t "$image:latest"); fi
+          docker buildx imagetools create "${tags[@]}" \
+            "$image@$(cat digests/operator-x86_64)" "$image@$(cat digests/operator-aarch64)"
+          digest=$(docker buildx imagetools inspect "$image:$version" --format '{{.Manifest.Digest}}')
+          echo "operator=$digest" >> "$GITHUB_OUTPUT"
+          echo "::notice title=operator $version::$REPOSITORY-operator@$digest"
           docker logout
       # Where each image was made: `gh attestation verify oci://…` checks it.
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -136,8 +146,12 @@ jobs:
         with:
           subject-name: index.docker.io/${{ env.REPOSITORY }}
           subject-digest: ${{ steps.tag.outputs.cluster }}
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: index.docker.io/${{ env.REPOSITORY }}-operator
+          subject-digest: ${{ steps.tag.outputs.operator }}
 
-  # The Helm chart that installs them.
+  # The Helm charts that install them.
   chart:
     needs: tags
     permissions:

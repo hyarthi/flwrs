@@ -1,75 +1,173 @@
 #!/usr/bin/env python3
 """Tries the Kubernetes operator on a throwaway cluster (kind).
 
-    ci/kube_operator.py <folder with the release artefacts> <the operator's program>
+    ci/kube_operator.py <folder with the release artefacts> [<the operator's program>]
 
-The program runs here, outside the cluster, with the cluster's kubeconfig. Else
-as ci/chart.py, whose helpers and kind cluster it uses.
+Installs the operator with its chart, from the image image.sh made
+(flwrs-operator:<version>). Given a program, that runs here instead, outside
+the cluster, with the cluster's kubeconfig. Else as ci/chart.py, whose helpers
+and kind cluster it uses. UPGRADE_FROM names a server image of an older version
+for the cluster to start with (default: the same one under another name).
 
 A FlwrsCluster with a bad config is refused and says why; mended, it comes up
-and runs a scene; a changed config and a scale-down roll through while the scene
-goes on; what isn't the operator's is left alone; deleted, everything but the
-volumes goes. A Scene waits for its cluster, its plugins and its Secret, runs,
-follows its changes, can't be changed by others, and goes with its resource.
+and runs a scene; an upgrade to the next version, a changed config and a
+scale-down roll through while the scene goes on; what isn't the operator's is
+left alone; deleted, everything but the volumes goes. A Scene waits for its
+cluster, its plugins and its Secret, runs, follows its changes, can't be changed
+by others, and goes with its resource. An upgrade of the chart upgrades the
+resource definitions; uninstalled, it leaves them, and can be installed again,
+for one namespace too.
 """
 
 import json
+import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "release"))
 from smoke import free_port  # noqa: E402
 
 from chart import (
-    ARCH, ENGINE, NAME, POSTGRES, Forward, flowing, kubectl, load, packages_of, run, scene_of, secret, upload,
+    ARCH, ENGINE, NAME, POSTGRES, ROOT, Forward, flowing, helm, kubectl, load, packages_of, run, scene_of, secret, upload,
 )
 
 CLUSTER = "flwrscluster/demo"
+DEFINITIONS = ("crd/flwrsclusters.flwrs.hyarthi.github.io", "crd/scenes.flwrs.hyarthi.github.io")
+OPERATOR = "flwrs-operator"  # its release, namespace and Deployment
+
+
+class Installed:
+    """The operator in the cluster, by its chart: an older one at first."""
+
+    def __init__(self, repository, version, tmp):
+        self.values = ["--set", f"image.repository={repository},image.tag={version}"]
+        old = tmp / "older-chart"
+        shutil.copytree(ROOT / "deploy/helm/flwrs-operator", old)
+        definitions = old / "files/crds.yaml"
+        text = definitions.read_text()
+        assert text.count("name: Reason\n") == 2
+        definitions.write_text(text.replace("name: Reason\n", "name: Why\n"))
+        self.install(old)
+        assert self.columns() == ["Why", "Why"]
+
+    def install(self, chart, *more):
+        helm("upgrade", "--install", OPERATOR, str(chart), "-n", OPERATOR, "--create-namespace", "--wait", "--timeout", "3m", *self.values, *more)
+
+    def columns(self):
+        """How the definitions call the reason: tells the older from the new."""
+        path = "jsonpath={.spec.versions[0].additionalPrinterColumns[*].name}"
+        return [n for d in DEFINITIONS for n in kubectl("get", d, "-o", path).split() if n in ("Why", "Reason")]
+
+    def upgrade(self):
+        self.install(ROOT / "deploy/helm/flwrs-operator", "--set", "logLevel=debug")
+        assert self.columns() == ["Reason", "Reason"], "the definitions weren't upgraded"
+
+    def assert_well(self):
+        restarts = kubectl("get", "pods", "-n", OPERATOR, "-o", "jsonpath={.items[*].status.containerStatuses[*].restartCount}")
+        assert set(restarts.split()) == {"0"}, f"the operator restarted: {restarts}"
+        assert "orbidden" not in self.log(), "it lacks a right"
+
+    def log(self):
+        shown = subprocess.run(["kubectl", "logs", "-n", OPERATOR, f"deployment/{OPERATOR}", "--tail=-1"], capture_output=True, text=True)
+        return shown.stdout + shown.stderr
+
+    def stop(self):
+        helm("uninstall", OPERATOR, "-n", OPERATOR, "--wait")
+        kubectl("get", *DEFINITIONS)  # still there
+
+    def check_one_namespace(self):
+        """Installed again, with rights in one namespace alone."""
+        self.install(ROOT / "deploy/helm/flwrs-operator", "--set", "watchNamespace=default")
+        kubectl("create", "namespace", "elsewhere")
+        for namespace in ("default", "elsewhere"):
+            kubectl("apply", "-n", namespace, "-f", "-", stdin=json.dumps({
+                "apiVersion": "flwrs.hyarthi.github.io/v1alpha1", "kind": "FlwrsCluster",
+                "metadata": {"name": "narrow"}, "spec": {"version": "0.0.0", "config": {}},
+            }))
+        kubectl("wait", "--for=jsonpath={.status.conditions[0].reason}=InvalidSpec", "flwrscluster/narrow", "--timeout=60s")
+        assert not kubectl("get", "flwrscluster/narrow", "-n", "elsewhere", "-o", "jsonpath={.status}")
+        self.assert_well()
+        self.stop()
+
+
+class Here:
+    """The operator as a program on this machine."""
+
+    def __init__(self, program, port, tmp):
+        self.file = tmp / "operator.log"
+        # Client-side apply keeps the whole definition in an annotation: it must fit.
+        kubectl("apply", "-f", "-", stdin=run(str(program), "crds"))
+        kubectl("wait", "--for=condition=Established", *DEFINITIONS, "--timeout=60s")
+        self.process = subprocess.Popen(
+            [str(program), "run", "--server-url", f"http://127.0.0.1:{port}"], stdout=open(self.file, "w"), stderr=subprocess.STDOUT
+        )
+
+    def upgrade(self):
+        pass
+
+    def assert_well(self):
+        assert self.process.poll() is None, "the operator stopped"
+
+    def log(self):
+        return self.file.read_text()
+
+    def stop(self):
+        self.process.terminate()
+        self.process.wait(20)
 
 
 def main():
-    dist, program = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]).resolve()
+    dist = pathlib.Path(sys.argv[1])
+    program = pathlib.Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else None
     [bundle] = dist.glob(f"flwrs-cluster-[0-9]*-linux-{ARCH}.tar.gz")
     version = re.fullmatch(r"flwrs-cluster-(.+)-linux-\w+\.tar\.gz", bundle.name)[1]
-    local = "localhost/flwrs" if ENGINE == "podman" else "flwrs"
+    # What the engine calls its images, and what Kubernetes does.
+    local, seen = ("localhost/", "localhost/") if ENGINE == "podman" else ("", "docker.io/library/")
+    new, old = f"flwrs:{version}-cluster", os.environ.get("UPGRADE_FROM")
+    if not old:
+        run(ENGINE, "tag", f"{local}{new}", f"{local}flwrs:before")
     tmp = pathlib.Path(tempfile.mkdtemp())
     subprocess.run(["kind", "delete", "cluster", "--name", NAME], capture_output=True)
     operator = None
     port = free_port()
-    log = open(tmp / "operator.log", "w")
     try:
         run("kind", "create", "cluster", "--name", NAME, "--wait", "180s")
-        load(f"{local}:{version}-cluster")
+        for image in [f"{local}{new}", old or f"{local}flwrs:before", *([] if program else [f"{local}flwrs-operator:{version}"])]:
+            load(image)
         kubectl("apply", "-f", "-", stdin=POSTGRES)
         kubectl("create", "secret", "generic", "demo-files", "--from-literal=postgres-password=flwrs")
-        # Client-side apply keeps the whole definition in an annotation: it must fit.
-        kubectl("apply", "-f", "-", stdin=run(str(program), "crds"))
-        kubectl("wait", "--for=condition=Established", "crd/flwrsclusters.flwrs.hyarthi.github.io", "crd/scenes.flwrs.hyarthi.github.io", "--timeout=60s")
-        operator = subprocess.Popen([str(program), "run", "--server-url", f"http://127.0.0.1:{port}"], stdout=log, stderr=subprocess.STDOUT)
-        check(version, "docker.io/library/flwrs" if ENGINE != "podman" else local, packages_of(dist, "linux", ARCH, tmp), port)
-        assert operator.poll() is None, "the operator stopped"
-        print("ok   the operator", flush=True)
+        operator = Here(program, port, tmp) if program else Installed(f"{seen}flwrs-operator", version, tmp)
+        check(version, f"{seen}{new}", old or f"{seen}flwrs:before", packages_of(dist, "linux", ARCH, tmp), port, operator)
+        operator.assert_well()
+        operator.stop()
+        if isinstance(operator, Installed):
+            operator.check_one_namespace()
+        operator = None
+        print(f"ok   the operator (a cluster upgraded from {old or 'the same image'})", flush=True)
     except BaseException:
-        log.flush()
-        print("---- operator\n" + (tmp / "operator.log").read_text()[-5000:], flush=True)
-        for args in (["get", "flwrsclusters,scenes.flwrs.hyarthi.github.io,statefulsets,pods,services", "-o", "wide"], ["get", CLUSTER, "-o", "jsonpath={.status}"]):
+        if operator:
+            print("---- operator\n" + operator.log()[-5000:], flush=True)
+        for args in (["get", "flwrsclusters,scenes.flwrs.hyarthi.github.io,statefulsets,pods,services", "-A", "-o", "wide"], ["get", CLUSTER, "-o", "jsonpath={.status}"], ["logs", "-l", "app.kubernetes.io/name=flwrs", "--tail=25", "--prefix"]):
             shown = subprocess.run(["kubectl", *args], capture_output=True, text=True)
             print(f"---- {' '.join(args)}\n{shown.stdout[-4000:]}{shown.stderr[-500:]}", flush=True)
         raise
     finally:
-        if operator:
-            operator.terminate()
-            operator.wait(20)
-        subprocess.run(["kind", "delete", "cluster", "--name", NAME], capture_output=True)
+        if isinstance(operator, Here):
+            operator.stop()
+        shutil.rmtree(tmp)
+        if not os.environ.get("KEEP"):
+            subprocess.run(["kind", "delete", "cluster", "--name", NAME], capture_output=True)
 
 
-def check(version, repository, packages, port):
+def check(version, image, old_image, packages, port, operator):
     spec = {
-        "version": version,
-        "image": f"{repository}:{version}-cluster",
+        "version": "0.0.0-before",
+        "image": old_image,
         "secretName": "demo-files",
         "resources": {"requests": {"cpu": "100m", "memory": "128Mi"}},
         "pod": {
@@ -99,7 +197,7 @@ def check(version, repository, packages, port):
         kubectl("wait", "--for=condition=Ready", CLUSTER, "--timeout=300s")
         status = json.loads(kubectl("get", CLUSTER, "-o", "jsonpath={.status}"))
         assert status["readyInstances"] == spec.get("instances", 3), status
-        assert status["version"] == version, status
+        assert status["version"] == spec["version"], status
 
     # A scene before there's a cluster.
     declared = DeclaredScene()
@@ -121,14 +219,36 @@ def check(version, repository, packages, port):
         upload(api, packages)
         scene, sink = scene_of(api)
         flowing(api, scene, sink)
+
+        # The next version, an instance at a time.
+        spec["version"], spec["image"] = version, image
+        generation, fewest = apply(), 3
+        deadline = time.monotonic() + 300
+        while kubectl("get", CLUSTER, "-o", "jsonpath={.status.version}") != version:
+            assert time.monotonic() < deadline, "the upgrade isn't through"
+            up = kubectl("get", "statefulset/demo", "-o", "jsonpath={.status.readyReplicas}")
+            fewest = min(fewest, int(up or 0))
+            time.sleep(0.3)
+        ready(generation)
+        assert fewest == 2, f"{fewest} of 3 instances were ready at one time of the upgrade"
+        api.again()
+        assert secret("demo-keys", "secret-key") == key, "the key changed"
+        running = {i["id"] for i in api.call("GET", "/cluster/instances?alive=true")["instances"]}
+        assert running == {"demo-0", "demo-1", "demo-2"}, running
+        flowing(api, scene, sink)
         declared.check(api)
+
+        operator.upgrade()
 
         spec["config"]["director"]["max_hops"] = 20
         ready(apply())
         api.again()
         assert api.call("GET", "/server/info")["max_hops"] == 20
         flowing(api, scene, sink)
-        assert secret("demo-keys", "secret-key") == key, "the key changed"
+        # The first pods, the next version's, these: the operator's own upgrade
+        # restarted none.
+        revisions = kubectl("get", "controllerrevisions", "-l", "app.kubernetes.io/instance=demo", "-o", "name").split()
+        assert len(revisions) == 3, revisions
 
         # As an autoscaler does it.
         kubectl("scale", CLUSTER, "--replicas=2")

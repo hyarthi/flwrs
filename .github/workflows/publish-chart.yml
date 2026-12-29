@@ -1,7 +1,7 @@
-# The Helm chart, into the chart repository on GitHub Pages (the branch
+# The Helm charts (flwrs, flwrs-operator), into the chart repository on GitHub Pages (the branch
 # gh-pages; Settings → Pages serves it). Runs once a release's images are on
-# Docker Hub, and by hand on main for a change to the chart alone. A published
-# version is never changed: raise `version` in Chart.yaml.
+# Docker Hub, and by hand on main for a change to a chart alone. A published
+# version is never changed: raise `version` in its Chart.yaml.
 name: Publish chart
 on:
   workflow_call:
@@ -40,6 +40,8 @@ jobs:
           for flavour in single cluster edge; do
             docker buildx imagetools inspect "docker.io/$REPOSITORY:$app-$flavour" > /dev/null
           done
+          app=$(sed -n 's/^appVersion: *"\(.*\)"/\1/p' deploy/helm/flwrs-operator/Chart.yaml)
+          docker buildx imagetools inspect "docker.io/$REPOSITORY-operator:$app" > /dev/null
       - name: Into the chart repository
         env:
           OWNER: ${{ github.repository_owner }}
@@ -60,5 +62,6 @@ jobs:
           cd pages
           git add -A
           if git diff --cached --quiet; then echo "nothing new"; exit 0; fi
-          git commit -qm "flwrs chart $(sed -n 's/^version: *//p' ../deploy/helm/flwrs/Chart.yaml)"
+          version() { sed -n 's/^version: *//p' "../deploy/helm/$1/Chart.yaml"; }
+          git commit -qm "Charts: flwrs $(version flwrs), flwrs-operator $(version flwrs-operator)"
           git push origin gh-pages

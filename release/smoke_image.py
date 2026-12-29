@@ -7,7 +7,9 @@ Each image runs as a locked-down cluster would run it (read-only root file
 system, no capabilities): it gets ready and healthy, asks for its key, takes
 one plugin from the mounted folder and one uploaded with the admin token (both
 from the artefacts' plugin packages), runs a scene, stops cleanly, and a new
-container on the same volume still has everything.
+container on the same volume still has everything. The operator's image
+(`operator`) only prints its resource definitions here: ci/kube_operator.py runs
+it in Kubernetes.
 """
 
 import json
@@ -137,12 +139,27 @@ def check(server, arch, dist):
             subprocess.run([ENGINE, "volume", "rm", "-f", volume], capture_output=True)
 
 
+def check_operator(arch, dist):
+    """It starts, locked down, and knows the resources its chart installs."""
+    [bundle] = dist.glob(f"flwrs-operator-[0-9]*-nix-musl-{arch}.tar.gz")
+    version = bundle.name.removeprefix("flwrs-operator-").removesuffix(f"-nix-musl-{arch}.tar.gz")
+    image = f"{'localhost/' if ENGINE == 'podman' else ''}flwrs-operator:{version}"
+    printed = engine("run", "--rm", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", image, "crds")
+    chart = pathlib.Path(__file__).resolve().parent.parent / "deploy/helm/flwrs-operator/files/crds.yaml"
+    assert printed == chart.read_text().strip(), "its definitions aren't the chart's"
+    size = int(engine("image", "inspect", "--format", "{{.Size}}", image)) // 1_000_000
+    print(f"ok   {image} ({arch}, {size} MB)", flush=True)
+
+
 def main():
     arch, dist = sys.argv[1], pathlib.Path(sys.argv[2])
     failed = []
-    for server in sys.argv[3:] or list(SERVERS):
+    for server in sys.argv[3:] or [*SERVERS, "operator"]:
         try:
-            check(server, arch, dist)
+            if server == "operator":
+                check_operator(arch, dist)
+            else:
+                check(server, arch, dist)
         except Exception as e:
             print(f"FAIL {server}: {type(e).__name__}: {e}", flush=True)
             failed.append(f"image {server} ({arch}): {e}")

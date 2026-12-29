@@ -1,0 +1,42 @@
+# One operator for the whole Kubernetes cluster, unless watchNamespace is set.
+
+image:
+  repository: docker.io/hyarthi/flwrs-operator
+  # Default: the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Only this namespace's resources, with rights in it alone (a Role instead of a
+# ClusterRole). Empty: every namespace's.
+watchNamespace: ""
+
+# The resource definitions (FlwrsCluster, Scene), upgraded with the chart and
+# kept when it's uninstalled: deleting them would delete every cluster and
+# scene. false: they're installed some other way.
+crds:
+  install: true
+
+# error, warn, info, debug or trace.
+logLevel: info
+
+serviceAccount:
+  create: true
+  # Default: the release's name.
+  name: ""
+  annotations: {}
+# Its rights: what it does with clusters and scenes, no more. false: they're
+# given some other way.
+rbac:
+  create: true
+
+resources:
+  requests: { cpu: 10m, memory: 64Mi }
+  limits: { memory: 256Mi }
+
+podAnnotations: {}
+podLabels: {}
+priorityClassName: ""
+nodeSelector: {}
+tolerations: []
+affinity: {}

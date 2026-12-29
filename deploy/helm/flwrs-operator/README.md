@@ -1,0 +1,19 @@
+# flwrs-operator Helm chart
+
+Installs the [flwrs operator](https://github.com/hyarthi/flwrs/blob/main/operator/README.md): flwrs clusters as `FlwrsCluster` resources, and what runs on them as `Scene` resources. For a single server, or a cluster without an operator, there's the [flwrs chart](https://github.com/hyarthi/flwrs/blob/main/deploy/helm/flwrs/README.md).
+
+It needs Kubernetes 1.33 or newer.
+
+```sh
+helm repo add flwrs https://hyarthi.github.io/flwrs
+helm install flwrs-operator flwrs/flwrs-operator --namespace flwrs-operator --create-namespace
+```
+
+Then make a [`FlwrsCluster`](https://github.com/hyarthi/flwrs/blob/main/operator/README.md), in any namespace.
+
+- **One operator** looks after every namespace. With `watchNamespace` it looks after that one alone, and has rights there only; the resource definitions are the whole Kubernetes cluster's all the same, so further releases need `crds.install=false`. Never let two operators watch the same namespace.
+- **Its rights** (`rbac.create`): the two resources, and the StatefulSets, Services, ConfigMaps, Secrets and disruption budgets clusters consist of. That includes reading every Secret where it watches: clusters and scenes name theirs.
+- **Upgrading** the chart (`helm repo update`, `helm upgrade`) upgrades the resource definitions too. Clusters keep running, on their own version: `spec.version` of each `FlwrsCluster` says which.
+- **Uninstalling** it leaves the resource definitions, and so the clusters and scenes, which run on without an operator. Deleting a definition deletes all its resources: `Scene`s first, while the operator still runs, since each waits for it to be taken off its server.
+- **Definitions that are there already** (applied with `kubectl`, or left by a release of another name) stop the installation: Helm doesn't take over what isn't its own. Add `--take-ownership`, or `--set crds.install=false` to look after them yourself.
+- Every value: [`values.yaml`](https://github.com/hyarthi/flwrs/blob/main/deploy/helm/flwrs-operator/values.yaml).

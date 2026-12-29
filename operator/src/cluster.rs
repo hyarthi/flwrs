@@ -246,19 +246,23 @@ fn status(
     // Kubernetes hasn't looked at the latest StatefulSet yet.
     let seen = set.is_some_and(|s| there.observed_generation == s.metadata.generation);
     let up = there.ready_replicas.unwrap_or(0);
+    // Ready for a while (minReadySeconds). Kubernetes takes instances that
+    // aren't yet for broken ones and replaces them all at once, so a cluster
+    // that isn't settled mustn't look ready for its next change.
+    let settled = there.available_replicas.unwrap_or(0);
     let updated = there.updated_replicas.unwrap_or(0);
-    let rolled_out = seen && updated == wanted && there.replicas == wanted && up == wanted;
+    let rolled_out = seen && updated == wanted && there.replicas == wanted && settled == wanted;
     let (state, reason, message) = match problem {
         Some((reason, message)) => ("False", reason, message),
         None if rolled_out => (
             "True",
             "AllReady",
-            format!("{up} instances run {}", cluster.spec.version),
+            format!("{settled} instances run {}", cluster.spec.version),
         ),
         None if seen && updated == wanted && there.replicas == wanted => (
             "False",
             "Waiting",
-            format!("{up} of {wanted} instances are ready"),
+            format!("{settled} of {wanted} instances are ready and settled"),
         ),
         None => (
             "False",
@@ -322,7 +326,8 @@ mod tests {
             "metadata": { "generation": generation },
             "spec": { "selector": {}, "serviceName": "x", "template": {} },
             "status": { "observedGeneration": observed, "replicas": replicas,
-                        "updatedReplicas": updated, "readyReplicas": ready },
+                        "updatedReplicas": updated, "readyReplicas": ready,
+                        "availableReplicas": ready },
         }))
         .unwrap()
     }
@@ -336,6 +341,9 @@ mod tests {
         assert_eq!(reason(&c, &set(2, 1, 3, 3, 3)), "RollingOut");
         assert_eq!(reason(&c, &set(2, 2, 3, 1, 3)), "RollingOut");
         assert_eq!(reason(&c, &set(2, 2, 3, 3, 2)), "Waiting");
+        let mut fresh = set(2, 2, 3, 3, 3);
+        fresh.status.as_mut().unwrap().available_replicas = Some(1);
+        assert_eq!(reason(&c, &fresh), "Waiting");
         let done = status(&c, Some(&set(2, 2, 3, 3, 3)), None);
         assert_eq!(done.conditions[0].status, "True");
         assert_eq!(done.version.as_deref(), Some("1.2.3"));

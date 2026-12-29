@@ -2,7 +2,8 @@
 # Builds one release flavour for one architecture. Inside the release
 # container (Linux, musl and Windows flavours), or on a Mac (macos).
 #   build.sh <core|cv> <flavour> <x86_64|aarch64> <flwrs checkout> <out> <target>
-# <out>/<what>-<flavour>-<arch>/ gets bin/<server flavour>/ (core: the
+# <out>/<what>-<flavour>-<arch>/ gets operator/ (core/nix-musl: the Kubernetes
+# operator, for its image), bin/<server flavour>/ (core: the
 # server, once per server flavour in SERVER_FLAVOURS) and packages/ (plugin
 # packages; the same for every server flavour). <target> holds the cargo target folders, kept between
 # builds (one per flavour and architecture: the plugins share it).
@@ -97,6 +98,13 @@ if [ "$what" = core ]; then
       --no-default-features --features "$server"
     cp "$tdir/$triple/release/flwrs-app$exe" "$dest/bin/$server/"
   done
+  # Only ever run from its image, so built once: static.
+  if [ "$flavour" = nix-musl ]; then
+    log operator
+    mkdir -p "$dest/operator"
+    CARGO_TARGET_DIR="$tdir" "$CARGO" build --release -p flwrs-operator --target "$triple"
+    cp "$tdir/$triple/release/flwrs-operator" "$dest/operator/"
+  fi
   for dir in plugins/*/; do
     p=$(basename "$dir")
     [ -f "$dir/manifest.json" ] && [ -f "$dir/Cargo.toml" ] || continue
@@ -144,4 +152,4 @@ else
   esac
 fi
 log done
-ls -l "$dest"/bin "$dest"/packages 2>/dev/null || true
+ls -l "$dest"/bin "$dest"/operator "$dest"/packages 2>/dev/null || true

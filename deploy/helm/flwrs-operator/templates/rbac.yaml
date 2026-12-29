@@ -1,0 +1,58 @@
+{{- if .Values.rbac.create }}
+{{- $prefix := ternary "" "Cluster" (ne .Values.watchNamespace "") }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: {{ $prefix }}Role
+metadata:
+  name: {{ include "operator.roleName" . }}
+  {{- with .Values.watchNamespace }}
+  namespace: {{ . }}
+  {{- end }}
+  labels:
+    {{- include "operator.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [flwrs.hyarthi.github.io]
+    resources: [flwrsclusters]
+    verbs: [get, list, watch]
+  # patch: a scene's finalizer.
+  - apiGroups: [flwrs.hyarthi.github.io]
+    resources: [scenes]
+    verbs: [get, list, watch, patch]
+  - apiGroups: [flwrs.hyarthi.github.io]
+    resources: [flwrsclusters/status, scenes/status]
+    verbs: [patch]
+  # To own the objects below, where Kubernetes checks that (OpenShift).
+  - apiGroups: [flwrs.hyarthi.github.io]
+    resources: [flwrsclusters/finalizers]
+    verbs: [update]
+  - apiGroups: [apps]
+    resources: [statefulsets]
+    verbs: [get, list, watch, create, patch]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: [get, list, watch, create, patch]
+  # Secrets: the keys it makes up, and those clusters and scenes name.
+  - apiGroups: [""]
+    resources: [configmaps, secrets]
+    verbs: [get, list, watch, create, patch]
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get, list, watch, create, patch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: {{ $prefix }}RoleBinding
+metadata:
+  name: {{ include "operator.roleName" . }}
+  {{- with .Values.watchNamespace }}
+  namespace: {{ . }}
+  {{- end }}
+  labels:
+    {{- include "operator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: {{ $prefix }}Role
+  name: {{ include "operator.roleName" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "operator.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

@@ -7,6 +7,8 @@
 #                                                             plugins, installed at first start
 #   <server> is a server flavour: edge, single, cluster (the edge and cluster
 #   ones also carry edge.example.toml, cluster.example.toml).
+#   core-nix-musl-<arch>, besides →
+#     flwrs-operator-<version>-nix-musl-<arch>              the Kubernetes operator
 #   cv-<flavour>-<arch> (the CV source) →
 #     flwrs-cv-source-<version>-<flavour>-<arch>.zip  the plugin package
 # .tar.gz, or .zip for Windows; SHA256SUMS over them all. Notices come from
@@ -83,6 +85,14 @@ for build in "$builds"/*/; do
   exe=; [ $windows = yes ] && exe=.exe
   case "$what" in
     core)
+      if [ -f "$build/operator/flwrs-operator" ]; then
+        o=flwrs-operator-$version-$flavour-$arch
+        mkdir -p "$stage/$o/licenses"
+        cp "$build/operator/flwrs-operator" "$root/deploy/helm/flwrs-operator/files/crds.yaml" "$root/LICENSE" "$stage/$o/"
+        [ -f "$notices/rust.html" ] && cp "$notices/rust.html" "$stage/$o/licenses/THIRD_PARTY_RUST.html"
+        cp "$here/notices/musl/COPYRIGHT.txt" "$stage/$o/licenses/MUSL_COPYRIGHT.txt"
+        archive "$o" "$o" no
+      fi
       servers=$(cd "$build/bin" 2>/dev/null && ls -d */ 2>/dev/null | tr -d /) || servers=
       [ -n "$servers" ] || { echo "bundle: $name has no server, skipped" >&2; continue; }
       # the plugins alone (the same for every server flavour)
