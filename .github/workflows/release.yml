@@ -158,10 +158,12 @@ jobs:
           path: build.tar
           retention-days: 3
 
+  # A rehearsal goes on without the macOS builds: GitHub sometimes has no Mac
+  # free, and gives a job up after 15 minutes. A release needs them all.
   bundle:
     name: Bundle
     needs: [check, build, build-macos]
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs.build-macos.result == 'success' }}
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.build-macos.result == 'success' || github.ref_type != 'tag') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -187,7 +189,11 @@ jobs:
           for part in parts/*/build.tar; do tar -C target/release-dist/builds -xf "$part"; done
           rm -rf parts
           ls target/release-dist/builds
-          [ "$(ls target/release-dist/builds | wc -l)" -eq 18 ]
+          count=$(ls target/release-dist/builds | wc -l)
+          if [ "$count" -ne 18 ]; then
+            echo "::warning::$count of 18 builds"
+            [ "$GITHUB_REF_TYPE" != tag ]
+          fi
       - run: python3 ci/run.py sh release/release.sh --bundle-only --no-images
       - run: |
           df -h /
@@ -269,7 +275,7 @@ jobs:
             target/release-dist/dist/flwrs-cluster-*-macos-aarch64.*
           compression-level: 0
           retention-days: 1
-          if-no-files-found: error
+          if-no-files-found: ${{ github.ref_type == 'tag' && 'error' || 'warn' }}
 
   # What was built, run where it's meant to run.
   smoke:

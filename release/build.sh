@@ -74,8 +74,11 @@ if [ "$what" = core ]; then
   case "$triple" in *windows*)
     # The C runtime linked in, so nothing needs the Visual C++ Redistributable.
     # (The CV source can't: ONNX Runtime's library uses the shared one.)
+    # /DEBUG:NONE: no .pdb. Even a release build makes one there (strip doesn't
+    # change that), which isn't shipped, and the linker warns about every C
+    # runtime object whose own is missing.
     upper=$(echo "$triple" | tr 'a-z-' 'A-Z_')
-    eval "export CARGO_TARGET_${upper}_RUSTFLAGS=\"-C target-feature=+crt-static\"" ;;
+    eval "export CARGO_TARGET_${upper}_RUSTFLAGS=\"-C target-feature=+crt-static -C link-arg=/DEBUG:NONE\"" ;;
   esac
   # The server flavours share their target folder: a later one recompiles
   # only what its features change.
@@ -109,7 +112,7 @@ else
     ln -sf "$sdk/directml.lib" "$libs/DirectML.lib"
     ln -sf "$sdk/pathcch.lib" "$libs/PathCch.lib"
     upper=$(echo "$triple" | tr 'a-z-' 'A-Z_')
-    eval "export CARGO_TARGET_${upper}_RUSTFLAGS=\"-L native=$libs\"" ;;
+    eval "export CARGO_TARGET_${upper}_RUSTFLAGS=\"-L native=$libs -C link-arg=/DEBUG:NONE\"" ;;
   esac
   case "$cv_flavor" in gstreamer|compat|tract-gstreamer)
     # The helper links these by name: no pkg-config for the target needed.
