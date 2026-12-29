@@ -143,6 +143,7 @@ flwrs is a framework and server for running pluggable workflows (data flows), in
 ├── e2e/                 flwrs-e2e: end-to-end tests (the real server + plugin packages, through the REST API); unpublished
 ├── examples/plugins/    demo HTTP sinks in Python, Go, TypeScript (Node.js) and Java (not workspace members)
 ├── trellis/             flwrs-trellis, the plugin developer toolkit (any language): package, audit (protocol conformance), test, bench, suite (the benchmark suite)
+├── operator/            flwrs-operator: the Kubernetes operator (FlwrsCluster resources; see its README); unpublished
 ├── bench/               the benchmark suite's scenarios, machines and results (run by `trellis suite`)
 ├── deploy/              helm/flwrs/ (the Helm chart, see *CI* below); deployment examples: kubernetes/ (a three-instance cluster, `kubectl apply -k`), systemd/ (a unit + config); their configs are checked by `server_config`'s `sample_configs_pass_the_check`
 ├── ci/                  what the CI jobs run, also by hand: services.sh, features.sh, run.py, chart.py (see *CI* below)
@@ -577,6 +578,10 @@ Published on its own (see the release rules). `cargo trellis <command>` in this 
 | `tests/sdk_plugins.rs` | Against the SDK's plugins (this test binary as a child: sink, uppercase transform with NACKs, ticker and triggered sources): every audit case passes, a silent plugin fails, a stimulus un-skips data-events, a test file covering outputs / NACKs / redelivery / disconnect / restart / snapshots, a source with stimulus + correlation, bench numbers for closed / open loops and a source. Unix-only. |
 
 When the protocol changes, update the audit cases with it, and run them against `http_sink` (`cargo trellis audit plugins/http_sink`; its `tests/trellis.rs` does it in `cargo test`) and the demos.
+
+### `operator/` — `flwrs-operator` (the Kubernetes operator)
+
+A binary of its own on `kube` (rustls on aws-lc-rs) and `k8s-openapi` (feature = the oldest Kubernetes supported, 1.33): `run` (`--namespace` / `WATCH_NAMESPACE`), `crds` (the definitions as YAML). It doesn't depend on the server's crates. `src/crd.rs`: `FlwrsCluster` (`flwrs.hyarthi.github.io/v1alpha1`: version, instances (the scale subresource), config, secret, storage, pod options; status with the `Ready` condition). `src/objects.rs`: what a cluster consists of, from its spec alone (`config`: the TOML, checked; `keys`: the Secret's missing keys; `objects`: ConfigMap, Services, budget, StatefulSet): **the same set-up as the Helm chart's cluster; change both**. `src/cluster.rs`: the controller (server-side apply, owner references, objects of others refused, `status`). `ci/kube_operator.py <artefacts> <program>` tries it on kind.
 
 ### CI — `.github/`, `ci/`
 

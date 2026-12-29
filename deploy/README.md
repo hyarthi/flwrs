@@ -6,6 +6,8 @@ How the pieces fit, and what a cluster needs: [docs/cluster.md](../docs/cluster.
 - [`helm/flwrs/`](helm/flwrs/): the Helm chart: one server, or a cluster
   (`helm repo add flwrs https://hyarthi.github.io/flwrs`). For Kubernetes,
   start here.
+- [The operator](../operator/README.md): clusters as Kubernetes resources (in the
+  making).
 - [`kubernetes/`](kubernetes/): the same without Helm: a cluster of three instances as a
   StatefulSet (`kubectl apply -k deploy/kubernetes/`), from the
   `hyarthi/flwrs` image, with Postgres and an S3 bucket outside it. Fill in
