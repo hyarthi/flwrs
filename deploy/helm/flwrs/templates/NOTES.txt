@@ -1,0 +1,15 @@
+flwrs {{ .Chart.AppVersion }} is starting: {{ if .Values.cluster.enabled }}a cluster of {{ .Values.cluster.replicas }} instances{{ else }}one server{{ end }}.
+
+  kubectl -n {{ .Release.Namespace }} rollout status statefulset/{{ include "flwrs.fullname" . }}
+
+The web UI, at http://localhost:8080/ after:
+
+  kubectl -n {{ .Release.Namespace }} port-forward service/{{ include "flwrs.fullname" . }} 8080:{{ .Values.service.port }}
+
+The key it asks for, and the admin token plugin uploads need as well:
+
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "flwrs.secretName" . }} -o jsonpath='{.data.secret-key}' | base64 -d; echo
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "flwrs.secretName" . }} -o jsonpath='{.data.admin-token}' | base64 -d; echo
+
+It comes without plugins: get the packages from https://github.com/hyarthi/flwrs/releases
+and upload them on the Plugins page.

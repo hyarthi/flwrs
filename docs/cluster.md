@@ -1463,7 +1463,11 @@ mounted at `/etc/flwrs/config.toml`; secrets come as files or from the
 to one instance is there for all of them
 ([shared packages](#shared-plugin-packages)).
 
-**Kubernetes:** [`deploy/kubernetes/`](../deploy/kubernetes/), applied with
+**Kubernetes, with Helm:** the [chart](../deploy/helm/flwrs/README.md)
+installs one server or a cluster (`cluster.enabled`), upgrades it an
+instance at a time, and takes the config as values.
+
+**Kubernetes, without Helm:** [`deploy/kubernetes/`](../deploy/kubernetes/), applied with
 `kubectl apply -k`: a StatefulSet of three instances, each taking its id
 from its pod's name (`FLWRS_INSTANCE_ID`) and its address from its IP
 (`FLWRS_CLUSTER_ADVERTISE`), its labels from its pod's (a downward API

@@ -1,0 +1,20 @@
+apiVersion: v2
+name: flwrs
+description: flwrs runs pluggable workflows (data flows), on one server or a cluster of them
+type: application
+# The chart's own version: raise it with every change to the chart.
+version: 0.1.0
+# The flwrs release it installs unless image.tag says otherwise.
+appVersion: "0.0.1"
+kubeVersion: ">=1.27.0-0"
+home: https://github.com/hyarthi/flwrs
+sources:
+  - https://github.com/hyarthi/flwrs
+icon: https://raw.githubusercontent.com/hyarthi/flwrs/main/flwrs-logo.svg
+keywords: [workflow, automation, dataflow, iot, edge, streaming]
+maintainers:
+  - name: hyarthi
+    url: https://github.com/hyarthi
+annotations:
+  artifacthub.io/license: Apache-2.0
+  artifacthub.io/category: integration-delivery

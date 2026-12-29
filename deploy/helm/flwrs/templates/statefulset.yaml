@@ -1,0 +1,231 @@
+{{- $cluster := .Values.cluster.enabled }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "flwrs.fullname" . }}
+  labels:
+    {{- include "flwrs.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "flwrs.fullname" . }}-internal
+  replicas: {{ ternary .Values.cluster.replicas 1 $cluster }}
+  # Instances join on their own: no need to start in order.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      {{- include "flwrs.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- include "flwrs.selector" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/secrets: {{ toJson .Values.secrets | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "flwrs.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if .Values.affinity }}
+      affinity:
+        {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else if $cluster }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "flwrs.selector" . | nindent 20 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.initContainers }}
+      initContainers:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: flwrs
+          image: {{ include "flwrs.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: FLWRS_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "flwrs.secretName" . }}
+                  key: secret-key
+            - name: FLWRS_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "flwrs.secretName" . }}
+                  key: admin-token
+            {{- if $cluster }}
+            - name: FLWRS_CLUSTER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "flwrs.secretName" . }}
+                  key: cluster-secret
+            - name: FLWRS_INSTANCE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: FLWRS_CLUSTER_ADVERTISE
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            # What this instance may use, for placing scenes by load
+            # ([cluster.capacity]). A limit that isn't set reads as the node's
+            # allocatable amount.
+            - name: FLWRS_CPU_REQUEST_MILLICORES
+              valueFrom:
+                resourceFieldRef:
+                  containerName: flwrs
+                  resource: requests.cpu
+                  divisor: 1m
+            - name: FLWRS_CPU_LIMIT_MILLICORES
+              valueFrom:
+                resourceFieldRef:
+                  containerName: flwrs
+                  resource: limits.cpu
+                  divisor: 1m
+            - name: FLWRS_MEMORY_REQUEST_BYTES
+              valueFrom:
+                resourceFieldRef:
+                  containerName: flwrs
+                  resource: requests.memory
+            - name: FLWRS_MEMORY_LIMIT_BYTES
+              valueFrom:
+                resourceFieldRef:
+                  containerName: flwrs
+                  resource: limits.memory
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: hub
+              containerPort: 7400
+            - name: internal-tcp
+              containerPort: 7402
+              protocol: TCP
+            - name: internal-udp
+              containerPort: 7402
+              protocol: UDP
+          startupProbe:
+            httpGet:
+              path: /api/health/ready
+              port: http
+            {{- toYaml .Values.startupProbe | nindent 12 }}
+          # Ready: the databases answer, the director runs, a cluster's
+          # instance has joined.
+          readinessProbe:
+            httpGet:
+              path: /api/health/ready
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /api/health/live
+              port: http
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/flwrs/config.toml
+              subPath: config.toml
+              readOnly: true
+            - name: secrets
+              mountPath: /etc/flwrs/secrets
+              readOnly: true
+            {{- if $cluster }}
+            - name: podinfo
+              mountPath: /etc/flwrs/podinfo
+              readOnly: true
+            {{- end }}
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "flwrs.fullname" . }}
+        - name: secrets
+          secret:
+            secretName: {{ include "flwrs.secretName" . }}
+            defaultMode: 0440
+        {{- if $cluster }}
+        # The pod's labels, kept up to date by Kubernetes ([cluster] labels_file).
+        - name: podinfo
+          downwardAPI:
+            items:
+              - path: labels
+                fieldRef:
+                  fieldPath: metadata.labels
+        {{- end }}
+        - name: tmp
+          emptyDir: {}
+        {{- if not .Values.persistence.enabled }}
+        - name: data
+          emptyDir:
+            sizeLimit: {{ .Values.persistence.emptyDirSizeLimit }}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: data
+        labels:
+          {{- include "flwrs.selector" . | nindent 10 }}
+        {{- with .Values.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        accessModes:
+          {{- toYaml .Values.persistence.accessModes | nindent 10 }}
+        {{- with .Values.persistence.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
+  {{- end }}

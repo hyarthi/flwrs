@@ -79,14 +79,20 @@ release/smoke_image.py aarch64 target/release-dist/dist
 
 The release workflow does both before a draft is made. Publishing the release starts `.github/workflows/publish-images.yml`: it takes the release's files, checks their attestations, makes and tries the images again on each architecture, pushes them, and only then sets the tags and attests the images. Run it by hand on a release's tag to make that release's images again on newer base images (security fixes in Debian or Alpine): the tags move to the new ones. It needs an environment `docker-hub` in the repository's settings, with the secret `DOCKERHUB_TOKEN` (an access token that may read and write), the variable `DOCKERHUB_USERNAME`, and `DOCKERHUB_REPOSITORY` if it isn't `hyarthi/flwrs`; limit the environment to tags `v*`.
 
+## Helm chart
+
+[`deploy/helm/flwrs`](../deploy/helm/flwrs/) is published on GitHub Pages, <https://hyarthi.github.io/flwrs>, by `.github/workflows/publish-chart.yml`: after a release's images, and by hand on `main` for a change to the chart alone. The chart has a version of its own, to raise with every change; a published version is never changed. The packages and the index are on the branch `gh-pages`, which the first run makes (`ci/publish_chart.sh`); then set Settings → Pages to serve that branch. Artifact Hub reads the same address: register it there once as a Helm repository, and put the id it gives into `deploy/helm/artifacthub-repo.yml`.
+
+`ci/chart.py <artefacts>` tries the chart on a throwaway cluster ([kind](https://kind.sigs.k8s.io/)) with the images `image.sh` made: one server, then a cluster of three through a lost pod and a rolling upgrade. The release workflow runs it.
+
 ## Making a release
 
 `.github/workflows/release.yml` does it, started by a tag:
 
-1. Set the version (`[workspace.package] version` in the root `Cargo.toml`), and get it onto `main` (or a `release/…` branch).
+1. Set the version (`[workspace.package] version` in the root `Cargo.toml`; the Helm chart's `appVersion` to the same, and its own `version` up, in `deploy/helm/flwrs/Chart.yaml`; the tag in `deploy/kubernetes/kustomization.yaml`), and get it onto `main` (or a `release/…` branch).
 2. Tag that commit and push the tag: `git tag -a v0.1.0 -m "flwrs 0.1.0" && git push origin v0.1.0`.
 3. The workflow checks that the tag is the version and on such a branch, runs every test, builds every flavour (Linux and Windows in the container, macOS on a Mac), makes the artefacts, runs each server bundle on its own platform (`smoke.py`: it starts, installs its plugins and runs a scene), attests where they were built, and leaves a **draft release** with all files.
-4. Read the draft, edit its notes, publish it. Nothing is public before that. Publishing starts the [container images](#container-images).
+4. Read the draft, edit its notes, publish it. Nothing is public before that. Publishing starts the [container images](#container-images), and then the [Helm chart](#helm-chart).
 
 A failed run can be started again on the same tag: it replaces its own draft, never a published release. macOS jobs GitHub has no machine for are started again by themselves (`retry-macs.yml`), for up to 5 hours. Started by hand (Actions → Release → Run workflow), it's a rehearsal: everything is built and run, the artefacts stay on the run's page for a week, and no release is made; tests only if asked for.
 

@@ -44,6 +44,10 @@ jobs:
           if [ "$rust" != "$image" ]; then
             echo "::error::tests run on Rust $rust, but releases would be built with $image (release/Containerfile)"; exit 1
           fi
+          chart=$(sed -n 's/^appVersion: *"\(.*\)"/\1/p' deploy/helm/flwrs/Chart.yaml)
+          if [ "$chart" != "$version" ]; then
+            echo "::error::the workspace's version is $version, but the Helm chart installs $chart (appVersion in deploy/helm/flwrs/Chart.yaml)"; exit 1
+          fi
           printf 'version=%s\nrust=%s\n' "$version" "$rust" >> "$GITHUB_OUTPUT"
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             if [ "$GITHUB_REF_NAME" != "v$version" ]; then
@@ -319,6 +323,11 @@ jobs:
           arch=$(uname -m)
           python3 ci/run.py sh release/image.sh dist "$arch" "${servers[@]}"
           python3 ci/run.py python3 release/smoke_image.py "$arch" dist "${servers[@]}"
+      # The Helm chart with those images, on a Kubernetes cluster (kind).
+      - if: matrix.platform == 'linux-x86_64'
+        env:
+          RELEASE_ENGINE: docker
+        run: python3 ci/run.py python3 ci/chart.py dist
 
   # The draft: files, checksums and their provenance. Publishing it is the
   # maintainer's step.

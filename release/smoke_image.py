@@ -37,6 +37,8 @@ def engine(*args):
 
 
 class Container(Api):
+    token = TOKEN
+
     def __init__(self, image, volume, packages):
         self.id = engine(
             "run", "-d", "--read-only", "--tmpfs", "/tmp", "--cap-drop", "ALL",
@@ -64,7 +66,7 @@ class Container(Api):
         request = urllib.request.Request(self.base + "/plugins", data=body, method="POST")
         for name, value in self.headers.items():
             request.add_header(name, value)
-        request.add_header("X-Flwrs-Admin-Token", TOKEN)
+        request.add_header("X-Flwrs-Admin-Token", self.token)
         request.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
         with urllib.request.urlopen(request, timeout=60) as answer:
             return json.loads(answer.read())["id"]

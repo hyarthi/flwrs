@@ -1,0 +1,67 @@
+# The API and web UI: in a cluster, any ready instance answers for all.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "flwrs.fullname" . }}
+  labels:
+    {{- include "flwrs.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "flwrs.selector" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+---
+# The StatefulSet's own; in a cluster also the instances' channel: notices over
+# UDP, plugins and API calls passed on over TCP. Each pod advertises its IP.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "flwrs.fullname" . }}-internal
+  labels:
+    {{- include "flwrs.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "flwrs.selector" . | nindent 4 }}
+  ports:
+    - name: internal-tcp
+      port: 7402
+      protocol: TCP
+    - name: internal-udp
+      port: 7402
+      protocol: UDP
+{{- with .Values.hub.service }}
+{{- if .enabled }}
+---
+# The hub, for plugins on other machines.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "flwrs.fullname" $ }}-hub
+  labels:
+    {{- include "flwrs.labels" $ | nindent 4 }}
+  {{- with .annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .type }}
+  selector:
+    {{- include "flwrs.selector" $ | nindent 4 }}
+  ports:
+    - name: hub
+      port: {{ .port }}
+      targetPort: hub
+      {{- with .nodePort }}
+      nodePort: {{ . }}
+      {{- end }}
+{{- end }}
+{{- end }}

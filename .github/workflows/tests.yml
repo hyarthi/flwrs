@@ -36,6 +36,11 @@ jobs:
         working-directory: app/web
         run: python3 ../../ci/run.py bash -c 'npm ci && npm run check && npm test'
       - run: python3 ci/run.py cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The Helm chart renders (ci/chart.py runs it, in the release workflow).
+      - run: |
+          chart=deploy/helm/flwrs
+          python3 ci/run.py helm lint --strict "$chart"
+          python3 ci/run.py helm lint --strict "$chart" -f "$chart/ci/cluster-values.yaml"
 
   features:
     name: Features (${{ matrix.group }})

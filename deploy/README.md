@@ -3,7 +3,10 @@
 Starting points for running flwrs, to adapt rather than apply as they are.
 How the pieces fit, and what a cluster needs: [docs/cluster.md](../docs/cluster.md#deploying).
 
-- [`kubernetes/`](kubernetes/): a cluster of three instances as a
+- [`helm/flwrs/`](helm/flwrs/): the Helm chart: one server, or a cluster
+  (`helm repo add flwrs https://hyarthi.github.io/flwrs`). For Kubernetes,
+  start here.
+- [`kubernetes/`](kubernetes/): the same without Helm: a cluster of three instances as a
   StatefulSet (`kubectl apply -k deploy/kubernetes/`), from the
   `hyarthi/flwrs` image, with Postgres and an S3 bucket outside it. Fill in
   `config.toml` (the database, the bucket) and `secret.yaml` (the keys and

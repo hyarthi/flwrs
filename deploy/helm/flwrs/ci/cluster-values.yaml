@@ -1,0 +1,35 @@
+# A cluster as the chart's checks render it (and close to a real one).
+cluster:
+  enabled: true
+config:
+  stores:
+    pg:
+      backend: postgres
+      url: postgres://flwrs@postgres:5432/flwrs
+      password_file: /etc/flwrs/secrets/postgres-password
+      tls: disable
+      max_connections: 20
+  db:
+    main: { store: pg }
+  director:
+    queue_store: pg
+  cluster:
+    rebalance: { threshold: 0.3 }
+    taints: [{ key: gpu, effect: no_schedule }]
+    files:
+      type: s3
+      provider: minio
+      endpoint: http://files:9000
+      bucket: flwrs
+      access_key_id: flwrs
+      secret_file: /etc/flwrs/secrets/files-secret
+secrets:
+  postgres-password: postgres
+  files-secret: flwrs-secret
+hub:
+  service: { enabled: true, type: NodePort }
+ingress:
+  enabled: true
+  className: nginx
+podLabels:
+  zone: a
