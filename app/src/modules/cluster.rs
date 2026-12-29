@@ -698,18 +698,25 @@ fn peer_of(rt: &runtime::Runtime, instance: &str) -> Option<forward::Peer> {
 }
 
 /// The other instance a request about `scene_id` goes to: the one holding
-/// its lease, else, while nobody does, the one it's assigned to; `None`
+/// its lease (a scene spread over several: slot 0's), else, while nobody
+/// does, the one it's assigned to; `None`
 /// when that's this instance or none (or not a live member with an
 /// internal address, or the cluster database didn't answer in time).
 #[cfg(feature = "cluster")]
 pub(crate) async fn scene_peer(scene_id: &str) -> Option<forward::Peer> {
     let rt = RUNTIME.get()?;
     let me = &rt.settings().instance_id;
-    if rt.owned().borrow().contains_key(scene_id) {
+    // Who runs slot 0 (singleton sources' slot): the scene's whole, unless
+    // it's partitioned. Running other slots of it isn't enough to answer.
+    let runs_here = rt.owned().borrow().contains_key(scene_id)
+        && rt
+            .slots()
+            .borrow()
+            .get(scene_id)
+            .is_none_or(|slots| slots.is_empty() || slots.iter().any(|(r, _)| r.contains(0)));
+    if runs_here {
         return None;
     }
-    // Who runs slot 0 (singleton sources' slot): the scene's whole, unless
-    // it's partitioned.
     let holder = tokio::time::timeout(PEER_LOOKUP, rt.backbone().slot_holder(scene_id, 0)).await;
     let owner = match holder {
         Ok(Ok(Some(holder))) => holder.owner,

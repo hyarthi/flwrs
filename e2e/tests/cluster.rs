@@ -3447,10 +3447,11 @@ async fn counts_follow_their_slots(backbone: Backbone) {
         }
     };
 
-    // Three hosts; three rounds.
+    // Three hosts; three rounds, one through each: the source runs on slot
+    // 0's alone, and the others pass it on.
     until_hosts(&servers[0], "never on 3 hosts", &|h| h.len() == 3).await;
-    for round in 0..3 {
-        send_round(&servers[0], &format!("round {round}")).await;
+    for (round, via) in servers.iter().enumerate() {
+        send_round(via, &format!("round {round}")).await;
     }
     until_handled(3 * DEVICES as i64).await;
 
