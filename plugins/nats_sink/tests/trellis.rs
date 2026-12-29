@@ -98,6 +98,12 @@ async fn publishes_core_messages() {
     let headers = got[0].headers.as_ref().unwrap();
     assert_eq!(headers.get("x-source").unwrap().as_str(), "flwrs");
     assert_eq!(headers.get("trace").unwrap().as_str(), "t1");
+    // `trace` in the test file.
+    let traceparent = headers.get("traceparent").unwrap().as_str();
+    assert!(
+        traceparent.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"),
+        "{traceparent}"
+    );
     assert_eq!(got[1].subject.as_str(), format!("{subject}.named.a"));
 }
 

@@ -92,6 +92,10 @@ the two) is written again when the event comes back: transactions don't
 change that, they only keep uncommitted records from `read_committed`
 readers.
 
+## Tracing
+
+When the server records the event's trace ([`[telemetry.traces]`](../../docs/configuration.md#telemetrytraces)), the record carries it on in a header named `traceparent` (W3C Trace Context). A `traceparent` the event itself brings stays, unless it's of the same trace.
+
 ## On several instances
 
 In a cluster the node runs on every instance running its scene: each writes

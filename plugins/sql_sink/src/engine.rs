@@ -4,6 +4,7 @@
 //! written one by one, so only the refused one fails.
 
 use crate::settings::{OnError, Settings};
+use flwrs_plugin::plugin::trace::{self, Span, SpanKind, TraceContext};
 use flwrs_plugin::schema::protocol::EventMetadata;
 use flwrs_plugin_kit::sql::SqlError;
 use flwrs_plugin_kit::sql::bind;
@@ -17,6 +18,8 @@ use tokio::sync::{mpsc, oneshot};
 pub struct Job {
     pub payload: Value,
     pub meta: Option<EventMetadata>,
+    /// The span its event is handled in, if its trace is recorded.
+    pub trace: Option<TraceContext>,
     pub done: oneshot::Sender<Result<(), SqlError>>,
 }
 
@@ -128,7 +131,21 @@ impl Engine {
             .map(|job| bind::values(&refs, &job.payload, job.meta.as_ref(), &Value::Null))
             .collect::<Result<Vec<_>, _>>()
             .map_err(SqlError::permanent)?;
-        self.db.execute_all(&sql, batch).await
+        // The transaction is every event's: a span in each one's trace.
+        let mut spans: Vec<Span> = jobs
+            .iter()
+            .filter(|job| job.trace.is_some())
+            .map(|job| {
+                trace::start_in(job.trace.as_ref(), SpanKind::Client, "write batch")
+                    .with("db.system.name", self.db.system())
+                    .with("db.operation.batch.size", jobs.len())
+            })
+            .collect();
+        let result = self.db.execute_all(&sql, batch).await;
+        if let Err(e) = &result {
+            spans.iter_mut().for_each(|s| s.fail(e));
+        }
+        result
     }
 
     fn warn_dropped(&mut self, e: &SqlError) {

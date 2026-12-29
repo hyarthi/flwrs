@@ -25,6 +25,7 @@
 //! is ready, instead of waiting for the next one.
 
 use crate::plugin::msg_client::{HubClient, Stage};
+use crate::plugin::trace;
 use crate::schema::protocol::{
     StateChange, StateCommit, StateEntry, StateGet, StateOptions, StateOutbox, StateResult,
     StateScan, state_status::Enum as Status,
@@ -342,6 +343,28 @@ impl State {
     /// Sends a request once the connection is ready and waits for its
     /// result; a request cut off by a reconnect is sent again if `resend`.
     async fn request<M: crate::plugin::frame::WireMessage>(
+        &self,
+        resend: bool,
+        make: impl Fn(u64) -> M,
+    ) -> Result<StateResult, StateError> {
+        use crate::schema::protocol::msg_code::Enum as MsgCode;
+        let mut span = trace::client(match M::CODE {
+            MsgCode::StateGet => "state get",
+            MsgCode::StateScan => "state scan",
+            MsgCode::StateCommit => "state commit",
+            _ => "state outbox",
+        });
+        let result = self.exchange(resend, make).await;
+        match &result {
+            // An answer, not a failure: the input was handled before.
+            Err(StateError::AlreadyApplied(_)) => span.set("already_applied", true),
+            Err(e) => span.fail(e),
+            Ok(_) => {}
+        }
+        result
+    }
+
+    async fn exchange<M: crate::plugin::frame::WireMessage>(
         &self,
         resend: bool,
         make: impl Fn(u64) -> M,

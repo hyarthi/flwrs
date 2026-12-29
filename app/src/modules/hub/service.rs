@@ -23,6 +23,7 @@ use super::wire::{self, DataEvent, InitInfo, Negotiated};
 use crate::modules::plugin::manifest::PluginType;
 use crate::modules::rate_limit::RateLimit;
 use crate::modules::reservations::{self, Reservations, Scope};
+use crate::modules::telemetry::traces;
 use flwrs_plugin::plugin::frame::{
     Frame, LimitedFrame, PROTOCOL_VERSION, SeqCounter, WireMessage, encode_frame, encode_message,
     read_frame_limited,
@@ -31,8 +32,8 @@ use flwrs_plugin::schema::payload::{Field, SchemaDefinition, field_value::Value}
 use flwrs_plugin::schema::protocol::{
     Ack, Credit, ErrorEvent, EventLogResult, EventMetadata, Exit, FrameHeader, Initialize,
     InitializeResponse, LiveFeed, LiveFeedControl, LogEvent, Nack, Ping, Pong, Release, Reserve,
-    ReserveResult, Shutdown, capability::Enum as Capability, log_level::Enum as LogLevel,
-    msg_code::Enum as MsgCode,
+    ReserveResult, Shutdown, Spans, TraceControl, capability::Enum as Capability,
+    log_level::Enum as LogLevel, msg_code::Enum as MsgCode,
 };
 use flwrs_plugin::schema::rules;
 use parking_lot::Mutex;
@@ -56,6 +57,8 @@ const EVENTS_CAPACITY: usize = 64;
 const REJECT_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// A connection silent for this many heartbeat intervals is dead.
 const MISSED_HEARTBEATS: u32 = 3;
+/// Spans taken from one `SPANS` message; more are dropped.
+const MAX_SPANS: usize = 512;
 /// Inputs a transform's outputs can still refer to after they're acked.
 const INPUT_MEMORY: usize = 1024;
 /// At most one WARN per this interval about a node's dropped live feed frames.
@@ -110,6 +113,8 @@ pub(crate) struct ExpectedNode {
     /// The plugin runs on this machine (a local node): blobs may be handed
     /// to it as file paths.
     pub local: bool,
+    /// Records the node's spans, its plugin's too (capability `TRACING`).
+    pub tracer: Option<Arc<traces::NodeTracer>>,
 }
 
 /// A node's flow limits (`runtime.credit_window`, `credit_bytes`,
@@ -383,6 +388,8 @@ struct ConnShared {
     pings: Pings,
     /// With SLOTS: the slots claimed to the plugin.
     slots: Option<super::slots::ConnSlots>,
+    /// The node's spans.
+    tracer: Option<Arc<traces::NodeTracer>>,
 }
 
 /// Metadata of the inputs sent to a transform: every unacked one, plus the
@@ -799,6 +806,12 @@ impl LinkSender {
             slot,
             slot_epoch,
             blob: event.blob,
+            // Whatever the plugin speaks: it can send a `traceparent` on.
+            span: event
+                .metadata
+                .as_ref()
+                .filter(|m| m.sampled)
+                .and_then(|m| conn.shared.tracer.as_ref()?.delivery(m, event.attempt)),
             ..Default::default()
         };
         let frame = encode_frame(&header, blob_body.as_deref().unwrap_or(&event.body));
@@ -1000,6 +1013,7 @@ fn negotiate(
         // Only with a blob store to keep them in.
         blobs: init.capabilities.contains(&Capability::BlobRef)
             && crate::modules::blobs::get().is_some(),
+        tracing: false,
     }
 }
 
@@ -1093,6 +1107,9 @@ fn authenticate(
     let mut negotiated = negotiate(&inner.config, plugin_type, init, &entry.expected.flow);
     negotiated.state =
         init.capabilities.contains(&Capability::State) && entry.expected.state.is_some();
+    negotiated.tracing = init.capabilities.contains(&Capability::Tracing)
+        && entry.expected.tracer.is_some()
+        && traces::tracer().is_some();
     negotiated.slots =
         init.capabilities.contains(&Capability::Slots) && entry.expected.slots.is_some();
     let flow = entry.expected.flow;
@@ -1133,6 +1150,7 @@ fn authenticate(
                 .map(|scene| {
                     super::slots::ConnSlots::new(scene, entry.expected.filter_key.clone())
                 }),
+            tracer: entry.expected.tracer.clone(),
         }),
     };
     let superseded = match entry.conn.replace(conn.clone()) {
@@ -1520,6 +1538,13 @@ async fn serve_connection(
         // Before any event: the slots held now.
         accept.extend(slots.catch_up());
     }
+    // Producers start traces: how many to record, and each change of it.
+    let mut rates = (conn.negotiated.tracing && expected.plugin_type != PluginType::Sink)
+        .then(|| conn.shared.tracer.as_ref().map(|t| t.rate()))
+        .flatten();
+    if let Some(rates) = &mut rates {
+        accept.extend(trace_control(*rates.borrow_and_update()));
+    }
     if let Err(err) = write_and_flush(&mut writer, &accept).await {
         log::warn!("Hub: {tag} couldn't send InitializeResponse: {err}");
         unregister(&inner, &expected.node_id, conn.id);
@@ -1559,6 +1584,7 @@ async fn serve_connection(
         heartbeat,
         conn.shared.clone(),
         watched,
+        rates,
     ));
     let _ = events
         .send(HubEvent::Connected {
@@ -1763,6 +1789,16 @@ impl Running {
                     }
                     _ => None,
                 };
+                // A new trace may go on a caller's, or the plugin's span.
+                let caller = match &metadata {
+                    None => match &frame.header.span {
+                        Some(span) if self.conn.negotiated.tracing => {
+                            Some(traces::plugins_metadata(span))
+                        }
+                        _ => traces::caller_metadata(&frame.header.traceparent),
+                    },
+                    Some(_) => None,
+                };
                 // A new trace in a slot the plugin names (a timer's output):
                 // the slot is its key's hash. One this instance doesn't hold
                 // is refused.
@@ -1782,10 +1818,10 @@ impl Running {
                         }
                         Some(EventMetadata {
                             partition_hash: Some(u64::from(slot)),
-                            ..Default::default()
+                            ..caller.unwrap_or_default()
                         })
                     }
-                    (_, _, metadata) => metadata,
+                    (_, _, metadata) => metadata.or(caller),
                 };
                 // A blob event: its reference, checked to name a blob that's
                 // there (the producer wrote it), access fields dropped.
@@ -1877,6 +1913,10 @@ impl Running {
                 };
                 let released: flwrs_plugin::schema::protocol::SlotReleased = decode(&frame)?;
                 slots.released(released.request_id);
+                return Ok(true);
+            }
+            MsgCode::Spans => {
+                self.spans(decode(&frame)?)?;
                 return Ok(true);
             }
             MsgCode::StateGet
@@ -2001,6 +2041,24 @@ impl Running {
         )
         .await;
         Ok(true)
+    }
+
+    /// The plugin's finished spans. One that isn't valid is left out: tracing
+    /// never ends a connection that says it speaks it.
+    fn spans(&self, sent: Spans) -> Result<(), String> {
+        let (true, Some(tracer)) = (self.conn.negotiated.tracing, &self.conn.shared.tracer) else {
+            return Err("Spans without TRACING".into());
+        };
+        let over = sent.spans.len().saturating_sub(MAX_SPANS) as u64;
+        let mut invalid = 0;
+        for span in sent.spans.into_iter().take(MAX_SPANS) {
+            invalid += u64::from(!tracer.plugins(span));
+        }
+        if invalid > 0 {
+            log::debug!("Hub: {} sent {invalid} invalid span(s), left out", self.tag);
+        }
+        traces::plugin_dropped(sent.dropped.saturating_add(over));
+        Ok(())
     }
 
     /// Takes a live feed frame. It never waits, so observation can't hold up
@@ -2492,6 +2550,15 @@ async fn watch_slots(conn: ConnHandle) {
     }
 }
 
+/// `TRACE_CONTROL`: what a producer is told of recording its new traces.
+fn trace_control(sample_rate: f64) -> Vec<u8> {
+    encode_message(&TraceControl {
+        sample_rate,
+        continue_traces: traces::tracer().is_some_and(|t| t.continue_traces),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn write_frames(
     mut writer: BoxedWriter,
     mut frames: mpsc::Receiver<Vec<u8>>,
@@ -2500,6 +2567,7 @@ async fn write_frames(
     heartbeat: Option<Duration>,
     shared: Arc<ConnShared>,
     mut watched: Option<watch::Receiver<BTreeSet<String>>>,
+    mut rates: Option<watch::Receiver<f64>>,
 ) {
     let mut ticker = heartbeat.map(|interval| {
         let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
@@ -2520,8 +2588,21 @@ async fn write_frames(
                 None => std::future::pending().await,
             }
         };
+        let rate = async {
+            match rates.as_mut() {
+                Some(rx) => rx.changed().await.is_ok(),
+                None => std::future::pending().await,
+            }
+        };
         let frame = tokio::select! {
             _ = close.cancelled() => break,
+            open = rate => {
+                let Some(rx) = rates.as_mut().filter(|_| open) else {
+                    rates = None;
+                    continue;
+                };
+                trace_control(*rx.borrow_and_update())
+            }
             open = live => {
                 let Some(rx) = watched.as_mut().filter(|_| open) else {
                     watched = None;

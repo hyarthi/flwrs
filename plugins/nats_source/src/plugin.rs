@@ -3,6 +3,7 @@
 use crate::engine::{Engine, Output, Ticket};
 use flwrs_plugin::plugin::core::InitializeRequest;
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, SourceError};
+use flwrs_plugin::plugin::trace::{Span, SpanKind};
 use flwrs_plugin::schema::payload::PluginPayload;
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
 use flwrs_plugin::source::local_sink::LocalSink;
@@ -21,14 +22,39 @@ pub struct NatsSource {
 
 struct Hub<'a>(&'a LocalSink);
 
+impl Hub<'_> {
+    /// The first span of a message's trace: from here until the hub has it.
+    fn received(&self, traceparent: Option<&str>) -> Span {
+        self.0
+            .begin(SpanKind::Consumer, "receive", traceparent)
+            .with("messaging.system", "nats")
+    }
+}
+
 impl Output for Hub<'_> {
-    async fn send(&self, payload: PluginPayload) -> Result<Ticket, SourceError> {
-        let confirmation = self.0.emit_tracked(payload).await?;
+    async fn send(
+        &self,
+        payload: PluginPayload,
+        traceparent: Option<&str>,
+    ) -> Result<Ticket, SourceError> {
+        let span = self.received(traceparent);
+        let confirmation = self
+            .0
+            .under(&span)
+            .emit_tracked(payload)
+            .await?
+            .within(span);
         Ok(Box::pin(confirmation.confirmed()))
     }
 
-    async fn emit(&self, payload: PluginPayload) -> Result<(), SourceError> {
-        self.0.emit(payload).await
+    async fn emit(
+        &self,
+        payload: PluginPayload,
+        traceparent: Option<&str>,
+    ) -> Result<(), SourceError> {
+        let mut span = self.received(traceparent);
+        let sink = self.0.under(&span);
+        span.run(sink.emit(payload)).await
     }
 }
 

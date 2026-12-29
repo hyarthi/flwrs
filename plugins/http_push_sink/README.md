@@ -52,6 +52,10 @@ Binary data is base64 with `"encoding": "base64"`. Poll again with `next_cursor`
 
 `delivered` is at least once to *some* subscriber: the first one that takes an event acks it, so with several subscribers on a channel the others get it too only if they're connected (or resume within the ring). Restarts lose the ring (memory only) but not unacked events: the hub delivers them again. So does a move to another server of a cluster: subscribers resuming there with an earlier id get a gap. When the node stops, waiting events are refused at once (the SDK's shutdown hint), so a stop isn't held up.
 
+## Tracing
+
+When the server records the event's trace ([`[telemetry.traces]`](../../docs/configuration.md#telemetrytraces)), the JSON envelope has a `traceparent` (W3C Trace Context); the other formats have no place for it.
+
 ## Footprint
 
 Measured with `cargo test --release -p flwrs-http-push-sink --test bench -- --ignored --nocapture` (`benches/`, `tests/bench.rs`: SSE subscribers on channel `bench` in the test process, raw TCP / TLS readers and hyper HTTP/2 clients; CPU and memory are the plugin's alone) on an Apple M2 (macOS), median of three 5-second runs. At a steady rate, latency counts from when the harness woke for each send (its own timer lateness, ~0.22 ms, is reported apart). CPU per event = CPU time ÷ events. Max load is a closed loop with 64 events in flight; ~130-byte JSON events. TLS is rustls with ring (TLS 1.3, AES-GCM), with a self-signed certificate uploaded as the node's `tls_cert` / `tls_key`; connections stay open, so handshakes aren't in these numbers (each new connection costs one).

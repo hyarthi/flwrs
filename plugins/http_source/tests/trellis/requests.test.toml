@@ -4,10 +4,13 @@ name = "requests become typed events"
 launch_args = "devices.json"
 
 # A JSON body, a path parameter and a query parameter, all typed.
+trace = true
+
 [[steps]]
 wait_ms = 1000
 
 [[steps]]
+expect_spans = ["POST /devices/{id}"]
 stimulus = true
 expect_outputs = [{ payload = "expected/reading.json", match = "subset" }]
 

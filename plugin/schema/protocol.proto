@@ -55,6 +55,8 @@ message MsgCode {
     BLOB_WRITTEN = 32;        // BlobWritten           hub -> plugin (capability BLOB_REF)
     BLOB_READ = 33;           // BlobRead              plugin -> hub (capability BLOB_REF)
     BLOB_DATA = 34;           // BlobData              hub -> plugin (capability BLOB_REF)
+    TRACE_CONTROL = 35;       // TraceControl          hub -> plugin (capability TRACING)
+    SPANS = 36;               // Spans                 plugin -> hub (capability TRACING)
   }
 }
 
@@ -89,6 +91,28 @@ message FrameHeader {
   // that holds the encoded Event, instead of the Event itself (an event too
   // large for the scene's limit or its queue's store).
   bool blob = 9;
+  // EVENT from a plugin that starts a new trace (input_seq = 0): the W3C
+  // Trace Context `traceparent` its input came with (an HTTP header, a
+  // message's property), so the caller's trace goes on here. A hub that
+  // doesn't trace, or can't read it, ignores it.
+  string traceparent = 10;
+  // EVENT of a recorded trace (distributed tracing); unset for any other.
+  // From the hub: the span of this delivery. The plugin's own spans go under
+  // it, and it makes the `traceparent` the plugin sends on.
+  // From a plugin that starts a new trace (input_seq = 0), with TRACING: the
+  // plugin's span the event comes from, or, with span_id = 0, that the
+  // plugin decided not to record this trace (TraceControl.sample_rate).
+  SpanContext span = 11;
+}
+
+// A span of a recorded trace.
+message SpanContext {
+  // The W3C trace id: 16 bytes, the 128-bit number metadata.trace_id (a ULID)
+  // stands for. From a plugin with span_id = 0 it may be empty: the hub makes
+  // one.
+  bytes trace_id = 1;
+  // The W3C parent id, as a big-endian number.
+  fixed64 span_id = 2;
 }
 
 // Hub-managed metadata of a data event, carried in FrameHeader.metadata.
@@ -113,6 +137,14 @@ message EventMetadata {
   // scene's slot count. Set with partition_key (an integer key is its own
   // hash); kept along the trace, so outputs stay on their input's slot.
   optional uint64 partition_hash = 7;
+  // The trace is recorded (distributed tracing): decided once, where the
+  // trace starts, so every hop records it or none does.
+  bool sampled = 8;
+  // With sampled: the span this event's handling belongs under (its
+  // producer's), as the big-endian value of a W3C parent id.
+  fixed64 parent_span_id = 9;
+  // With sampled: when this event was handed over to its consumer's queue.
+  google.protobuf.Timestamp enqueue_time = 10;
 }
 
 // ---------------------------------------------------------------------------
@@ -167,6 +199,11 @@ message Capability {
     // the messages to create, write and read blobs (BLOB_CREATE, BLOB_WRITE,
     // BLOB_READ and their answers).
     BLOB_REF = 10;
+    // Distributed tracing: the plugin sends spans of its own work on
+    // recorded traces to the hub (SPANS), which exports them with its own;
+    // a producer may start traces itself, as TRACE_CONTROL says. The hub
+    // enables it only while it records traces.
+    TRACING = 11;
   }
 }
 
@@ -777,4 +814,63 @@ message BlobData {
   bool eof = 4;
   // Set on failure (gone, expired, not this plugin's).
   string error = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Distributed tracing (capability TRACING)
+// ---------------------------------------------------------------------------
+
+// Hub -> plugin, to one that produces events (SOURCE, TRANSFORM): how to
+// decide whether a trace the plugin starts is recorded. Sent after the
+// handshake, before any other message about events, and on each change.
+message TraceControl {
+  // The share of new traces to record, 0 to 1. 0 = record none, a caller's
+  // neither.
+  double sample_rate = 1;
+  // Whether a caller's trace (its traceparent) goes on, recorded if the
+  // caller records it. False: start a new trace instead.
+  bool continue_traces = 2;
+}
+
+message SpanKind {
+  enum Enum {
+    UNDEFINED = 0;
+    // Work inside the plugin.
+    INTERNAL = 1;
+    // Handling a request from outside.
+    SERVER = 2;
+    // A request to another system (an HTTP call, a query), answered.
+    CLIENT = 3;
+    // A message handed to a broker.
+    PRODUCER = 4;
+    // A message taken from a broker.
+    CONSUMER = 5;
+  }
+}
+
+// A finished step of a plugin's work on an event of a recorded trace.
+message Span {
+  bytes trace_id = 1;           // 16 bytes, from SpanContext
+  fixed64 span_id = 2;          // random, never 0
+  // The span it's part of: the plugin's own, or the delivery's
+  // (FrameHeader.span). 0 = the first of a trace the plugin started.
+  fixed64 parent_span_id = 3;
+  // What was done, in few words and without values ("POST", "insert").
+  string name = 4;
+  SpanKind.Enum kind = 5;
+  google.protobuf.Timestamp start_time = 6;
+  google.protobuf.Timestamp finish_time = 7;
+  // Names as in OpenTelemetry's semantic conventions where one fits. Strings,
+  // integers, floats and booleans; never payloads or secrets.
+  repeated flwrs.payload.Field attributes = 8;
+  // Why it failed; unset = it didn't.
+  optional string error = 9;
+}
+
+// Plugin -> hub: finished spans, in batches. Best effort: nothing answers it.
+message Spans {
+  repeated Span spans = 1;
+  // Spans the plugin threw away since its last message, because they came
+  // faster than it could send them.
+  uint64 dropped = 2;
 }

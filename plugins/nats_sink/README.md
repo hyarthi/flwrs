@@ -79,6 +79,10 @@ modes; in `jetstream` mode the event id makes the stream keep it once.
 
 The sink runs on every instance of a spread scene: each sends the events it gets.
 
+## Tracing
+
+When the server records the event's trace ([`[telemetry.traces]`](../../docs/configuration.md#telemetrytraces)), the message or object carries it on in a header named `traceparent` (W3C Trace Context); key-value entries have no headers. A `traceparent` the event itself brings stays, unless it's of the same trace.
+
 ## Pre-flight check
 
 Before a node starts, its configurator checks that the settings still give the

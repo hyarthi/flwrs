@@ -328,7 +328,10 @@ pub(super) async fn publish(p: Publisher) {
                 // Each subscriber's queue owns its event's blob (the sink's
                 // own goes when it's delivered below).
                 let event = match crate::modules::blobs::own_copy(&item.event).await {
-                    Ok(event) => event,
+                    Ok(mut event) => {
+                        p.queue.hand_on(&mut event);
+                        event
+                    }
                     Err(e) => {
                         log::warn!(
                             "{} a blob event couldn't be copied for a subscriber, dropped: {e}",
@@ -337,10 +340,8 @@ pub(super) async fn publish(p: Publisher) {
                         continue;
                     }
                 };
-                let (pushed, ticket) = queue.push_tracked(event, item.size).await;
-                if let Some(ticket) = ticket {
-                    tickets.push((queue, ticket));
-                }
+                let (pushed, stored) = queue.push_stored(event, item.size).await;
+                tickets.extend(stored);
                 if let Pushed::Dropped(reason) = pushed {
                     if held {
                         log::debug!(
@@ -353,8 +354,8 @@ pub(super) async fn publish(p: Publisher) {
                 }
             }
             // Durable subscribers have it stored before the sink lets it go.
-            for (queue, ticket) in tickets {
-                if !queue.committed(ticket).await {
+            for ticket in tickets {
+                if !ticket.wait().await {
                     log::warn!("{} a durable subscriber couldn't store an event", p.tag);
                 }
             }
@@ -579,14 +580,28 @@ pub(super) async fn log_publish(p: LogPublisher) {
         let mut events = Vec::with_capacity(batch.len());
         for q in &batch {
             match crate::modules::blobs::own_copy(&q.event).await {
-                Ok(event) => events.push((event, q.size)),
+                Ok(mut event) => {
+                    p.queue.hand_on(&mut event);
+                    events.push((event, q.size));
+                }
                 Err(e) => log::warn!(
                     "{} a blob event couldn't be copied into the log, dropped: {e}",
                     p.tag
                 ),
             }
         }
-        match log.append(&events, now_ms(), p.fence).await {
+        let mut steps: Vec<_> = batch
+            .iter()
+            .filter_map(|q| p.queue.step(&q.event, "append"))
+            .collect();
+        let appended = log.append(&events, now_ms(), p.fence).await;
+        if let Err(e) = &appended {
+            for step in &mut steps {
+                step.error = Some(e.to_string());
+            }
+        }
+        drop(steps);
+        match appended {
             Ok(last) => {
                 p.last_seq.store(last, Ordering::Relaxed);
                 p.published.fetch_add(batch.len() as u64, Ordering::Relaxed);
@@ -634,6 +649,9 @@ pub(super) struct LogRelay {
     pub position: Arc<AtomicI64>,
     pub last_seq: Arc<AtomicI64>,
     pub skipped: Arc<AtomicU64>,
+    /// The source has no queue here: its events' spans are made as they're
+    /// routed.
+    pub tracer: Arc<crate::modules::telemetry::traces::NodeTracer>,
     pub stop: CancellationToken,
 }
 
@@ -724,7 +742,12 @@ pub(super) async fn log_relay(mut r: LogRelay) {
                     return; // the router stopped; the position is where it was
                 }
                 match routed.await {
-                    Ok(true) => break,
+                    Ok(true) => {
+                        if let Some(meta) = event.metadata.as_ref().filter(|m| m.sampled) {
+                            r.tracer.finish(meta, 1, row.size, None);
+                        }
+                        break;
+                    }
                     Ok(false) => {
                         tokio::select! {
                             _ = r.stop.cancelled() => return,

@@ -44,6 +44,8 @@ enum AckToken {
 #[derive(Debug, Clone)]
 pub struct Item {
     pub payload: PluginPayload,
+    /// The publisher's W3C `traceparent` (an MQTT 5 user property).
+    pub traceparent: Option<String>,
     pub qos: u8,
     token: Option<AckToken>,
 }
@@ -93,10 +95,10 @@ impl Inbox {
 
     /// The next message's event, waiting for one. It stays first in the
     /// queue until [`Self::emitted`]: a `run` cancelled meanwhile loses nothing.
-    pub async fn next(&self) -> PluginPayload {
+    pub async fn next(&self) -> (PluginPayload, Option<String>) {
         loop {
             if let Some(item) = self.state.lock().queue.front() {
-                return item.payload.clone();
+                return (item.payload.clone(), item.traceparent.clone());
             }
             self.arrived.notified().await;
         }
@@ -348,6 +350,7 @@ impl Connection {
         self.inbox.push(
             Item {
                 payload: fields.into_payload(),
+                traceparent: None,
                 qos,
                 token,
             },
@@ -358,6 +361,12 @@ impl Connection {
     fn received5(&self, mut p: Publish5, generation: u64) {
         let props = p.properties.take().unwrap_or_default();
         let mut user_properties = BTreeMap::<String, Vec<String>>::new();
+        // The publisher's trace, if it sent one (W3C Trace Context).
+        let traceparent = props
+            .user_properties
+            .iter()
+            .find(|(name, _)| name == "traceparent")
+            .map(|(_, value)| value.clone());
         for (name, value) in props.user_properties {
             user_properties.entry(name).or_default().push(value);
         }
@@ -380,6 +389,7 @@ impl Connection {
         self.inbox.push(
             Item {
                 payload: fields.into_payload(),
+                traceparent,
                 qos,
                 token,
             },
@@ -577,6 +587,7 @@ mod tests {
             .into_payload()
             .unwrap();
         Item {
+            traceparent: None,
             payload,
             qos,
             token: None,
@@ -596,7 +607,7 @@ mod tests {
         assert_eq!(inbox.len(), 3);
         // The hub connection dropped: both go back in front, in order.
         inbox.requeue_unconfirmed();
-        assert_eq!(inbox.next().await, item(1, 1).payload);
+        assert_eq!(inbox.next().await.0, item(1, 1).payload);
         inbox.emitted();
         assert_eq!(inbox.confirmed().unwrap().payload, item(1, 1).payload);
         assert_eq!(inbox.take().unwrap().payload, item(2, 1).payload);

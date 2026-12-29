@@ -56,6 +56,7 @@ metrics! {
     NODE_DROPPED = "flwrs.node.events.dropped", Counter, "{event}", "Events for the node that were dropped (all reasons)";
     NODE_MAPPING_ERRORS = "flwrs.node.mapping.errors", Counter, "{event}", "The node's events that an out-edge's mapping couldn't map";
     NODE_RESTARTS = "flwrs.node.restarts", Counter, "{restart}", "Relaunches of the node's plugin";
+    NODE_DEDUPLICATED = "flwrs.node.events.deduplicated", Counter, "{event}", "Events not queued for the node because it had their idempotency key before (runtime.dedup)";
     NODE_INJECTED = "flwrs.node.events.injected", Counter, "{event}", "Events injected as the node's (from the API or its repeating presets)";
     NODE_CPU = "flwrs.node.process.cpu", Gauge float, "1", "CPU of the node's plugin process tree, in cores' worth (local nodes)";
     NODE_MEMORY = "flwrs.node.process.memory", Gauge, "By", "Resident memory of the node's plugin process tree (local nodes)";
@@ -211,6 +212,7 @@ pub(crate) fn from_snapshot(snapshot: &StatsSnapshot, time: SystemTime) -> Sampl
             push(NODE_DROPPED, labels.clone(), c.dropped);
             push(NODE_MAPPING_ERRORS, labels.clone(), c.mapping_errors);
             push(NODE_RESTARTS, labels.clone(), c.restarts);
+            push(NODE_DEDUPLICATED, labels.clone(), c.deduplicated);
             push(NODE_INJECTED, labels.clone(), c.injected);
             push(
                 NODE_UP,
@@ -356,6 +358,7 @@ mod tests {
                 mapping_errors: 0,
                 restarts: 2,
                 injected: 0,
+                deduplicated: 0,
                 emitted_bytes: 0,
                 received_bytes: 70,
             },

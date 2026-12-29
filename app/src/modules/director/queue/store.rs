@@ -361,6 +361,12 @@ pub(crate) trait QueueBackend: Send + Sync {
         None
     }
 
+    /// Nodes' seen idempotency keys, if it keeps them: the database and file
+    /// stores.
+    fn dedup(&self) -> Option<&dyn super::dedup::DedupStore> {
+        None
+    }
+
     /// The largest event it takes, stored as a broker stores it
     /// ([`super::broker::stored_len`]): a broker's message limit, once it's
     /// known (connected). `None`: no limit but the hub's.

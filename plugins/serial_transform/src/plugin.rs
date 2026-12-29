@@ -5,6 +5,7 @@
 use crate::RAW_COMMAND;
 use flwrs_plugin::plugin::core::{InboundEvent, InitializeRequest};
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, TransformError};
+use flwrs_plugin::plugin::trace::SpanKind;
 use flwrs_plugin::schema::payload::{PluginPayload, SchemaDefinition};
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
 use flwrs_plugin::transform::local_sink::LocalSink;
@@ -44,7 +45,9 @@ async fn send_unsolicited(commander: Arc<Commander>, sink: LocalSink) {
     let queue = commander.link.queue().clone();
     loop {
         let (seq, event) = queue.front().await;
-        match sink.emit(event).await {
+        let mut span = sink.begin(SpanKind::Consumer, "receive");
+        let traced = sink.under(&span);
+        match span.run(traced.emit(event)).await {
             Ok(()) => queue.done(seq),
             Err(e) => {
                 log::debug!(

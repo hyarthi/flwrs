@@ -1275,6 +1275,11 @@ impl Service {
                     .features
                     .extend(p.features().into_iter().map(String::from));
             }
+            if let Some(d) = &node.config.runtime.dedup {
+                needs
+                    .features
+                    .extend(d.as_partition().features().into_iter().map(String::from));
+            }
             if let Some(d) = &node.config.delivery {
                 needs
                     .features
@@ -2664,7 +2669,10 @@ impl Service {
         use crate::modules::director::queue::QueueKind;
         use crate::modules::director::running::{effective_queue, effective_store};
         if node.node_type == "SOURCE" {
-            return None; // no inbound queue
+            // No inbound queue.
+            return node.config.runtime.dedup.as_ref().map(|_| {
+                "runtime.dedup: only nodes that receive events have it (set it on the nodes this source feeds)".into()
+            });
         }
         let spill = self.director_context()?.spill;
         let manifest_defaults = plugin
@@ -2683,7 +2691,18 @@ impl Service {
         } else {
             kind
         };
-        let store = effective_store(kind, &spec, defaults, &spill.stores)?;
+        let store = effective_store(kind, &spec, defaults, &spill.stores);
+        if node.config.runtime.dedup.as_ref().is_some_and(|d| d.store)
+            && let Err(e) = crate::modules::director::running::dedup_store(
+                store.as_deref(),
+                &spec,
+                defaults,
+                &spill.stores,
+            )
+        {
+            return Some(e);
+        }
+        let store = store?;
         match spill.stores.get(&store) {
             Err(e) => Some(format!("queue store: {e}")),
             Ok(backend) if kind == QueueKind::Spill && backend.is_broker() => Some(format!(

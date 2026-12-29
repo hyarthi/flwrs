@@ -3,11 +3,13 @@
 use crate::engine::{Engine, Output, Ticket};
 use flwrs_plugin::plugin::core::InitializeRequest;
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, SourceError};
+use flwrs_plugin::plugin::trace::SpanKind;
 use flwrs_plugin::schema::payload::PluginPayload;
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
 use flwrs_plugin::source::local_sink::LocalSink;
 use flwrs_plugin::source::plugin::Source;
 use std::sync::OnceLock;
+use std::time::SystemTime;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -24,8 +26,16 @@ pub struct SqlSource {
 struct Hub<'a>(&'a LocalSink);
 
 impl Output for Hub<'_> {
-    async fn send(&self, payload: PluginPayload) -> Result<Ticket, SourceError> {
-        let confirmation = self.0.emit_tracked(payload).await?;
+    async fn send(
+        &self,
+        payload: PluginPayload,
+        (from, to): (SystemTime, SystemTime),
+    ) -> Result<Ticket, SourceError> {
+        // Each row starts a trace, with the query that found it.
+        let span = self.0.begin(SpanKind::Client, "query", None);
+        let sink = self.0.under(&span);
+        span.since(from).until(to).end();
+        let confirmation = sink.emit_tracked(payload).await?;
         Ok(Box::pin(confirmation.confirmed()))
     }
 }

@@ -110,6 +110,7 @@ async fn refused_alone(mut engine: Engine, table: &str, refusal: &str) {
             outcomes.push(outcome);
             Job {
                 payload,
+                trace: None,
                 meta: None,
                 done,
             }

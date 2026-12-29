@@ -3,6 +3,7 @@
 //! `log.warn` (rate-limited). Shared with the accumulator.
 
 use crate::store::{CommitError, Store, Writes, parse_duration_ms};
+use flwrs_plugin::plugin::trace;
 use flwrs_plugin::schema::payload::PluginPayload;
 use flwrs_types::lua::mlua::{self, Lua, Table};
 use flwrs_types::lua::{self, LogLevel};
@@ -35,7 +36,7 @@ pub fn process_once(
         return Ok(outputs);
     }
     state.lock().writes.clear();
-    let result = run();
+    let result = trace::span("run script").run_sync(run);
     let mut guard = state.lock();
     let State { store, writes } = &mut *guard;
     let committed = match result {

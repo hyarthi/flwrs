@@ -228,6 +228,7 @@ pub async fn message_of(
         event: None,
         content_type: None,
         data: vec![],
+        traceparent: None,
     };
     let mut data: Option<&FieldValue> = None;
     let mut data_blob: Option<&FieldValue> = None;

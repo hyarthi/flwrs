@@ -1,6 +1,7 @@
 use crate::plugin::core::Unconfirmed;
 use crate::plugin::error::SourceError;
 use crate::plugin::msg_client::HubClient;
+use crate::plugin::trace::{self, Origin, Span, SpanKind};
 use crate::schema::payload::PluginPayload;
 use std::sync::Arc;
 
@@ -8,11 +9,51 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct LocalSink {
     client: Arc<HubClient>,
+    /// The trace what's emitted comes from.
+    origin: Origin,
 }
 
 impl LocalSink {
     pub(crate) fn new(client: Arc<HubClient>) -> Self {
-        Self { client }
+        Self {
+            client,
+            origin: Origin::default(),
+        }
+    }
+
+    /// A handle whose events go on with a caller's trace: the W3C Trace
+    /// Context `traceparent` that came with the source's input (an HTTP
+    /// header, a message's property). The hub honours it when it traces
+    /// events and ignores one it can't read, so it can be passed on
+    /// unchecked. `None`: new traces, as without it.
+    pub fn with_traceparent(&self, traceparent: Option<&str>) -> Self {
+        Self {
+            client: self.client.clone(),
+            origin: Origin::caller(traceparent),
+        }
+    }
+
+    /// Opens the first span of a trace this source starts: what it did to
+    /// get an event (a request it served, a query). `caller`: the W3C
+    /// `traceparent` its input came with; the trace goes on from it.
+    /// Emit through [`Self::under`] for the events it leads to. When the
+    /// trace isn't recorded, the span does nothing, but still emit under it:
+    /// it says so.
+    pub fn begin(
+        &self,
+        kind: SpanKind,
+        name: impl Into<std::borrow::Cow<'static, str>>,
+        caller: Option<&str>,
+    ) -> Span {
+        trace::begin(self.client.tracing(), kind, name.into(), caller)
+    }
+
+    /// A handle whose events come from `span` ([`Self::begin`]).
+    pub fn under(&self, span: &Span) -> Self {
+        Self {
+            client: self.client.clone(),
+            origin: span.origin(),
+        }
     }
 
     /// Emits a payload; the hub fills in the event metadata. Fails fast while
@@ -21,7 +62,7 @@ impl LocalSink {
     /// flow control, not an error.
     pub async fn emit(&self, payload: PluginPayload) -> Result<(), SourceError> {
         self.client
-            .send_event(payload, None, false)
+            .send_event_as(payload, None, None, &self.origin, false)
             .await
             .map(|_| ())
             .map_err(SourceError::new)
@@ -64,16 +105,16 @@ impl LocalSink {
     pub async fn emit_tracked(&self, payload: PluginPayload) -> Result<Confirmation, SourceError> {
         let (_, confirmation) = self
             .client
-            .send_event(payload, None, true)
+            .send_event_as(payload, None, None, &self.origin, true)
             .await
             .map_err(SourceError::new)?;
-        Ok(Confirmation(confirmation))
+        Ok(Confirmation(confirmation, None))
     }
 
     pub async fn emit_confirmed(&self, payload: PluginPayload) -> Result<(), SourceError> {
         let (_, confirmation) = self
             .client
-            .send_event(payload, None, true)
+            .send_event_as(payload, None, None, &self.origin, true)
             .await
             .map_err(SourceError::new)?;
         match confirmation {
@@ -89,16 +130,31 @@ impl LocalSink {
 
 /// The hub's answer to an event sent with [`LocalSink::emit_tracked`].
 #[must_use = "a confirmation does nothing unless awaited"]
-pub struct Confirmation(Option<tokio::sync::oneshot::Receiver<Result<(), Unconfirmed>>>);
+pub struct Confirmation(
+    Option<tokio::sync::oneshot::Receiver<Result<(), Unconfirmed>>>,
+    Option<Span>,
+);
 
 impl Confirmation {
     /// Waits for the hub: `Ok` once it took the event; [`Unconfirmed`] if it
     /// refused it (NACK) or the connection was lost first (then the event may
     /// or may not have arrived: send it again to be sure).
     pub async fn confirmed(self) -> Result<(), Unconfirmed> {
-        match self.0 {
+        let Self(rx, span) = self;
+        let outcome = match rx {
             Some(rx) => rx.await.unwrap_or(Err(Unconfirmed::Lost)),
             None => Ok(()),
+        };
+        if let (Some(mut span), Err(e)) = (span, &outcome) {
+            span.fail(e);
         }
+        outcome
+    }
+
+    /// Keeps `span` (the event's, [`LocalSink::begin`]) open until the hub
+    /// has answered; a refusal marks it failed.
+    pub fn within(mut self, span: Span) -> Self {
+        self.1 = Some(span);
+        self
     }
 }

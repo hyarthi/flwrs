@@ -81,9 +81,16 @@ async fn events_become_records() {
         .iter()
         .map(|(k, v)| (k.to_string(), v.map(|v| std::str::from_utf8(v).unwrap())))
         .collect();
+    // Its own, then the trace it's sent on with (`trace` in the test file).
     assert_eq!(
-        headers,
+        headers[..2],
         [("h".to_string(), Some("1")), ("h".to_string(), Some("2"))]
+    );
+    assert_eq!((headers.len(), &*headers[2].0), (3, "traceparent"));
+    let traceparent = headers[2].1.unwrap();
+    assert!(
+        traceparent.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"),
+        "{traceparent}"
     );
     // 2026-01-02T03:04:05Z
     assert_eq!(first.timestamp, 1_767_323_045_000);

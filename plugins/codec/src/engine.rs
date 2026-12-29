@@ -4,6 +4,7 @@
 use crate::blobs::{BlobStore, NoStore};
 use crate::formats::Failure;
 use crate::settings::{Mode, OnError, Place, Records, Settings};
+use flwrs_plugin::plugin::trace;
 use flwrs_plugin::schema::payload::FieldDefinition;
 use flwrs_plugin::schema::payload::field_type::Enum as FieldType;
 use flwrs_plugin::schema::payload::{PluginPayload, SchemaDefinition};
@@ -88,6 +89,14 @@ impl Engine {
     /// An event's outputs, or (`on_error: nack`, or a failure worth a
     /// retry) why it's refused.
     pub fn process(&self, payload: &PluginPayload) -> Result<Outcome, Failure> {
+        trace::span(match self.settings.mode {
+            Mode::Decode => "decode",
+            Mode::Encode => "encode",
+        })
+        .run_sync(|| self.convert(payload))
+    }
+
+    fn convert(&self, payload: &PluginPayload) -> Result<Outcome, Failure> {
         let input = Value::from_payload(payload);
         let Value::Object(fields) = input else {
             return Err("the payload isn't an object".into());

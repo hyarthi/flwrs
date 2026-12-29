@@ -39,6 +39,10 @@ The input schema (`schema/in.json`): `topic`, `payload` (bytes, or a string as U
 
 The plugin connects when it starts, not with the first event, so a wrong URL or credentials show in the log at once. It reconnects with a backoff (1 s, doubling to 30 s, with jitter) and logs a WARN when a connection drops, then at most once a minute while the broker stays unreachable. On shutdown it disconnects cleanly, so the broker drops the Last Will.
 
+## Tracing
+
+When the server records the event's trace ([`[telemetry.traces]`](../../docs/configuration.md#telemetrytraces)), the message carries it on in an MQTT 5 user property named `traceparent` (W3C Trace Context); MQTT 3.1.1 has no place for it. A `traceparent` the event itself brings stays, unless it's of the same trace.
+
 ## Footprint
 
 Measured with `cargo test --release -p flwrs-mqtt-sink --test bench -- --ignored --nocapture` (`benches/`, `tests/bench.rs`: trellis's bench against an embedded rumqttd broker (no subscribers) in the test process; CPU and memory are the plugin's alone) on an Apple M2 (macOS), median of three 5-second runs. "Max load" is a closed loop with 64 events in flight. At a steady rate, latency counts from when the harness woke for each send (its own timer lateness, ~0.23 ms, is reported apart since trellis 0.0.5).

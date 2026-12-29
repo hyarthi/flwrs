@@ -19,7 +19,11 @@ struct Collect {
 }
 
 impl Output for Collect {
-    async fn send(&self, payload: PluginPayload) -> Result<Ticket, SourceError> {
+    async fn send(
+        &self,
+        payload: PluginPayload,
+        _: (std::time::SystemTime, std::time::SystemTime),
+    ) -> Result<Ticket, SourceError> {
         let mut sent = self.sent.lock();
         let lost = self.lose_after.is_some_and(|n| sent.len() >= n);
         sent.push(flwrs_types::json::to_json(&Value::from_payload(&payload)).unwrap());

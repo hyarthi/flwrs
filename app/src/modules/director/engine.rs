@@ -362,6 +362,7 @@ async fn init_queue_stores(engine: &Engine) {
         if let Some(live) = &live {
             store.collect_garbage(live).await;
             collect_pull(&**store, live).await;
+            drop_dedup(&**store, dedup_nodes(&**store).await, live).await;
         }
     }
     if let Some(live) = &live {
@@ -572,6 +573,10 @@ async fn collect_queues(engine: &Engine) {
             }
         }
     }
+    let mut keys_listed = vec![];
+    for store in engine.ctx.spill.stores.all() {
+        keys_listed.push((store.clone(), dedup_nodes(&**store).await));
+    }
     for store in engine.ctx.spill.stores.all() {
         match store.stored().await {
             Ok(stored) => listed.push((store, stored)),
@@ -604,6 +609,9 @@ async fn collect_queues(engine: &Engine) {
     };
     for (store, pull) in pull_listed {
         drop_pull(&*store, pull, &live).await;
+    }
+    for (store, nodes) in keys_listed {
+        drop_dedup(&*store, nodes, &live).await;
     }
     for (store, stored) in listed {
         let (queues, fences) = garbage(stored, &live, &held, instances.as_ref());
@@ -642,6 +650,36 @@ async fn collect_pull(store: &dyn QueueBackend, live: &LiveQueues) {
             "Director: couldn't list the shared queues of store {}: {err}",
             store.name()
         ),
+    }
+}
+
+/// The nodes whose seen idempotency keys a store keeps.
+async fn dedup_nodes(store: &dyn QueueBackend) -> Vec<(String, String)> {
+    let Some(keys) = store.dedup() else {
+        return vec![];
+    };
+    keys.nodes().await.unwrap_or_else(|err| {
+        log::warn!(
+            "Director: couldn't list the idempotency keys of store {}: {err}",
+            store.name()
+        );
+        vec![]
+    })
+}
+
+/// Drops the seen keys of those of `listed` that aren't live.
+async fn drop_dedup(store: &dyn QueueBackend, listed: Vec<(String, String)>, live: &LiveQueues) {
+    let Some(keys) = store.dedup() else { return };
+    for (scene, node) in listed {
+        if live.get(&scene).is_some_and(|nodes| nodes.contains(&node)) {
+            continue;
+        }
+        if let Err(err) = keys.clear(&scene, Some(&node)).await {
+            log::warn!(
+                "Director: couldn't drop the idempotency keys of gone node {scene}/{node} in store {}: {err}",
+                store.name()
+            );
+        }
     }
 }
 
@@ -1204,6 +1242,14 @@ async fn purge_stored(
                 "Director: couldn't drop the stored queues of [{scene_id}] in store {}: {err}",
                 store.name()
             ),
+        }
+        if let Some(keys) = store.dedup()
+            && let Err(err) = keys.clear(scene_id, node_id).await
+        {
+            log::warn!(
+                "Director: couldn't drop the idempotency keys of [{scene_id}] in store {}: {err}",
+                store.name()
+            );
         }
     }
     Ok(purged)

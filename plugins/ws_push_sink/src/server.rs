@@ -183,6 +183,7 @@ mod tests {
                 event: Some("note".into()),
                 content_type: None,
                 data: data.to_vec(),
+                traceparent: None,
             },
         }
     }

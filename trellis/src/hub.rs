@@ -8,7 +8,8 @@ use flwrs_plugin::plugin::frame::{
 use flwrs_plugin::schema::payload::PluginPayload;
 use flwrs_plugin::schema::protocol::{
     Event, EventMetadata, FrameHeader, Initialize, InitializeResponse, Release, Reserve,
-    ReserveResult, Resource, capability::Enum as Capability, msg_code::Enum as MsgCode,
+    ReserveResult, Resource, Span, SpanContext, Spans, TraceControl,
+    capability::Enum as Capability, msg_code::Enum as MsgCode, span_kind,
 };
 use prost::Message;
 use std::process::Stdio;
@@ -43,6 +44,31 @@ pub(crate) struct Fixture {
     /// With `BLOB_REF`: the event size limit accepted connections get, with
     /// the blob fallback allowed (`None`: no limit, no fallback).
     pub blob_limit: Option<u64>,
+    /// Every event it sends belongs to a recorded trace ([`TRACE`]), and
+    /// producers are told to record every trace.
+    pub tracing: bool,
+    /// The spans the plugin sent (`TRACING`), across its connections.
+    pub spans: Arc<parking_lot::Mutex<Vec<Span>>>,
+}
+
+/// The trace the fake hub's events belong to, when it traces.
+pub const TRACE: u128 = 0x4bf92f3577b34da6a3ce929d0e0e4736;
+
+/// What's wrong with a span a plugin sent, if anything.
+pub(crate) fn span_problem(span: &Span) -> Option<&'static str> {
+    Some(match span {
+        s if s.trace_id.len() != 16 || s.trace_id.iter().all(|b| *b == 0) => {
+            "its trace_id isn't 16 bytes, not all zero"
+        }
+        s if s.span_id == 0 => "it has no span_id",
+        s if s.name.is_empty() => "it has no name",
+        s if s.kind() == span_kind::Enum::Undefined => "it has no kind",
+        s => match (&s.start_time, &s.finish_time) {
+            (Some(a), Some(b)) if (a.seconds, a.nanos) <= (b.seconds, b.nanos) => return None,
+            (Some(_), Some(_)) => "it finishes before it starts",
+            _ => "it has no start_time or no finish_time",
+        },
+    })
 }
 
 impl Fixture {
@@ -70,6 +96,8 @@ impl Fixture {
             fence: 0,
             blobs: Default::default(),
             blob_limit: None,
+            tracing: false,
+            spans: Default::default(),
         })
     }
 
@@ -88,6 +116,8 @@ impl Fixture {
             fence: 0,
             blobs: Default::default(),
             blob_limit: None,
+            tracing: false,
+            spans: Default::default(),
         })
     }
 
@@ -198,6 +228,15 @@ impl Fixture {
             conn.reader.blobs = Some(self.blobs.clone());
             conn.writer.blobs = Some(self.blobs.clone());
         }
+        let tracing = has(Capability::Tracing)
+            && (reservations && self.tracing || extra.contains(&Capability::Tracing));
+        if tracing {
+            if !extra.contains(&Capability::Tracing) {
+                caps.push(Capability::Tracing as i32);
+            }
+            conn.reader.spans = Some(self.spans.clone());
+        }
+        conn.writer.tracing = self.tracing;
         conn.writer
             .send(&InitializeResponse {
                 protocol_version: PROTOCOL_VERSION,
@@ -214,6 +253,14 @@ impl Fixture {
                 blob_fallback: blobs && self.blob_limit.is_some(),
             })
             .await?;
+        if tracing && self.target.produces() {
+            conn.writer
+                .send(&TraceControl {
+                    sample_rate: 1.0,
+                    continue_traces: true,
+                })
+                .await?;
+        }
         Ok((conn, init, negotiated))
     }
 
@@ -344,10 +391,12 @@ impl Conn {
                 reserved: vec![],
                 state: None,
                 blobs: None,
+                spans: None,
             },
             writer: ConnWriter {
                 stream: writer,
                 blobs: None,
+                tracing: false,
                 next_seq: 1,
             },
         }
@@ -373,6 +422,8 @@ pub(crate) struct ConnReader {
     /// With `BLOB_REF` enabled: the store that answers its blob requests and
     /// reads its blob events back.
     blobs: Option<Arc<parking_lot::Mutex<crate::blobs::MemBlobs>>>,
+    /// With `TRACING` enabled: where the plugin's spans go.
+    spans: Option<Arc<parking_lot::Mutex<Vec<Span>>>>,
 }
 
 pub(crate) struct ConnWriter {
@@ -380,6 +431,8 @@ pub(crate) struct ConnWriter {
     /// With `BLOB_REF` enabled: where blob values of payloads it sends are
     /// stored first ([`crate::blobs::MemBlobs::stage`]).
     blobs: Option<Arc<parking_lot::Mutex<crate::blobs::MemBlobs>>>,
+    /// The events it sends are of a recorded trace.
+    pub tracing: bool,
     /// Next seq for an event the fake hub sends.
     next_seq: u64,
 }
@@ -472,6 +525,11 @@ impl ConnWriter {
                 ..Default::default()
             }),
             attempt,
+            // Its delivery's span id: the seq does.
+            span: self.tracing.then(|| SpanContext {
+                trace_id: TRACE.to_be_bytes().to_vec(),
+                span_id: seq,
+            }),
             ..Default::default()
         };
         let body = Event {
@@ -524,6 +582,16 @@ impl ConnReader {
                         return Err("a blob event without BLOB_REF".into());
                     };
                     return blobs.lock().resolve(frame).map(Some);
+                }
+                Some(frame) if frame.code() == MsgCode::Spans => {
+                    let Some(spans) = &self.spans else {
+                        return Err("SPANS, though the hub didn't enable TRACING".into());
+                    };
+                    let sent = decode::<Spans>(&frame)?;
+                    if let Some(why) = sent.spans.iter().find_map(span_problem) {
+                        return Err(format!("an invalid span: {why}"));
+                    }
+                    spans.lock().extend(sent.spans);
                 }
                 Some(frame) if self.grants && frame.code() == MsgCode::Reserve => {
                     self.grant(decode::<Reserve>(&frame)?).await?;

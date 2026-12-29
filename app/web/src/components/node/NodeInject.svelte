@@ -124,6 +124,7 @@
     if (r.targets === 0) return 'The node has no out-edges: nothing received it.';
     const parts = [`${r.queued} queued`];
     if (r.filtered) parts.push(`${r.filtered} filtered out`);
+    if (r.duplicates) parts.push(`${r.duplicates} seen before (duplicates)`);
     if (r.dropped) parts.push(`${r.dropped} dropped (queue full)`);
     if (r.mapping_errors) parts.push(`${r.mapping_errors} mapping error${r.mapping_errors === 1 ? '' : 's'}`);
     return `${r.targets} out-edge${r.targets === 1 ? '' : 's'}: ${parts.join(', ')}${r.stored ? '' : '; a durable queue couldn’t store it'}.`;

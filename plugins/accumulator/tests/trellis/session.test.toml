@@ -1,5 +1,6 @@
 name = "a session's events step, and its window closes with their sum"
 launch_args = "sum.json"
+trace = true
 
 [[steps]]
 send = "payloads/a1.json"
@@ -13,6 +14,7 @@ expect_outputs = [{ path = "n", eq = 2 }]
 
 # The session ends 300 ms after the last event: the timer closes it.
 [[steps]]
+expect_spans = ["timer"]
 wait_ms = 1000
 expect_outputs = [{ path = "sum", eq = 3.0 }]
 
@@ -20,3 +22,4 @@ expect_outputs = [{ path = "sum", eq = 3.0 }]
 [[steps]]
 send = "payloads/a1.json"
 expect_outputs = [{ path = "n", eq = 1 }]
+expect_spans = ["run script", "state commit"]

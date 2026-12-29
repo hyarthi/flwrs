@@ -26,6 +26,7 @@
 //! emptied (a truncate commits on its own, so the fence couldn't hold it).
 
 use super::codec::{decode, encode_header};
+use super::dedup::KeyId;
 use super::index::{LIST_CHUNK, Listing};
 use super::store::{
     Adopted, Durability, Fence, Fencing, LiveQueues, Opened, QueueBackend, QueueId, QueueStore,
@@ -45,7 +46,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::OnceCell;
 
 /// The registry and the seq counter, whatever the layout.
-const REGISTRY: [&str; 8] = [
+const REGISTRY: [&str; 9] = [
+    "CREATE TABLE IF NOT EXISTS ~.dedup_keys (
+        store     VARCHAR(255)  NOT NULL,
+        scene_id  VARCHAR(128)  NOT NULL,
+        node_id   VARCHAR(128)  NOT NULL,
+        dedup_key VARBINARY(16) NOT NULL,
+        seen_time BIGINT        NOT NULL,
+        PRIMARY KEY (store, scene_id, node_id, dedup_key),
+        KEY dedup_keys__seen_time_idx (store, scene_id, node_id, seen_time)
+    ) ENGINE = InnoDB",
     "CREATE TABLE IF NOT EXISTS ~.queues (
         id       BIGINT       NOT NULL AUTO_INCREMENT PRIMARY KEY,
         store    VARCHAR(255) NOT NULL,
@@ -552,6 +562,10 @@ impl QueueBackend for MysqlQueues {
         Some(self)
     }
 
+    fn dedup(&self) -> Option<&dyn super::dedup::DedupStore> {
+        Some(self)
+    }
+
     async fn init(&self) -> Result<(), StoreError> {
         self.pool().await?;
         // A named lock is its session's: a connection of our own.
@@ -572,6 +586,7 @@ impl QueueBackend for MysqlQueues {
                 "pull_fences",
                 "pull_readers",
                 "pull_depths",
+                "dedup_keys",
             ];
             if self.existing(&mut c, &all).await? < all.len() {
                 let made = async {
@@ -929,6 +944,7 @@ impl QueueBackend for MysqlQueues {
     async fn remove_scene(&self, scene: &str) {
         let removed = async {
             self.drop_where(|e| e.scene == scene).await?;
+            super::dedup::DedupStore::clear(self, scene, None).await?;
             let mut c = self.pool().await?.get().await?;
             c.exec_drop(
                 "DELETE FROM ~.slot_fences WHERE store = ? AND scene_id = ?",
@@ -950,6 +966,140 @@ impl QueueBackend for MysqlQueues {
         // The server's own limits apply (`[director] spill_max_bytes`); the
         // database's disk is its administrator's.
         Ok(())
+    }
+}
+
+#[async_trait]
+impl super::dedup::DedupStore for MysqlQueues {
+    async fn load(
+        &self,
+        scene: &str,
+        node: &str,
+        since: i64,
+        limit: usize,
+    ) -> Result<Vec<(KeyId, i64)>, StoreError> {
+        let mut c = self.pool().await?.get().await?;
+        let rows: Vec<(Vec<u8>, i64)> = c
+            .exec(
+                "SELECT dedup_key, seen_time FROM ~.dedup_keys \
+                 WHERE store = ? AND scene_id = ? AND node_id = ? AND seen_time >= ? \
+                 ORDER BY seen_time DESC LIMIT ?",
+                (
+                    &self.name,
+                    scene,
+                    node,
+                    since,
+                    i64::try_from(limit).unwrap_or(i64::MAX),
+                ),
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .rev()
+            .filter_map(|(k, t)| Some((k.try_into().ok()?, t)))
+            .collect())
+    }
+
+    async fn seen(
+        &self,
+        scene: &str,
+        node: &str,
+        key: &KeyId,
+        since: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        let mut c = self.pool().await?.get().await?;
+        Ok(c.exec_first(
+            "SELECT seen_time FROM ~.dedup_keys WHERE store = ? AND scene_id = ? \
+             AND node_id = ? AND dedup_key = ? AND seen_time >= ?",
+            (&self.name, scene, node, key.as_slice(), since),
+        )
+        .await?)
+    }
+
+    async fn mark(&self, scene: &str, node: &str, keys: &[(KeyId, i64)]) -> Result<(), StoreError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut keys = keys.to_vec();
+        keys.sort_unstable(); // instances lock rows in the same order
+        let mut params: Vec<Value> = Vec::with_capacity(keys.len() * 5);
+        for (key, time) in &keys {
+            params.push(self.name.as_str().into());
+            params.push(scene.into());
+            params.push(node.into());
+            params.push(key.as_slice().into());
+            params.push((*time).into());
+        }
+        let rows = vec!["(?, ?, ?, ?, ?)"; keys.len()].join(", ");
+        let mut c = self.pool().await?.get().await?;
+        c.exec_drop(
+            format!(
+                "INSERT INTO ~.dedup_keys (store, scene_id, node_id, dedup_key, seen_time) VALUES {rows} \
+                 ON DUPLICATE KEY UPDATE seen_time = GREATEST(seen_time, VALUES(seen_time))"
+            ),
+            params,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn trim(
+        &self,
+        scene: &str,
+        node: &str,
+        before: i64,
+        max: usize,
+    ) -> Result<(), StoreError> {
+        let mut c = self.pool().await?.get().await?;
+        let beyond: Option<i64> = c
+            .exec_first(
+                "SELECT seen_time + 1 FROM ~.dedup_keys \
+                 WHERE store = ? AND scene_id = ? AND node_id = ? \
+                 ORDER BY seen_time DESC LIMIT 1 OFFSET ?",
+                (
+                    &self.name,
+                    scene,
+                    node,
+                    i64::try_from(max).unwrap_or(i64::MAX),
+                ),
+            )
+            .await?;
+        c.exec_drop(
+            "DELETE FROM ~.dedup_keys WHERE store = ? AND scene_id = ? AND node_id = ? AND seen_time < ?",
+            (&self.name, scene, node, before.max(beyond.unwrap_or(before))),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn clear(&self, scene: &str, node: Option<&str>) -> Result<(), StoreError> {
+        let mut c = self.pool().await?.get().await?;
+        match node {
+            Some(node) => {
+                c.exec_drop(
+                    "DELETE FROM ~.dedup_keys WHERE store = ? AND scene_id = ? AND node_id = ?",
+                    (&self.name, scene, node),
+                )
+                .await?
+            }
+            None => {
+                c.exec_drop(
+                    "DELETE FROM ~.dedup_keys WHERE store = ? AND scene_id = ?",
+                    (&self.name, scene),
+                )
+                .await?
+            }
+        }
+        Ok(())
+    }
+
+    async fn nodes(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let mut c = self.pool().await?.get().await?;
+        Ok(c.exec(
+            "SELECT DISTINCT scene_id, node_id FROM ~.dedup_keys WHERE store = ?",
+            (&self.name,),
+        )
+        .await?)
     }
 }
 
@@ -1559,6 +1709,16 @@ mod tests {
                 };
                 let b = backend(var, "s", &database, tables).await.unwrap();
                 super::super::store::check_slots(&a, &b).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn seen_keys_are_kept() {
+        for var in SERVERS {
+            let database = fresh_database(var);
+            if let Some(q) = backend(var, "s", &database, QueueTables::PerQueue).await {
+                super::super::dedup::check_dedup_store(&q).await;
             }
         }
     }

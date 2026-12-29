@@ -1,7 +1,9 @@
 name = "CSV rows become typed events; bad rows become error events"
 launch_args = "csv.json"
+trace = true
 
 [[steps]]
+expect_spans = ["handle", "decode", "send outputs"]
 send = "payloads/readings.json"
 expect_ack = "ack"
 expect_outputs = [

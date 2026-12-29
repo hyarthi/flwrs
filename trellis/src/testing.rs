@@ -78,6 +78,11 @@ pub struct TestFile {
     /// How long a step waits for its answer and outputs (ms).
     #[serde(default = "default_within")]
     pub within_ms: u64,
+    /// Distributed tracing: every event sent belongs to a recorded trace
+    /// (`4bf92f3577b34da6a3ce929d0e0e4736`), and a source is told to record
+    /// all of its own (`expect_spans`).
+    #[serde(default)]
+    pub trace: bool,
     pub steps: Vec<Step>,
     /// The file's folder: relative paths start there.
     #[serde(skip)]
@@ -120,6 +125,10 @@ pub struct Step {
     pub fence: Option<u64>,
     pub expect_ack: Option<ExpectAck>,
     pub expect_outputs: Option<Vec<OutputExpectation>>,
+    /// With `trace = true` in the file: the names of spans the plugin sends
+    /// for this step (others may come too).
+    #[serde(default)]
+    pub expect_spans: Vec<String>,
     /// Overrides the file's `within_ms` for this step.
     pub within_ms: Option<u64>,
 }
@@ -324,6 +333,7 @@ impl Tester {
             initial_credit: default_credit(),
             return_credit: true,
             within_ms: 5000,
+            trace: false,
             steps: vec![step.0],
             dir: PathBuf::from("."),
         };
@@ -480,6 +490,7 @@ impl Tester {
         let fail = |action: &str, why: String| (action.to_string(), why);
         // Outputs that come from here on belong to this step.
         s.step = index;
+        let spans_before = s.fixture.spans.lock().len();
         let within = Duration::from_millis(step.within_ms.unwrap_or(file.within_ms));
         let in_schema = s.target.in_schema.clone().unwrap_or_default();
         let positional = step
@@ -598,6 +609,21 @@ impl Tester {
                 .await;
             wait.map_err(|e| fail(&action, e))?;
         }
+        // They come after the answer, in batches.
+        let missing = |s: &Session| -> Vec<String> {
+            let spans = s.fixture.spans.lock();
+            let sent = spans.get(spans_before..).unwrap_or_default();
+            let names = step.expect_spans.iter();
+            names
+                .filter(|n| !sent.iter().any(|s| s.name == **n))
+                .cloned()
+                .collect()
+        };
+        if !step.expect_spans.is_empty() {
+            s.collect(within, |s| missing(s).is_empty())
+                .await
+                .map_err(|e| fail(&action, e))?;
+        }
         let outputs: Vec<PluginPayload> = s
             .outputs
             .iter()
@@ -608,6 +634,12 @@ impl Tester {
         action.push_str(&format!(", {} outputs", outputs.len()));
 
         let mut problems = vec![];
+        for name in missing(s) {
+            let spans = s.fixture.spans.lock();
+            let sent = spans.get(spans_before..).unwrap_or_default();
+            let names: Vec<&str> = sent.iter().map(|s| &*s.name).collect();
+            problems.push(format!("no span {name:?}, only {names:?}"));
+        }
         // The answer.
         let answer = sent_seq.and_then(|seq| s.answers.get(&seq).cloned());
         match (&step.expect_ack, &answer) {
@@ -889,7 +921,8 @@ impl Session {
     }
 
     async fn open(target: &Target, file: &TestFile, port: u16) -> Result<Self, String> {
-        let fixture = Fixture::start(target).await?;
+        let mut fixture = Fixture::start(target).await?;
+        fixture.tracing = file.trace;
         let (conn, _, negotiated) = fixture.accepted().await?;
         let mut session = Self {
             fixture,

@@ -4,6 +4,7 @@
 
 mod blobs;
 mod catch;
+mod dedup;
 mod drain;
 mod groups;
 mod inject;
@@ -11,6 +12,7 @@ mod partition;
 mod preflight;
 mod reservations;
 mod stores;
+mod tracing;
 mod tunnel;
 
 use super::engine::Engine;

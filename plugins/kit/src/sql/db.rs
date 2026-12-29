@@ -5,6 +5,7 @@
 use super::columns::Column;
 use super::dialect::Dialect;
 use super::{ConnectionConfig, Credentials, Described, SqlError};
+use flwrs_plugin::plugin::trace;
 use flwrs_types::value::Value;
 use std::sync::Arc;
 
@@ -72,6 +73,22 @@ impl Database {
         }
     }
 
+    /// The database's name in spans (`db.system.name`).
+    pub fn system(&self) -> &'static str {
+        match self {
+            #[cfg(feature = "sql-postgres")]
+            Database::Postgres(_) => "postgresql",
+            #[cfg(feature = "sql-sqlite")]
+            Database::Sqlite(_) => "sqlite",
+            #[cfg(feature = "sql-mysql")]
+            Database::Mysql(_) => "mysql",
+        }
+    }
+
+    fn span(&self, name: &'static str) -> trace::Span {
+        trace::client(name).with("db.system.name", self.system())
+    }
+
     /// Where it connects to, for logs.
     pub fn describe(&self) -> &str {
         match self {
@@ -120,6 +137,17 @@ impl Database {
         columns: &Arc<Vec<Column>>,
         params: Vec<Value>,
     ) -> Result<Vec<Vec<Value>>, SqlError> {
+        self.span("query")
+            .run(self.query_in(sql, columns, params))
+            .await
+    }
+
+    async fn query_in(
+        &self,
+        sql: &str,
+        columns: &Arc<Vec<Column>>,
+        params: Vec<Value>,
+    ) -> Result<Vec<Vec<Value>>, SqlError> {
         let _ = columns;
         match self {
             #[cfg(feature = "sql-postgres")]
@@ -133,6 +161,10 @@ impl Database {
 
     /// A described statement with `params`: the rows it changed.
     pub async fn execute(&self, sql: &str, params: Vec<Value>) -> Result<u64, SqlError> {
+        self.span("execute").run(self.execute_in(sql, params)).await
+    }
+
+    async fn execute_in(&self, sql: &str, params: Vec<Value>) -> Result<u64, SqlError> {
         match self {
             #[cfg(feature = "sql-postgres")]
             Database::Postgres(pg) => pg.execute(sql, &into_params(params)).await,
@@ -146,6 +178,13 @@ impl Database {
     /// A described statement once per parameter list, in one transaction:
     /// all of them or none.
     pub async fn execute_all(&self, sql: &str, batch: Vec<Vec<Value>>) -> Result<(), SqlError> {
+        self.span("write batch")
+            .with("db.operation.batch.size", batch.len())
+            .run(self.execute_all_in(sql, batch))
+            .await
+    }
+
+    async fn execute_all_in(&self, sql: &str, batch: Vec<Vec<Value>>) -> Result<(), SqlError> {
         match self {
             #[cfg(feature = "sql-postgres")]
             Database::Postgres(pg) => {

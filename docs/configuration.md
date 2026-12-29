@@ -22,7 +22,7 @@ Complete configs for common set-ups, in [`config-examples/`](config-examples/). 
 | [`mixed-stores.toml`](config-examples/mixed-stores.toml) | The main database on Postgres, queue files on a fast local disk. |
 | [`brokers.toml`](config-examples/brokers.toml) | Durable queues on Kafka (or NATS JetStream), the rest on Postgres. |
 | [`remote-plugins.toml`](config-examples/remote-plugins.toml) | Plugins on other machines connecting over TLS (tokens or client certificates), and remote configurator endpoints. |
-| [`telemetry.toml`](config-examples/telemetry.toml) | Stats exported to an OpenTelemetry collector and kept in local files. |
+| [`telemetry.toml`](config-examples/telemetry.toml) | Stats and traces exported to an OpenTelemetry collector, stats kept in local files. |
 | [`cluster.toml`](config-examples/cluster.toml) | One instance of a cluster: every store on a shared Postgres server, the instance id and address from the environment, the cluster secret from a file. |
 
 The repository's [`config.dev.toml`](../config.dev.toml) is the development config (`cargo dev`): everything under `./.data/`.
@@ -448,6 +448,49 @@ To an OpenTelemetry collector over OTLP/HTTP with protobuf (builds with the `ote
 
 Failures are logged (at most a WARN a minute), `Retry-After` is honoured, and a last export goes out at shutdown.
 
+### `[telemetry.traces]`
+
+Distributed tracing: what happened to single events, as OpenTelemetry spans sent to a collector over OTLP/HTTP with protobuf (builds with the `otel` feature). Present = on; without the section nothing is traced, and a caller's trace isn't taken over either. Plugins need no settings for it: those that report their own steps send them to the server, which exports them with its own.
+
+| Key | Default | What it does |
+|---|---|---|
+| `endpoint` | `[telemetry.otlp] endpoint` with `/v1/traces` for `/v1/metrics`, else `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`, else `"http://localhost:4318/v1/traces"` | The full URL of the traces endpoint. |
+| `headers` | `{}` | Extra HTTP headers, over `OTEL_EXPORTER_OTLP_HEADERS` / `…_TRACES_HEADERS`. `[telemetry.otlp]`'s are sent too when the endpoint is taken from it. Values aren't logged. |
+| `timeout_ms` | `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` / `…_TIMEOUT`, else `10000` | How long an export may take. |
+| `sample_rate` | `OTEL_TRACES_SAMPLER` (`always_on`, `always_off`, `traceidratio` with `OTEL_TRACES_SAMPLER_ARG`), else `0.01` | The share of traces recorded, 0 to 1. A scene's `defaults.trace_sample_rate` replaces it for traces starting in that scene. |
+| `continue_traces` | `true` | An event that came to its source with a W3C `traceparent` goes on with the caller's trace, and is recorded if the caller records it (its sampled flag), whatever the rate. A scene with rate 0 records none of them. |
+
+**What's recorded.** An event's `trace_id` (a ULID, 128 bits) is the W3C trace id, written in hexadecimal there. Each trace has:
+
+- `<node name> emit`, for the node whose event started the trace: until the event was routed to every target (and stored, for durable queues);
+- `<node name> process`, for each node the event went to: from being handed to its queue to the node being done with it. It ends as an error when the event was given up on or evicted. Under it:
+  - `store`: written to the queue's store (durable, spilled and shared queues); `store blob`: turned into a blob, for being too large;
+  - `queue`: the wait for the plugin, one for each time it was queued;
+  - `deliver`: from being sent to the plugin to its answer, one per attempt, an error when it was refused or the connection was lost;
+- `<node name> map` / `<node name> drop`: an edge's mapping (`filtered` when it let the event go nowhere, an error when it failed), or an event dropped on its way to a target; `read blob`, `copy blob`: a blob read for a mapping, or copied for a second target; `forward`: handed to another instance of a cluster; `append`: written to a tunnel's log;
+- the plugins' own spans, `<node name> <step>`: `handle` under each `deliver` (the plugin's work on the event), and in it the plugin's key steps.
+
+flwrs' own plugins report, beside `handle` (and a transform's `send outputs`):
+
+| Plugins | Spans |
+|---|---|
+| HTTP source | the request, `POST /devices/{id}`, until it's answered |
+| MQTT, Kafka, NATS, WebSocket and serial sources | `receive`, until the event is confirmed |
+| File source, SQL source, change streams, vision source | `read`, `query`, `change`, `frame` (with each model's time) |
+| HTTP, MQTT, Kafka, NATS, WebSocket and push sinks, NATS request | the request or message sent |
+| SQL plugins | `query`, `execute`, `write batch` |
+| Script transform, accumulator and its presets | `run script`, `state commit`; `timer` for outputs no input leads to |
+| Key-value store, codec, file sink, file operations, serial sink and transform, debug sink | `apply`; `decode`, `encode`, `schema registry`; `write`, `append`, `spool`; each step by its name; `exchange`; `append` |
+| Any plugin with state on the server or in a database, or with blobs | `state get`, `state scan`, `state commit`, `state outbox`; `read blob`, `write blob` |
+
+Spans carry `scene.id`, `node.id` and `plugin.id`, the server's also `event.id`, `event.size`, `event.attempts` and `event.hops`, and the plugins' what the step was about (a host, a table, a topic, a status code), never payloads, credentials or URLs' paths. Whether a trace is recorded is decided once, where it starts, and goes along with its events: through tunnels, and to other instances of a cluster. A transform's output with no input (a timer's) starts a trace of its own.
+
+**Who takes a caller's `traceparent` over:** the HTTP source (the request's header), the WebSocket source (the upgrade request's: all of a connection's messages share that trace), the MQTT source (an MQTT 5 user property), the Kafka and NATS sources (a header).
+
+**Who sends it on,** for events of recorded traces: the HTTP sink (a header), the MQTT sink (an MQTT 5 user property; 3.1.1 has no place for it), the Kafka sink, the NATS sink and NATS request (a header; the NATS sink not for key-value entries), the WebSocket sink (in the JSON, at its `traceparent_path` setting; off by default), and the push sinks in their JSON envelope (`traceparent`). A `traceparent` the event itself carries is replaced when it's of the same trace, and kept when it's of another.
+
+**What it costs.** Spans never hold up events: they wait in a bounded queue, and are dropped (with a WARN) when the collector can't keep up. An event whose trace isn't recorded costs a few bytes in its header. A recorded one makes about five spans per node, and a few more in the plugin, so keep the rate low where events are many. In a cluster, a hop between instances is timed by both their clocks, so keep them in step (NTP), or spans may seem to start before the one that caused them.
+
 ### `[[telemetry.file]]`
 
 To local files (builds with the `telemetry-file` feature), one entry per format. Two entries with the same `dir` and `format` are refused.
@@ -474,6 +517,7 @@ To local files (builds with the `telemetry-file` feature), one entry per format.
 | `FLWRS_CLUSTER_ADVERTISE` | The host other instances reach this one at, over `[cluster.internal] advertise`. |
 | `FLWRS_LABELS` | More labels for this instance, `name=value,…`, over `[cluster] labels` and `labels_file`'s (an invalid one stops the start). |
 | `OTEL_EXPORTER_OTLP_*`, `OTEL_METRIC_EXPORT_INTERVAL`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_SERVICE_NAME` | `[telemetry.otlp]` keys left unset (only when the section is present). |
+| `OTEL_EXPORTER_OTLP_TRACES_*`, `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | `[telemetry.traces]` keys left unset (only when the section is present; it also takes the generic `OTEL_EXPORTER_OTLP_*` ones). |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` | Proxies for the server's outgoing HTTP (OTLP export, remote configurators). The OS proxy settings aren't read. |
 
-Each scene and node has settings of its own on top of these: a scene's hop limit and `defaults` (queue kind, store, remote auth, pre-flight retries), and a node's `runtime` (queue, delivery, timings, threads). They're set through the API and the web UI, not this file.
+Each scene and node has settings of its own on top of these: a scene's hop limit and `defaults` (queue kind, store, remote auth, pre-flight retries, the share of traces recorded), and a node's `runtime` (queue, delivery, timings, threads). They're set through the API and the web UI, not this file.

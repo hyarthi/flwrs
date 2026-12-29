@@ -15,3 +15,4 @@ pub mod slots;
 pub mod state;
 #[cfg(feature = "tls")]
 pub mod tls;
+pub mod trace;

@@ -113,10 +113,12 @@ message FrameHeader {
   optional uint32 slot = 7;    // EVENT, with SLOTS: the event's slot (section 24)
   uint64 slot_epoch = 8;       // EVENT from the hub, with SLOTS: the slot's epoch here
   bool blob = 9;               // EVENT, with BLOB_REF: the body is a BlobRef (section 25)
+  string traceparent = 10;     // EVENT from a plugin, starting a trace: its caller's (section 7.4)
+  SpanContext span = 11;       // EVENT of a recorded trace: the span it belongs to (section 26)
 }
 ```
 
-Only `code` is used by every frame. The other fields are for `EVENT` frames, and a receiver ignores them on other codes. `flags` is reserved for features negotiated in a later version (batching, compression). A sender MUST leave it 0, and a receiver MUST treat any bit it doesn't know as a protocol violation, since it can't decode the body correctly without knowing what the bit means. `slot` and `slot_epoch` are only used with capability `SLOTS` ([section 24](#24-slots-capability-slots)), and `blob` only with `BLOB_REF` ([section 25](#25-blobs-capability-blob_ref)): a frame with `blob` set on a connection without it is a protocol violation.
+Only `code` is used by every frame. The other fields are for `EVENT` frames, and a receiver ignores them on other codes. `flags` is reserved for features negotiated in a later version (batching, compression). A sender MUST leave it 0, and a receiver MUST treat any bit it doesn't know as a protocol violation, since it can't decode the body correctly without knowing what the bit means. `slot` and `slot_epoch` are only used with capability `SLOTS` ([section 24](#24-slots-capability-slots)), and `blob` only with `BLOB_REF` ([section 25](#25-blobs-capability-blob_ref)): a frame with `blob` set on a connection without it is a protocol violation. `span` from the hub needs no capability (a plugin may use or ignore it, [section 7.4](#74-distributed-tracing)); a plugin sets it only with `TRACING` ([section 26](#26-distributed-tracing-capability-tracing)).
 
 ### 4.2 Message codes
 
@@ -158,13 +160,15 @@ Each code names exactly one body type. The table also says who may send it.
 | 32 | `BLOB_WRITTEN` | `BlobWritten` | hub | Only with capability `BLOB_REF`. |
 | 33 | `BLOB_READ` | `BlobRead` | plugin | Only with capability `BLOB_REF`. |
 | 34 | `BLOB_DATA` | `BlobData` | hub | Only with capability `BLOB_REF`. |
+| 35 | `TRACE_CONTROL` | `TraceControl` | hub | Only with capability `TRACING`, to producers ([section 26](#26-distributed-tracing-capability-tracing)). |
+| 36 | `SPANS` | `Spans` | plugin | Only with capability `TRACING`. |
 
 Code `0` (`UNDEFINED`) is never valid. What each plugin type may send and receive after the handshake:
 
 | | Source | Transform | Sink |
 |---|---|---|---|
-| plugin → hub | `EVENT`, `LOG`, `ERROR`, `EXIT`, `PING`, `PONG`, `LIVE_FEED`, `EVENT_LOG_RESULT`, `RESERVE`, `RELEASE`, the `STATE_*` requests, `SLOT_RELEASED`, `BLOB_CREATE`, `BLOB_WRITE`, `BLOB_READ` | all of the source's, plus `ACK`, `NACK` | `LOG`, `ERROR`, `EXIT`, `PING`, `PONG`, `LIVE_FEED`, `EVENT_LOG_RESULT`, `RESERVE`, `RELEASE`, the `STATE_*` requests, `SLOT_RELEASED`, `BLOB_CREATE`, `BLOB_WRITE`, `BLOB_READ`, `ACK`, `NACK` |
-| hub → plugin | `SHUTDOWN`, `PING`, `PONG`, `CREDIT`, `ACK`, `NACK`, `LIVE_FEED_CONTROL`, `EVENT_LOG_QUERY`, `EVENT_LOG_CANCEL`, `RESERVE_RESULT`, `STATE_RESULT`, `SLOT_CLAIM`, `SLOT_RELEASE`, `BLOB_CREATED`, `BLOB_WRITTEN`, `BLOB_DATA` | all of the source's, plus `EVENT` | `SHUTDOWN`, `PING`, `PONG`, `EVENT`, `LIVE_FEED_CONTROL`, `EVENT_LOG_QUERY`, `EVENT_LOG_CANCEL`, `RESERVE_RESULT`, `STATE_RESULT`, `SLOT_CLAIM`, `SLOT_RELEASE`, `BLOB_CREATED`, `BLOB_WRITTEN`, `BLOB_DATA` |
+| plugin → hub | `EVENT`, `LOG`, `ERROR`, `EXIT`, `PING`, `PONG`, `LIVE_FEED`, `EVENT_LOG_RESULT`, `RESERVE`, `RELEASE`, the `STATE_*` requests, `SLOT_RELEASED`, `BLOB_CREATE`, `BLOB_WRITE`, `BLOB_READ`, `SPANS` | all of the source's, plus `ACK`, `NACK` | `LOG`, `ERROR`, `EXIT`, `PING`, `PONG`, `LIVE_FEED`, `EVENT_LOG_RESULT`, `RESERVE`, `RELEASE`, the `STATE_*` requests, `SLOT_RELEASED`, `BLOB_CREATE`, `BLOB_WRITE`, `BLOB_READ`, `SPANS`, `ACK`, `NACK` |
+| hub → plugin | `SHUTDOWN`, `PING`, `PONG`, `CREDIT`, `ACK`, `NACK`, `LIVE_FEED_CONTROL`, `EVENT_LOG_QUERY`, `EVENT_LOG_CANCEL`, `RESERVE_RESULT`, `STATE_RESULT`, `SLOT_CLAIM`, `SLOT_RELEASE`, `BLOB_CREATED`, `BLOB_WRITTEN`, `BLOB_DATA`, `TRACE_CONTROL` | all of the source's, plus `EVENT` | `SHUTDOWN`, `PING`, `PONG`, `EVENT`, `LIVE_FEED_CONTROL`, `EVENT_LOG_QUERY`, `EVENT_LOG_CANCEL`, `RESERVE_RESULT`, `STATE_RESULT`, `SLOT_CLAIM`, `SLOT_RELEASE`, `BLOB_CREATED`, `BLOB_WRITTEN`, `BLOB_DATA` |
 
 `ACK` and `NACK` go from consumers to the hub (for events the hub delivered), and from the hub to producers (for events they sent). A code outside its row is a protocol violation ([section 13](#13-errors-and-protocol-violations)).
 
@@ -191,6 +195,7 @@ The definitions are in [`plugin/schema/protocol.proto`](../plugin/schema/protoco
 | `EventLogResult` | `query_id`, `log_id`, `entries` (`EventLogEntry`: `log_seq`, `receive_time`, `metadata`, `attempt`, `size`, `payload`, `payload_omitted`), `more`, `missed`, `error`, `done` |
 | `EventLogCancel` | `query_id` |
 | `BlobCreate`, `BlobCreated`, `BlobWrite`, `BlobWritten`, `BlobRead`, `BlobData` | [section 25](#25-blobs-capability-blob_ref) |
+| `TraceControl`, `Spans` (`Span`) | [section 26](#26-distributed-tracing-capability-tracing) |
 
 Every enum's zero value is `UNDEFINED`, so a field that was never set can't be mistaken for a real value. Enums are wrapped in a message (`MsgCode.Enum`, `PluginType.Enum`, …) to keep their value names scoped.
 
@@ -278,6 +283,9 @@ The hub owns each event's `EventMetadata`, and puts it in the header of every ev
 | `create_time` | When the trace's original event entered the hub. |
 | `partition_key` | In a partitioned scene: the trace's partition key, which the hub read from the event that started it (canonical bytes, below). Empty otherwise. |
 | `partition_hash` | Set with `partition_key` (absent otherwise): the key's 64-bit hash. The event belongs to slot `partition_hash mod <the scene's slot count>`; every event of the trace keeps it. |
+| `sampled` | The trace is recorded (distributed tracing, [section 7.4](#74-distributed-tracing)). |
+| `parent_span_id` | With `sampled`: the id of the span the event came from. |
+| `enqueue_time` | With `sampled`: when the event was queued for the node it's delivered to. |
 
 A partitioned scene's events are split between the server instances running it by their slot. The key's canonical bytes: a string's UTF-8 bytes, a byte string's bytes, an integer as its decimal text, anything else as its JSON text; a key of several fields joins its parts, each preceded by its length (u32, little-endian), and a missing field is an empty part. The hash is the key itself for a key of one integer field (as an unsigned 64-bit number; a negative one in two's complement), else XXH3-64 of the canonical bytes. A node's key may also be a **template** (Jinja syntax, rendered by MiniJinja's rules): the variables are the event's top-level fields and `payload` (all of them), each as its JSON form above (times as RFC 3339 text, bytes as base64), a missing variable renders as nothing, nothing is escaped, and only the template language's built-in filters and tests are available. The key is the rendered text (its UTF-8 bytes) and the hash XXH3-64 of it. A key may also come from a script the hub runs (Lua); plugins never compute those. Plugins may read both fields (for example to keep state per key), and never set them.
 
@@ -300,6 +308,22 @@ With `ACKS`, the transform's `ACK` of an input means "done with this input": its
 - **Ack when you absorb.** A stateful transform MUST ack an input once it has taken it into its state, not hold the ack until it emits. Otherwise the consumer window (section 8.4) fills with inputs waiting for an output that's waiting for more inputs, and both sides wait forever. Keeping that state across a crash is up to the plugin (for example, a checkpoint file). After an ack the hub won't deliver the input again.
 
 The ack also gives the hub the transform's processing time per event.
+
+### 7.4 Distributed tracing
+
+A hub may record what happens to events as OpenTelemetry spans. It makes its own, about routing, queueing and delivery: a plugin needs to do nothing, and nothing changes for it. An event's `trace_id`, read as the 128-bit number a ULID is, is the trace's W3C trace id. `metadata.sampled` says whether the trace is recorded.
+
+There are three things a plugin can add, from the least work to the most:
+
+1. **Take a caller's trace over.** A plugin whose input came with a [W3C Trace Context](https://www.w3.org/TR/trace-context/) (an HTTP request's `traceparent` header, a message's property or header of that name) SHOULD put that `traceparent` as it is into the header of the event it makes of it (`FrameHeader.traceparent`). The event then goes on with the caller's trace. This needs no capability: a hub that doesn't trace, or doesn't know the field, ignores it, and so it does with a value it can't read. It only counts for events that start a trace (`input_seq = 0`), and it never makes a hub refuse an event.
+2. **Send the trace on.** A plugin that sends an event out of flwrs (a request, a message) SHOULD add a `traceparent` where the target has a place for one, so the trace goes on there. When the event's trace is recorded, the hub sets `FrameHeader.span` on it (`trace_id`: 16 bytes, `span_id`: a 64-bit number), and the value is
+
+   ```
+   00-<trace_id, 32 lowercase hex digits>-<span_id, 16 lowercase hex digits>-01
+   ```
+
+   Without `span` the trace isn't recorded: send no `traceparent` of your own. This needs no capability either. An event may carry a `traceparent` among its own headers (a source that copies headers puts it there): replace it when it names the same trace, and leave one of another trace, which somebody set on purpose.
+3. **Send spans of its own**, about the steps it takes with an event: capability `TRACING`, [section 26](#26-distributed-tracing-capability-tracing). A `traceparent` it sends on then names the plugin's span of that request, instead of the delivery's.
 
 ## 8. Flow control
 
@@ -696,3 +720,34 @@ message BlobRef {
 
 **Lifetime.** The hub deletes an event's blob once the event is delivered, dead-lettered or dropped; every blob goes when its `expire_time` passes, at the latest. Blob ids are long and random, so a blob can't be found by guessing one, and an `access` path or URL is good for this connection only (a URL expires within minutes).
 
+## 26. Distributed tracing (capability `TRACING`)
+
+With `TRACING`, a plugin reports the key steps of its work on an event as **spans**, and the hub exports them with its own, in the event's trace. The plugin needs no tracing backend, no settings and no OpenTelemetry library: spans go over the hub connection, and the hub adds what it knows (scene, node, plugin) and puts the node's name in front of theirs.
+
+A plugin offers `TRACING` in `Initialize`; the hub enables it when it exports traces. Without it a plugin MUST NOT send `SPANS` or set `span`. The reference SDK offers it always, and makes the span of each event a plugin handles.
+
+**Which events.** The hub sets `FrameHeader.span` on an `EVENT` whose trace is recorded: it names the trace and the hub's span of this delivery. An event without it isn't recorded, and the plugin makes no spans for it, so tracing costs nothing there. A span's parent is the delivery's span, or another of the plugin's own spans in the same trace. The outputs a transform sends with an `input_seq` need nothing: the hub ties them to their input.
+
+**Starting a trace.** An event that isn't about an input (a source's, a transform's with `input_seq = 0`) starts a trace. The work that led to it comes before the hub sees the event, so a producer that wants spans about that work decides itself whether the trace is recorded. The hub tells it how with `TraceControl { sample_rate, continue_traces }`, sent after `InitializeResponse` to a `SOURCE` or `TRANSFORM`, and again on a change:
+
+- The input came with a caller's `traceparent` and `continue_traces` is true: with its sampled flag set and `sample_rate` above 0, the trace is recorded: use the caller's trace id, and the caller's span as the first span's parent. Otherwise put the `traceparent` into the header and make no spans; the hub decides.
+- Otherwise record a new trace with probability `sample_rate`: pick a random, non-zero trace id of 16 bytes; the first span has no parent (`parent_span_id = 0`).
+
+A recorded trace's event carries `span` with the trace id and the plugin's span it comes from. The hub takes both over: the trace id becomes the event's, and the hub's spans go under the plugin's. When the plugin decided not to record, it sets `span` with `span_id = 0`, so the hub doesn't decide again. With neither field set, the hub decides as it does for a plugin without the capability; `span` wins over `traceparent`. Until its first `TraceControl` on a connection a plugin leaves the decision to the hub.
+
+**Sending spans.** `Spans { spans, dropped }`, at any time after acceptance, in batches of at most 512 spans; nothing answers it. A `Span` is sent once, when it's finished:
+
+| Field | |
+|---|---|
+| `trace_id`, `span_id` | The trace's 16 bytes; a random 64-bit number, never 0. |
+| `parent_span_id` | The span it's part of. |
+| `name` | What was done, in few words and without values: `write batch`, `POST`, `decode`. Names are grouped by, so no ids or paths in them. |
+| `kind` | `INTERNAL`, `SERVER` (a request handled), `CLIENT` (a request or query made), `PRODUCER` / `CONSUMER` (a message handed to, taken from a broker). |
+| `start_time`, `finish_time` | Wall-clock times. |
+| `attributes` | Payload fields (strings, integers, floats, booleans), named as in [OpenTelemetry's semantic conventions](https://opentelemetry.io/docs/specs/semconv/) where one fits. At most 32. |
+| `error` | Why the step failed; unset when it didn't. |
+
+- **No payloads, no secrets.** Spans leave for another system with other readers. A URL's path or query, a statement's values, credentials: leave them out.
+- **Never in the way.** Spans are best effort. A plugin MUST NOT hold up an event for them: keep a bounded queue, drop spans when it's full and report how many in `dropped`. A lost connection may lose some. They use no credit and no event seq.
+- **Key steps only**: a query, a request, a script's run, a commit; not a span per function. A trace of an event through ten nodes is read by a person.
+- The hub skips a span it can't read (wrong id lengths, no name) and the ones over 512 in a message, and counts them; neither closes the connection.

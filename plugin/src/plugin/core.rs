@@ -6,6 +6,7 @@ use crate::plugin::msg_client::{Connector, HubClient};
 use crate::plugin::reservations::Reservations;
 use crate::plugin::slots::Slots;
 use crate::plugin::state::State;
+use crate::plugin::trace::TraceContext;
 use crate::schema::payload::PluginPayload;
 use crate::schema::payload::{
     FieldDefinition as PbFieldDefinition, SchemaDefinition as PbSchemaDefinition,
@@ -36,9 +37,24 @@ pub struct InboundEvent {
     /// Sent as a blob (`BLOB_REF`): the runner reads it into `payload`
     /// before the plugin sees the event.
     pub(crate) blob: Option<Box<crate::schema::payload::BlobRef>>,
+    /// Its trace is recorded: the span it's handled in.
+    pub(crate) trace: Option<Box<TraceContext>>,
 }
 
 impl InboundEvent {
+    /// The span this event is handled in, if its trace is recorded: for work
+    /// on it in another task ([`trace::start_in`](crate::plugin::trace::start_in)).
+    pub fn trace(&self) -> Option<&TraceContext> {
+        self.trace.as_deref()
+    }
+
+    /// Tests: an event of a recorded trace.
+    #[doc(hidden)]
+    pub fn traced(mut self, context: TraceContext) -> Self {
+        self.trace = Some(Box::new(context));
+        self
+    }
+
     /// A reference to this event, for a transform that emits an output for it
     /// later (an accumulator), through `LocalSink::emit_linked`.
     pub fn input_ref(&self) -> InputRef {
@@ -240,6 +256,7 @@ impl InitializeRequest {
             Capability::CreditBytes as i32,
             Capability::Redirect as i32,
             Capability::BlobRef as i32,
+            Capability::Tracing as i32,
         ];
         if self.live_feed.is_some() {
             capabilities.push(Capability::LiveFeed as i32);

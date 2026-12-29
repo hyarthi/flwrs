@@ -1,5 +1,5 @@
-# The server's stats exported to an OpenTelemetry collector and kept in local
-# files. Needs the `otel` and `telemetry-file` features (part of `edge` and
+# The server's stats and traces exported to an OpenTelemetry collector, and the
+# stats kept in local files. Needs the `otel` and `telemetry-file` features (part of `edge` and
 # `full`).
 #
 # Every key: docs/configuration.md ([telemetry])
@@ -15,6 +15,11 @@ service_name = "flwrs"
 
 [telemetry.otlp.resource]
 "deployment.environment" = "production"
+
+# Spans of single events: one trace in a hundred, and those callers record.
+[telemetry.traces]
+endpoint = "http://otel-collector:4318/v1/traces"
+sample_rate = 0.01
 
 [[telemetry.file]]
 format = "openmetrics"

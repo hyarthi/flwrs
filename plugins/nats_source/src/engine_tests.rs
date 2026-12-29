@@ -49,13 +49,13 @@ impl Collect {
 }
 
 impl Output for Collect {
-    async fn send(&self, payload: PluginPayload) -> Result<Ticket, SourceError> {
+    async fn send(&self, payload: PluginPayload, _: Option<&str>) -> Result<Ticket, SourceError> {
         self.push(payload);
         let answer = self.answers.lock().pop_front().unwrap_or(Ok(()));
         Ok(Box::pin(async move { answer }))
     }
 
-    async fn emit(&self, payload: PluginPayload) -> Result<(), SourceError> {
+    async fn emit(&self, payload: PluginPayload, _: Option<&str>) -> Result<(), SourceError> {
         self.push(payload);
         Ok(())
     }

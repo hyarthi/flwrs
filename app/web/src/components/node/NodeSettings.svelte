@@ -130,6 +130,18 @@
           ? 'lua'
           : 'fields',
   );
+  // Dedup (`runtime.dedup`): sinks and transforms; off without a key.
+  type DedupConfig = { key?: string[]; template?: string; lua?: string; window?: string; max_keys?: number; store?: boolean };
+  const originalDedup: DedupConfig = ((original.runtime as Config | undefined)?.dedup as DedupConfig | undefined) ?? {};
+  let dedupKind = $state<'fields' | 'template' | 'lua'>(
+    originalDedup.template !== undefined ? 'template' : originalDedup.lua !== undefined ? 'lua' : 'fields',
+  );
+  let dedupKey = $state((originalDedup.key ?? []).join(', '));
+  let dedupTemplate = $state(originalDedup.template ?? '');
+  let dedupLua = $state(originalDedup.lua ?? '');
+  let dedupWindow = $state(originalDedup.window ?? '');
+  let dedupMaxKeys = $state(originalDedup.max_keys !== undefined ? String(originalDedup.max_keys) : '');
+  let dedupStore = $state(originalDedup.store ?? false);
   /** The key it has, filled in. */
   const keyed = $derived(
     (keyKind === 'fields' && !!partitionKey.trim()) ||
@@ -441,7 +453,30 @@
     const launchArgs: Record<string, unknown> = { ...args };
     for (const [key, value] of Object.entries(secretEdits)) launchArgs[key] = value;
     config = setPath(config, ['launch_args'], Object.keys(launchArgs).length ? launchArgs : undefined);
-    config = setPath(config, ['runtime'], Object.keys(runtime).length ? runtime : undefined);
+    const dedupFields = dedupKey
+      .split(',')
+      .map((k) => k.trim())
+      .filter(Boolean);
+    const dedupBy: DedupConfig | null =
+      dedupKind === 'fields' && dedupFields.length
+        ? { key: dedupFields }
+        : dedupKind === 'template' && dedupTemplate.trim()
+          ? { template: dedupTemplate }
+          : dedupKind === 'lua' && dedupLua.trim()
+            ? { lua: dedupLua }
+            : null;
+    const runtimeConfig: Record<string, unknown> = { ...runtime };
+    if (node.type !== 'SOURCE') {
+      if (dedupBy)
+        runtimeConfig.dedup = {
+          ...dedupBy,
+          ...(dedupWindow.trim() ? { window: dedupWindow.trim() } : {}),
+          ...(dedupMaxKeys.trim() ? { max_keys: Number(dedupMaxKeys.trim()) } : {}),
+          ...(dedupStore ? { store: true } : {}),
+        };
+      else delete runtimeConfig.dedup;
+    }
+    config = setPath(config, ['runtime'], Object.keys(runtimeConfig).length ? runtimeConfig : undefined);
     for (const key of ['remote_id', 'auth', 'require_tls', 'tls', 'configurator', 'token']) delete config[key];
     if (launch === 'remote') {
       for (const [key, value] of Object.entries(remote)) if (value !== undefined && value !== '') config[key] = value;
@@ -967,6 +1002,50 @@
             </label>
           {/each}
           {#if groupNote}<p class="error">{groupNote}</p>{/if}
+        </div>
+      </details>
+    {/if}
+
+    {#if node.type !== 'SOURCE'}
+      <details class="section" open={!!dedupKey || !!dedupTemplate || !!dedupLua}>
+        <summary><ChevronRight size={14} strokeWidth={2} />Duplicates</summary>
+        <div class="fields">
+          <label class="field" title="Events with a key this node was given before aren't queued. The key is read from the event as the node receives it, after the edge's mapping. No key: off.">
+            Drop events with the same
+            <select class="input" bind:value={dedupKind} onchange={touch}>
+              <option value="fields">Fields</option>
+              <option value="template">Text from a template</option>
+              <option value="lua">Result of a Lua script</option>
+            </select>
+          </label>
+          {#if dedupKind === 'template'}
+            <label class="field" title="Jinja syntax with the event's fields as variables (and payload, the whole event). An empty text: the event isn't checked. Needs a server built with templates.">
+              Key template
+              <input class="input mono" bind:value={dedupTemplate} placeholder={'e.g. {{ site }}/{{ order.id }}'} maxlength="4096" oninput={touch} />
+            </label>
+          {:else if dedupKind === 'lua'}
+            <div class="field" title="The body of function(payload, meta): return the key. nil or an empty text: the event isn't checked. Needs a server built with Lua.">
+              Key script
+              <CodeEditor value={dedupLua} language="lua" compact params={['payload', 'meta']} expandable title="Key script" onchange={(v) => { dedupLua = v; touch(); }} />
+            </div>
+          {:else}
+            <label class="field" title="Dot paths into the events it receives, separated by commas. An event with none of them isn't checked. Empty: off.">
+              Key fields
+              <input class="input mono" bind:value={dedupKey} placeholder="Off (e.g. order.id)" oninput={touch} />
+            </label>
+          {/if}
+          <label class="field" title="How long a key is remembered from when it was first seen: 1s to 30d.">
+            Within
+            <input class="input" bind:value={dedupWindow} placeholder="Default (1h)" oninput={touch} />
+          </label>
+          <label class="field" title="Keys remembered at most; the oldest go first, also within the time.">
+            Keys at most
+            <input class="input" type="number" min="1" max="10000000" value={dedupMaxKeys} placeholder="Default (100000)" oninput={(e) => { dedupMaxKeys = e.currentTarget.value; touch(); }} />
+          </label>
+          <label class="check" title="Off: the keys are in memory, and forgotten when the scene stops, the server restarts or the scene moves to another instance.">
+            <input type="checkbox" bind:checked={dedupStore} onchange={touch} />
+            <span>Keep the keys in the node’s queue store</span>
+          </label>
         </div>
       </details>
     {/if}

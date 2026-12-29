@@ -9,6 +9,7 @@ use crate::settings::Settings;
 use flwrs_codec::engine::Engine;
 use flwrs_plugin::plugin::core::{InitializeRequest, Unconfirmed};
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, SourceError};
+use flwrs_plugin::plugin::trace::SpanKind;
 use flwrs_plugin::schema::payload::{PluginPayload, SchemaDefinition};
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
 use flwrs_plugin::source::local_sink::{Confirmation, LocalSink};
@@ -154,7 +155,19 @@ impl Source for KafkaSource {
                 let item = self.inbox.next().await.map_err(SourceError::new)?;
                 match self.event_of(&item).await? {
                     Some(event) => {
-                        let confirmation = sink.emit_tracked(event).await?;
+                        // The producer's trace, if the record carries one.
+                        let traceparent = item
+                            .record
+                            .headers
+                            .iter()
+                            .find(|(k, _)| *k == "traceparent")
+                            .and_then(|(_, v)| std::str::from_utf8(v.as_ref()?).ok());
+                        let span = sink
+                            .begin(SpanKind::Consumer, "receive", traceparent)
+                            .with("messaging.system", "kafka")
+                            .with("messaging.destination.name", item.record.topic.to_string());
+                        let confirmation =
+                            sink.under(&span).emit_tracked(event).await?.within(span);
                         if confirmations.send((item.id, confirmation)).is_err() {
                             return Ok::<(), SourceError>(());
                         }

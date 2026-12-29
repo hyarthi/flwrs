@@ -1,7 +1,9 @@
 name = "counts and remembers per device, exactly once, across restarts"
 launch_args = "counter.json"
+trace = true
 
 [[steps]]
+expect_spans = ["handle", "apply", "send outputs"]
 send = "payloads/a1.json"
 expect_ack = "ack"
 expect_outputs = [{ payload = "expected/a1.json", match = "subset" }]

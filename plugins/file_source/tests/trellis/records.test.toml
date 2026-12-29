@@ -4,11 +4,13 @@
 # moved to done/ and isn't read again, also after a restart.
 name = "CSV rows as events, files moved once read"
 launch_args = "records.json"
+trace = true
 
 [[steps]]
 wait_ms = 300   # watching starts
 
 [[steps]]
+expect_spans = ["read"]
 stimulus = true
 within_ms = 5000
 expect_outputs = [

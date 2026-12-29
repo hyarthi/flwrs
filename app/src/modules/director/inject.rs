@@ -45,6 +45,8 @@ pub(crate) struct InjectReport {
     pub queued: usize,
     /// Edges whose mapping filtered it out.
     pub filtered: usize,
+    /// Edges whose target had an event with its idempotency key before.
+    pub duplicates: usize,
     /// Edges whose target queue dropped it (full, over a limit).
     pub dropped: usize,
     /// Edges whose mapping couldn't map it.
@@ -59,6 +61,7 @@ pub(super) struct RouteCounts {
     pub targets: usize,
     pub queued: usize,
     pub filtered: usize,
+    pub duplicates: usize,
     pub dropped: usize,
     pub mapping_errors: usize,
 }

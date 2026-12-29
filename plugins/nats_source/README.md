@@ -15,6 +15,8 @@ Protobuf, also through a schema registry) turn `data` into a typed record (an
 OBJECT in `data`, the message's other fields beside it). The node's out schema is written by the plugin's
 configurator from these settings.
 
+A message header named `traceparent` (W3C Trace Context), in core and JetStream mode, goes along with the event, so a server that traces events ([`[telemetry.traces]`](../../docs/configuration.md#telemetrytraces)) continues the publisher's trace.
+
 ## Settings
 
 The connection (group *NATS connection*):

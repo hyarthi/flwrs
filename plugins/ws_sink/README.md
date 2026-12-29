@@ -10,6 +10,7 @@ Sends each event as a WebSocket message, over one long-lived connection per serv
 | `allowed_urls` | | URL prefixes that events may name their own `url` within. A prefix matches itself and what follows it after a `/` or `?` (so `ws://a.com` doesn't allow `ws://a.com.evil.net`). Without them, an event that names a URL is rejected. |
 | `ack` | `"write"` | `write` or `reply`, see *Delivery*. |
 | `message_type` | `"text"` | For events that don't set one: `text` (must be UTF-8) or `binary`. |
+| `traceparent_path` | | Distributed tracing: a JSON path (`traceparent`, `meta.traceparent`) where a recorded trace's W3C `traceparent` is put into the outgoing JSON. Empty: it isn't sent (WebSocket messages have no headers). |
 | `request_id_path`, `reply_id_path`, `reply_error_path` | | `ack: reply`: JSON paths (`id`, `meta.request_id`, `items[0].id`). `reply_id_path` is required. |
 | `reply_timeout_ms` | `10000` | `ack: reply`: no reply in time is a retryable NACK. |
 | `authorization` | | The `Authorization` header's value (e.g. `Bearer …`), a secret (delivered in `WS_AUTHORIZATION`). Sent to every URL. |
@@ -40,6 +41,10 @@ WebSocket has no acknowledgement per message, so:
 - **Rejected, not retried:** a URL outside `allowed_urls`, a wrong field type, text that isn't UTF-8, data that isn't JSON when the reply mode must insert an id, a message over `max_message_bytes`, both `data` and `data_blob` set. A blob that can't be read is retried when the connection to the server is the cause, else rejected.
 
 HTTP/1.1 upgrade only (no WebSocket over HTTP/2), and no `permessage-deflate` (tungstenite doesn't support it yet). No proxy support yet.
+
+## Tracing
+
+WebSocket messages have no headers. To send a recorded trace on ([`[telemetry.traces]`](../../docs/configuration.md#telemetrytraces)), name a place in the outgoing JSON with `traceparent_path`. A `traceparent` the event itself brings stays, unless it's of the same trace.
 
 ## Footprint
 

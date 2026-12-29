@@ -5,6 +5,7 @@ use flwrs_plugin::plugin::blob::Blobs;
 use flwrs_plugin::plugin::core::InboundEvent;
 use flwrs_plugin::plugin::core::InitializeRequest;
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, SinkError};
+use flwrs_plugin::plugin::trace;
 use flwrs_plugin::schema::payload::field_value::Value;
 use flwrs_plugin::schema::payload::{Field, FieldValue, PluginPayload};
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
@@ -109,9 +110,42 @@ impl Sink for Plugin {
     async fn consume_event(&self, event: InboundEvent) -> Result<(), SinkError> {
         let payload = event.payload;
         log::trace!("Received event (attempt {}): {:?}", event.attempt, payload);
-        let request = self.build_request(payload).await?;
-        let response = request.send().await.map_err(classify)?;
-        response.error_for_status().map_err(classify)?;
+        let mut request = self
+            .build_request(payload)
+            .await?
+            .build()
+            .map_err(classify)?;
+        // Host only: a path or query may hold a token.
+        let mut span = trace::client(request.method().to_string())
+            .with("http.request.method", request.method().as_str())
+            .with(
+                "server.address",
+                request.url().host_str().unwrap_or_default(),
+            );
+        if let Some(port) = request.url().port_or_known_default() {
+            span.set("server.port", port);
+        }
+        let carried = request
+            .headers()
+            .get(TRACEPARENT)
+            .and_then(|v| v.to_str().ok());
+        if let Some(Ok(value)) = span.traceparent_over(carried).map(|t| t.parse()) {
+            request.headers_mut().insert(TRACEPARENT, value);
+        }
+        let response = match self.client.execute(request).await {
+            Ok(response) => response,
+            Err(e) => {
+                let e = classify(e);
+                span.fail(&e);
+                return Err(e);
+            }
+        };
+        span.set("http.response.status_code", response.status().as_u16());
+        if let Err(e) = response.error_for_status() {
+            let e = classify(e);
+            span.fail(&e);
+            return Err(e);
+        }
         log::trace!("Request sent successfully");
         Ok(())
     }
@@ -135,6 +169,9 @@ fn classify(err: reqwest::Error) -> SinkError {
         SinkError::new(message)
     }
 }
+
+/// The W3C Trace Context header.
+const TRACEPARENT: &str = "traceparent";
 
 struct ParsedPayload {
     url: String,

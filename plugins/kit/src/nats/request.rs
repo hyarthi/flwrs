@@ -3,6 +3,7 @@
 //! those that aren't.
 
 use async_nats::{Client, HeaderMap, Message, RequestErrorKind};
+use flwrs_plugin::plugin::trace::{self, TraceContext};
 use std::time::Duration;
 
 /// How long a request waits for the connection (the first requests may
@@ -22,6 +23,12 @@ pub struct Failure {
     pub retry: bool,
     /// The service answered with an error (`Nats-Service-Error`).
     pub service_error: bool,
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
 }
 
 impl Failure {
@@ -44,10 +51,35 @@ pub fn service_error(reply: &Message) -> Option<String> {
     })
 }
 
+/// The headers with a recorded trace's `traceparent`, so whoever gets the
+/// message goes on with it.
+pub fn carry(headers: &mut HeaderMap, context: Option<&TraceContext>) {
+    const TRACEPARENT: &str = "traceparent";
+    let carried = headers.get(TRACEPARENT).map(|v| v.as_str());
+    if let Some(value) = context.and_then(|c| c.traceparent_over(carried)) {
+        headers.insert(TRACEPARENT, value);
+    }
+}
+
 /// Sends a request to `subject` and waits up to `timeout` for its reply. A
 /// reply carrying a service error is a failure worth trying again (the
 /// service may get over it; the hub's attempts bound it).
 pub async fn request(
+    client: &Client,
+    subject: String,
+    mut headers: HeaderMap,
+    payload: Vec<u8>,
+    timeout: Duration,
+) -> Result<Message, Failure> {
+    let mut span = trace::client("request")
+        .with("messaging.system", "nats")
+        .with("messaging.destination.name", &subject);
+    carry(&mut headers, span.context().as_ref());
+    span.run(exchange(client, subject, headers, payload, timeout))
+        .await
+}
+
+async fn exchange(
     client: &Client,
     subject: String,
     headers: HeaderMap,

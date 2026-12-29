@@ -93,6 +93,9 @@ pub struct Message {
     pub event: Option<String>,
     pub content_type: Option<String>,
     pub data: Vec<u8>,
+    /// A recorded trace's W3C `traceparent`, for subscribers to go on from
+    /// (in envelopes).
+    pub traceparent: Option<String>,
 }
 
 /// A message in a channel's ring.
@@ -663,6 +666,7 @@ mod tests {
             event: None,
             content_type: None,
             data: data.as_bytes().to_vec(),
+            traceparent: None,
         }
     }
 

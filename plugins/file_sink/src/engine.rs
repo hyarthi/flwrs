@@ -10,6 +10,7 @@ use crate::settings::{Mode, Settings, Write};
 use flwrs_codec::formats::Codec;
 use flwrs_codec::stream::{FileFormat, append_chunk, encode_batch};
 use flwrs_plugin::plugin::blob::Blobs;
+use flwrs_plugin::plugin::trace;
 use flwrs_plugin::schema::payload::{FieldDefinition, field_type::Enum as FieldType};
 use flwrs_plugin_kit::binary::BinaryError;
 use flwrs_plugin_kit::storage::template::Context;
@@ -30,6 +31,12 @@ pub const SPOOL: &str = ".flwrs-file-sink";
 pub struct Failure {
     pub message: String,
     pub retry: bool,
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
 }
 
 impl Failure {
@@ -178,6 +185,18 @@ impl Engine {
         if key.is_empty() {
             return Err(Failure::final_("path: the root isn't a file"));
         }
+        let name = match self.settings.mode {
+            Mode::PerEvent => "write",
+            Mode::Append => "append",
+            Mode::Batch => "spool",
+        };
+        trace::client(name)
+            .with("file.path", &key)
+            .run(self.write(key, value))
+            .await
+    }
+
+    async fn write(&self, key: String, value: &Value) -> Result<(), Failure> {
         match self.settings.mode {
             Mode::PerEvent => {
                 let data = match &self.settings.write {

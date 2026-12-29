@@ -2945,7 +2945,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-plugin"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3215,7 +3215,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-trellis"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "anyhow",
  "async-channel",

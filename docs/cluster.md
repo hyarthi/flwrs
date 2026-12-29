@@ -841,6 +841,25 @@ instance's cores, memory and rates counts as used while it's the assigner
 It weighs, but doesn't forbid: a scene that fits nowhere else still runs
 there, and scenes' `requests` aren't held against it.
 
+### Duplicates across instances
+
+A node's dedup by an idempotency key (`runtime.dedup`, see the README)
+remembers keys on the instance that queues the event:
+
+- **Hot scenes on one instance** need nothing more, but the keys are in
+  memory and a move forgets them. With `store: true` the next owner reads
+  them back.
+- **Scenes on several hosts, and cool scenes:** several instances put
+  events in a node's queue, each knowing only its own keys. With
+  `store: true` each also looks a key it doesn't know up in the store (a
+  query per event). Without it, a repeat that arrives through another
+  instance goes through.
+
+Keys are written just after their events (within about 50 ms). A repeat
+that reaches another instance before that, or an owner taking over from
+one that died before writing, may go through: dedup makes repeats rare,
+it doesn't make delivery exactly once.
+
 ### Tunnels across instances
 
 A tunnel's sink and its sources may run on different instances. How
@@ -1108,6 +1127,11 @@ Every list below comes a page at a time (`offset`, `limit` up to 200,
   as `service.instance.id` (unless `[telemetry.otlp]` sets one) and
   `flwrs.cluster.instance.id`, and its labels as `flwrs.label.<key>`
   resource attributes.
+- Traces (`[telemetry.traces]`): a trace goes on across instances (pushed
+  tunnels, tunnel logs, partitioned scenes' and cool nodes' events), each
+  instance exporting the spans of its own nodes. A hop between two is timed
+  by both their clocks: keep them in step (NTP). Give every instance the
+  same section: one without it exports no spans, so traces have gaps there.
 - Logs: every server log line names the instance (`[<instance id>]` before
   the message), and a node's log records carry the `instance_id` that ran
   it.

@@ -2,8 +2,10 @@
 # the files afterwards).
 name = "a file per event, at a path made from it"
 launch_args = "per_event.json"
+trace = true
 
 [[steps]]
+expect_spans = ["handle", "write"]
 send = "payloads/a.json"
 expect_ack = "ack"
 

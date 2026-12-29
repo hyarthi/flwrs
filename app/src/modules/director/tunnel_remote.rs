@@ -481,20 +481,18 @@ fn give_back(s: &Sender, waiting: &mut std::collections::VecDeque<(Vec<Queued>, 
 
 /// Puts events into a subscription queue (a full one drops them, by its
 /// policy), returning once a durable one has stored them.
-pub(crate) async fn store_in(queue: &NodeQueue, events: Vec<(DataEvent, usize)>) -> usize {
+pub(crate) async fn store_in(queue: &Arc<NodeQueue>, events: Vec<(DataEvent, usize)>) -> usize {
     let mut tickets = vec![];
     let mut dropped = 0;
     for (event, size) in events {
-        let (pushed, ticket) = queue.push_tracked(event, size).await;
-        if let Some(ticket) = ticket {
-            tickets.push(ticket);
-        }
+        let (pushed, stored) = queue.push_stored(event, size).await;
+        tickets.extend(stored);
         if let Pushed::Dropped(_) = pushed {
             dropped += 1;
         }
     }
     for ticket in tickets {
-        queue.committed(ticket).await;
+        ticket.wait().await;
     }
     dropped
 }

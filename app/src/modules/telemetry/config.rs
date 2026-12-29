@@ -12,6 +12,8 @@ use std::time::Duration;
 pub(crate) struct TelemetryConfig {
     /// Export to an OpenTelemetry collector (OTLP/HTTP). Present = on.
     pub otlp: Option<OtlpConfig>,
+    /// Distributed tracing (spans over OTLP/HTTP). Present = on.
+    pub traces: Option<TracesConfig>,
     /// Local files (`[[telemetry.file]]`), one entry per output format.
     #[serde(rename = "file")]
     pub files: Vec<FileConfig>,
@@ -275,6 +277,21 @@ impl OtlpConfig {
                 _ => Temporality::Cumulative,
             }
         });
+        let resource = self.resource_of(&env);
+        Otlp {
+            endpoint,
+            headers,
+            interval_ms,
+            timeout_ms,
+            temporality,
+            resource,
+            warnings,
+        }
+    }
+
+    /// Resource attributes, including `service.*`: what identifies this
+    /// server, the same in metrics and traces.
+    fn resource_of(&self, env: &impl Fn(&str) -> Option<String>) -> BTreeMap<String, String> {
         let mut resource = BTreeMap::new();
         if let Some(list) = env("OTEL_RESOURCE_ATTRIBUTES") {
             resource.extend(parse_list(&list));
@@ -296,7 +313,12 @@ impl OtlpConfig {
             .clone()
             .or_else(|| resource.get("service.instance.id").cloned())
             .or_else(|| cluster.as_ref().map(|(id, _)| id.clone()))
-            .unwrap_or_else(|| ulid::Ulid::generate().to_string());
+            .unwrap_or_else(|| {
+                // One per start, the same for metrics and traces.
+                static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+                ID.get_or_init(|| ulid::Ulid::generate().to_string())
+                    .clone()
+            });
         resource.insert("service.instance.id".into(), instance);
         if let Some((id, labels)) = cluster {
             resource.insert("flwrs.cluster.instance.id".into(), id);
@@ -306,15 +328,131 @@ impl OtlpConfig {
                     .or_insert(value);
             }
         }
-        Otlp {
+        resource
+    }
+}
+
+/// `[telemetry.traces]`: distributed tracing. Unset keys fall back to
+/// `[telemetry.otlp]`'s, the standard `OTEL_*` environment variables, then
+/// the defaults.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq, serde::Serialize, utoipa::ToSchema)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct TracesConfig {
+    /// Full URL of the traces endpoint, e.g. `http://collector:4318/v1/traces`.
+    /// Default: `[telemetry.otlp] endpoint`'s, with `/v1/traces`.
+    pub endpoint: Option<String>,
+    /// Extra HTTP headers, e.g. `Authorization`. Values aren't logged.
+    /// `[telemetry.otlp]`'s are sent too when the endpoint is its.
+    pub headers: BTreeMap<String, String>,
+    pub timeout_ms: Option<u64>,
+    /// The share of traces recorded (0 to 1; 0.01 = one in a hundred), decided
+    /// where a trace starts. A scene can set its own.
+    pub sample_rate: Option<f64>,
+    /// Whether an event whose source got a W3C `traceparent` with it goes on
+    /// with that trace (recorded if the caller records it). Default: true.
+    pub continue_traces: Option<bool>,
+}
+
+/// One trace in a hundred.
+pub(crate) const DEFAULT_SAMPLE_RATE: f64 = 0.01;
+
+/// The tracing settings with config, environment and defaults applied.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(not(feature = "otel"), allow(dead_code))]
+pub(crate) struct Traces {
+    pub endpoint: String,
+    pub headers: BTreeMap<String, String>,
+    pub timeout_ms: u64,
+    pub sample_rate: f64,
+    pub continue_traces: bool,
+    pub resource: BTreeMap<String, String>,
+    pub warnings: Vec<String>,
+}
+
+impl TelemetryConfig {
+    /// `[telemetry.traces]` resolved; `None`: tracing is off.
+    pub(crate) fn traces(&self, env: impl Fn(&str) -> Option<String>) -> Option<Traces> {
+        let config = self.traces.as_ref()?;
+        let otlp = self.otlp.clone().unwrap_or_default();
+        let mut warnings = vec![];
+        // The metrics endpoint's sibling: the same collector, so the same
+        // headers. Anywhere else gets only its own.
+        let sibling = otlp
+            .endpoint
+            .as_deref()
+            .and_then(|e| e.strip_suffix("/v1/metrics"))
+            .map(|base| format!("{base}/v1/traces"));
+        let mut headers = BTreeMap::new();
+        for var in [
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+        ] {
+            if let Some(list) = env(var) {
+                headers.extend(parse_list(&list));
+            }
+        }
+        let endpoint = match (&config.endpoint, sibling) {
+            (Some(own), _) => own.clone(),
+            (None, Some(sibling)) => {
+                headers.extend(otlp.headers.clone());
+                sibling
+            }
+            (None, None) => env("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+                .or_else(|| {
+                    env("OTEL_EXPORTER_OTLP_ENDPOINT")
+                        .map(|base| format!("{}/v1/traces", base.trim_end_matches('/')))
+                })
+                .unwrap_or_else(|| "http://localhost:4318/v1/traces".into()),
+        };
+        headers.extend(config.headers.clone());
+        if let Some(protocol) =
+            env("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL").or_else(|| env("OTEL_EXPORTER_OTLP_PROTOCOL"))
+            && protocol != "http/protobuf"
+        {
+            warnings.push(format!(
+                "OTLP protocol {protocol:?} isn't supported; using http/protobuf"
+            ));
+        }
+        let timeout_ms = config
+            .timeout_ms
+            .or_else(|| {
+                [
+                    "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT",
+                    "OTEL_EXPORTER_OTLP_TIMEOUT",
+                ]
+                .iter()
+                .find_map(|v| env(v)?.trim().parse().ok())
+            })
+            .unwrap_or(DEFAULT_TIMEOUT_MS)
+            .max(100);
+        let from_env = || {
+            let sampler = env("OTEL_TRACES_SAMPLER")?;
+            match sampler.trim().trim_start_matches("parentbased_") {
+                "always_on" => Some(1.0),
+                "always_off" => Some(0.0),
+                "traceidratio" => env("OTEL_TRACES_SAMPLER_ARG")?.trim().parse().ok(),
+                _ => None,
+            }
+        };
+        let mut sample_rate = config
+            .sample_rate
+            .or_else(from_env)
+            .unwrap_or(DEFAULT_SAMPLE_RATE);
+        if !(0.0..=1.0).contains(&sample_rate) {
+            warnings.push(format!(
+                "sample_rate {sample_rate} isn't between 0 and 1; using {DEFAULT_SAMPLE_RATE}"
+            ));
+            sample_rate = DEFAULT_SAMPLE_RATE;
+        }
+        Some(Traces {
             endpoint,
             headers,
-            interval_ms,
             timeout_ms,
-            temporality,
-            resource,
+            sample_rate,
+            continue_traces: config.continue_traces.unwrap_or(true),
+            resource: otlp.resource_of(&env),
             warnings,
-        }
+        })
     }
 }
 

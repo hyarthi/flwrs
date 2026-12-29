@@ -26,6 +26,8 @@ With a `codec`, `value` is the record the codec decoded (and, with
 `on_error: emit`, the error field is added). The configurator works out the
 node's out schema from the settings.
 
+A record header named `traceparent` (W3C Trace Context) goes along with the event, so a server that traces events ([`[telemetry.traces]`](../../docs/configuration.md#telemetrytraces)) continues the producer's trace.
+
 ## Settings
 
 **Connection** (shared with the Kafka sink): `bootstrap` (`host:port`,

@@ -35,6 +35,9 @@ pub(crate) enum Kind {
     PluginError,
     /// An event dropped: a full queue, or over the hop limit.
     Dropped,
+    /// An event not queued because the node was given its idempotency key
+    /// before (`runtime.dedup`).
+    Duplicate,
     /// A node reached `Failed`, or was restarted.
     NodeFailed,
 }
@@ -46,13 +49,14 @@ impl Kind {
             Kind::MappingError => "mapping_error",
             Kind::PluginError => "plugin_error",
             Kind::Dropped => "dropped",
+            Kind::Duplicate => "duplicate",
             Kind::NodeFailed => "node_failed",
         }
     }
 }
 
-/// Caught unless the node lists its own kinds (`dropped` and `node_failed`
-/// are noisy: asked for by name).
+/// Caught unless the node lists its own kinds (the
+/// others are noisy: asked for by name).
 pub(crate) const DEFAULT_KINDS: [Kind; 3] =
     [Kind::DeadLetter, Kind::MappingError, Kind::PluginError];
 
@@ -136,6 +140,27 @@ impl Failure {
             details: None,
             event: None,
             continue_trace: true,
+        }
+    }
+
+    /// An event its target had before.
+    pub(crate) fn duplicate(
+        node_id: &str,
+        plugin_id: &str,
+        edge_id: &str,
+        target: &str,
+        event: DataEvent,
+    ) -> Self {
+        Self {
+            edge_id: Some(edge_id.to_string()),
+            target_node_id: Some(target.to_string()),
+            event: Some(event),
+            ..Self::new(
+                Kind::Duplicate,
+                node_id,
+                plugin_id,
+                format!("node {target} had an event with the same key (runtime.dedup)"),
+            )
         }
     }
 
@@ -227,7 +252,7 @@ pub(crate) fn details_json(fields: &[flwrs_plugin::schema::payload::Field]) -> O
 fn out_schema() -> Value {
     let field = |key: &str, t: &str, description: &str| json!({"key": key, "type": t, "description": description});
     json!({"fields": [
-        field("kind", "STRING", "dead_letter, mapping_error, plugin_error, dropped or node_failed"),
+        field("kind", "STRING", "dead_letter, mapping_error, plugin_error, dropped, duplicate or node_failed"),
         field("error_time", "DATETIME", "When it was caught"),
         field("scene_id", "STRING", "The scene"),
         field("node_id", "STRING", "The node it happened at (for mappings and drops: the sending node)"),
@@ -250,7 +275,7 @@ static PLUGIN: LazyLock<Plugin> = LazyLock::new(|| {
     let text = "Turns failures in its scene (dead letters, mapping errors, plugin errors, and optionally drops and node failures) into events.";
     let kinds = json!({
         "type": "string",
-        "enum": ["dead_letter", "mapping_error", "plugin_error", "dropped", "node_failed"]
+        "enum": ["dead_letter", "mapping_error", "plugin_error", "dropped", "duplicate", "node_failed"]
     });
     builtin::record(
         CATCH,
@@ -271,7 +296,7 @@ static PLUGIN: LazyLock<Plugin> = LazyLock::new(|| {
                 "kinds": {
                     "type": "array",
                     "title": "Kinds",
-                    "description": "Which failures to catch. Default: dead_letter, mapping_error, plugin_error (dropped and node_failed can be many).",
+                    "description": "Which failures to catch. Default: dead_letter, mapping_error, plugin_error (dropped, duplicate and node_failed can be many).",
                     "items": kinds,
                     "uniqueItems": true
                 },

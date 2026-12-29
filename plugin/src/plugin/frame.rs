@@ -14,8 +14,8 @@ use crate::schema::protocol::{
     Ack, BlobCreate, BlobCreated, BlobData, BlobRead, BlobWrite, BlobWritten, Credit, ErrorEvent,
     Event, EventLogCancel, EventLogQuery, EventLogResult, Exit, FrameHeader, Initialize,
     InitializeResponse, LiveFeed, LiveFeedControl, LogEvent, Nack, Ping, Pong, Release, Reserve,
-    ReserveResult, Shutdown, SlotClaim, SlotRelease, SlotReleased, StateCommit, StateGet,
-    StateOutbox, StateResult, StateScan, msg_code::Enum as MsgCode,
+    ReserveResult, Shutdown, SlotClaim, SlotRelease, SlotReleased, Spans, StateCommit, StateGet,
+    StateOutbox, StateResult, StateScan, TraceControl, msg_code::Enum as MsgCode,
 };
 use bytes::Bytes;
 use prost::Message;
@@ -177,6 +177,8 @@ wire_message! {
     BlobWritten => BlobWritten,
     BlobRead => BlobRead,
     BlobData => BlobData,
+    TraceControl => TraceControl,
+    Spans => Spans,
 }
 
 /// A header with only a code (every frame except data events).
@@ -404,6 +406,8 @@ mod tests {
             slot: Some(5),
             slot_epoch: 3,
             blob: true,
+            traceparent: String::new(),
+            span: None,
         };
         write_frame(&mut a, &event_header, b"hello").await.unwrap();
         write_message(&mut a, &Shutdown::default()).await.unwrap();

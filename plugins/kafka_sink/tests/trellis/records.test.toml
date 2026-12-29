@@ -4,6 +4,7 @@
 name = "events as records"
 launch_args = "records.json"
 within_ms = 20000
+trace = true
 
 [[steps]]
 send = "payloads/first.json"

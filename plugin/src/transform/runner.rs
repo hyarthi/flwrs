@@ -3,6 +3,7 @@ use crate::plugin::error::Error;
 use crate::plugin::logger::PluginLogger;
 use crate::plugin::msg_client::{HubClient, Incoming, Session};
 use crate::plugin::runtime::{Backoff, SessionEnd, accept, finish, open_session};
+use crate::plugin::trace::{self, SpanKind};
 use crate::schema::protocol::{log_level::Enum as LogLevel, plugin_type::Enum as PluginType};
 use crate::transform::local_sink::LocalSink;
 use crate::transform::plugin::Transform;
@@ -107,6 +108,7 @@ impl<T: Transform> TransformRunner<T> {
             self.client.attach_slots(slots);
         }
         self.client.attach_blobs(request.blobs());
+        tokio::spawn(trace::run(self.client.clone()));
         let mut init = request.into_initialize(PluginType::Transform);
         init.token = self.connection.resolved_token();
         init.max_unacked = self.max_unacked;
@@ -139,8 +141,16 @@ impl<T: Transform> TransformRunner<T> {
                 Incoming::Event(mut event) => {
                     let seq = event.seq;
                     let input = event.input_ref();
+                    let delivery = event.trace().cloned();
+                    let mut span = trace::start_in(delivery.as_ref(), SpanKind::Internal, "handle");
+                    event.trace = span.context().map(Box::new);
                     // A blob event is read first: the plugin sees it as any other.
-                    if let Err((reason, retry)) = self.client.resolve(&mut event).await {
+                    let resolved = match span.context() {
+                        Some(context) => context.scope(self.client.resolve(&mut event)).await,
+                        None => self.client.resolve(&mut event).await,
+                    };
+                    if let Err((reason, retry)) = resolved {
+                        span.fail(&reason);
                         log::error!("Error processing event: {reason}");
                         if self
                             .client
@@ -152,8 +162,21 @@ impl<T: Transform> TransformRunner<T> {
                         }
                         continue;
                     }
-                    let sent = match self.plugin.process_event(event) {
-                        Ok(outputs) => self.send_outputs(session.id, input, outputs).await,
+                    let processed = span.run_sync(|| self.plugin.process_event(event));
+                    span.end();
+                    let sent = match processed {
+                        Ok(outputs) => {
+                            // Waits while the hub gives no credit.
+                            let _sending = (!outputs.is_empty()).then(|| {
+                                trace::start_in(
+                                    delivery.as_ref(),
+                                    SpanKind::Internal,
+                                    "send outputs",
+                                )
+                                .with("outputs", outputs.len())
+                            });
+                            self.send_outputs(session.id, input, outputs).await
+                        }
                         Err(err) => {
                             log::error!("Error processing event: {err}");
                             self.client

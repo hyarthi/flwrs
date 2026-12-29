@@ -9,6 +9,7 @@
 //! fill the file, commits that would add data fail.
 
 use super::{Changes, CommitError, StateBackend, StateSettings, Sync, now_ms};
+use flwrs_plugin::plugin::trace;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -53,6 +54,118 @@ fn sql(e: rusqlite::Error) -> String {
 }
 
 impl SqliteState {
+    fn commit_all(
+        &mut self,
+        changes: &Changes,
+        outbox: Option<(&str, &[u8])>,
+        now: i64,
+    ) -> Result<(), CommitError> {
+        // Recorded before (in any partition): nothing of this one applies.
+        if let Some((event_id, _)) = outbox
+            && self.applied(event_id)?.is_some()
+        {
+            return Err(CommitError::AlreadyApplied);
+        }
+        let (mut keys, mut bytes) = (self.keys, self.bytes);
+        let partition_rows = self.partition_rows();
+        let partition_bytes = (self.settings.max_file_bytes / PARTITIONS_PER_FILE).max(1);
+        let tx = self.conn.transaction().map_err(sql)?;
+        for (key, change) in changes {
+            let old: Option<i64> = tx
+                .query_row(
+                    "SELECT length(value) FROM kv WHERE key = ?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql)?;
+            if let Some(old) = old {
+                keys -= 1;
+                bytes -= old as u64;
+            }
+            match change {
+                Some(stored) => {
+                    tx.execute(
+                        "INSERT INTO kv (key, value, update_time, expire_time) VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT (key) DO UPDATE SET value = excluded.value,
+                             update_time = excluded.update_time, expire_time = excluded.expire_time",
+                        params![key, stored.bytes, now, stored.expire_time],
+                    )
+                    .map_err(sql)?;
+                    keys += 1;
+                    bytes += stored.bytes.len() as u64;
+                }
+                None => {
+                    tx.execute("DELETE FROM kv WHERE key = ?1", params![key])
+                        .map_err(sql)?;
+                }
+            }
+        }
+        if keys > self.settings.max_keys {
+            return Err(CommitError::Failed(format!(
+                "the state would hold {keys} keys; the limit is {} (state.max_keys)",
+                self.settings.max_keys
+            )));
+        }
+        if bytes > self.settings.max_bytes {
+            return Err(CommitError::Failed(format!(
+                "the state would hold {bytes} bytes; the limit is {} (state.max_bytes)",
+                self.settings.max_bytes
+            )));
+        }
+        if self.full && bytes > self.bytes {
+            return Err(CommitError::Failed(format!(
+                "the state file is at its limit of {} bytes (state.max_file_bytes); delete keys to make room",
+                self.settings.max_file_bytes
+            )));
+        }
+        let mut partitions = self.partitions.clone();
+        if let Some((event_id, blob)) = outbox {
+            let current = *partitions.back().expect("there's always one");
+            if current.rows >= partition_rows || current.bytes >= partition_bytes {
+                tx.execute_batch(&create_partition(current.number + 1))
+                    .map_err(sql)?;
+                partitions.push_back(Partition {
+                    number: current.number + 1,
+                    rows: 0,
+                    bytes: 0,
+                });
+            }
+            let current = partitions.back_mut().expect("there's always one");
+            tx.execute(
+                &format!(
+                    "INSERT INTO outbox_{} (event_id, outputs, create_time) VALUES (?1, ?2, ?3)",
+                    current.number
+                ),
+                params![event_id, blob, now],
+            )
+            .map_err(sql)?;
+            current.rows += 1;
+            current.bytes += blob.len() as u64;
+            // Partitions wholly outside the window go.
+            while partitions.len() > 1 {
+                let total: u64 = partitions.iter().map(|p| p.rows).sum();
+                let oldest = partitions.front().expect("more than one");
+                if total - oldest.rows < self.settings.applied_window {
+                    break;
+                }
+                let number = oldest.number;
+                partitions.pop_front();
+                tx.execute_batch(&format!("DROP TABLE outbox_{number}"))
+                    .map_err(sql)?;
+            }
+        }
+        tx.commit().map_err(sql)?;
+        (self.keys, self.bytes) = (keys, bytes);
+        self.partitions = partitions;
+        self.commits += 1;
+        if self.commits.is_multiple_of(SWEEP_EVERY) {
+            self.sweep()?;
+        }
+        self.reclaim()?;
+        Ok(())
+    }
+
     /// Opens (or creates) the file at `path`.
     pub(super) fn open(path: &Path, settings: &StateSettings) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(sql)?;
@@ -289,110 +402,14 @@ impl StateBackend for SqliteState {
         outbox: Option<(&str, &[u8])>,
         now: i64,
     ) -> Result<(), CommitError> {
-        // Recorded before (in any partition): nothing of this one applies.
-        if let Some((event_id, _)) = outbox
-            && self.applied(event_id)?.is_some()
-        {
-            return Err(CommitError::AlreadyApplied);
+        let mut span = trace::client("state commit").with("db.system.name", "sqlite");
+        let result = self.commit_all(changes, outbox, now);
+        match &result {
+            Err(CommitError::AlreadyApplied) => span.set("already_applied", true),
+            Err(e) => span.fail(format!("{e:?}")),
+            Ok(()) => {}
         }
-        let (mut keys, mut bytes) = (self.keys, self.bytes);
-        let partition_rows = self.partition_rows();
-        let partition_bytes = (self.settings.max_file_bytes / PARTITIONS_PER_FILE).max(1);
-        let tx = self.conn.transaction().map_err(sql)?;
-        for (key, change) in changes {
-            let old: Option<i64> = tx
-                .query_row(
-                    "SELECT length(value) FROM kv WHERE key = ?1",
-                    params![key],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(sql)?;
-            if let Some(old) = old {
-                keys -= 1;
-                bytes -= old as u64;
-            }
-            match change {
-                Some(stored) => {
-                    tx.execute(
-                        "INSERT INTO kv (key, value, update_time, expire_time) VALUES (?1, ?2, ?3, ?4)
-                         ON CONFLICT (key) DO UPDATE SET value = excluded.value,
-                             update_time = excluded.update_time, expire_time = excluded.expire_time",
-                        params![key, stored.bytes, now, stored.expire_time],
-                    )
-                    .map_err(sql)?;
-                    keys += 1;
-                    bytes += stored.bytes.len() as u64;
-                }
-                None => {
-                    tx.execute("DELETE FROM kv WHERE key = ?1", params![key])
-                        .map_err(sql)?;
-                }
-            }
-        }
-        if keys > self.settings.max_keys {
-            return Err(CommitError::Failed(format!(
-                "the state would hold {keys} keys; the limit is {} (state.max_keys)",
-                self.settings.max_keys
-            )));
-        }
-        if bytes > self.settings.max_bytes {
-            return Err(CommitError::Failed(format!(
-                "the state would hold {bytes} bytes; the limit is {} (state.max_bytes)",
-                self.settings.max_bytes
-            )));
-        }
-        if self.full && bytes > self.bytes {
-            return Err(CommitError::Failed(format!(
-                "the state file is at its limit of {} bytes (state.max_file_bytes); delete keys to make room",
-                self.settings.max_file_bytes
-            )));
-        }
-        let mut partitions = self.partitions.clone();
-        if let Some((event_id, blob)) = outbox {
-            let current = *partitions.back().expect("there's always one");
-            if current.rows >= partition_rows || current.bytes >= partition_bytes {
-                tx.execute_batch(&create_partition(current.number + 1))
-                    .map_err(sql)?;
-                partitions.push_back(Partition {
-                    number: current.number + 1,
-                    rows: 0,
-                    bytes: 0,
-                });
-            }
-            let current = partitions.back_mut().expect("there's always one");
-            tx.execute(
-                &format!(
-                    "INSERT INTO outbox_{} (event_id, outputs, create_time) VALUES (?1, ?2, ?3)",
-                    current.number
-                ),
-                params![event_id, blob, now],
-            )
-            .map_err(sql)?;
-            current.rows += 1;
-            current.bytes += blob.len() as u64;
-            // Partitions wholly outside the window go.
-            while partitions.len() > 1 {
-                let total: u64 = partitions.iter().map(|p| p.rows).sum();
-                let oldest = partitions.front().expect("more than one");
-                if total - oldest.rows < self.settings.applied_window {
-                    break;
-                }
-                let number = oldest.number;
-                partitions.pop_front();
-                tx.execute_batch(&format!("DROP TABLE outbox_{number}"))
-                    .map_err(sql)?;
-            }
-        }
-        tx.commit().map_err(sql)?;
-        (self.keys, self.bytes) = (keys, bytes);
-        self.partitions = partitions;
-        self.commits += 1;
-        if self.commits.is_multiple_of(SWEEP_EVERY) {
-            self.sweep()?;
-        }
-        self.reclaim()?;
-        Ok(())
+        result
     }
 
     #[cfg(test)]

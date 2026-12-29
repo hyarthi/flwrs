@@ -57,7 +57,28 @@ pub(crate) mod pb {
                     ));
                 }
             }
+            pub mod trace {
+                pub mod v1 {
+                    include!(concat!(env!("OUT_DIR"), "/opentelemetry.proto.trace.v1.rs"));
+                    include!(concat!(
+                        env!("OUT_DIR"),
+                        "/opentelemetry.proto.trace.v1.serde.rs"
+                    ));
+                }
+            }
             pub mod collector {
+                pub mod trace {
+                    pub mod v1 {
+                        include!(concat!(
+                            env!("OUT_DIR"),
+                            "/opentelemetry.proto.collector.trace.v1.rs"
+                        ));
+                        include!(concat!(
+                            env!("OUT_DIR"),
+                            "/opentelemetry.proto.collector.trace.v1.serde.rs"
+                        ));
+                    }
+                }
                 pub mod metrics {
                     pub mod v1 {
                         include!(concat!(
@@ -74,9 +95,11 @@ pub(crate) mod pb {
         }
     }
     pub(crate) use opentelemetry::proto::collector::metrics::v1 as collector;
+    pub(crate) use opentelemetry::proto::collector::trace::v1 as trace_collector;
     pub(crate) use opentelemetry::proto::common::v1 as common;
     pub(crate) use opentelemetry::proto::metrics::v1 as metrics;
     pub(crate) use opentelemetry::proto::resource::v1 as resource;
+    pub(crate) use opentelemetry::proto::trace::v1 as trace;
 }
 
 use pb::common::{AnyValue, InstrumentationScope, KeyValue, any_value};
@@ -122,7 +145,7 @@ fn nanos(time: SystemTime) -> u64 {
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
-fn attr(key: &str, value: &str) -> KeyValue {
+pub(super) fn attr(key: &str, value: &str) -> KeyValue {
     KeyValue {
         key: key.to_string(),
         value: Some(AnyValue {

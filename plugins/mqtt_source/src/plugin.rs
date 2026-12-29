@@ -6,6 +6,7 @@ use crate::config::{AckMode, Settings};
 use crate::conn::Connection;
 use flwrs_plugin::plugin::core::{InitializeRequest, SchemaDefinition, Unconfirmed};
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, SourceError};
+use flwrs_plugin::plugin::trace::{Span, SpanKind};
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
 use flwrs_plugin::source::local_sink::{Confirmation, LocalSink};
 use flwrs_plugin::source::plugin::Source;
@@ -44,8 +45,10 @@ impl MqttSource {
     /// `on_emit`: acknowledged as soon as the event is sent.
     async fn run_on_emit(&self, conn: &Connection, sink: &LocalSink) -> Result<(), SourceError> {
         loop {
-            let payload = conn.inbox.next().await;
-            sink.emit(payload).await?;
+            let (payload, trace) = conn.inbox.next().await;
+            let mut span = received(sink, trace.as_deref());
+            let sink = sink.under(&span);
+            span.run(sink.emit(payload)).await?;
             if let Some(item) = conn.inbox.take() {
                 conn.ack(&item).await;
             }
@@ -58,8 +61,9 @@ impl MqttSource {
         let (confirmations, mut pending) = mpsc::unbounded_channel::<Confirmation>();
         let send = async {
             loop {
-                let payload = conn.inbox.next().await;
-                let confirmation = sink.emit_tracked(payload).await?;
+                let (payload, trace) = conn.inbox.next().await;
+                let span = received(sink, trace.as_deref());
+                let confirmation = sink.under(&span).emit_tracked(payload).await?.within(span);
                 conn.inbox.emitted();
                 if confirmations.send(confirmation).is_err() {
                     return Ok::<(), SourceError>(());
@@ -93,6 +97,12 @@ impl MqttSource {
         };
         tokio::try_join!(send, confirm).map(|_| ())
     }
+}
+
+/// The first span of a message's trace: from here until the hub has it.
+fn received(sink: &LocalSink, traceparent: Option<&str>) -> Span {
+    sink.begin(SpanKind::Consumer, "receive", traceparent)
+        .with("messaging.system", "mqtt")
 }
 
 impl Source for MqttSource {

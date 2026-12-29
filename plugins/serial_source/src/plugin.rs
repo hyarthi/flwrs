@@ -2,6 +2,7 @@
 
 use flwrs_plugin::plugin::core::InitializeRequest;
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, SourceError};
+use flwrs_plugin::plugin::trace::SpanKind;
 use flwrs_plugin::schema::payload::SchemaDefinition;
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
 use flwrs_plugin::source::local_sink::LocalSink;
@@ -62,7 +63,9 @@ impl Source for SerialSource {
             .ok_or_else(|| SourceError::new("run before initialize"))?;
         loop {
             let (seq, event) = self.queue.front().await;
-            sink.emit(event).await?;
+            let mut span = sink.begin(SpanKind::Consumer, "receive", None);
+            let sink = sink.under(&span);
+            span.run(sink.emit(event)).await?;
             self.queue.done(seq);
         }
     }

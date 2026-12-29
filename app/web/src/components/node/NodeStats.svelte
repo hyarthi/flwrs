@@ -128,6 +128,7 @@
           <dd>
             full {n(q.dropped_full)} · timeout {n(q.dropped_timeout)} · budget {n(q.dropped_budget)} · too large {n(q.dropped_oversized)} · evicted {n(q.evicted)}{q.dropped_disk_error ? ` · disk errors ${n(q.dropped_disk_error)}` : ''}
           </dd>
+          {#if report.counters.deduplicated}<dt>Duplicates</dt><dd title="Not queued: the node had an event with the same key before (its dedup setting).">{n(report.counters.deduplicated)}</dd>{/if}
           <dt>Blocked</dt><dd>{n(q.blocked_ms)} ms</dd>
         </dl>
       </section>

@@ -197,12 +197,18 @@ fn telemetry_extra(value: Option<&toml::Value>) -> Vec<String> {
             Err(_) => return vec![],
         },
     };
-    config
+    let mut problems: Vec<String> = config
         .files
         .iter()
         .enumerate()
         .filter_map(|(i, f)| f.resolve().err().map(|e| format!("file[{i}]: {e}")))
-        .collect()
+        .collect();
+    if let Some(rate) = config.traces.as_ref().and_then(|t| t.sample_rate)
+        && !(0.0..=1.0).contains(&rate)
+    {
+        problems.push("traces.sample_rate: must be from 0 to 1".into());
+    }
+    problems
 }
 
 /// `[cluster]`: this build has cluster mode, and the instance id (unless
@@ -461,7 +467,7 @@ pub(crate) fn sections() -> &'static [Section] {
                 schema: schema::<telemetry::config::TelemetryConfig>,
                 parse: parse::<telemetry::config::TelemetryConfig>,
                 extra: telemetry_extra,
-                secrets: &["/otlp/headers/*"],
+                secrets: &["/otlp/headers/*", "/traces/headers/*"],
                 locked: &[],
             },
             Section {

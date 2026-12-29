@@ -3,7 +3,8 @@
 use crate::engine::{Engine, Output, Ticket};
 use flwrs_plugin::plugin::core::InitializeRequest;
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, SourceError};
-use flwrs_plugin::schema::payload::PluginPayload;
+use flwrs_plugin::plugin::trace::SpanKind;
+use flwrs_plugin::schema::payload::{PluginPayload, field_value::Value};
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
 use flwrs_plugin::source::local_sink::LocalSink;
 use flwrs_plugin::source::plugin::Source;
@@ -24,8 +25,25 @@ pub struct FileSource {
 struct Hub<'a>(&'a LocalSink);
 
 impl Output for Hub<'_> {
-    async fn send(&self, payload: PluginPayload) -> Result<Ticket, SourceError> {
-        let confirmation = self.0.emit_tracked(payload).await?;
+    async fn send(
+        &self,
+        payload: PluginPayload,
+        since: std::time::SystemTime,
+    ) -> Result<Ticket, SourceError> {
+        let mut span = self.0.begin(SpanKind::Client, "read", None).since(since);
+        if span.is_recorded()
+            && let Some(Value::String(path)) = payload
+                .fields
+                .iter()
+                .find(|f| f.key == "path")
+                .and_then(|f| f.value.as_ref())
+                .and_then(|v| v.value.as_ref())
+        {
+            span.set("file.path", path);
+        }
+        let sink = self.0.under(&span);
+        span.end();
+        let confirmation = sink.emit_tracked(payload).await?;
         Ok(Box::pin(confirmation.confirmed()))
     }
 }

@@ -7,6 +7,7 @@
 //! Writes leave `min_free_bytes` free on the device.
 
 use super::codec::{decode, encode_header};
+use super::dedup::KeyId;
 use super::index::{LIST_CHUNK, Listing};
 use super::store::{Durability, Fence, LiveQueues, Opened, QueueBackend, QueueId, QueueStore, Row};
 use crate::modules::hub::wire::DataEvent;
@@ -23,6 +24,8 @@ pub(crate) struct SqliteQueues {
     name: String,
     root: PathBuf,
     min_free_bytes: u64,
+    /// Open key files (`<node-id>.dedup`), by path.
+    keys: parking_lot::Mutex<std::collections::HashMap<PathBuf, Pool>>,
 }
 
 impl SqliteQueues {
@@ -31,7 +34,62 @@ impl SqliteQueues {
             name: name.to_string(),
             root,
             min_free_bytes,
+            keys: Default::default(),
         }
+    }
+
+    fn keys_file(&self, scene: &str, node: &str) -> PathBuf {
+        self.scene_dir(scene).join(format!("{node}.dedup"))
+    }
+
+    /// A node's seen keys; `None` when there's no file and `create` is off.
+    async fn keys(
+        &self,
+        scene: &str,
+        node: &str,
+        create: bool,
+    ) -> Result<Option<Pool>, StoreError> {
+        let file = self.keys_file(scene, node);
+        if let Some(pool) = self.keys.lock().get(&file) {
+            return Ok(Some(pool.clone()));
+        }
+        if !create && !file.exists() {
+            return Ok(None);
+        }
+        tokio::fs::create_dir_all(self.scene_dir(scene))
+            .await
+            .map_err(|e| StoreError::Unavailable(format!("{}: {e}", file.display())))?;
+        let pool = Pool::open(
+            Options::new(&file)
+                .create_if_missing(true)
+                .wal(true)
+                .synchronous(Synchronous::Normal)
+                .auto_vacuum_incremental(true)
+                .max_connections(1),
+        )
+        .await?;
+        pool.call(|c| {
+            c.execute_batch(
+                "CREATE TABLE IF NOT EXISTS keys (
+                    dedup_key BLOB    NOT NULL PRIMARY KEY,
+                    seen_time INTEGER NOT NULL
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS keys__seen_time_idx ON keys (seen_time)",
+            )
+        })
+        .await?;
+        Ok(Some(self.keys.lock().entry(file).or_insert(pool).clone()))
+    }
+
+    /// Closes the key files under `dir` that are open.
+    fn close_keys(&self, dir: &Path) {
+        self.keys.lock().retain(|file, pool| {
+            let close = file.starts_with(dir);
+            if close {
+                pool.close();
+            }
+            !close
+        });
     }
 
     fn scene_dir(&self, scene: &str) -> PathBuf {
@@ -43,6 +101,10 @@ impl SqliteQueues {
 impl QueueBackend for SqliteQueues {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn dedup(&self) -> Option<&dyn super::dedup::DedupStore> {
+        Some(self)
     }
 
     async fn init(&self) -> Result<(), StoreError> {
@@ -167,6 +229,7 @@ impl QueueBackend for SqliteQueues {
 
     async fn remove_scene(&self, scene: &str) {
         let dir = self.scene_dir(scene);
+        self.close_keys(&dir);
         if let Err(err) = tokio::fs::remove_dir_all(&dir).await
             && err.kind() != std::io::ErrorKind::NotFound
         {
@@ -188,6 +251,136 @@ impl QueueBackend for SqliteQueues {
                 dir.display()
             )),
         }
+    }
+}
+
+#[async_trait]
+impl super::dedup::DedupStore for SqliteQueues {
+    async fn load(
+        &self,
+        scene: &str,
+        node: &str,
+        since: i64,
+        limit: usize,
+    ) -> Result<Vec<(KeyId, i64)>, StoreError> {
+        let Some(pool) = self.keys(scene, node, false).await? else {
+            return Ok(vec![]);
+        };
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut keys = pool
+            .call(move |c| {
+                c.prepare(
+                    "SELECT dedup_key, seen_time FROM keys WHERE seen_time >= ?1
+                     ORDER BY seen_time DESC LIMIT ?2",
+                )?
+                .query_map([since, limit], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await?;
+        keys.reverse();
+        Ok(keys)
+    }
+
+    async fn seen(
+        &self,
+        scene: &str,
+        node: &str,
+        key: &KeyId,
+        since: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        use rusqlite::OptionalExtension;
+        let Some(pool) = self.keys(scene, node, false).await? else {
+            return Ok(None);
+        };
+        let key = *key;
+        Ok(pool
+            .call(move |c| {
+                c.query_row(
+                    "SELECT seen_time FROM keys WHERE dedup_key = ?1 AND seen_time >= ?2",
+                    params![key, since],
+                    |r| r.get(0),
+                )
+                .optional()
+            })
+            .await?)
+    }
+
+    async fn mark(&self, scene: &str, node: &str, keys: &[(KeyId, i64)]) -> Result<(), StoreError> {
+        let Some(pool) = self.keys(scene, node, true).await? else {
+            return Ok(());
+        };
+        let keys = keys.to_vec();
+        pool.call(move |c| {
+            let tx = c.unchecked_transaction()?;
+            {
+                let mut insert = tx.prepare_cached(
+                    "INSERT INTO keys (dedup_key, seen_time) VALUES (?1, ?2)
+                     ON CONFLICT (dedup_key) DO UPDATE SET seen_time = MAX(seen_time, excluded.seen_time)",
+                )?;
+                for (key, time) in keys {
+                    insert.execute(params![key, time])?;
+                }
+            }
+            tx.commit()
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn trim(
+        &self,
+        scene: &str,
+        node: &str,
+        before: i64,
+        max: usize,
+    ) -> Result<(), StoreError> {
+        let Some(pool) = self.keys(scene, node, false).await? else {
+            return Ok(());
+        };
+        let max = i64::try_from(max).unwrap_or(i64::MAX);
+        pool.call(move |c| {
+            c.execute(
+                "DELETE FROM keys WHERE seen_time < MAX(?1, COALESCE((SELECT seen_time + 1 FROM keys
+                     ORDER BY seen_time DESC LIMIT 1 OFFSET ?2), ?1))",
+                [before, max],
+            )?;
+            c.execute_batch("PRAGMA incremental_vacuum")
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn clear(&self, scene: &str, node: Option<&str>) -> Result<(), StoreError> {
+        for (s, n) in self.nodes().await? {
+            if s == scene && node.is_none_or(|node| node == n) {
+                let file = self.keys_file(&s, &n);
+                self.close_keys(&file);
+                delete_files(&file).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn nodes(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let mut nodes = vec![];
+        for scene in std::fs::read_dir(&self.root)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            for file in std::fs::read_dir(scene.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let file = file.path();
+                if file.extension().is_some_and(|e| e == "dedup") {
+                    let scene = scene.file_name().to_string_lossy().into_owned();
+                    nodes.push((scene, node_of(&file).to_string()));
+                }
+            }
+        }
+        Ok(nodes)
     }
 }
 

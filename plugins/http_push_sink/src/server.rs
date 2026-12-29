@@ -296,6 +296,7 @@ mod tests {
                 event: event.map(str::to_string),
                 content_type: Some("text/plain".into()),
                 data: data.to_vec(),
+                traceparent: None,
             },
         }
     }

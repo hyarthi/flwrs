@@ -23,7 +23,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 
 /// Waits for the hub's answer to one event.
@@ -32,10 +32,11 @@ pub type Ticket = Pin<Box<dyn Future<Output = Result<(), Unconfirmed>> + Send>>;
 /// Where events go (the hub, through the SDK's `LocalSink`; tests: a list).
 pub trait Output: Sync {
     /// Sends the event (waiting for credit); the ticket resolves with the
-    /// hub's answer.
+    /// hub's answer. `since`: when reading what it's about began.
     fn send(
         &self,
         payload: PluginPayload,
+        since: SystemTime,
     ) -> impl Future<Output = Result<Ticket, SourceError>> + Send;
 }
 
@@ -435,7 +436,7 @@ impl Engine {
                         "error",
                         vec![("error".into(), Value::String(why))],
                     );
-                    confirm(self.send(out, payload).await?).await?;
+                    confirm(self.send(out, payload, SystemTime::now()).await?).await?;
                 }
                 self.state
                     .put(
@@ -454,7 +455,7 @@ impl Engine {
         }
         if self.settings.run_end {
             let payload = self.event(&run, None, "run_end", vec![]);
-            confirm(self.send(out, payload).await?).await?;
+            confirm(self.send(out, payload, SystemTime::now()).await?).await?;
         }
         Ok(young)
     }
@@ -575,10 +576,11 @@ impl Engine {
         &self,
         out: &impl Output,
         payload: Result<PluginPayload, String>,
+        since: SystemTime,
     ) -> Result<Ticket, SourceError> {
         let payload = payload
             .map_err(|e| SourceError::new(format!("an event doesn't fit the out schema: {e}")))?;
-        out.send(payload).await
+        out.send(payload, since).await
     }
 
     /// Reads one file and sends its events.
@@ -603,10 +605,12 @@ impl Engine {
             settled: false,
         };
         let file = Some((entry, index));
+        // When reading the next event's part of the file began.
+        let mut since = SystemTime::now();
         match &self.settings.read {
             Read::Metadata => {
                 let ticket = self
-                    .send(out, self.event(run, file, "file", vec![]))
+                    .send(out, self.event(run, file, "file", vec![]), since)
                     .await?;
                 flight.push(ticket, 0, 0).await?;
             }
@@ -629,6 +633,7 @@ impl Engine {
                     .send(
                         out,
                         self.event(run, file, "file", vec![("content".into(), content)]),
+                        since,
                     )
                     .await?;
                 flight.push(ticket, 0, 0).await?;
@@ -681,9 +686,11 @@ impl Engine {
                                     ("line_number".into(), Value::U64(number)),
                                 ],
                             ),
+                            since,
                         )
                         .await?;
                     flight.push(ticket, position, number).await?;
+                    since = SystemTime::now();
                 }
                 flight.finish().await?;
                 // Lines go on as the file grows: noted where they stopped.
@@ -796,8 +803,9 @@ impl Engine {
                             }
                         }
                     };
-                    let ticket = self.send(out, payload).await?;
+                    let ticket = self.send(out, payload, since).await?;
                     flight.push(ticket, record_index + 1, 0).await?;
+                    since = SystemTime::now();
                 }
                 drop(rx);
                 let _ = reader.await;

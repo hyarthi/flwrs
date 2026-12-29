@@ -66,6 +66,8 @@ pub(crate) struct NodeSpec {
     pub replicated: bool,
     /// The scene's `defaults.blob_fallback`, else `[blobs] fallback`.
     pub blob_fallback: bool,
+    /// Records its spans (set by the director).
+    pub tracer: Option<Arc<crate::modules::telemetry::traces::NodeTracer>>,
 }
 
 #[derive(Debug, Clone)]
@@ -694,6 +696,7 @@ impl NodeSpec {
                 .as_ref()
                 .map(|s| s.kind_for(&config.launch_args)),
             slots: None,
+            tracer: None,
             filter_key: Default::default(),
             replicated: false,
             blob_fallback: scene_defaults
@@ -728,6 +731,7 @@ impl NodeSpec {
                 .flatten()
                 .map(Arc::new),
             slots: self.slots.clone(),
+            tracer: self.tracer.clone(),
             filter_key: self.filter_key.clone(),
             replicated: self.replicated,
             blob_fallback: self.blob_fallback,

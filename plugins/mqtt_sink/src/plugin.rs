@@ -9,6 +9,7 @@ use crate::topic::{check_topic, matches};
 use flwrs_plugin::plugin::blob::Blobs;
 use flwrs_plugin::plugin::core::{InboundEvent, InitializeRequest, SchemaDefinition};
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, SinkError};
+use flwrs_plugin::plugin::trace::{self, Span};
 use flwrs_plugin::schema::payload::{Field, FieldValue, PluginPayload, field_value};
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
 use flwrs_plugin::sink::plugin::Sink;
@@ -114,6 +115,33 @@ impl MqttSink {
         Ok(payload)
     }
 
+    /// Sends the trace on as the user property `traceparent` (MQTT 5 has
+    /// properties, 3.1.1 nowhere to put it), if the message still fits.
+    fn carry(&self, message: &mut Message, span: &Span) {
+        if self.settings.version != ProtocolVersion::V5 {
+            return;
+        }
+        let properties = &mut message.properties.user_properties;
+        let carried = properties.iter().position(|(k, _)| k == TRACEPARENT);
+        let Some(value) = span.traceparent_over(carried.map(|i| &*properties[i].1)) else {
+            return;
+        };
+        match carried {
+            Some(i) => properties[i].1 = value,
+            None => {
+                let property = (TRACEPARENT.to_string(), value);
+                let more = property.0.len() + property.1.len() + 5;
+                let size = message.payload.len()
+                    + message.topic.len()
+                    + properties_len(&message.properties)
+                    + 32;
+                if size + more <= self.settings.max_packet_bytes as usize {
+                    message.properties.user_properties.push(property);
+                }
+            }
+        }
+    }
+
     /// The message for an event, or why it can never be published.
     pub fn message(&self, payload: &PluginPayload) -> Result<Message, String> {
         let s = &self.settings;
@@ -215,6 +243,9 @@ impl MqttSink {
     }
 }
 
+/// The user property a trace goes on in (W3C Trace Context for MQTT).
+const TRACEPARENT: &str = "traceparent";
+
 fn properties_len(p: &Properties) -> usize {
     p.content_type.as_ref().map_or(0, |t| t.len() + 3)
         + p.response_topic.as_ref().map_or(0, |t| t.len() + 3)
@@ -258,21 +289,28 @@ impl Sink for MqttSink {
 
     async fn consume_event(&self, event: InboundEvent) -> Result<(), SinkError> {
         let payload = self.with_blob_read(event.payload).await?;
-        let message = self.message(&payload).map_err(SinkError::new)?;
+        let mut message = self.message(&payload).map_err(SinkError::new)?;
+        let mut span = trace::producer("publish")
+            .with("messaging.system", "mqtt")
+            .with("messaging.destination.name", &message.topic);
+        self.carry(&mut message, &span);
         let connection = self
             .connection
             .as_ref()
             .ok_or_else(|| SinkError::retryable("not connected yet"))?;
-        connection
-            .publish(message)
-            .await
-            .map_err(|Failure { message, retryable }| {
-                if retryable {
-                    SinkError::retryable(message)
-                } else {
-                    SinkError::new(message)
-                }
-            })
+        span.run(async {
+            connection
+                .publish(message)
+                .await
+                .map_err(|Failure { message, retryable }| {
+                    if retryable {
+                        SinkError::retryable(message)
+                    } else {
+                        SinkError::new(message)
+                    }
+                })
+        })
+        .await
     }
 }
 
@@ -318,6 +356,24 @@ mod tests {
     fn the_schema_file_is_valid() {
         let schema = flwrs_plugin::schema::rules::parse_json(IN_SCHEMA).unwrap();
         assert!(flwrs_plugin::schema::rules::check_well_formed(&schema).is_empty());
+    }
+
+    #[test]
+    fn a_recorded_trace_goes_on_in_a_user_property() {
+        let recorder = trace::Recorder::default();
+        let span = recorder.context().start(trace::SpanKind::Producer, "p");
+        let event = payload(vec![("payload", Value::String("hi".into()))]);
+        let carried = |s: &MqttSink, span: &Span| {
+            let mut m = s.message(&event).unwrap();
+            s.carry(&mut m, span);
+            m.properties.user_properties
+        };
+        let s = sink(&["--default-topic", "d"]);
+        let ours = ("traceparent".to_string(), span.traceparent().unwrap());
+        assert_eq!(carried(&s, &span), [ours]);
+        assert!(carried(&s, &trace::span("not recorded")).is_empty());
+        let old = sink(&["--default-topic", "d", "--protocol-version", "3.1.1"]);
+        assert!(carried(&old, &span).is_empty());
     }
 
     #[test]

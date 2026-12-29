@@ -7,6 +7,7 @@ use crate::settings::{Mode, Operation, Settings};
 use flwrs_codec::engine::Engine as Codec;
 use flwrs_codec::formats::Failure as CodecFailure;
 use flwrs_plugin::plugin::blob::Blobs;
+use flwrs_plugin::plugin::trace;
 use flwrs_plugin::schema::payload::{BlobRef, PluginPayload};
 use flwrs_plugin_kit::binary::BinaryError;
 use flwrs_plugin_kit::nats as kit;
@@ -27,6 +28,12 @@ pub struct Failure {
     pub message: String,
     /// Worth sending again later.
     pub retry: bool,
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
 }
 
 impl Failure {
@@ -246,6 +253,7 @@ impl Engine {
         if let Some(h) = event {
             headers_from(h, &mut headers).map_err(Failure::refused)?;
         }
+        request::carry(&mut headers, trace::current().as_ref());
         Ok(headers)
     }
 
@@ -254,6 +262,22 @@ impl Engine {
         let payload = self.encoded(payload)?;
         let mut f = fields_of(&payload).map_err(Failure::refused)?;
         self.read_blob(&mut f).await?;
+        // A request has a span of its own.
+        let name = match self.settings.mode {
+            Mode::Request => return self.send(event_id, f).await,
+            Mode::Kv => "kv",
+            Mode::Object => "put object",
+            Mode::Publish | Mode::Reply | Mode::Jetstream => "publish",
+        };
+        let mut span = trace::producer(name).with("messaging.system", "nats");
+        let to = f.subject.as_ref().or(self.settings.subject.as_ref());
+        if let Some(to) = to.or(self.settings.bucket.as_ref()) {
+            span.set("messaging.destination.name", to);
+        }
+        span.run(self.send(event_id, f)).await
+    }
+
+    async fn send(&self, event_id: &str, f: Fields) -> Result<(), Failure> {
         match self.settings.mode {
             Mode::Publish => {
                 let subject = self.subject(f.subject.clone())?;

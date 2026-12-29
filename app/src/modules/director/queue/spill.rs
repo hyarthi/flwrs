@@ -228,6 +228,7 @@ fn push_memory(
         _mark: queue.counters.tally.mark(&event),
         event,
         size,
+        hop: Default::default(),
         row: None,
         epoch,
         _hold: Hold::Soft(SoftShare {

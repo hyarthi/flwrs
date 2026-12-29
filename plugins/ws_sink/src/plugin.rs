@@ -7,6 +7,7 @@ use crate::json_path;
 use flwrs_plugin::plugin::blob::Blobs;
 use flwrs_plugin::plugin::core::{InboundEvent, InitializeRequest, SchemaDefinition};
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, SinkError};
+use flwrs_plugin::plugin::trace::{self, Span};
 use flwrs_plugin::schema::payload::field_value::Value as Pb;
 use flwrs_plugin::schema::payload::{FieldValue, PluginPayload};
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
@@ -94,6 +95,40 @@ impl WsSink {
             settings: Arc::new(settings),
             pool: None,
             blobs: Blobs::new(),
+        }
+    }
+
+    /// Puts a recorded trace's `traceparent` into the JSON at
+    /// `traceparent_path`, if set. A message it can't go into (not a JSON
+    /// object, too large with it) goes out as it is.
+    fn carry(&self, message: &mut Message, span: &Span) {
+        let Some(path) = self.settings.traceparent_path.as_ref() else {
+            return;
+        };
+        let data: &[u8] = match &*message {
+            Message::Text(t) => t.as_bytes(),
+            Message::Binary(b) => b,
+            _ => return,
+        };
+        if !span.is_recorded() {
+            return;
+        }
+        let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(data) else {
+            return;
+        };
+        let carried = json_path::get(&json, path).and_then(|v| v.as_str());
+        let Some(value) = span.traceparent_over(carried) else {
+            return;
+        };
+        if json_path::set(&mut json, path, value.into()).is_err() {
+            return;
+        }
+        let text = json.to_string();
+        if text.len() <= self.settings.max_message_bytes {
+            *message = match message {
+                Message::Binary(_) => Message::Binary(text.into_bytes().into()),
+                _ => Message::Text(text.into()),
+            };
         }
     }
 
@@ -241,14 +276,17 @@ impl Sink for WsSink {
                 retryable: e.retryable,
             })
         })?;
-        let outgoing = self.outgoing(&payload).map_err(SinkError::new)?;
+        let mut outgoing = self.outgoing(&payload).map_err(SinkError::new)?;
+        let mut span = trace::producer("send");
+        self.carry(&mut outgoing.message, &span);
         let pool = self
             .pool
             .as_ref()
             .ok_or_else(|| SinkError::retryable("not started yet"))?;
         let conn = pool.get(&outgoing.url).map_err(failure)?;
         let reply = self.settings.reply.as_ref().zip(outgoing.id);
-        conn.send(outgoing.message, reply).await.map_err(failure)
+        span.run(async { conn.send(outgoing.message, reply).await.map_err(failure) })
+            .await
     }
 }
 
@@ -298,6 +336,27 @@ mod tests {
     fn the_schema_file_is_valid() {
         let schema = flwrs_plugin::schema::rules::parse_json(IN_SCHEMA).unwrap();
         assert!(flwrs_plugin::schema::rules::check_well_formed(&schema).is_empty());
+    }
+
+    #[test]
+    fn a_recorded_trace_goes_into_the_json() {
+        let recorder = trace::Recorder::default();
+        let span = recorder.context().start(trace::SpanKind::Producer, "p");
+        let carried = |s: &WsSink, text: &str| {
+            let mut m = Message::Text(text.to_string().into());
+            s.carry(&mut m, &span);
+            m.into_text().unwrap().to_string()
+        };
+        let s = sink(&["--traceparent-path", "meta.trace"]);
+        let ours = span.traceparent().unwrap();
+        assert_eq!(
+            carried(&s, "{}"),
+            format!(r#"{{"meta":{{"trace":"{ours}"}}}}"#)
+        );
+        for untouched in ["plain text", "[1]"] {
+            assert_eq!(carried(&s, untouched), untouched);
+        }
+        assert_eq!(carried(&sink(&[]), "{}"), "{}");
     }
 
     #[test]

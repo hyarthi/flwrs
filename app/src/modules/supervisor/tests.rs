@@ -161,6 +161,7 @@ impl Env {
             flow: Default::default(),
             state: None,
             slots: None,
+            tracer: None,
             filter_key: Default::default(),
             replicated: false,
             blob_fallback: false,

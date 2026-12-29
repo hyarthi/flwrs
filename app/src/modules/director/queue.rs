@@ -20,6 +20,7 @@
 #[cfg(any(feature = "nats", feature = "kafka"))]
 mod broker;
 pub(crate) mod codec;
+pub(crate) mod dedup;
 mod durable;
 mod index;
 pub(crate) mod picks;
@@ -57,6 +58,7 @@ mod store_postgres;
 mod store_sqlite;
 pub(crate) mod tally;
 
+use crate::modules::telemetry::traces;
 pub(crate) use durable::DurableSettings;
 use durable::{DurableCore, Push};
 use index::DiskIndex;
@@ -284,6 +286,9 @@ impl DropReason {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pushed {
+    /// Not queued: an event with its idempotency key was (`runtime.dedup`).
+    /// The ticket, if any, is that one's.
+    Duplicate,
     Queued,
     Dropped(DropReason),
 }
@@ -324,6 +329,36 @@ pub(crate) struct Queued {
     _hold: Hold,
     /// Its share of its slot's count (`tally`): uncounted when dropped.
     _mark: Option<tally::Mark>,
+    /// A recorded event: where it is in its stay here.
+    hop: traces::Hop,
+}
+
+impl Queued {
+    /// It can't be delivered: why, for its span.
+    pub(crate) fn undeliverable(&mut self, why: &str) {
+        if self.event.sampled() {
+            self.hop.failed(why.to_string());
+        }
+    }
+}
+
+/// An event being written to its queue's store.
+pub(crate) struct Stored {
+    queue: Arc<NodeQueue>,
+    ticket: u64,
+    step: Option<traces::Step>,
+}
+
+impl Stored {
+    /// Waits until it's committed; `false` if it couldn't be
+    /// ([`NodeQueue::committed`]).
+    pub(crate) async fn wait(mut self) -> bool {
+        let ok = self.queue.committed(self.ticket).await;
+        if let Some(step) = self.step.as_mut().filter(|_| !ok) {
+            step.error = Some("couldn't store it".into());
+        }
+        ok
+    }
 }
 
 /// An event waiting to be written to the spool file.
@@ -377,6 +412,32 @@ pub(crate) struct QueueStats {
     pub nacked: u64,
     /// Given up on: out of attempts, or a NACK without retry.
     pub dead_lettered: u64,
+    /// Not queued: their idempotency key was seen before (`runtime.dedup`).
+    pub deduplicated: u64,
+}
+
+/// Tickets whose write failed: the last ones (a ticket may be asked for more
+/// than once, by an event's producer and by a duplicate's).
+#[derive(Default)]
+pub(super) struct FailedTickets(std::collections::BTreeSet<u64>);
+
+impl FailedTickets {
+    const KEPT: usize = 65_536;
+
+    pub(super) fn insert(&mut self, ticket: u64) {
+        self.0.insert(ticket);
+        if self.0.len() > Self::KEPT {
+            self.0.pop_first();
+        }
+    }
+
+    pub(super) fn extend(&mut self, tickets: impl IntoIterator<Item = u64>) {
+        tickets.into_iter().for_each(|t| self.insert(t));
+    }
+
+    pub(super) fn contains(&self, ticket: u64) -> bool {
+        self.0.contains(&ticket)
+    }
 }
 
 /// A queue's totals since it started: one set per queue, whatever its kind.
@@ -420,6 +481,29 @@ pub(super) struct Counters {
     pub(super) redelivered: AtomicU64,
     pub(super) nacked: AtomicU64,
     pub(super) dead_lettered: AtomicU64,
+    /// Not queued: their key was seen (`dedup`).
+    deduplicated: AtomicU64,
+    /// The node, for its events' spans.
+    tracer: parking_lot::RwLock<Option<Arc<traces::NodeTracer>>>,
+}
+
+impl Counters {
+    /// The queue is done with an event: its span, if its trace is recorded.
+    fn finish_span(&self, item: &mut Queued, error: Option<String>) {
+        let Some(meta) = item.event.metadata.as_ref().filter(|m| m.sampled) else {
+            return;
+        };
+        if let Some(tracer) = self.tracer.read().clone() {
+            tracer.finish(meta, item.event.attempt, item.size, error);
+        }
+    }
+
+    /// Evicted events' spans.
+    pub(super) fn evicted_spans(&self, evicted: &mut [Queued]) {
+        for item in evicted {
+            self.finish_span(item, Some("evicted by a newer event (drop_oldest)".into()));
+        }
+    }
 }
 
 #[derive(Default)]
@@ -551,6 +635,8 @@ pub(crate) struct NodeQueue {
     durable: Option<Arc<DurableCore>>,
     /// Shared queues: the store-backed core every operation goes to.
     pull: Option<Arc<PullCore>>,
+    /// Events with a key seen before aren't queued.
+    dedup: Mutex<Option<Arc<dedup::Dedup>>>,
 }
 
 /// Where a queue keeps its events.
@@ -589,6 +675,7 @@ impl NodeQueue {
             task: Mutex::new(None),
             durable: Some(core),
             pull: None,
+            dedup: Mutex::new(None),
         })
     }
 
@@ -613,6 +700,7 @@ impl NodeQueue {
             counters,
             task: Mutex::new(None),
             durable: None,
+            dedup: Mutex::new(None),
             pull: Some(core),
         })
     }
@@ -674,6 +762,7 @@ impl NodeQueue {
             task: Mutex::new(None),
             durable: None,
             pull: None,
+            dedup: Mutex::new(None),
         });
         if spilling {
             let task = tokio::spawn(spill::run(queue.clone()));
@@ -755,6 +844,55 @@ impl NodeQueue {
         self.push_tracked(event, size).await.0
     }
 
+    /// Sets, changes or ends the dedup of what's pushed. Keys seen are kept
+    /// unless the key or their store changed.
+    pub(crate) fn set_dedup(&self, settings: Option<dedup::DedupSettings>) {
+        let mut current = self.dedup.lock();
+        if let (Some(d), Some(new)) = (&*current, &settings)
+            && d.reconfigure(new)
+        {
+            return;
+        }
+        let old = std::mem::replace(&mut *current, settings.map(dedup::Dedup::new));
+        drop(current);
+        if let Some(old) = old {
+            tokio::spawn(async move { old.finish().await });
+        }
+    }
+
+    /// [`NodeQueue::push_tracked`], with what to wait on
+    /// ([`Stored::wait`]) in place of the ticket.
+    pub(crate) async fn push_stored(
+        self: &Arc<Self>,
+        event: DataEvent,
+        size: usize,
+    ) -> (Pushed, Option<Stored>) {
+        let step = match self.pull.is_some() || self.durable.is_some() {
+            true => self.step(&event, "store").map(|mut step| {
+                step.set("queue.type", traces::Attr::Text(self.kind_name().into()));
+                step
+            }),
+            false => None,
+        };
+        let (pushed, ticket) = self.push_tracked(event, size).await;
+        let step = match (pushed, step) {
+            (Pushed::Queued, step) => step,
+            // Not written: a drop has a span of its own.
+            (_, step) => {
+                if let Some(step) = step {
+                    step.discard();
+                }
+                None
+            }
+        };
+        let stored = ticket.map(|ticket| Stored {
+            queue: self.clone(),
+            ticket,
+            step,
+        });
+        (pushed, stored)
+    }
+
     /// [`NodeQueue::push`]; for a durable queue, also the ticket to wait on
     /// ([`NodeQueue::committed`]) before the event counts as stored.
     pub(crate) async fn push_tracked(
@@ -762,6 +900,29 @@ impl NodeQueue {
         event: DataEvent,
         size: usize,
     ) -> (Pushed, Option<u64>) {
+        let dedup = self.dedup.lock().clone();
+        let Some(dedup) = dedup else {
+            return self.push_event(event, size).await;
+        };
+        match dedup.check(&event).await {
+            dedup::Checked::Duplicate(ticket) => {
+                self.counters.deduplicated.fetch_add(1, Ordering::Relaxed);
+                if event.blob {
+                    crate::modules::blobs::release(&event);
+                }
+                (Pushed::Duplicate, ticket)
+            }
+            dedup::Checked::New(claim) => {
+                let (pushed, ticket) = self.push_event(event, size).await;
+                if let (Some(claim), Pushed::Queued) = (claim, &pushed) {
+                    claim.pushed(ticket);
+                }
+                (pushed, ticket)
+            }
+        }
+    }
+
+    async fn push_event(&self, event: DataEvent, size: usize) -> (Pushed, Option<u64>) {
         let started = Instant::now();
         let settings = self.settings();
         let when_full = settings.when_full;
@@ -773,6 +934,7 @@ impl NodeQueue {
                         || size > self.budget.total
                         || self.too_large_for_store(&event)) =>
             {
+                let _step = self.step(&event, "store blob");
                 match crate::modules::blobs::to_blob(event).await {
                     Ok(event) => {
                         let size = event.size();
@@ -863,7 +1025,7 @@ impl NodeQueue {
             crate::modules::blobs::release(event);
         }
         let counter = match result {
-            Pushed::Queued => &self.counters.queued,
+            Pushed::Queued | Pushed::Duplicate => &self.counters.queued,
             Pushed::Dropped(DropReason::Oversized | DropReason::TooLargeForStore) => {
                 &self.counters.dropped_oversized
             }
@@ -899,6 +1061,14 @@ impl NodeQueue {
     /// Waits until a durable push's event is committed to disk. `false` if
     /// writing it failed (or the queue closed first).
     pub(crate) async fn committed(&self, ticket: u64) -> bool {
+        let ok = self.stored(ticket).await;
+        if let Some(dedup) = &*self.dedup.lock() {
+            dedup.committed(ticket, ok);
+        }
+        ok
+    }
+
+    async fn stored(&self, ticket: u64) -> bool {
         if let Some(core) = &self.pull {
             return core.committed(ticket).await;
         }
@@ -939,6 +1109,7 @@ impl NodeQueue {
                 event,
                 size,
                 row: None,
+                hop: Default::default(),
                 epoch: 0,
                 _hold: Hold::Budget(permit),
             });
@@ -1025,6 +1196,7 @@ impl NodeQueue {
             };
             evicted = evict_oldest(&mut state.items, plan, &self.counters.evicted);
             release_blobs(evicted.iter().map(|q| &q.event));
+            self.counters.evicted_spans(&mut evicted);
             state.bytes -= plan.bytes as usize;
             for old in &mut evicted {
                 if let Hold::Budget(p) = std::mem::replace(&mut old._hold, Hold::None) {
@@ -1042,6 +1214,7 @@ impl NodeQueue {
                 event,
                 size,
                 row: None,
+                hop: Default::default(),
                 epoch,
                 _hold: Hold::Budget(mine),
             });
@@ -1094,6 +1267,7 @@ impl NodeQueue {
                             event,
                             size,
                             row: None,
+                            hop: Default::default(),
                             epoch,
                             _hold: hold,
                         });
@@ -1164,6 +1338,7 @@ impl NodeQueue {
                             _evicted =
                                 evict_oldest(&mut state.items, memory, &self.counters.evicted);
                             release_blobs(_evicted.iter().map(|q: &Queued| &q.event));
+                            self.counters.evicted_spans(&mut _evicted);
                             state.bytes -= memory.bytes as usize;
                             let rows = state.disk_index.drain_front(on_disk.events);
                             self.counters
@@ -1275,6 +1450,20 @@ impl NodeQueue {
                 || state.bytes as f64 <= spec.memory_max_bytes as f64 * spec.refill_watermark)
     }
 
+    /// The node whose events these are, for their spans.
+    pub(crate) fn trace_as(&self, tracer: Arc<traces::NodeTracer>) {
+        *self.counters.tracer.write() = Some(tracer);
+    }
+
+    /// Makes a copy of an event of this queue one its node hands on.
+    pub(crate) fn hand_on(&self, event: &mut DataEvent) {
+        if let Some(meta) = event.metadata.as_mut().filter(|m| m.sampled)
+            && let Some(tracer) = self.counters.tracer.read().as_ref()
+        {
+            tracer.hand_on(meta);
+        }
+    }
+
     /// Puts an event back at the front (it couldn't be delivered), ignoring
     /// the limits: it was already counted against them.
     pub(crate) fn requeue(&self, item: Queued) {
@@ -1296,9 +1485,52 @@ impl NodeQueue {
         self.pushed.notify_waiters();
     }
 
+    /// A recorded event went to the plugin.
+    pub(crate) fn trace_sent(&self, item: &mut Queued) {
+        if let Some((tracer, meta)) = self.traced(&item.event) {
+            tracer.sent(meta, &mut item.hop, self.kind_name());
+        }
+    }
+
+    /// Its delivery ended: the plugin took it, or why it's back.
+    pub(crate) fn trace_answered(&self, item: &mut Queued, error: Option<&str>) {
+        if let Some((tracer, meta)) = self.traced(&item.event) {
+            tracer.answered(meta, item.event.attempt, &mut item.hop, error);
+        }
+    }
+
+    /// Starts timing a request to a store about a recorded event.
+    pub(crate) fn step(&self, event: &DataEvent, what: &'static str) -> Option<traces::Step> {
+        let (tracer, meta) = self.traced(event)?;
+        tracer.step_within(meta, traces::SpanKind::Client, what)
+    }
+
+    /// The node's tracer, for a recorded event.
+    fn traced<'e>(
+        &self,
+        event: &'e DataEvent,
+    ) -> Option<(
+        Arc<traces::NodeTracer>,
+        &'e flwrs_plugin::schema::protocol::EventMetadata,
+    )> {
+        let meta = event.metadata.as_ref().filter(|m| m.sampled)?;
+        Some((self.counters.tracer.read().clone()?, meta))
+    }
+
+    fn kind_name(&self) -> &'static str {
+        match (&self.pull, &self.durable, &self.spill) {
+            (Some(_), _, _) => "shared",
+            (_, Some(_), _) => "durable",
+            (_, _, Some(_)) => "spill",
+            _ => "memory",
+        }
+    }
+
     /// The plugin has the event (acked it, or it was sent to a plugin
     /// without ACKS). Dropping `item` releases what it holds.
-    pub(crate) fn delivered(&self, item: Queued) {
+    pub(crate) fn delivered(&self, mut item: Queued) {
+        self.trace_answered(&mut item, None);
+        self.counters.finish_span(&mut item, None);
         let item_size = item.size;
         crate::modules::blobs::release(&item.event);
         if let Some(core) = &self.pull {
@@ -1325,7 +1557,11 @@ impl NodeQueue {
         self.counters.nacked.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn dead_letter(&self, item: Queued) {
+    pub(crate) fn dead_letter(&self, mut item: Queued) {
+        if item.event.sampled() {
+            let error = format!("given up: {}", item.hop.why());
+            self.counters.finish_span(&mut item, Some(error));
+        }
         crate::modules::blobs::release(&item.event);
         if let Some(core) = &self.pull {
             core.remove(item);
@@ -1340,6 +1576,15 @@ impl NodeQueue {
     /// events in flight with the plugin, which won't come back (see
     /// [`Queued`]). Returns how many went.
     pub(crate) async fn purge(&self) -> u64 {
+        let purged = self.purge_events().await;
+        let dedup = self.dedup.lock().clone();
+        if let Some(dedup) = dedup {
+            dedup.clear().await;
+        }
+        purged
+    }
+
+    async fn purge_events(&self) -> u64 {
         self.counters.tally.reset();
         if let Some(core) = &self.pull {
             return core.purge().await;
@@ -1410,6 +1655,14 @@ impl NodeQueue {
     /// file. A durable queue keeps its file (for the next start) unless
     /// `remove` (its node is gone).
     pub(crate) async fn finish(&self, remove: bool) {
+        self.finish_events(remove).await;
+        let dedup = self.dedup.lock().take();
+        if let Some(dedup) = dedup {
+            dedup.finish().await;
+        }
+    }
+
+    async fn finish_events(&self, remove: bool) {
         if let Some(core) = &self.pull {
             // Never dropped here: other instances' replicas share it, and a
             // node leaving this instance's plan may only have moved.
@@ -1437,6 +1690,7 @@ impl NodeQueue {
             delivered: c.delivered.load(Ordering::Relaxed),
             delivered_bytes: c.delivered_bytes.load(Ordering::Relaxed),
             dropped_oversized: c.dropped_oversized.load(Ordering::Relaxed),
+            deduplicated: c.deduplicated.load(Ordering::Relaxed),
             dropped_full: c.dropped_full.load(Ordering::Relaxed),
             dropped_timeout: c.dropped_timeout.load(Ordering::Relaxed),
             dropped_budget: c.dropped_budget.load(Ordering::Relaxed),

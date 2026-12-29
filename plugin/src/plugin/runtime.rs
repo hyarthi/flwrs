@@ -177,6 +177,7 @@ pub(crate) async fn finish(
         eprintln!("{msg}");
     }
     log::info!("Plugin shutdown: {plugin_id}");
+    client.tracing().flush(client, LOG_FLUSH_TIMEOUT).await;
     logger::flush(LOG_FLUSH_TIMEOUT).await;
     let _ = client
         .send(&exit_message(&shutdown), Stage::Initializing)

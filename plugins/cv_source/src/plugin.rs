@@ -11,6 +11,7 @@ use flwrs_plugin::plugin::core::Unconfirmed;
 use flwrs_plugin::plugin::core::{InitializeRequest, SchemaDefinition};
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, SourceError};
 use flwrs_plugin::plugin::live::LiveFeedPublisher;
+use flwrs_plugin::plugin::trace::SpanKind;
 use flwrs_plugin::schema::payload::{PluginPayload, SchemaDefinition as OutSchema};
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
 use flwrs_plugin::source::local_sink::LocalSink;
@@ -19,7 +20,7 @@ use flwrs_types::value::coerce_payload;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// How often the frame counters are logged.
 const STATS_EVERY: Duration = Duration::from_secs(30);
@@ -34,7 +35,7 @@ pub(crate) struct VisionSource {
     pub warnings: Vec<String>,
     pub sink: Option<LocalSink>,
     /// Kept across reconnects: what wasn't confirmed goes out again.
-    pub outbox: Arc<Outbox<PluginPayload>>,
+    pub outbox: Arc<Outbox<Sent>>,
     pub emitter: Arc<Mutex<Emitter>>,
     /// The live view, when the `live` setting turns any of it on.
     pub live: Option<(LiveFeedPublisher, Arc<Mutex<Live<LiveFeedPublisher>>>)>,
@@ -127,13 +128,49 @@ impl Source for VisionSource {
     }
 }
 
+/// An event waiting to go, with how its frame was worked on.
+pub type Sent = (PluginPayload, Arc<Seen>);
+
+/// A frame's time in the graph, for its events' traces.
+pub struct Seen {
+    seq: u64,
+    /// Captured, and done with.
+    from: SystemTime,
+    until: SystemTime,
+    /// Each model's run, in milliseconds.
+    models: Vec<(String, f64)>,
+}
+
+impl Seen {
+    /// Starts an event's trace with the work on its frame.
+    fn trace(&self, sink: &LocalSink) -> LocalSink {
+        let mut span = sink
+            .begin(SpanKind::Internal, "frame", None)
+            .since(self.from)
+            .until(self.until)
+            .with("frame.seq", self.seq);
+        if span.is_recorded() {
+            for (id, ms) in &self.models {
+                span.set(&format!("model.{id}.ms"), *ms);
+            }
+        }
+        sink.under(&span)
+    }
+}
+
 /// Sends what the outbox holds. A rule event is sent until the hub takes it
 /// or refuses it for good; cancelling this (a disconnect) loses none of them.
-async fn deliver(sink: &LocalSink, outbox: &Outbox<PluginPayload>) -> Result<(), SourceError> {
+async fn deliver(sink: &LocalSink, outbox: &Outbox<Sent>) -> Result<(), SourceError> {
     loop {
         match outbox.next().await {
-            Outgoing::Frame(payload) => sink.emit(payload).await?,
-            Outgoing::Event(payload) => match sink.emit_tracked(payload).await?.confirmed().await {
+            Outgoing::Frame((payload, seen)) => seen.trace(sink).emit(payload).await?,
+            Outgoing::Event((payload, seen)) => match seen
+                .trace(sink)
+                .emit_tracked(payload)
+                .await?
+                .confirmed()
+                .await
+            {
                 Ok(()) => outbox.event_done(),
                 Err(Unconfirmed::Refused {
                     reason,
@@ -157,7 +194,7 @@ async fn deliver(sink: &LocalSink, outbox: &Outbox<PluginPayload>) -> Result<(),
 struct FrameJob {
     plan: Arc<Mutex<Plan>>,
     emitter: Arc<Mutex<Emitter>>,
-    outbox: Arc<Outbox<PluginPayload>>,
+    outbox: Arc<Outbox<Sent>>,
     schema: OutSchema,
     live: Option<Arc<Mutex<Live<LiveFeedPublisher>>>>,
     stop: Arc<AtomicBool>,
@@ -197,8 +234,22 @@ fn read_frames(open: Opener, job: &FrameJob) -> Result<(), String> {
                     width: frame.width(),
                     height: frame.height(),
                 };
+                let seen = Arc::new(Seen {
+                    seq: info.seq,
+                    from: info.capture_time,
+                    until: SystemTime::now(),
+                    models: tick
+                        .timing
+                        .iter()
+                        .filter(|(_, t)| t.runs > 0)
+                        .map(|(id, t)| {
+                            let time = t.time.pre + t.time.infer + t.time.decode;
+                            (id.clone(), time.as_secs_f64() * 1000.0)
+                        })
+                        .collect(),
+                });
                 for emission in emitter.on_tick(&tick, &info, time) {
-                    send(&job.outbox, &job.schema, emission);
+                    send(&job.outbox, &job.schema, emission, &seen);
                 }
                 if let Some(live) = &mut live {
                     let time = TickTime {
@@ -238,15 +289,15 @@ fn read_frames(open: Opener, job: &FrameJob) -> Result<(), String> {
 }
 
 /// Shapes a value to the node's schema and queues it.
-fn send(outbox: &Outbox<PluginPayload>, schema: &OutSchema, emission: Emission) {
+fn send(outbox: &Outbox<Sent>, schema: &OutSchema, emission: Emission, seen: &Arc<Seen>) {
     let (value, is_event) = match emission {
         Emission::Event(v) => (v, true),
         Emission::Frame(v) => (v, false),
     };
     let payload = coerce_payload(value, schema).and_then(|v| v.into_payload());
     match payload {
-        Ok(p) if is_event => outbox.push_event(p),
-        Ok(p) => outbox.push_frame(p),
+        Ok(p) if is_event => outbox.push_event((p, seen.clone())),
+        Ok(p) => outbox.push_frame((p, seen.clone())),
         Err(e) => log::warn!("An event doesn't fit the node's schema: {e}"),
     }
 }

@@ -41,6 +41,7 @@ impl Sink for SqlSink {
         let (done, outcome) = oneshot::channel();
         let job = Job {
             payload: Value::from_payload(&event.payload),
+            trace: event.trace().cloned(),
             meta: event.metadata,
             done,
         };

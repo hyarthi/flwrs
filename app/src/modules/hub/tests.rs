@@ -72,6 +72,7 @@ pub(super) fn expected(node_id: &str, plugin_type: PluginType) -> ExpectedNode {
         },
         state: None,
         slots: None,
+        tracer: None,
         filter_key: Default::default(),
         replicated: false,
         blob_fallback: false,
@@ -826,6 +827,51 @@ async fn source_events_reach_the_link_and_oversized_ones_are_nacked() {
     ));
 }
 
+/// A plugin's `traceparent` becomes its new trace's id and parent; one that
+/// can't be read is ignored.
+#[tokio::test]
+async fn a_callers_trace_goes_on() {
+    crate::modules::telemetry::traces::testing::install();
+    let hub = start_hub(config()).await;
+    let mut link = hub.hub.expect(expected("src", PluginType::Source));
+    let (mut plugin, _, _) = connected(
+        &hub.hub,
+        &mut link,
+        init(PbPluginType::Source, "src", TOKEN),
+    )
+    .await;
+    let body = Event {
+        payload: Some(text_payload("x")),
+    }
+    .encode_to_vec();
+    for (seq, traceparent) in [
+        (1, "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"),
+        (2, "nonsense"),
+    ] {
+        let header = FrameHeader {
+            code: MsgCode::Event as i32,
+            seq,
+            traceparent: traceparent.into(),
+            ..Default::default()
+        };
+        plugin.send_raw(&header, &body).await;
+        let HubEvent::Event { event, .. } = next(&mut link).await else {
+            panic!("expected an event");
+        };
+        if seq == 2 {
+            assert_eq!(event.metadata, None);
+            continue;
+        }
+        let meta = event.metadata.unwrap();
+        let trace = ulid::Ulid::from_string(&meta.trace_id).unwrap();
+        assert_eq!(trace.0, 0x0af7651916cd43dd8448eb211c80319c);
+        assert_eq!(
+            (meta.parent_span_id, meta.sampled, meta.hops),
+            (0xb7ad6b7169203331, true, 0)
+        );
+    }
+}
+
 #[tokio::test]
 async fn credits_are_enforced_and_returned() {
     let hub = start_hub(config()).await;
@@ -1562,6 +1608,9 @@ async fn sdk_plugin_round_trip_reconnect_and_shutdown() {
         create_time: None,
         partition_key: b"k".to_vec(),
         partition_hash: Some(7),
+        sampled: true,
+        parent_span_id: 5,
+        enqueue_time: Some(crate::modules::director::running::now()),
     };
     let sender = link.sender();
     sender

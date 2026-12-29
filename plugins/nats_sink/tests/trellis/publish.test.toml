@@ -3,6 +3,7 @@
 # (refused for good).
 name = "publishes core messages"
 launch_args = "publish.json"
+trace = true
 
 [[steps]]
 send = "payloads/default.json"

@@ -72,6 +72,8 @@ Everything else is refused when the node is saved, naming its place in the docum
 
 Ignored, with a warning: webhooks and callbacks (requests the API would send), security requirements (the node's `auth` applies), `servers` paths (use `base_path`), cookie parameters.
 
+A request's W3C `traceparent` header goes along with its event, so a server that traces events ([`[telemetry.traces]`](../../docs/configuration.md#telemetrytraces)) continues the caller's trace.
+
 ## Delivery and backpressure
 
 - `confirmed` (default): 2xx after the hub took the event (for a durable queue: committed). A client that retries 5xx and timeouts gets at-least-once delivery; duplicates are possible (a retry after a lost answer).

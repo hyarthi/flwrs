@@ -136,6 +136,7 @@ mod package_tests {
             "message_type": "binary",
             "ack": "reply",
             "request_id_path": "meta.id",
+            "traceparent_path": "meta.traceparent",
             "reply_id_path": "id",
             "reply_error_path": "error",
             "reply_timeout_ms": 500,

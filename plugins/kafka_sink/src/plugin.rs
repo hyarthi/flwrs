@@ -11,6 +11,7 @@ use flwrs_codec::engine::Engine;
 use flwrs_plugin::plugin::blob::Blobs;
 use flwrs_plugin::plugin::core::{InboundEvent, InitializeRequest};
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, SinkError};
+use flwrs_plugin::plugin::trace::{self, Span};
 use flwrs_plugin::schema::payload::SchemaDefinition;
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
 use flwrs_plugin::sink::plugin::Sink;
@@ -148,21 +149,47 @@ impl Sink for KafkaSink {
             return Ok(());
         };
         let payload = with_value_read(payload, &self.blobs).await?;
-        let record = record_of(&payload, &self.settings).map_err(SinkError::new)?;
+        let mut record = record_of(&payload, &self.settings).map_err(SinkError::new)?;
+        let mut span = trace::producer("publish")
+            .with("messaging.system", "kafka")
+            .with("messaging.destination.name", record.topic.to_string());
+        carry(&mut record, &span);
         let writer = self
             .writer
             .as_ref()
             .ok_or_else(|| SinkError::retryable("not initialized"))?;
-        writer
-            .write(record)
-            .await
-            .map_err(|Failure { message, retry }| {
-                if retry {
-                    SinkError::retryable(message)
-                } else {
-                    SinkError::new(message)
-                }
-            })
+        span.run(async {
+            writer
+                .write(record)
+                .await
+                .map_err(|Failure { message, retry }| {
+                    if retry {
+                        SinkError::retryable(message)
+                    } else {
+                        SinkError::new(message)
+                    }
+                })
+        })
+        .await
+    }
+}
+
+/// Sends a recorded trace on in the record's `traceparent` header.
+fn carry(record: &mut flwrs_plugin_kit::kafka::krafka::Record, span: &Span) {
+    use flwrs_plugin_kit::kafka::krafka::Headers;
+    const TRACEPARENT: &str = "traceparent";
+    let carried = record
+        .headers
+        .iter()
+        .find(|(k, _)| *k == TRACEPARENT)
+        .and_then(|(_, v)| std::str::from_utf8(v.as_ref()?).ok());
+    if let Some(value) = span.traceparent_over(carried) {
+        let mut headers = Headers::with_capacity(record.headers.len() + 1);
+        for (key, value) in record.headers.iter().filter(|(k, _)| *k != TRACEPARENT) {
+            headers.append(key.to_string(), value.cloned());
+        }
+        headers.append(TRACEPARENT, Some(value.into_bytes().into()));
+        record.headers = headers;
     }
 }
 

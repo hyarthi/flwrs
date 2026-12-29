@@ -57,6 +57,10 @@ A redelivered event sends its request again: the service sees it twice.
 The transform runs on every instance of a spread scene: each sends the requests of
 the events it gets.
 
+## Tracing
+
+When the server records the event's trace ([`[telemetry.traces]`](../../docs/configuration.md#telemetrytraces)), the request carries it on in a header named `traceparent` (W3C Trace Context), and the trace shows how long the reply took. A `traceparent` the event itself brings stays, unless it's of the same trace.
+
 ## Pre-flight check
 
 Before a node starts, its configurator checks that the settings still give the

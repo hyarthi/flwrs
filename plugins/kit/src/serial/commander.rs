@@ -16,6 +16,7 @@ use super::encode::{Encoded, encode};
 use super::link::{ExchangeError, Exchanged, Link, Redeliveries};
 use super::packet::Packet;
 use flwrs_plugin::plugin::core::InboundEvent;
+use flwrs_plugin::plugin::trace::{self, SpanKind};
 use parking_lot::Mutex;
 use std::sync::Arc;
 
@@ -49,6 +50,12 @@ pub enum Done {
 pub struct Failure {
     pub message: String,
     pub retry: bool,
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
 }
 
 impl Commander {
@@ -100,7 +107,16 @@ impl Commander {
             );
             return Ok(Done::Skipped);
         }
-        match self.link.exchange(&command) {
+        let name = command.event.name.as_deref().unwrap_or("raw command");
+        // By the event's own context: this may be a blocking thread.
+        let mut span = trace::start_in(event.trace(), SpanKind::Client, "exchange")
+            .with("serial.command", name);
+        let exchanged = self.link.exchange(&command);
+        if let Err(e) = &exchanged {
+            span.fail(e);
+        }
+        span.end();
+        match exchanged {
             Ok(exchanged) => Ok(Done::Exchanged {
                 command: Box::new(command),
                 exchanged,

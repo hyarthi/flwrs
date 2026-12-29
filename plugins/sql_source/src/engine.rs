@@ -33,7 +33,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// How often confirmed progress is noted during a run.
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(1);
@@ -46,10 +46,12 @@ pub type Ticket = Pin<Box<dyn Future<Output = Result<(), Unconfirmed>> + Send>>;
 /// Where events go (the hub, through the SDK's `LocalSink`; tests: a list).
 pub trait Output: Sync {
     /// Sends the event (waiting for credit); the ticket resolves with the
-    /// hub's answer.
+    /// hub's answer. `queried`: when the query that found it started and
+    /// ended.
     fn send(
         &self,
         payload: PluginPayload,
+        queried: (SystemTime, SystemTime),
     ) -> impl Future<Output = Result<Ticket, SourceError>> + Send;
 }
 
@@ -383,6 +385,7 @@ impl Engine {
         };
         let params =
             bind::values(&plan.refs, &Value::Null, None, &cursor).map_err(SourceError::new)?;
+        let started = SystemTime::now();
         let rows = self
             .db
             .query(&plan.sql, &plan.columns, params)
@@ -396,6 +399,7 @@ impl Engine {
             seen: vec![],
             saved: Instant::now(),
         };
+        let queried = (started, SystemTime::now());
         let mut sent = 0;
         let read = rows.len();
         for raw in rows {
@@ -447,7 +451,7 @@ impl Engine {
                     Mark::Seen(slot, key, hash)
                 }
             };
-            let ticket = out.send(payload).await?;
+            let ticket = out.send(payload, queried).await?;
             sent += 1;
             flight.queue.push_back((ticket, mark));
             while flight.queue.len() > self.settings.max_in_flight {

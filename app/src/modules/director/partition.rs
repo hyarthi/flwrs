@@ -686,7 +686,7 @@ impl Answer {
 )]
 pub(crate) struct Pushing {
     answer: Answer,
-    tickets: Vec<(Arc<NodeQueue>, u64)>,
+    tickets: Vec<super::queue::Stored>,
 }
 
 #[cfg_attr(
@@ -700,8 +700,8 @@ impl Pushing {
     /// The answer, once every durable target has committed.
     pub(crate) async fn settle(self) -> Answer {
         let mut stored = true;
-        for (queue, ticket) in self.tickets {
-            stored &= queue.committed(ticket).await;
+        for ticket in self.tickets {
+            stored &= ticket.wait().await;
         }
         match (self.answer, stored) {
             (Answer::Accepted | Answer::Dropped { .. }, false) => Answer::Rejected {
@@ -755,12 +755,25 @@ pub(crate) async fn accept(scene_id: &str, slot: u32, parts: Vec<Part>) -> Pushi
             .catchers
             .wants(FailureKind::Dropped, &part.from_node)
             .then(|| part.event.clone());
-        let (pushed, ticket) = queue.push_tracked(part.event, part.size).await;
-        if let Some(ticket) = ticket {
-            tickets.push((queue.clone(), ticket));
-        }
+        let twin = ingress
+            .catchers
+            .wants(FailureKind::Duplicate, &part.from_node)
+            .then(|| part.event.clone());
+        let (pushed, stored) = queue.push_stored(part.event, part.size).await;
+        tickets.extend(stored);
         match pushed {
             Pushed::Queued => {}
+            Pushed::Duplicate => {
+                if let Some(event) = twin {
+                    ingress.catchers.report(Failure::duplicate(
+                        &part.from_node,
+                        &part.from_plugin,
+                        &part.edge_id,
+                        &part.node_id,
+                        event,
+                    ));
+                }
+            }
             Pushed::Dropped(DropReason::Closed) => return not_here,
             Pushed::Dropped(reason) => {
                 if let Some(event) = kept {

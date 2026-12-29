@@ -1,8 +1,10 @@
 # How http_sink answers the hub, by HTTP outcome. `${mock}` is the port of the
 # mock server tests/trellis.rs starts.
 name = "acks by HTTP outcome"
+trace = true
 
 [[steps]]
+expect_spans = ["handle"]
 send = "payloads/ok.json"
 expect_ack = "ack"
 

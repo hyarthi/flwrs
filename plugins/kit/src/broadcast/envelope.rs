@@ -23,6 +23,9 @@ pub fn envelope(s: &Stored) -> Value {
     if let Some(ct) = &s.message.content_type {
         v["content_type"] = ct.clone().into();
     }
+    if let Some(t) = &s.message.traceparent {
+        v["traceparent"] = t.clone().into();
+    }
     if base64 {
         v["encoding"] = "base64".into();
     }

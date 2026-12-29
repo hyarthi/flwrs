@@ -6,6 +6,8 @@
 //!   (protobuf); needs the `otel` feature (on by default).
 //! - `[[telemetry.file]]`: local time-partitioned files, one entry per
 //!   format; needs the `telemetry-file` feature (on by default).
+//! - `[telemetry.traces]`: the hub's spans of events' ways ([`traces`]), to
+//!   an OpenTelemetry collector; needs the `otel` feature.
 //!
 //! No sink configured: nothing runs.
 
@@ -14,7 +16,10 @@ pub(crate) mod config;
 pub(crate) mod file;
 #[cfg(feature = "otel")]
 pub(crate) mod otlp;
+#[cfg(feature = "otel")]
+pub(crate) mod otlp_traces;
 pub(crate) mod samples;
+pub(crate) mod traces;
 
 use async_trait::async_trait;
 use config::TelemetryConfig;
@@ -33,6 +38,21 @@ static SERVICE: OnceLock<Service> = OnceLock::new();
 #[cfg_attr(not(feature = "cluster"), allow(dead_code, reason = "cluster mode"))]
 pub(crate) fn configured() -> bool {
     TelemetryConfig::read() != TelemetryConfig::default()
+}
+
+/// Turns tracing on if `[telemetry.traces]` is there (before any scene runs).
+pub(crate) fn init() {
+    let config = TelemetryConfig::read();
+    let Some(traces) = config.traces(|var| std::env::var(var).ok()) else {
+        return;
+    };
+    if cfg!(feature = "otel") {
+        self::traces::init(traces.sample_rate, traces.continue_traces);
+    } else {
+        log::warn!(
+            "Telemetry: [telemetry.traces] is set, but this server was built without the otel feature; not tracing"
+        );
+    }
 }
 
 /// The telemetry service, if any sink is configured.
@@ -109,6 +129,13 @@ impl registry::Service for Service {
                     "Telemetry: [telemetry.otlp] is set, but this server was built without the otel feature; not exporting"
                 );
             }
+        }
+        #[cfg(feature = "otel")]
+        if let (Some(config), Some(finished)) = (
+            self.config.traces(|var| std::env::var(var).ok()),
+            traces::finished(),
+        ) {
+            sinks.spawn(otlp_traces::run(config, finished, shutdown.clone()));
         }
         sinks.join_all().await;
         shutdown.cancelled().await;

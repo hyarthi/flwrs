@@ -1,8 +1,10 @@
 # Files under `${dir}` (made by tests/trellis.rs, which checks them).
 name = "write, copy, read, move and list, per event"
 launch_args = "ops.json"
+trace = true
 
 [[steps]]
+expect_spans = ["handle", "write", "copy", "read", "move", "list"]
 send = "payloads/a.json"
 expect_ack = "ack"
 expect_outputs = [{ payload = "expected/a.json", match = "subset" }]

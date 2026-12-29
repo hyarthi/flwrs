@@ -17,7 +17,7 @@ fn main() {
         )
         .expect("protoc build failed");
 
-    // OTLP metrics messages (vendored from opentelemetry-proto), for the
+    // OTLP metrics and trace messages (vendored from opentelemetry-proto), for the
     // OpenTelemetry sink: only with the `otel` feature.
     if std::env::var_os("CARGO_FEATURE_OTEL").is_some() {
         let protoc = protoc_bin_vendored::protoc_bin_path().expect("vendored protoc not available");
@@ -27,9 +27,14 @@ fn main() {
             .protoc_executable(protoc)
             .file_descriptor_set_path(&descriptors)
             .compile_protos(
-                &[Path::new(
-                    "schema/otlp/opentelemetry/proto/collector/metrics/v1/metrics_service.proto",
-                )],
+                &[
+                    Path::new(
+                        "schema/otlp/opentelemetry/proto/collector/metrics/v1/metrics_service.proto",
+                    ),
+                    Path::new(
+                        "schema/otlp/opentelemetry/proto/collector/trace/v1/trace_service.proto",
+                    ),
+                ],
                 &[Path::new("schema/otlp"), includes.as_path()],
             )
             .expect("protoc build failed (OTLP)");

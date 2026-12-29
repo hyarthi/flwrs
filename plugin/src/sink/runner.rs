@@ -3,6 +3,7 @@ use crate::plugin::error::{Error, SinkError};
 use crate::plugin::logger::PluginLogger;
 use crate::plugin::msg_client::{HubClient, Incoming, Session};
 use crate::plugin::runtime::{Backoff, SessionEnd, accept, finish, open_session};
+use crate::plugin::trace::{self, SpanKind};
 use crate::schema::protocol::{log_level::Enum as LogLevel, plugin_type::Enum as PluginType};
 use crate::sink::plugin::Sink;
 use futures_util::StreamExt;
@@ -123,6 +124,7 @@ impl<T: Sink> SinkRunner<T> {
             self.client.attach_slots(slots);
         }
         self.client.attach_blobs(request.blobs());
+        tokio::spawn(trace::run(self.client.clone()));
         let mut init = request.into_initialize(PluginType::Sink);
         init.token = self.connection.resolved_token();
         init.max_unacked = self.max_unacked;
@@ -236,16 +238,22 @@ async fn consume<T: Sink>(
     mut event: InboundEvent,
 ) -> (u64, Result<(), SinkError>) {
     let seq = event.seq;
-    // A blob event is read first: the plugin sees it as any other.
-    if let Err((reason, retry)) = client.resolve(&mut event).await {
-        let error = if retry {
-            SinkError::retryable(reason)
-        } else {
-            SinkError::new(reason)
-        };
-        return (seq, Err(error));
-    }
-    (seq, plugin.consume_event(event).await)
+    let mut span = trace::start_in(event.trace(), SpanKind::Internal, "handle");
+    event.trace = span.context().map(Box::new);
+    let result = span
+        .run(async {
+            // A blob event is read first: the plugin sees it as any other.
+            if let Err((reason, retry)) = client.resolve(&mut event).await {
+                return Err(if retry {
+                    SinkError::retryable(reason)
+                } else {
+                    SinkError::new(reason)
+                });
+            }
+            plugin.consume_event(event).await
+        })
+        .await;
+    (seq, result)
 }
 
 /// ACKs a handled event, or NACKs a failed one.

@@ -33,6 +33,8 @@ export interface SceneDefaults {
   allow_lossy_moves?: boolean;
   /** Cluster mode: how long a drain-move waits for the scene's queues to empty (`30s`, `5m`). */
   drain_timeout?: string;
+  /** The share of new traces recorded, 0 to 1 (`[telemetry.traces]`). */
+  trace_sample_rate?: number;
   /** Cluster mode: names other scenes' placement groups refer to. */
   tags?: string[];
   /** Cluster mode: how the scene runs: whole on its hosts (`hot`), or each node as replicas (`cool`). */
@@ -303,6 +305,8 @@ export interface NodeReport {
     mapping_errors: number;
     restarts: number;
     injected?: number;
+    /** Events not queued for the node: it had their idempotency key before. */
+    deduplicated?: number;
     /** Bytes of the events produced / handed to the plugin (encoded event bodies). */
     emitted_bytes?: number;
     received_bytes?: number;
@@ -651,6 +655,8 @@ export interface InjectReport {
   targets: number;
   queued: number;
   filtered: number;
+  /** Targets that had an event with its idempotency key before. */
+  duplicates?: number;
   dropped: number;
   mapping_errors: number;
   stored: boolean;

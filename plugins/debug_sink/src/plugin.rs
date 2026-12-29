@@ -9,6 +9,7 @@ use flwrs_plugin::plugin::blob::Blobs;
 use flwrs_plugin::plugin::core::{InboundEvent, InitializeRequest, SchemaDefinition};
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, SinkError};
 use flwrs_plugin::plugin::event_log::EventLog;
+use flwrs_plugin::plugin::trace;
 use flwrs_plugin::schema::payload::{
     BlobRef, FieldValue, MapValue, PluginPayload, field_value::Value as V,
 };
@@ -205,10 +206,15 @@ impl Sink for DebugSink {
             omit: !fits,
         };
         let store = self.store.clone();
-        let entry = tokio::task::spawn_blocking(move || store.append(received))
-            .await
-            .map_err(|e| SinkError::retryable(format!("logging the event failed: {e}")))?
-            .map_err(|e| SinkError::retryable(format!("logging the event failed: {e}")))?;
+        let entry = trace::client("append")
+            .with("db.system.name", "sqlite")
+            .run(async {
+                tokio::task::spawn_blocking(move || store.append(received))
+                    .await
+                    .map_err(|e| SinkError::retryable(format!("logging the event failed: {e}")))?
+                    .map_err(|e| SinkError::retryable(format!("logging the event failed: {e}")))
+            })
+            .await?;
         if self.settings.log_events {
             let meta = entry.metadata.clone().unwrap_or_default();
             let mut text = entry

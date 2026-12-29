@@ -6,6 +6,7 @@
 
 use crate::settings::{OnError, Settings, StepOp, StepSpec};
 use flwrs_plugin::plugin::blob::Blobs;
+use flwrs_plugin::plugin::trace;
 use flwrs_plugin::schema::payload::{PluginPayload, SchemaDefinition};
 use flwrs_plugin_kit::binary::{self, BinaryError};
 use flwrs_plugin_kit::storage::template::Context;
@@ -44,6 +45,12 @@ pub struct Meta<'a> {
 struct Failure {
     message: String,
     retry: bool,
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
 }
 
 impl From<StorageError> for Failure {
@@ -262,6 +269,20 @@ impl Engine {
             Some(path) => self.render(path, payload, meta)?,
             None => String::new(),
         };
+        trace::client(op_name(&step.op))
+            .with("file.path", &key)
+            .run(self.run_step(step, payload, meta, &key))
+            .await
+    }
+
+    async fn run_step(
+        &self,
+        step: &StepSpec,
+        payload: &Value,
+        meta: Meta<'_>,
+        key: &str,
+    ) -> Result<Value, Failure> {
+        let key = key.to_string();
         let loc = self.location.as_ref();
         match &step.op {
             StepOp::Read {

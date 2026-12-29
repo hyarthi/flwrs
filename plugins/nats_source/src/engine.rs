@@ -37,13 +37,23 @@ pub type Ticket = Pin<Box<dyn Future<Output = Result<(), Unconfirmed>> + Send>>;
 /// Where events go (the hub, through the SDK's `LocalSink`; tests: a list).
 pub trait Output: Sync {
     /// Sends the event (waiting for credit); the ticket resolves with the
-    /// hub's answer.
+    /// hub's answer. `traceparent`: the trace its message came with.
     fn send(
         &self,
         payload: PluginPayload,
+        traceparent: Option<&str>,
     ) -> impl Future<Output = Result<Ticket, SourceError>> + Send;
     /// Sends the event (waiting for credit), not waiting for an answer.
-    fn emit(&self, payload: PluginPayload) -> impl Future<Output = Result<(), SourceError>> + Send;
+    fn emit(
+        &self,
+        payload: PluginPayload,
+        traceparent: Option<&str>,
+    ) -> impl Future<Output = Result<(), SourceError>> + Send;
+}
+
+/// A message's W3C trace context, if its publisher sent one.
+fn traceparent(headers: Option<&async_nats::HeaderMap>) -> Option<&str> {
+    headers?.get("traceparent").map(|v| v.as_str())
 }
 
 /// How an ephemeral consumer is kept while the plugin is away from the hub.
@@ -243,7 +253,8 @@ impl Engine {
             match self.payloads(fields) {
                 Ok(payloads) => {
                     for payload in payloads {
-                        out.emit(payload).await?;
+                        out.emit(payload, traceparent(message.headers.as_ref()))
+                            .await?;
                     }
                 }
                 Err(Unmade::Again(why) | Unmade::Refused(why)) => {
@@ -388,7 +399,8 @@ impl Engine {
                 Ok(payloads) => {
                     let mut tickets = Vec::with_capacity(payloads.len());
                     for payload in payloads {
-                        match out.send(payload).await {
+                        let trace = traceparent(message.headers.as_ref());
+                        match out.send(payload, trace).await {
                             Ok(t) => tickets.push(t),
                             Err(e) => {
                                 // The hub is gone: this message again, later.
@@ -538,7 +550,7 @@ impl Engine {
                     None => {}
                     Some(Ok(payloads)) => {
                         for payload in payloads {
-                            tickets.push(out.send(payload).await?);
+                            tickets.push(out.send(payload, None).await?);
                         }
                     }
                     Some(Err(Unmade::Again(why))) => {

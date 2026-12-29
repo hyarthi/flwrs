@@ -21,6 +21,7 @@
 //! opens a fresh one. It's also how a queue whose file wouldn't open (it
 //! refuses every event meanwhile) gets going again.
 
+use super::FailedTickets;
 use super::index::DiskIndex;
 use super::store::{Durability, QueueBackend, QueueId, QueueStore, Row};
 use super::{Counters, Evictions, Hold, Next, Queued, SoftShare, SpillShared, evict_oldest, sizes};
@@ -29,7 +30,7 @@ use crate::modules::node_config::WhenFull;
 use crate::modules::rate_limit::RateLimit;
 use crate::modules::supervisor::SpillSpec;
 use parking_lot::Mutex;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
@@ -89,7 +90,7 @@ struct State {
     /// were in a file that's gone.
     epoch: u64,
     /// Tickets whose write failed.
-    failed: HashSet<u64>,
+    failed: FailedTickets,
     next_ticket: u64,
     /// The file is open and counted.
     ready: bool,
@@ -238,7 +239,7 @@ impl DurableCore {
                 // Decide under the lock (`None`: wait for room); act after releasing it.
                 let decided = 'locked: {
                     // Declared before the lock, so it's dropped after it.
-                    let evicted: Vec<Queued>;
+                    let mut evicted: Vec<Queued>;
                     let mut state = self.state.lock();
                     if state.closed {
                         break 'locked Some(Push::Closed);
@@ -269,6 +270,7 @@ impl DurableCore {
                         // over its limit until then).
                         let (cached, on_disk) = plan.split(&state.items);
                         evicted = evict_oldest(&mut state.items, cached, &self.counters.evicted);
+                        self.counters.evicted_spans(&mut evicted);
                         state.bytes -= cached.bytes as usize;
                         let rows = evicted
                             .iter()
@@ -324,7 +326,7 @@ impl DurableCore {
         let mut rx = self.committed.subscribe();
         loop {
             if *rx.borrow_and_update() >= ticket {
-                return !self.state.lock().failed.remove(&ticket);
+                return !self.state.lock().failed.contains(ticket);
             }
             if self.state.lock().closed {
                 return false;
@@ -737,6 +739,7 @@ fn push_memory(core: &DurableCore, state: &mut State, event: DataEvent, size: us
         event,
         size,
         row: Some(row),
+        hop: Default::default(),
         epoch,
         _hold: Hold::Soft(SoftShare {
             gauge,

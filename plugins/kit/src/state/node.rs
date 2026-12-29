@@ -33,6 +33,7 @@ use crate::sql::{ConnectionConfig, Credentials, SqlError};
 use flwrs_plugin::plugin::core::InitializeRequest;
 use flwrs_plugin::plugin::fence::Fence;
 use flwrs_plugin::plugin::state::{Change, State, StateError};
+use flwrs_plugin::plugin::trace;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, json};
 use std::path::{Path, PathBuf};
@@ -350,7 +351,7 @@ impl NodeStore {
     ) -> Result<Vec<(String, Vec<u8>)>, NodeError> {
         match &self.inner {
             Inner::Server(state) => Ok(state.get(keys.iter().cloned()).await?),
-            Inner::Database(db) => db.get(keys, now).await,
+            Inner::Database(db) => trace::client("state get").run(db.get(keys, now)).await,
         }
     }
 
@@ -368,7 +369,11 @@ impl NodeStore {
                 let page = state.scan(from, to, limit).await?;
                 Ok((page.entries, page.more))
             }
-            Inner::Database(db) => db.scan(from, to, limit, now).await,
+            Inner::Database(db) => {
+                trace::client("state scan")
+                    .run(db.scan(from, to, limit, now))
+                    .await
+            }
         }
     }
 
@@ -377,7 +382,11 @@ impl NodeStore {
     pub async fn outbox(&self, id: &str, oldest: i64) -> Result<Option<Vec<u8>>, NodeError> {
         match &self.inner {
             Inner::Server(state) => Ok(state.outbox(id).await?),
-            Inner::Database(db) => db.outbox(id, oldest).await,
+            Inner::Database(db) => {
+                trace::client("state outbox")
+                    .run(db.outbox(id, oldest))
+                    .await
+            }
         }
     }
 
@@ -414,7 +423,11 @@ impl NodeStore {
                     Err(e) => Err(e.into()),
                 }
             }
-            Inner::Database(db) => db.commit(commit, rules, now).await,
+            Inner::Database(db) => {
+                trace::client("state commit")
+                    .run(db.commit(commit, rules, now))
+                    .await
+            }
         }
     }
 }

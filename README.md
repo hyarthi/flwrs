@@ -279,7 +279,7 @@ Two node types are built into the server (listed with the plugins, under *Flow*)
 
 The **error catch** (built in, under *Flow*) turns failures in its scene into events, to route like any others: to a debug sink, an alert, a retry branch.
 
-- **Kinds** (`kinds`): `dead_letter` (an event given up on), `mapping_error` (an edge's mapping failed), `plugin_error` (a plugin reported an error) by default; `dropped` (a full queue, the hop limit) and `node_failed` (a node failed or restarted) when asked for.
+- **Kinds** (`kinds`): `dead_letter` (an event given up on), `mapping_error` (an edge's mapping failed), `plugin_error` (a plugin reported an error) by default; `dropped` (a full queue, the hop limit) `duplicate` (not queued: its key was seen, `runtime.dedup`) and `node_failed` (a node failed or restarted) when asked for.
 - **Whose** (`nodes`, `groups`): every node of the scene by default, or the named nodes and the members of the named groups. Several catch nodes per scene are fine; failures at catch nodes themselves aren't caught.
 - **The event**: what happened, where (node, plugin, edge, target) and when, the failed event's ids, hop count and attempts, and its payload as JSON text (`include_payload`, cut at `max_payload_bytes`). It continues the failed event's trace.
 - It never slows the failing nodes down: its queue drops when full (`drop_newest` by default), and it catches only while its scene runs.
@@ -350,6 +350,13 @@ Each change through the endpoints above is committed (and a running scene reload
 - **`replicas`, `delivery`** (cool scenes, cluster mode): how many replicas of the node run (`{"min": 3}`; with a `max` above it, scaled by the backlog in its queue against `target_backlog` per replica: [autoscaling](docs/cluster.md#autoscaling); default: the scene's `defaults.replicas`, else one) and how they share its queue: `{"type": "shared"}` (the default: each takes the next event), `{"type": "keyed", "partitions": 64, "key": ["device"]}` (a key's events to one replica, in order) or `{"type": "broadcast"}` (every replica gets every event); [docs/cluster.md](docs/cluster.md#cool-scenes).
 - **`runtime`:** `is_critical_path` (a critical node that fails stops the scene; any other goes offline while the scene runs on; default: the plugin's `runtime_defaults`, else off), `allow_lossy_moves` (cluster mode: automatic rebalancing may move the scene though a move loses what this node keeps in its folder; default: the scene's `defaults.allow_lossy_moves`, else off; [docs/cluster.md](docs/cluster.md)), timeouts, restarts (`max_restarts`: failed launches to retry before the node fails, 0 = fail on the first, -1 = try forever; unset = 5 until a critical or just-updated node first runs, otherwise no limit), the event queue, redelivery (`delivery`: `max_attempts`, 5, and `retry_delay_ms`, 1 000), and `threads`: the cores a local plugin may use (1 = single-threaded; 0 = the plugin decides; default: the plugin's `runtime_defaults.threads`, else `[director] plugin_threads`), passed as its manifest's `threads` says ([plugin spec](docs/plugin-spec.md#55-the-thread-count)), and `requests` (cluster mode: `cpu` cores and `memory_bytes` set aside for it on an instance; default: the plugin's `runtime_defaults`; [placement rules](docs/cluster.md#placement-rules)). Flow limits: `credit_window` and `credit_bytes` (a producer's credit, in events and, for plugins counting bytes, in event bytes; default: the plugin's `runtime_defaults`, else `[hub] credit_window` / `credit_bytes`) and `max_unacked_bytes` (event bytes a consumer may have unacknowledged; lowers what the plugin asks for); changing them reconnects the plugin, without a restart ([protocol, section 8](docs/protocol.md#8-flow-control)). Unknown keys are rejected. A node on a cycle can't use `"when_full": "block"`, because blocking can deadlock there.
 
+**Duplicates** (`runtime.dedup`, off by default): a node can drop events whose **idempotency key** it was given before. The key is read from the event as the node receives it (after the edge's mapping): `key` (dot paths, e.g. `["order.id"]`), a `template` or a `lua` script. `window` (`1h`; 1 s to 30 days) says how long a key is remembered from when it was first seen, `max_keys` (100 000) how many. A repeat isn't queued: its producer is answered as if it was, the node counts it as `deduplicated`, and an error catch can turn it into an event (kind `duplicate`). Changing the setting doesn't restart the node; purging the node's queue forgets its keys.
+
+- **What it catches:** a client sending a request again after a lost answer, a source reading a record twice, an upstream node that ran again and sent the same content.
+- **What it doesn't:** repeats after the window, or once more than `max_keys` newer keys came; events without the key (every field missing or null, an empty text, `nil`), which always go through. **Two different events with the same key count as one: the second is lost**, so pick a key that names the event, not the thing it's about.
+- **A key counts once its event is queued** (for a durable queue: stored), so a push that failed doesn't swallow the retry. It says nothing about delivery: an event the plugin gets again because its ack was lost has been queued once.
+- **Where keys are kept:** in memory, forgotten when the scene stops, the server restarts or the scene moves. With `store: true` also in the node's queue store (for a memory queue, or one on a message broker, in the store its spill queue would use: a database or file store). Keys are written in batches just after their events, so a crash in between can let a repeat through; so can a store that doesn't answer (logged, and events keep flowing). Where several instances feed the node, see [docs/cluster.md](docs/cluster.md#duplicates-across-instances).
+
 **Event queues.** Every node that receives events has an inbound queue. By default it holds up to 1 024 events or 64 MiB in memory; when it's full, `when_full` decides: `block` (the default: the producer waits, up to `block_timeout_ms`), `drop_newest` (the incoming event is dropped) or `drop_oldest` (as many of the oldest queued events as needed are evicted to fit it). `max_evictions` caps how many one incoming event may evict: if fitting it would take more, nothing is evicted and the incoming event is dropped instead, so one unexpectedly large event can't empty the queue (no limit by default). All queues share a hub-wide budget (`[hub] max_inflight_bytes`, 512 MiB); when it's used up, a `drop_oldest` queue evicts its own oldest events to make room (within `max_evictions`), never another queue's.
 
 With **spill to disk** (`"queue": {"spill": {"enabled": true}}`, or `[director] spill_default = true`), a queue keeps up to `memory_max_events` / `memory_max_bytes` (256 / 8 MiB) in memory, and puts the rest in its queue store (by default a SQLite file per queue under `[director] spool_dir`; see *Stores*), up to `disk_max_events` / `disk_max_bytes` (1 000 000 / 1 GiB). The order is kept exactly. A spilling queue's file is deleted when its node or scene stops. A free-space guard (`spill_min_free_bytes`, 1 GiB) keeps a burst from filling the disk. Of the events on disk, memory holds only an index of the oldest `index_max_events` (65 536, 16 bytes each), topped up from the file as it runs low, so a long backlog doesn't grow the server's memory. Spill is for bursts: on SD cards and cheap flash, a permanently slow consumer wears the storage out.
@@ -410,6 +417,11 @@ CREATE TABLE pull_depths (
     queue_id BIGINT NOT NULL PRIMARY KEY REFERENCES pull_queues (id) ON DELETE CASCADE,
     events BIGINT NOT NULL DEFAULT 0, bytes BIGINT NOT NULL DEFAULT 0,
     count_time TIMESTAMPTZ NOT NULL DEFAULT '1970-01-01T00:00:00Z');
+CREATE TABLE dedup_keys (
+    store TEXT NOT NULL, scene_id TEXT NOT NULL, node_id TEXT NOT NULL,
+    dedup_key BYTEA NOT NULL, seen_time BIGINT NOT NULL,
+    PRIMARY KEY (store, scene_id, node_id, dedup_key));
+CREATE INDEX dedup_keys__seen_time_idx ON dedup_keys (store, scene_id, node_id, seen_time);
 GRANT USAGE ON SCHEMA flwrs_queues TO flwrs;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA flwrs_queues TO flwrs;
 GRANT USAGE ON SEQUENCE queue_seq TO flwrs;
@@ -466,6 +478,12 @@ CREATE TABLE pull_depths (
     queue_id BIGINT NOT NULL PRIMARY KEY, events BIGINT NOT NULL DEFAULT 0,
     bytes BIGINT NOT NULL DEFAULT 0,
     count_time DATETIME(6) NOT NULL DEFAULT '1970-01-01 00:00:01') ENGINE = InnoDB;
+CREATE TABLE dedup_keys (
+    store VARCHAR(255) NOT NULL, scene_id VARCHAR(128) NOT NULL,
+    node_id VARCHAR(128) NOT NULL, dedup_key VARBINARY(16) NOT NULL,
+    seen_time BIGINT NOT NULL,
+    PRIMARY KEY (store, scene_id, node_id, dedup_key),
+    KEY dedup_keys__seen_time_idx (store, scene_id, node_id, seen_time)) ENGINE = InnoDB;
 GRANT SELECT, INSERT, UPDATE, DELETE ON flwrs_queues.* TO 'flwrs'@'%';
 ```
 
@@ -584,6 +602,8 @@ The output is then shaped to the target node's input schema. Conversions that lo
 Counters start at zero when a node starts: when its scene starts, or when a reload restarts that node. Nodes a reload leaves running keep counting.
 
 ### Telemetry export
+
+Traces of single events (which nodes they went through, how long they waited and took, what failed) go to an OpenTelemetry collector with `[telemetry.traces]`, and go on from a caller's W3C `traceparent`: see [configuration](docs/configuration.md#telemetrytraces). The rest of this section is about stats.
 
 The same stats can be exported continuously. Sinks are configured in `[telemetry]`, and are all optional:
 

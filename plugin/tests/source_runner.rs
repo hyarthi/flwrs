@@ -32,6 +32,8 @@ enum Mode {
     WhenReady(usize),
 }
 
+const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+
 struct TestSource {
     mode: Mode,
     sink: Option<LocalSink>,
@@ -87,7 +89,9 @@ impl Source for TestSource {
             Mode::Tracked(n) => {
                 // All sent first, then the answers awaited in order.
                 let mut confirmations = vec![];
-                for _ in 0..n {
+                for i in 0..n {
+                    // The second goes on with a caller's trace.
+                    let sink = sink.with_traceparent((i == 1).then_some(TRACEPARENT));
                     confirmations.push(sink.emit_tracked(payload(vec![])).await?);
                 }
                 for confirmation in confirmations {
@@ -416,9 +420,11 @@ async fn emit_tracked_keeps_several_events_in_flight() {
     let (mut hub, _) = FakeHub::handshake(&listener).await;
     hub.accept_plugin(&[Capability::Acks], 0).await;
     // All three go out before any answer.
-    let mut seq = 1;
-    for _ in 0..3 {
-        assert_eq!(kind(&mut hub, &mut seq).await, "event");
+    for seq in 1..=3 {
+        let frame = hub.next().await;
+        assert_eq!((frame.code(), frame.header.seq), (MsgCode::Event, seq));
+        let caller = if seq == 2 { TRACEPARENT } else { "" };
+        assert_eq!(frame.header.traceparent, caller);
     }
     hub.send(&Nack {
         seq: 2,

@@ -100,6 +100,9 @@ pub struct Args {
     /// ack reply: where the request's id goes in the outgoing JSON (generated ids)
     #[arg(long)]
     pub request_id_path: Option<String>,
+    /// A JSON path where a recorded trace's W3C traceparent is put into the outgoing JSON (none: not sent)
+    #[arg(long)]
+    pub traceparent_path: Option<String>,
 
     /// ack reply: where a reply's id is in the incoming JSON
     #[arg(long)]
@@ -144,6 +147,8 @@ pub struct Reply {
 
 #[derive(Debug, Clone)]
 pub struct Settings {
+    /// Where a recorded trace's `traceparent` goes in the JSON.
+    pub traceparent_path: Option<JsonPath>,
     pub url: String,
     pub allowed_urls: Vec<String>,
     pub headers: Vec<(HeaderName, HeaderValue)>,
@@ -303,6 +308,7 @@ impl Args {
             })
         };
         let request_id_path = path("request_id_path", &self.request_id_path);
+        let traceparent_path = path("traceparent_path", &self.traceparent_path);
         let reply_id_path = path("reply_id_path", &self.reply_id_path);
         let reply_error_path = path("reply_error_path", &self.reply_error_path);
         let reply = match self.ack {
@@ -337,6 +343,7 @@ impl Args {
             return Err(problems);
         }
         Ok(Settings {
+            traceparent_path,
             url: self.url.clone(),
             allowed_urls,
             headers,

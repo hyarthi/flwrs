@@ -3,7 +3,8 @@
 use crate::engine::{Engine, Output, Ticket};
 use flwrs_plugin::plugin::core::InitializeRequest;
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, SourceError};
-use flwrs_plugin::schema::payload::PluginPayload;
+use flwrs_plugin::plugin::trace::SpanKind;
+use flwrs_plugin::schema::payload::{PluginPayload, field_value::Value};
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
 use flwrs_plugin::source::local_sink::LocalSink;
 use flwrs_plugin::source::plugin::Source;
@@ -23,7 +24,24 @@ struct Hub<'a>(&'a LocalSink);
 
 impl Output for Hub<'_> {
     async fn send(&self, payload: PluginPayload) -> Result<Ticket, SourceError> {
-        let confirmation = self.0.emit_tracked(payload).await?;
+        let mut span = self.0.begin(SpanKind::Consumer, "change", None);
+        if span.is_recorded() {
+            for (field, attribute) in [
+                ("op", "db.operation.name"),
+                ("schema", "db.namespace"),
+                ("table", "db.collection.name"),
+            ] {
+                let value = payload.fields.iter().find(|f| f.key == field);
+                if let Some(Value::String(text)) = value
+                    .and_then(|f| f.value.as_ref())
+                    .and_then(|v| v.value.as_ref())
+                {
+                    span.set(attribute, text);
+                }
+            }
+        }
+        let sink = self.0.under(&span);
+        let confirmation = sink.emit_tracked(payload).await?.within(span);
         Ok(Box::pin(confirmation.confirmed()))
     }
 }

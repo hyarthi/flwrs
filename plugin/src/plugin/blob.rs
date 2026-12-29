@@ -11,6 +11,7 @@
 //! trellis.
 
 use crate::plugin::msg_client::HubClient;
+use crate::plugin::trace;
 use crate::schema::payload::{BlobRef, blob_ref::Access};
 use crate::schema::protocol::{
     BlobCreate, BlobCreated, BlobData, BlobRead, BlobWrite, BlobWritten, blob_created::Target,
@@ -97,6 +98,13 @@ impl Blobs {
 
     /// A blob's bytes, whole: from the file the hub named, else through it.
     pub async fn read(&self, blob: &BlobRef) -> Result<Vec<u8>, BlobError> {
+        trace::client("read blob")
+            .with("blob.size", blob.size)
+            .run(self.read_whole(blob))
+            .await
+    }
+
+    async fn read_whole(&self, blob: &BlobRef) -> Result<Vec<u8>, BlobError> {
         if let Some(Access::Path(path)) = &blob.access
             && let Ok(data) = tokio::fs::read(path).await
             && data.len() as u64 == blob.size
@@ -157,6 +165,13 @@ impl Blobs {
     /// `data` as a new blob: written to the file the hub names (a local
     /// plugin), else sent through it.
     pub async fn create(&self, data: &[u8], content_type: &str) -> Result<BlobRef, BlobError> {
+        trace::client("write blob")
+            .with("blob.size", data.len())
+            .run(self.create_whole(data, content_type))
+            .await
+    }
+
+    async fn create_whole(&self, data: &[u8], content_type: &str) -> Result<BlobRef, BlobError> {
         // No SHA-256 said: the SDK carries no hashing of its own.
         let (blob, target) = self.open(data.len() as u64, vec![], content_type).await?;
         if let Some(Target::Path(path)) = &target
@@ -170,6 +185,16 @@ impl Blobs {
 
     /// A file's bytes as a new blob (read in parts, never whole in memory).
     pub async fn create_from_file(
+        &self,
+        file: &std::path::Path,
+        content_type: &str,
+    ) -> Result<BlobRef, BlobError> {
+        trace::client("write blob")
+            .run(self.copy_file(file, content_type))
+            .await
+    }
+
+    async fn copy_file(
         &self,
         file: &std::path::Path,
         content_type: &str,

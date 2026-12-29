@@ -8,6 +8,7 @@ use crate::engine::Accumulator;
 use flwrs_plugin::plugin::core::{InboundEvent, InitializeRequest};
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, TransformError};
 use flwrs_plugin::plugin::slots::Slots;
+use flwrs_plugin::plugin::trace::SpanKind;
 use flwrs_plugin::schema::payload::{PluginPayload, SchemaDefinition};
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
 use flwrs_plugin::transform::local_sink::LocalSink;
@@ -160,9 +161,12 @@ async fn tick(engine: &Shared, sink: &LocalSink, slot: Option<u32>) {
     };
     let mut sent = vec![];
     for (key, payload) in batch {
+        // An output no input leads to starts a trace of its own.
+        let mut span = sink.begin(SpanKind::Internal, "timer");
+        let sink = sink.under(&span);
         let confirmed = match slot {
-            Some(slot) => sink.emit_confirmed_in_slot(slot, payload).await,
-            None => sink.emit_confirmed(payload).await,
+            Some(slot) => span.run(sink.emit_confirmed_in_slot(slot, payload)).await,
+            None => span.run(sink.emit_confirmed(payload)).await,
         };
         match confirmed {
             Ok(()) => sent.push(key),

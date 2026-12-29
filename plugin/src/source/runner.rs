@@ -5,6 +5,7 @@ use crate::plugin::msg_client::{HubClient, Incoming, Session, Stage};
 use crate::plugin::runtime::{
     Backoff, RESTART_BACKOFF, SessionEnd, accept, error_event, finish, open_session,
 };
+use crate::plugin::trace;
 use crate::schema::protocol::{log_level::Enum as LogLevel, plugin_type::Enum as PluginType};
 use crate::source::local_sink::LocalSink;
 use crate::source::plugin::Source;
@@ -79,6 +80,7 @@ impl<T: Source> SourceRunner<T> {
             self.client.attach_slots(slots);
         }
         self.client.attach_blobs(request.blobs());
+        tokio::spawn(trace::run(self.client.clone()));
         let mut init = request.into_initialize(PluginType::Source);
         init.token = self.connection.resolved_token();
 

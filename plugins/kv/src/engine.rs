@@ -3,6 +3,7 @@
 //! key), the results added to the payload as the out schema says.
 
 use crate::settings::{By, Encoding, OnStopped, Settings, Source, StepOp};
+use flwrs_plugin::plugin::trace;
 use flwrs_plugin::schema::payload::{FieldDefinition, PluginPayload, SchemaDefinition};
 use flwrs_plugin_kit::kv::{KvBackend, Number, Op, Step, StepResult};
 use flwrs_types::value::{Value, coerce_payload, from_json};
@@ -73,12 +74,18 @@ impl Engine {
             Some(why) => Some(why),
             None => {
                 let id = (!event_id.is_empty()).then_some(event_id);
-                let results = match self.kv.apply(
-                    &self.settings.namespace,
-                    id,
-                    self.settings.applied_window,
-                    &steps,
-                ) {
+                let applied = trace::client("apply")
+                    .with("db.system.name", self.settings.backend.type_name())
+                    .with("db.operation.batch.size", steps.len())
+                    .run_sync(|| {
+                        self.kv.apply(
+                            &self.settings.namespace,
+                            id,
+                            self.settings.applied_window,
+                            &steps,
+                        )
+                    });
+                let results = match applied {
                     Ok(r) => r,
                     Err(e) => {
                         return Outcome::Refused {

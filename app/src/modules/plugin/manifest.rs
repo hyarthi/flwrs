@@ -34,6 +34,13 @@ pub(crate) fn check_runtime_defaults(manifest: &Manifest) -> Vec<String> {
                     }
                 }
             }
+            if runtime.dedup.is_some() {
+                problems.push(
+                    "runtime_defaults.dedup: which events are the same is the scene's to say, \
+                     not a plugin's"
+                        .into(),
+                );
+            }
             if runtime.allow_lossy_moves.is_some() {
                 problems.push(
                     "runtime_defaults.allow_lossy_moves: whether a move may lose a node's \

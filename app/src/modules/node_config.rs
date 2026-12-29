@@ -319,6 +319,107 @@ pub(crate) struct RuntimeConfig {
     /// capacity. `None`: the plugin's default, else nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requests: Option<Requests>,
+    /// Sinks and transforms: events whose idempotency key the node was given
+    /// already are dropped before its queue. `None`: off. Changing it
+    /// doesn't restart the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup: Option<DedupConfig>,
+}
+
+/// Most keys a node's dedup keeps, unless it says otherwise.
+pub(crate) const DEFAULT_DEDUP_KEYS: u64 = 100_000;
+const MAX_DEDUP_KEYS: u64 = 10_000_000;
+const DEFAULT_DEDUP_WINDOW: Duration = Duration::from_secs(3600);
+const MAX_DEDUP_WINDOW: Duration = Duration::from_secs(30 * 86_400);
+
+/// `runtime.dedup`: one of `key`, `template` and `lua`, read from the event
+/// as the node receives it.
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DedupConfig {
+    /// Dot paths. An event with none of these fields isn't checked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key: Vec<String>,
+    /// A template (Jinja syntax) whose text is the key; empty: not checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    /// The body of `function(payload, meta)` returning the key; `nil` or an
+    /// empty text: not checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lua: Option<String>,
+    /// How long a key is remembered from when it was first seen (`1h`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    /// Keys remembered at most (100 000); the oldest go first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_keys: Option<u64>,
+    /// Keep the keys in the node's queue store too, so they outlast a
+    /// restart or a move. Default: memory only.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub store: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl DedupConfig {
+    /// Its key as a partition key (the same forms and rules).
+    pub(crate) fn as_partition(&self) -> crate::modules::slots::NodePartition {
+        crate::modules::slots::NodePartition {
+            key: self.key.clone(),
+            template: self.template.clone(),
+            lua: self.lua.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Both read the same key from an event.
+    pub(crate) fn same_key(&self, other: &Self) -> bool {
+        self.as_partition() == other.as_partition()
+    }
+
+    pub(crate) fn window(&self) -> Duration {
+        self.window
+            .as_deref()
+            .and_then(|w| parse_duration(w).ok())
+            .unwrap_or(DEFAULT_DEDUP_WINDOW)
+    }
+
+    pub(crate) fn max_keys(&self) -> usize {
+        usize::try_from(self.max_keys.unwrap_or(DEFAULT_DEDUP_KEYS)).unwrap_or(usize::MAX)
+    }
+
+    fn validate(&self, prefix: &str) -> Vec<String> {
+        let mut errors: Vec<String> = self
+            .as_partition()
+            .validate()
+            .into_iter()
+            .map(|p| {
+                p.replacen("config.partition", &format!("{prefix}.dedup"), 1)
+                    .replace("key, constant, template and lua", "key, template and lua")
+            })
+            .collect();
+        if self.key.is_empty() && self.template.is_none() && self.lua.is_none() {
+            errors.push(format!(
+                "{prefix}.dedup: needs a key: one of key, template and lua"
+            ));
+        }
+        match self.window.as_deref().map(parse_duration) {
+            Some(Err(e)) => errors.push(format!("{prefix}.dedup.window: {e}")),
+            Some(Ok(d)) if d < Duration::from_secs(1) || d > MAX_DEDUP_WINDOW => {
+                errors.push(format!("{prefix}.dedup.window: between 1s and 30d"))
+            }
+            _ => {}
+        }
+        if self
+            .max_keys
+            .is_some_and(|n| !(1..=MAX_DEDUP_KEYS).contains(&n))
+        {
+            errors.push(format!("{prefix}.dedup.max_keys: 1 to {MAX_DEDUP_KEYS}"));
+        }
+        errors
+    }
 }
 
 /// What a node needs of the instance running it (`runtime.requests`).
@@ -520,6 +621,11 @@ pub(crate) struct SceneDefaults {
     /// being refused. Unset: `[blobs] fallback`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob_fallback: Option<bool>,
+    /// The share of the scene's traces recorded for distributed tracing (0
+    /// to 1), where the server traces. Default: `[telemetry.traces]
+    /// sample_rate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_sample_rate: Option<f64>,
 }
 
 /// Why a scene tag isn't one: 1–64 lowercase letters, digits, `_` and `-`,
@@ -592,6 +698,11 @@ impl SceneDefaults {
         }
         if self.tags.len() > 32 {
             problems.push("defaults.tags: at most 32".into());
+        }
+        if let Some(rate) = self.trace_sample_rate
+            && !(0.0..=1.0).contains(&rate)
+        {
+            problems.push("defaults.trace_sample_rate: must be from 0 to 1".into());
         }
         if let Some(p) = &self.partitioning {
             problems.extend(p.validate());
@@ -823,6 +934,9 @@ impl RuntimeConfig {
                 positive("queue.spill.write_batch", spill.write_batch);
                 positive("queue.spill.index_max_events", spill.index_max_events);
             }
+        }
+        if let Some(dedup) = &self.dedup {
+            errors.extend(dedup.validate(prefix));
         }
         if let Some(n) = self.threads
             && n > MAX_THREADS
@@ -1234,6 +1348,46 @@ mod tests {
             launch_args_schema: None,
             launch_spec: &FLAGS,
             node: None,
+        }
+    }
+
+    #[test]
+    fn dedup_settings_are_checked() {
+        let problems = |v: serde_json::Value| {
+            let d: DedupConfig = serde_json::from_value(v).unwrap();
+            d.validate("config.runtime")
+        };
+        let ok =
+            serde_json::json!({"key": ["order.id"], "window": "10m", "max_keys": 5, "store": true});
+        assert_eq!(problems(ok), Vec::<String>::new());
+        for (config, says) in [
+            (serde_json::json!({}), "config.runtime.dedup: needs a key"),
+            (
+                serde_json::json!({"key": ["a"], "window": "31d"}),
+                "config.runtime.dedup.window: between",
+            ),
+            (
+                serde_json::json!({"key": ["a"], "window": "soon"}),
+                "config.runtime.dedup.window:",
+            ),
+            (
+                serde_json::json!({"key": ["a"], "max_keys": 0}),
+                "config.runtime.dedup.max_keys: 1 to",
+            ),
+            (
+                serde_json::json!({"key": ["a["]}),
+                "config.runtime.dedup.key",
+            ),
+            (
+                serde_json::json!({"key": ["a"], "template": "{{ a }}"}),
+                "config.runtime.dedup: one of key, template and lua, not several",
+            ),
+        ] {
+            let found = problems(config.clone());
+            assert!(
+                found.iter().any(|p| p.starts_with(says)),
+                "{config}: {found:?}"
+            );
         }
     }
 

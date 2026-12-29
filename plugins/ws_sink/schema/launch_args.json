@@ -44,6 +44,14 @@
       "default": "text",
       "x-flwrs-order": 4
     },
+    "traceparent_path": {
+      "title": "Trace context path",
+      "description": "Distributed tracing: a JSON path (e.g. traceparent or meta.traceparent) where the W3C traceparent of a recorded trace is put into the outgoing JSON, so the receiver can go on with the trace. Empty: not sent. Data that isn't a JSON object goes out as it is.",
+      "type": "string",
+      "minLength": 1,
+      "x-flwrs-advanced": true,
+      "x-flwrs-order": 30
+    },
     "request_id_path": {
       "title": "Request id path",
       "description": "ack reply: a JSON path (e.g. id or meta.request_id) where a generated id (or the event's correlation_id) is put into the outgoing JSON. Without it, the data must carry the event's correlation_id itself.",

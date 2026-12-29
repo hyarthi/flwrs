@@ -16,7 +16,7 @@ use super::partition::{Part, Partition};
 use super::queue::store::Fencing;
 use super::queue::{
     Budget, DropReason, DurableSettings, NodeQueue, Pushed, QueueId, QueueKind, QueueSettings,
-    QueueStats, QueueStores, Queued, SpillSettings, SpillShared,
+    QueueStats, QueueStores, Queued, SpillSettings, SpillShared, Stored,
 };
 use super::tunnel::{
     LogPublisher, LogRelay, Pause, Publisher, Relay, Relayed, TunnelNode, TunnelPlan, TunnelReport,
@@ -41,6 +41,7 @@ use crate::modules::supervisor::{
     DeliverySpec, Launch, NodeHandle, NodeOutput, NodeSpec, NodeState, NodeStatus, Output,
     Surroundings, supervise, workdir,
 };
+use crate::modules::telemetry::traces::{self, Attr, NodeTracer, SpanKind};
 use flwrs_core::store::StoreError;
 use flwrs_plugin::package::configure::ReleasingNode;
 use flwrs_plugin::schema::payload::PluginPayload;
@@ -175,6 +176,36 @@ pub(crate) fn effective_store(
     Some(stores.pick(role, &spec.stores, &scene.store_picks()))
 }
 
+/// The store keeping a node's seen idempotency keys (`runtime.dedup.store`):
+/// its queue's, or for a memory queue and one on a message broker the store
+/// its spill queue would use.
+pub(crate) fn dedup_store(
+    queue_store: Option<&str>,
+    spec: &crate::modules::supervisor::QueueSpec,
+    scene: &crate::modules::node_config::SceneDefaults,
+    stores: &super::queue::QueueStores,
+) -> Result<Arc<dyn super::queue::QueueBackend>, String> {
+    if let Some(Ok(store)) = queue_store.map(|name| stores.get(name))
+        && store.dedup().is_some()
+    {
+        return Ok(store);
+    }
+    let name = stores.pick(
+        super::queue::picks::StoreRole::Spill,
+        &spec.stores,
+        &scene.store_picks(),
+    );
+    let store = stores.get(&name).map_err(|e| e.to_string())?;
+    if store.dedup().is_none() {
+        return Err(format!(
+            "store \"{name}\" can't keep a node's idempotency keys (runtime.dedup.store): they \
+             need a database or file store (runtime.queue.spill_store, the scene's \
+             defaults.spill_queue_store or [director] spill_queue_store)"
+        ));
+    }
+    Ok(store)
+}
+
 /// Per-node totals since the scene started.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, ToSchema)]
 pub(crate) struct NodeCounters {
@@ -198,6 +229,10 @@ pub(crate) struct NodeCounters {
     pub restarts: u64,
     /// Events injected as this node's (not counted in `emitted`).
     pub injected: u64,
+    /// Events for this node that weren't queued: their idempotency key was
+    /// seen before (not counted in `dropped`).
+    #[serde(default)]
+    pub deduplicated: u64,
 }
 
 /// Restarts of a critical node or one a reload started, while it has never
@@ -219,6 +254,8 @@ fn restart_config(config: &NodeConfig) -> NodeConfig {
     config.runtime.is_critical_path = None;
     config.runtime.allow_lossy_moves = None;
     config.runtime.threads = None;
+    // A kept queue takes the new dedup.
+    config.runtime.dedup = None;
     config.groups = vec![];
     config.inject = vec![];
     config.partition = None;
@@ -284,6 +321,10 @@ struct PlannedNode {
     delivery: Option<crate::modules::cool::Delivery>,
     /// A keyed node's own key (`config.delivery`), read by its producers.
     delivery_key: Option<Arc<crate::modules::slots::KeySource>>,
+    /// The node's name (its plugin's id without one), for its spans.
+    name: String,
+    /// Events whose key was seen aren't queued.
+    dedup: Option<super::queue::dedup::DedupSettings>,
 }
 
 /// A scene's graph, checked and ready to run.
@@ -294,6 +335,8 @@ struct Plan {
     /// events through.
     mappings: HashMap<String, Arc<dyn Mapping>>,
     max_hops: u32,
+    /// The share of traces starting here that's recorded.
+    trace_rate: f64,
     /// Each catch node's watched nodes (`None`: every node).
     catch_watched: HashMap<String, Option<HashSet<String>>>,
     /// A partitioned scene's slots and hosts.
@@ -469,6 +512,12 @@ impl Plan {
             return Err(errors);
         }
 
+        let mut no_dedup_store: Vec<String> = vec![];
+        // Other instances may push for its nodes too.
+        let spread_scene = crate::modules::cluster::enabled()
+            && crate::modules::slots::Layout::of(snapshot.scene.defaults.partitioning.as_ref())
+                .max_hosts
+                > 1;
         let nodes = specs
             .into_iter()
             .map(|mut spec| {
@@ -579,7 +628,35 @@ impl Plan {
                     }
                     _ => None,
                 };
+                let dedup = node.config.runtime.dedup.as_ref().filter(|_| has_queue);
+                let dedup = dedup.map(|config| super::queue::dedup::DedupSettings {
+                    config: config.clone(),
+                    key: Arc::new(config.as_partition().key_source()),
+                    window: config.window(),
+                    max_keys: config.max_keys(),
+                    store: config
+                        .store
+                        .then(|| {
+                            dedup_store(
+                                store.as_deref(),
+                                &spec.queue,
+                                &snapshot.scene.defaults,
+                                &ctx.spill.stores,
+                            )
+                        })
+                        .and_then(|store| {
+                            store
+                                .map_err(|e| {
+                                    no_dedup_store.push(format!("node {}: {e}", spec.node_id))
+                                })
+                                .ok()
+                        }),
+                    scene: spec.scene_id.clone(),
+                    node: spec.node_id.clone(),
+                    shared: kind == QueueKind::Shared || spread_scene,
+                });
                 PlannedNode {
+                    dedup,
                     delivery,
                     delivery_key,
                     partition_key: Arc::new(partition.key_source()),
@@ -599,9 +676,17 @@ impl Plan {
                     inject: node.config.inject.clone(),
                     tunnel,
                     catch,
+                    name: node
+                        .name
+                        .clone()
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| node.plugin_id.clone()),
                 }
             })
             .collect::<Vec<_>>();
+        if !no_dedup_store.is_empty() {
+            return Err(no_dedup_store);
+        }
         // A queue's store must exist here (an imported scene may name one
         // this server doesn't have).
         let unknown: Vec<String> = nodes
@@ -644,6 +729,7 @@ impl Plan {
             edges: snapshot.edges.clone(),
             mappings,
             max_hops: snapshot.scene.max_hops.unwrap_or(ctx.max_hops),
+            trace_rate: traces::rate_of(snapshot.scene.defaults.trace_sample_rate),
             catch_watched,
             layout: snapshot
                 .scene
@@ -736,6 +822,7 @@ impl Plan {
         Arc::new(Routes {
             targets,
             max_hops: self.max_hops,
+            trace_rate: self.trace_rate,
             key,
             partition: partition.map(|scene| RoutePartition {
                 scene: scene.clone(),
@@ -780,6 +867,7 @@ struct RunningNode {
     tunnel: Option<TunnelNode>,
     /// A tunnel source's: pauses its subscription (`true`: a drain-move).
     pause: Option<watch::Sender<bool>>,
+    tracer: Arc<NodeTracer>,
 }
 
 /// A running deliverer; stopping it puts its in-flight events back into the
@@ -896,6 +984,8 @@ fn hold_whole(slots: &SceneSlots, scene_id: &str, partition: Option<&Arc<Partiti
 struct Routes {
     targets: Vec<Target>,
     max_hops: u32,
+    /// The share of new traces recorded (distributed tracing).
+    trace_rate: f64,
     /// The key its new traces get (`config.partition`; none: no key).
     key: Arc<crate::modules::slots::KeySource>,
     /// A partitioned scene: the slots.
@@ -962,7 +1052,9 @@ fn new_queue(
         owner: crate::modules::cluster::instance_id().map(str::to_string),
         spread,
     };
-    new_queue_as(planned, id, ctx, adopt)
+    let queue = new_queue_as(planned, id, ctx, adopt)?;
+    queue.set_dedup(planned.dedup.clone());
+    Some(queue)
 }
 
 /// [`new_queue`] under another id (a push sink's queue for a subscriber
@@ -1061,6 +1153,20 @@ fn launch(
     if swap || spec.critical {
         spec.timings.first_run_max_restarts = Some(FIRST_RUN_MAX_RESTARTS);
     }
+    // A broadcast node's replicas each handle every event: told apart.
+    let broadcast = matches!(
+        planned.delivery,
+        Some(crate::modules::cool::Delivery::Broadcast { .. })
+    );
+    let tracer = NodeTracer::new(
+        &spec.scene_id,
+        &spec.node_id,
+        &spec.plugin_id,
+        &planned.name,
+        crate::modules::cluster::instance_id().filter(|_| broadcast),
+    );
+    tracer.set_rate(routes.trace_rate);
+    spec.tracer = Some(tracer.clone());
     let spec = &spec;
     let (tx, rx) = mpsc::channel(OUTPUT_CAPACITY);
     let handle = supervise(spec.clone(), &ctx.hub, tx);
@@ -1085,6 +1191,9 @@ fn launch(
         start_repeats(&inject, &planned.inject)
     };
     let (acks_tx, acks_rx) = mpsc::unbounded_channel();
+    if let Some(queue) = &queue {
+        queue.trace_as(tracer.clone());
+    }
     let tunnel = planned.tunnel.as_ref().map(TunnelNode::new);
     let (relay_tx, relay_rx) = mpsc::channel(1);
     let relaying = tunnel.as_ref().is_some_and(|t| !t.sink()) || planned.catch.is_some();
@@ -1114,6 +1223,7 @@ fn launch(
         injected: injected.clone(),
         producer: handle.sender(),
         acks: queue.is_some().then_some(acks_tx),
+        tracer: tracer.clone(),
     }));
     // A tunnel source's subscription ends with it (or pauses for a
     // drain-move).
@@ -1138,6 +1248,7 @@ fn launch(
                 position: t.position.clone(),
                 last_seq: t.last_seq.clone(),
                 skipped: t.skipped.clone(),
+                tracer: tracer.clone(),
                 stop: stop.clone(),
             }));
             DelivererHandle { task, stop }
@@ -1186,7 +1297,8 @@ fn launch(
                     };
                     #[cfg(feature = "cluster")]
                     if let Some(outbound) = t.outbound.clone() {
-                        let manager = outbound_manager(planned, ctx, t, outbound, stop.clone());
+                        let manager =
+                            outbound_manager(planned, ctx, t, outbound, &tracer, stop.clone());
                         tokio::spawn(async move {
                             tokio::join!(publish(publisher), super::tunnel_remote::manage(manager));
                         })
@@ -1264,6 +1376,7 @@ fn launch(
         presets: planned.inject.clone(),
         repeats,
         pause: tunnel.as_ref().filter(|t| !t.sink()).map(|_| pause),
+        tracer,
         tunnel,
     }
 }
@@ -1276,12 +1389,14 @@ fn outbound_manager(
     ctx: &Context,
     t: &TunnelNode,
     outbound: super::tunnel_remote::Outbound,
+    tracer: &Arc<NodeTracer>,
     stop: CancellationToken,
 ) -> super::tunnel_remote::Manager {
     use super::tunnel_remote::{queue_node, queue_scene};
     let (scene, node) = (planned.spec.scene_id.clone(), planned.spec.node_id.clone());
     let fence = crate::modules::cluster::fence(&scene).map(Fencing::Epoch);
     let make_queue: super::tunnel_remote::MakeQueue = {
+        let tracer = tracer.clone();
         let (planned, ctx, scene, node, fence) = (
             planned.clone(),
             ctx.clone(),
@@ -1297,7 +1412,9 @@ fn outbound_manager(
                 owner: crate::modules::cluster::instance_id().map(str::to_string),
                 spread: false,
             };
-            new_queue_as(&planned, id, &ctx, adopt).expect("a sink has a queue")
+            let queue = new_queue_as(&planned, id, &ctx, adopt).expect("a sink has a queue");
+            queue.trace_as(tracer.forwarding(&queue_node(key)));
+            queue
         })
     };
     let store = match planned.kind {
@@ -1681,6 +1798,11 @@ impl RunningScene {
                     kept.extend(entry.map(|(id, mut node)| {
                         node.critical = planned.spec.critical;
                         node.set_presets(&planned.inject);
+                        node.tracer.rename(&planned.name);
+                        node.tracer.set_rate(plan.trace_rate);
+                        if let Some(queue) = &node.queue {
+                            queue.set_dedup(planned.dedup.clone());
+                        }
                         node.handle.sender().set_flow(planned.spec.flow);
                         (id, node)
                     }));
@@ -1725,9 +1847,11 @@ impl RunningScene {
             if let Some(old_node) = reusable {
                 let queue = old_node.queue.take().expect("checked above");
                 queue.reconfigure(planned.queue.clone().expect("checked above"));
+                queue.set_dedup(planned.dedup.clone());
                 queues.insert(id.clone(), queue);
             } else if let Some(queue) = writer_for(planned) {
                 queue.reconfigure(planned.queue.clone().expect("a writer has a queue"));
+                queue.set_dedup(planned.dedup.clone());
                 queues.insert(id.clone(), queue);
             } else if let Some(queue) = new_queue(
                 planned,
@@ -1745,6 +1869,7 @@ impl RunningScene {
             let queue = match writer_for(planned) {
                 Some(queue) => {
                     queue.reconfigure(planned.queue.clone().expect("a writer has a queue"));
+                    queue.set_dedup(planned.dedup.clone());
                     Some(queue)
                 }
                 None => new_queue(planned, &self.scene_id, &self.slots, false, ctx, false),
@@ -1964,6 +2089,7 @@ impl RunningScene {
                         .cloned()
                         .collect(),
                     max_hops: routes.max_hops,
+                    trace_rate: routes.trace_rate,
                     key: routes.key.clone(),
                     partition: routes.partition.as_ref().map(|p| RoutePartition {
                         scene: p.scene.clone(),
@@ -2046,6 +2172,7 @@ impl RunningScene {
                     mapping_errors,
                     restarts: status.launches.saturating_sub(1),
                     injected: n.injected.load(Ordering::Relaxed),
+                    deduplicated: queue.as_ref().map_or(0, |q| q.deduplicated),
                 };
                 NodeReport {
                     node_id: n.id.clone(),
@@ -2307,6 +2434,7 @@ struct Router {
     /// The node's own deliverer (sinks, transforms): its acks go there, after
     /// the events the plugin sent before them have been routed.
     acks: Option<mpsc::UnboundedSender<AckMsg>>,
+    tracer: Arc<NodeTracer>,
 }
 
 /// Events routed to durable queues whose commit (and the producer's ack)
@@ -2497,21 +2625,25 @@ async fn route_event(
     let routes = r.routes.borrow().clone();
     // A transform's output carries its input's metadata (attached by the hub).
     // A source's (and a new trace's) slot may be named by its plugin
-    // (SLOTS): the hub turns it into the key's hash.
-    let mut meta = if r.is_source {
-        EventMetadata {
-            partition_hash: event.metadata.as_ref().and_then(|m| m.partition_hash),
-            ..Default::default()
-        }
-    } else {
-        event.metadata.clone().unwrap_or_default()
-    };
-    if meta.trace_id.is_empty() {
+    // (SLOTS): the hub turns it into the key's hash; and its trace by the
+    // plugin's caller (`traceparent`): it has no hops yet.
+    let mut meta = event.metadata.clone().unwrap_or_default();
+    let mut root = None;
+    if r.is_source || meta.trace_id.is_empty() || meta.hops == 0 {
         // A new trace: from a source, or a transform output without an input.
-        meta.trace_id = Ulid::generate().to_string();
+        if meta.trace_id.is_empty() {
+            let id = Ulid::generate();
+            meta.trace_id = id.to_string();
+            meta.sampled = traces::sample(routes.trace_rate, id);
+        } else {
+            meta.sampled &= routes.trace_rate > 0.0;
+        }
         meta.origin_node_id = r.node_id.clone();
         meta.create_time = Some(now());
         meta.hops = 0;
+        root = r.tracer.start(&mut meta, size);
+    } else {
+        r.tracer.hand_on(&mut meta);
     }
     meta.hops = meta.hops.saturating_add(1);
     if meta.hops > routes.max_hops {
@@ -2539,11 +2671,14 @@ async fn route_event(
             failure.continue_trace = false; // it would be over the limit too
             r.catchers.report(failure);
         }
+        let reason = format!("over the hop limit ({})", routes.max_hops);
+        r.tracer.failed(&meta, "drop", "", &reason);
         let outcome = Routed::Rejected {
-            reason: format!("over the hop limit ({})", routes.max_hops),
+            reason,
             retry: false,
         };
         return Routing {
+            root,
             outcome,
             tickets: vec![],
             remote: None,
@@ -2561,7 +2696,12 @@ async fn route_event(
                 .iter()
                 .any(|t| t.mapping.is_some() || t.key.is_some()))
     {
-        decoded = Some(event.payload_of().await);
+        let mut step = r.tracer.step(&meta, SpanKind::Client, "read blob");
+        let payload = event.payload_of().await;
+        if let (Some(step), Err(e)) = (&mut step, &payload) {
+            step.error = Some(e.clone());
+        }
+        decoded = Some(payload);
     }
     // Whether the input's blob went to a target (else it's deleted after).
     let mut blob_taken = !(event.blob && owned);
@@ -2593,6 +2733,8 @@ async fn route_event(
     }
     let mut parts: Vec<Part> = vec![];
     let (mut accepted, mut dropped, mut failed, mut filtered) = (0usize, 0usize, 0usize, 0usize);
+    // Targets that had an event with its key before (they count as accepted).
+    let mut duplicates = 0usize;
     // Drops for size: the event would never fit there, so it's not sent again.
     let mut dropped_for_size = 0usize;
     let mut tickets = vec![];
@@ -2611,6 +2753,7 @@ async fn route_event(
                 if event.blob && blob_taken {
                     // The blob went to another target already (or isn't
                     // ours): this one gets a copy of its own.
+                    let _step = r.tracer.step(&meta, SpanKind::Client, "copy blob");
                     match crate::modules::blobs::own_copy(&event).await {
                         Ok(copy) => {
                             let n = copy.size();
@@ -2618,6 +2761,12 @@ async fn route_event(
                         }
                         Err(err) => {
                             failed += 1;
+                            r.tracer.failed(
+                                &meta,
+                                "drop",
+                                &target.node_id,
+                                &format!("its blob couldn't be copied: {err}"),
+                            );
                             if logs.mapping.allow() {
                                 log::warn!(
                                     "{} couldn't copy a blob event for node {}, skipped: {err}",
@@ -2634,6 +2783,10 @@ async fn route_event(
                 }
             }
             Some(mapping) => {
+                let mut step = r.tracer.step(&meta, SpanKind::Internal, "map");
+                if let Some(step) = &mut step {
+                    step.set("target.node.id", Attr::Text(target.node_id.clone()));
+                }
                 let input =
                     decoded.get_or_insert_with(|| event.payload().map_err(|e| e.to_string()));
                 let mapped = match input {
@@ -2667,6 +2820,9 @@ async fn route_event(
                         (mapped.body, size)
                     }
                     Ok(None) => {
+                        if let Some(step) = &mut step {
+                            step.set("filtered", Attr::Bool(true));
+                        }
                         accepted += 1; // filtered out on this edge
                         filtered += 1;
                         continue;
@@ -2674,6 +2830,9 @@ async fn route_event(
                     Err(err) => {
                         failed += 1;
                         r.mapping_errors.fetch_add(1, Ordering::Relaxed);
+                        if let Some(step) = &mut step {
+                            step.error = Some(err.clone());
+                        }
                         if r.catchers.wants(FailureKind::MappingError, &r.node_id) {
                             let mut failure = Failure::new(
                                 FailureKind::MappingError,
@@ -2733,15 +2892,38 @@ async fn route_event(
             .catchers
             .wants(FailureKind::Dropped, &r.node_id)
             .then(|| event.clone());
-        let (pushed, ticket) = target.queue.push_tracked(event, size).await;
-        if let Some(ticket) = ticket {
-            tickets.push((target.queue.clone(), ticket));
-        }
+        let twin = r
+            .catchers
+            .wants(FailureKind::Duplicate, &r.node_id)
+            .then(|| event.clone());
+        let (pushed, stored) = target.queue.push_stored(event, size).await;
+        tickets.extend(stored);
         match pushed {
             Pushed::Queued => accepted += 1,
+            Pushed::Duplicate => {
+                accepted += 1;
+                duplicates += 1;
+                r.tracer.failed(
+                    &meta,
+                    "drop",
+                    &target.node_id,
+                    "a duplicate (runtime.dedup)",
+                );
+                if let Some(event) = twin {
+                    r.catchers.report(Failure::duplicate(
+                        &r.node_id,
+                        &r.plugin_id,
+                        &target.edge_id,
+                        &target.node_id,
+                        event,
+                    ));
+                }
+            }
             Pushed::Dropped(reason) => {
                 dropped += 1;
                 dropped_for_size += usize::from(reason.is_size());
+                r.tracer
+                    .failed(&meta, "drop", &target.node_id, &format!("{reason:?}"));
                 if reason != DropReason::Closed
                     && let Some(event) = kept
                 {
@@ -2801,18 +2983,29 @@ async fn route_event(
     } else {
         Routed::Accepted
     };
+    if let (Some(root), Routed::Rejected { reason, .. }) = (&mut root, &outcome) {
+        root.error = Some(reason.clone());
+    }
     let counts = RouteCounts {
         targets: routes.targets.len(),
-        queued: accepted - filtered,
+        queued: accepted - filtered - duplicates,
         filtered,
+        duplicates,
         dropped,
         mapping_errors: failed,
     };
     let remote = match (forward_to, &routes.partition) {
-        (Some(slot), Some(p)) if !parts.is_empty() => Some(p.scene.forward(slot, parts)),
+        (Some(slot), Some(p)) if !parts.is_empty() => {
+            let mut step = r.tracer.step(&meta, SpanKind::Client, "forward");
+            if let Some(step) = &mut step {
+                step.set("slot", Attr::Int(slot.into()));
+            }
+            Some((p.scene.forward(slot, parts), step))
+        }
         _ => None,
     };
     Routing {
+        root,
         outcome,
         tickets,
         remote,
@@ -2823,10 +3016,15 @@ async fn route_event(
 /// How routing one event went: what to tell its producer, unless durable
 /// targets' commits or another host's answer say otherwise.
 struct Routing {
+    /// A new trace's first span: it ends with the routing.
+    root: Option<traces::Step>,
     outcome: Routed,
-    tickets: Vec<(Arc<NodeQueue>, u64)>,
+    tickets: Vec<Stored>,
     /// Forwarded to the host of its slot: that host's answer.
-    remote: Option<oneshot::Receiver<super::partition::Answer>>,
+    remote: Option<(
+        oneshot::Receiver<super::partition::Answer>,
+        Option<traces::Step>,
+    )>,
     counts: RouteCounts,
 }
 
@@ -2838,10 +3036,19 @@ impl Routing {
 
     /// The answer once every durable target has committed and another
     /// host (if any) has answered; and whether it's stored.
-    async fn settle(self) -> (Routed, bool) {
+    async fn settle(mut self) -> (Routed, bool) {
+        let mut root = self.root.take();
+        let (outcome, stored) = self.settle_outcome().await;
+        if let (Some(root), Routed::Rejected { reason, .. }) = (&mut root, &outcome) {
+            root.error = Some(reason.clone());
+        }
+        (outcome, stored)
+    }
+
+    async fn settle_outcome(self) -> (Routed, bool) {
         let mut stored = true;
-        for (queue, ticket) in self.tickets {
-            stored &= queue.committed(ticket).await;
+        for ticket in self.tickets {
+            stored &= ticket.wait().await;
         }
         if !stored {
             let retry = Routed::Rejected {
@@ -2852,10 +3059,15 @@ impl Routing {
         }
         match self.remote {
             None => (self.outcome, true),
-            Some(remote) => match remote.await {
+            Some((remote, mut step)) => match remote.await {
                 Ok(answer) => match answer.outcome() {
                     (Routed::Accepted, stored) => (self.outcome, stored),
-                    refused => refused,
+                    (Routed::Rejected { reason, retry }, stored) => {
+                        if let Some(step) = &mut step {
+                            step.error = Some(reason.clone());
+                        }
+                        (Routed::Rejected { reason, retry }, stored)
+                    }
                 },
                 Err(_) => (
                     Routed::Rejected {
@@ -2880,6 +3092,7 @@ async fn report_injected(routing: Routing, report: Option<oneshot::Sender<Inject
             targets: counts.targets,
             queued: counts.queued,
             filtered: counts.filtered,
+            duplicates: counts.duplicates,
             dropped: counts.dropped,
             mapping_errors: counts.mapping_errors,
             stored,
@@ -2969,9 +3182,10 @@ async fn deliver(mut d: Deliverer) {
     }
 }
 
-async fn send(d: &mut Deliverer, flight: &mut InFlight, item: Queued, dead_log: &RateLimit) {
+async fn send(d: &mut Deliverer, flight: &mut InFlight, mut item: Queued, dead_log: &RateLimit) {
     match d.sender.send_event(&item.event).await {
         Ok((conn_id, seq)) => {
+            d.queue.trace_sent(&mut item);
             if flight.conn.map(|c| c.0) != Some(conn_id) {
                 // It reconnected meanwhile: what was in flight on the old
                 // connection goes back first (behind this one, sadly).
@@ -2996,6 +3210,7 @@ async fn send(d: &mut Deliverer, flight: &mut InFlight, item: Queued, dead_log: 
             if dead_log.allow() {
                 log::warn!("{} couldn't deliver an event: {err}", d.tag);
             }
+            item.undeliverable(&err.to_string());
             report_dead_letter(d, &item, err.to_string());
             d.queue.dead_letter(item);
         }
@@ -3037,6 +3252,7 @@ fn handle_ack(
                 return;
             };
             d.queue.count_nacked();
+            d.queue.trace_answered(&mut item, Some(&reason));
             if retry && item.event.attempt < d.delivery.max_attempts {
                 item.event.attempt += 1;
                 d.queue.count_redelivered();
@@ -3063,6 +3279,8 @@ fn handle_ack(
 /// redelivery (or dead-letters it if it's out of attempts).
 fn requeue_all(d: &Deliverer, flight: &mut InFlight, dead_log: &RateLimit) {
     for (_, mut item) in std::mem::take(&mut flight.items).into_iter().rev() {
+        d.queue
+            .trace_answered(&mut item, Some("the connection ended"));
         if item.event.attempt >= d.delivery.max_attempts {
             if dead_log.allow() {
                 log::warn!(

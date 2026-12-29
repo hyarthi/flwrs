@@ -18,6 +18,7 @@ use axum::extract::{Path as UrlPath, Request};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
+use flwrs_plugin::plugin::trace::SpanKind;
 use flwrs_plugin::schema::payload::{FieldDefinition, PluginPayload, SchemaDefinition};
 use flwrs_plugin::source::local_sink::LocalSink;
 use flwrs_plugin_kit::schema::validator;
@@ -192,6 +193,9 @@ pub fn routes(app: Arc<App>, api: Option<&Api>, paths: &[String]) -> Result<Rout
 
 /// What a connection's events carry from its upgrade request.
 struct Context {
+    /// The W3C `traceparent` of the upgrade request: a WebSocket message has
+    /// no headers of its own, so the connection's messages share its trace.
+    traceparent: Option<String>,
     connection_id: String,
     uri: String,
     headers: FValue,
@@ -252,6 +256,11 @@ async fn upgrade(
     let conn = parts.extensions.get::<ConnInfo>();
     let principal = parts.extensions.get::<Principal>().map(|p| p.0.clone());
     let ctx = Context {
+        traceparent: parts
+            .headers
+            .get("traceparent")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
         connection_id: ulid::Ulid::generate().to_string(),
         uri: parts
             .uri
@@ -357,9 +366,12 @@ async fn serve(app: &App, ep: &Endpoint, ctx: &Context, mut socket: WebSocket) {
             },
         };
         let Some(sink) = app.sink.get() else { return };
+        // The handshake's trace: each message goes on from it.
+        let mut span = sink.begin(SpanKind::Consumer, "receive", ctx.traceparent.as_deref());
+        let sink = sink.under(&span);
         // Stopping wins over a wait for the workflow.
         let sent = tokio::select! {
-            r = tokio::time::timeout(app.enqueue_timeout, sink.emit(payload)) => matches!(r, Ok(Ok(()))),
+            r = tokio::time::timeout(app.enqueue_timeout, span.run(sink.emit(payload))) => matches!(r, Ok(Ok(()))),
             _ = stopped(&mut stopping) => return close(&mut socket, close_code::AWAY, "stopping").await,
         };
         if !sent {

@@ -124,6 +124,11 @@ impl DataEvent {
             .unwrap_or_default())
     }
 
+    /// Whether the event's trace is recorded.
+    pub(crate) fn sampled(&self) -> bool {
+        self.metadata.as_ref().is_some_and(|m| m.sampled)
+    }
+
     /// A blob event's reference.
     pub(crate) fn blob_ref(&self) -> Option<flwrs_plugin::schema::payload::BlobRef> {
         if !self.blob {
@@ -172,6 +177,8 @@ pub(crate) struct Negotiated {
     pub slots: bool,
     /// Blobs: events and fields as references, the BLOB_* messages.
     pub blobs: bool,
+    /// The plugin's spans, exported with the hub's.
+    pub tracing: bool,
 }
 
 impl Negotiated {
@@ -204,6 +211,9 @@ impl Negotiated {
         if self.blobs {
             caps.push(Capability::BlobRef as i32);
         }
+        if self.tracing {
+            caps.push(Capability::Tracing as i32);
+        }
         caps
     }
 }
@@ -228,7 +238,8 @@ pub(crate) fn plugin_may_send(plugin_type: PluginType, code: MsgCode) -> bool {
         | MsgCode::SlotReleased
         | MsgCode::BlobCreate
         | MsgCode::BlobWrite
-        | MsgCode::BlobRead => true,
+        | MsgCode::BlobRead
+        | MsgCode::Spans => true,
         MsgCode::Event => plugin_type != PluginType::Sink,
         MsgCode::Ack | MsgCode::Nack => plugin_type != PluginType::Source,
         _ => false,
@@ -257,6 +268,7 @@ mod tests {
                 MsgCode::LiveFeedControl,
                 MsgCode::EventLogQuery,
                 MsgCode::EventLogCancel,
+                MsgCode::TraceControl,
             ] {
                 assert!(!plugin_may_send(t, code), "{t:?} {code:?}");
             }

@@ -176,7 +176,16 @@ async fn dispatch(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<Failure>
             .cloned()
             .collect();
         for s in subscribers {
-            let event = failure.to_event(&inner.scene_id, &s.settings);
+            let mut event = failure.to_event(&inner.scene_id, &s.settings);
+            if let Some(meta) = &mut event.metadata {
+                // An event that never got as far as a queue has no id yet.
+                if meta.event_id.is_empty() {
+                    meta.event_id = ulid::Ulid::generate().to_string();
+                }
+                if meta.sampled {
+                    meta.enqueue_time = Some(super::running::now());
+                }
+            }
             let size = event.size();
             // Never `block`: a full queue drops it by its policy (counted).
             let _ = s.queue.push(event, size).await;

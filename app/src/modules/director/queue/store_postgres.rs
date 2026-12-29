@@ -32,6 +32,7 @@
 //! collection knows a gone instance's.
 
 use super::codec::{decode, encode_header};
+use super::dedup::KeyId;
 use super::index::{LIST_CHUNK, Listing};
 use super::store::{
     Adopted, Durability, Fence, Fencing, LiveQueues, Opened, QueueBackend, QueueId, QueueStore,
@@ -61,6 +62,15 @@ CREATE TABLE IF NOT EXISTS ~.queues (
 ALTER TABLE ~.queues ADD COLUMN IF NOT EXISTS layout TEXT NOT NULL DEFAULT 'shared'
     CHECK (layout IN ('shared', 'per_queue'));
 ALTER TABLE ~.queues ADD COLUMN IF NOT EXISTS owner TEXT;
+CREATE TABLE IF NOT EXISTS ~.dedup_keys (
+    store     TEXT   NOT NULL,
+    scene_id  TEXT   NOT NULL,
+    node_id   TEXT   NOT NULL,
+    dedup_key BYTEA  NOT NULL,
+    seen_time BIGINT NOT NULL,
+    PRIMARY KEY (store, scene_id, node_id, dedup_key)
+);
+CREATE INDEX IF NOT EXISTS dedup_keys__seen_time_idx ON ~.dedup_keys (store, scene_id, node_id, seen_time);
 CREATE INDEX IF NOT EXISTS queues__node_idx ON ~.queues (store, scene_id, node_id);
 CREATE TABLE IF NOT EXISTS ~.pull_queues (
     id       BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -454,7 +464,7 @@ impl PostgresQueues {
                      AND to_regclass('~.slot_fences') IS NOT NULL \
                      AND to_regclass('~.pull_queues') IS NOT NULL AND to_regclass('~.pull_events') IS NOT NULL \
                      AND to_regclass('~.pull_fences') IS NOT NULL AND to_regclass('~.pull_readers') IS NOT NULL \
-                     AND to_regclass('~.pull_depths') IS NOT NULL \
+                     AND to_regclass('~.pull_depths') IS NOT NULL AND to_regclass('~.dedup_keys') IS NOT NULL \
                      AND (SELECT COUNT(*) = 4 FROM information_schema.columns \
                          WHERE table_schema = '~schema~' AND ( \
                              (table_name = 'queues' AND column_name IN ('layout', 'owner')) \
@@ -475,6 +485,10 @@ impl QueueBackend for PostgresQueues {
     }
 
     fn pull(&self) -> Option<&dyn super::pull::PullBackend> {
+        Some(self)
+    }
+
+    fn dedup(&self) -> Option<&dyn super::dedup::DedupStore> {
         Some(self)
     }
 
@@ -792,6 +806,7 @@ impl QueueBackend for PostgresQueues {
         let removed = async {
             self.drop_where("scene_id = $2", &[&self.name, &scene], None)
                 .await?;
+            super::dedup::DedupStore::clear(self, scene, None).await?;
             let client = self.pool().await?.get().await.map_err(pg)?;
             client
                 .execute(
@@ -814,6 +829,127 @@ impl QueueBackend for PostgresQueues {
         // The server's own limits apply (`[director] spill_max_bytes`); the
         // database's disk is its administrator's.
         Ok(())
+    }
+}
+
+#[async_trait]
+impl super::dedup::DedupStore for PostgresQueues {
+    async fn load(
+        &self,
+        scene: &str,
+        node: &str,
+        since: i64,
+        limit: usize,
+    ) -> Result<Vec<(KeyId, i64)>, StoreError> {
+        let client = self.pool().await?.get().await.map_err(pg)?;
+        let rows = client
+            .query(
+                "SELECT dedup_key, seen_time FROM ~.dedup_keys \
+                 WHERE store = $1 AND scene_id = $2 AND node_id = $3 AND seen_time >= $4 \
+                 ORDER BY seen_time DESC LIMIT $5",
+                &[
+                    &self.name,
+                    &scene,
+                    &node,
+                    &since,
+                    &i64::try_from(limit).unwrap_or(i64::MAX),
+                ],
+            )
+            .await
+            .map_err(pg)?;
+        Ok(rows
+            .iter()
+            .rev()
+            .filter_map(|r| Some((r.get::<_, &[u8]>(0).try_into().ok()?, r.get(1))))
+            .collect())
+    }
+
+    async fn seen(
+        &self,
+        scene: &str,
+        node: &str,
+        key: &KeyId,
+        since: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        let client = self.pool().await?.get().await.map_err(pg)?;
+        let row = client
+            .query_opt(
+                "SELECT seen_time FROM ~.dedup_keys WHERE store = $1 AND scene_id = $2 \
+                 AND node_id = $3 AND dedup_key = $4 AND seen_time >= $5",
+                &[&self.name, &scene, &node, &key.as_slice(), &since],
+            )
+            .await
+            .map_err(pg)?;
+        Ok(row.map(|r| r.get(0)))
+    }
+
+    async fn mark(&self, scene: &str, node: &str, keys: &[(KeyId, i64)]) -> Result<(), StoreError> {
+        let ids: Vec<&[u8]> = keys.iter().map(|(k, _)| k.as_slice()).collect();
+        let times: Vec<i64> = keys.iter().map(|(_, t)| *t).collect();
+        let client = self.pool().await?.get().await.map_err(pg)?;
+        client
+            .execute(
+                "INSERT INTO ~.dedup_keys AS d (store, scene_id, node_id, dedup_key, seen_time) \
+                 SELECT $1, $2, $3, k, t FROM unnest($4::bytea[], $5::bigint[]) AS u(k, t) ORDER BY k \
+                 ON CONFLICT (store, scene_id, node_id, dedup_key) \
+                 DO UPDATE SET seen_time = GREATEST(d.seen_time, EXCLUDED.seen_time)",
+                &[&self.name, &scene, &node, &ids, &times],
+            )
+            .await
+            .map_err(pg)?;
+        Ok(())
+    }
+
+    async fn trim(
+        &self,
+        scene: &str,
+        node: &str,
+        before: i64,
+        max: usize,
+    ) -> Result<(), StoreError> {
+        let client = self.pool().await?.get().await.map_err(pg)?;
+        client
+            .execute(
+                "DELETE FROM ~.dedup_keys WHERE store = $1 AND scene_id = $2 AND node_id = $3 \
+                 AND seen_time < GREATEST($4, COALESCE((SELECT seen_time + 1 FROM ~.dedup_keys \
+                     WHERE store = $1 AND scene_id = $2 AND node_id = $3 \
+                     ORDER BY seen_time DESC OFFSET $5 LIMIT 1), $4))",
+                &[
+                    &self.name,
+                    &scene,
+                    &node,
+                    &before,
+                    &i64::try_from(max).unwrap_or(i64::MAX),
+                ],
+            )
+            .await
+            .map_err(pg)?;
+        Ok(())
+    }
+
+    async fn clear(&self, scene: &str, node: Option<&str>) -> Result<(), StoreError> {
+        let client = self.pool().await?.get().await.map_err(pg)?;
+        client
+            .execute(
+                "DELETE FROM ~.dedup_keys WHERE store = $1 AND scene_id = $2 \
+                 AND ($3::text IS NULL OR node_id = $3)",
+                &[&self.name, &scene, &node],
+            )
+            .await
+            .map_err(pg)?;
+        Ok(())
+    }
+
+    async fn nodes(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let client = self.pool().await?.get().await.map_err(pg)?;
+        let rows = client
+            .query(
+                "SELECT DISTINCT scene_id, node_id FROM ~.dedup_keys WHERE store = $1",
+                &[&self.name],
+            )
+            .await
+            .map_err(pg)?;
+        Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
     }
 }
 
@@ -1506,6 +1642,14 @@ mod tests {
             };
             let b = backend("s", &schema, tables).await.unwrap();
             super::super::store::check_slots(&a, &b).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn seen_keys_are_kept() {
+        let schema = fresh_schema();
+        if let Some(q) = backend("s", &schema, QueueTables::PerQueue).await {
+            super::super::dedup::check_dedup_store(&q).await;
         }
     }
 

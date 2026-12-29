@@ -36,6 +36,7 @@ use crate::plugin::live::LiveFeedPublisher;
 use crate::plugin::reservations::Reservations;
 use crate::plugin::slots::{Claim, SlotRange, Slots};
 use crate::plugin::state::State;
+use crate::plugin::trace::{Origin, TraceContext, Tracing};
 use crate::schema::payload::PluginPayload;
 use crate::schema::protocol::{
     Ack, Credit, Event, EventLogCancel, EventLogQuery, FrameHeader, InitializeResponse,
@@ -110,6 +111,8 @@ struct Conn {
     slots: bool,
     /// The hub enabled BLOB_REF on this connection.
     blobs: bool,
+    /// The hub enabled TRACING on this connection.
+    tracing: bool,
     /// The largest event body the hub takes (0: not said).
     max_event_bytes: u64,
     /// Larger events may go as blobs (with `blobs`).
@@ -155,6 +158,8 @@ pub(crate) struct HubClient {
     slots: OnceLock<Slots>,
     /// The plugin's blobs (always offered).
     blobs: OnceLock<Blobs>,
+    /// The plugin's spans (always offered).
+    tracing: Arc<Tracing>,
     fence: OnceLock<crate::plugin::fence::Fence>,
     /// The plugin offered REDIRECT in its `Initialize`.
     follows_redirects: AtomicBool,
@@ -198,6 +203,7 @@ impl HubClient {
             state: OnceLock::new(),
             slots: OnceLock::new(),
             blobs: OnceLock::new(),
+            tracing: Arc::default(),
             fence: OnceLock::new(),
             follows_redirects: AtomicBool::new(false),
             redirect: parking_lot::Mutex::new(Redirected::default()),
@@ -334,6 +340,7 @@ impl HubClient {
             state: false,
             slots: false,
             blobs: false,
+            tracing: false,
             max_event_bytes: 0,
             blob_fallback: false,
             confirms: HashMap::new(),
@@ -467,16 +474,19 @@ impl HubClient {
         input: Option<InputRef>,
         confirm: bool,
     ) -> io::Result<(u64, Option<oneshot::Receiver<Confirmation>>)> {
-        self.send_event_in(payload, input, None, confirm).await
+        self.send_event_as(payload, input, None, &Origin::default(), confirm)
+            .await
     }
 
     /// [`Self::send_event`] naming the output's slot (`SLOTS`; left out on a
-    /// connection without the capability, and on outputs linked to an input).
-    pub(crate) async fn send_event_in(
+    /// connection without the capability) and where a new trace comes from
+    /// (both left out on outputs linked to an input).
+    pub(crate) async fn send_event_as(
         &self,
         payload: PluginPayload,
         input: Option<InputRef>,
         slot: Option<u32>,
+        origin: &Origin,
         confirm: bool,
     ) -> io::Result<(u64, Option<oneshot::Receiver<Confirmation>>)> {
         let body = Event {
@@ -529,6 +539,15 @@ impl HubClient {
                 input_seq,
                 slot: slot.filter(|_| conn.slots && input_seq == 0),
                 blob,
+                traceparent: if input_seq == 0 {
+                    origin.traceparent.to_string()
+                } else {
+                    String::new()
+                },
+                span: origin
+                    .span
+                    .clone()
+                    .filter(|_| conn.tracing && input_seq == 0),
                 ..Default::default()
             };
             let result = conn.write(&encode_frame(&header, &body)).await;
@@ -603,6 +622,8 @@ impl HubClient {
             }
             conn.slots = has(Capability::Slots) && self.slots.get().is_some();
             conn.blobs = has(Capability::BlobRef) && self.blobs.get().is_some();
+            conn.tracing = has(Capability::Tracing);
+            self.tracing.accepted(conn.tracing);
             conn.max_event_bytes = response.max_event_bytes;
             conn.blob_fallback = conn.blobs && response.blob_fallback;
             if let Some(slots) = self.slots.get() {
@@ -732,6 +753,17 @@ impl HubClient {
             _ => blobs.data(decode(frame)?),
         }
         Ok(())
+    }
+
+    /// The plugin's spans.
+    pub(crate) fn tracing(&self) -> &Arc<Tracing> {
+        &self.tracing
+    }
+
+    /// Sends spans on the current connection, if the hub takes them there.
+    pub(crate) async fn send_spans(&self, frame: &[u8]) -> io::Result<()> {
+        self.send_frame_if(frame, Stage::Ready, None, |c| c.tracing)
+            .await
     }
 
     /// Connects the plugin's slots: the hub's claims and releases update it.
@@ -1038,7 +1070,8 @@ fn allowed(plugin_type: PluginType, code: MsgCode) -> bool {
         | MsgCode::SlotRelease
         | MsgCode::BlobCreated
         | MsgCode::BlobWritten
-        | MsgCode::BlobData => true,
+        | MsgCode::BlobData
+        | MsgCode::TraceControl => true,
         _ => false,
     }
 }
@@ -1265,6 +1298,15 @@ async fn read_loop(
                 client.blob_answer(conn_id, &frame).await?;
                 None
             }
+            MsgCode::TraceControl => {
+                if !client.tracing.enabled() {
+                    return Err(
+                        "protocol violation by the hub: TraceControl without TRACING".into(),
+                    );
+                }
+                client.tracing.set_control(decode(&frame)?);
+                None
+            }
             MsgCode::EventLogCancel => {
                 let cancel: EventLogCancel = decode(&frame)?;
                 if let Some(log) = client.event_log_for(conn_id, "EventLogCancel").await? {
@@ -1297,6 +1339,8 @@ async fn read_loop(
                     slot_epoch: frame.header.slot_epoch,
                     conn_id,
                     blob,
+                    trace: TraceContext::from_wire(&client.tracing, frame.header.span.as_ref())
+                        .map(Box::new),
                 }))
             }
             _ => unreachable!("checked by allowed()"),

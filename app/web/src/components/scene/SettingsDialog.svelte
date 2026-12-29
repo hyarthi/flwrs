@@ -33,6 +33,10 @@
   let requireTls = $state<'' | 'true' | 'false'>(current.defaults.require_tls === undefined ? '' : String(current.defaults.require_tls) as 'true' | 'false');
   let allowLossy = $state(current.defaults.allow_lossy_moves ?? false);
   let drainTimeout = $state(current.defaults.drain_timeout ?? '');
+  /** A share from 0 to 1, as text ('' = the server's sample_rate). */
+  let traceRate = $state(current.defaults.trace_sample_rate === undefined ? '' : String(current.defaults.trace_sample_rate));
+  const traceRateValue = $derived(traceRate.trim() ? Number(traceRate) : undefined);
+  const traceRateBad = $derived(traceRateValue !== undefined && !(traceRateValue >= 0 && traceRateValue <= 1));
   let tags = $state((current.defaults.tags ?? []).join(', '));
   const tagCheck = $derived(tagProblems(tags));
   let mode = $state(current.defaults.mode ?? 'hot');
@@ -75,7 +79,7 @@
           ...Object.fromEntries(
             Object.entries(current.defaults).filter(
               ([k]) =>
-                !['durable', 'queue_store', 'spill_queue_store', 'durable_queue_store', 'cool_queue_store', 'remote_auth', 'require_tls', 'allow_lossy_moves', 'drain_timeout', 'tags'].includes(k) &&
+                !['durable', 'queue_store', 'spill_queue_store', 'durable_queue_store', 'cool_queue_store', 'remote_auth', 'require_tls', 'allow_lossy_moves', 'drain_timeout', 'tags', 'trace_sample_rate'].includes(k) &&
                 // Cluster settings are edited only in cluster mode.
                 !(cluster.instanceId && ['partitioning', 'mode', 'replicas'].includes(k)),
             ),
@@ -88,6 +92,7 @@
           ...(allowLossy ? { allow_lossy_moves: true } : {}),
           ...(tagCheck.tags.length ? { tags: tagCheck.tags } : {}),
           ...(drainTimeout.trim() ? { drain_timeout: drainTimeout.trim() } : {}),
+          ...(traceRateValue !== undefined ? { trace_sample_rate: traceRateValue } : {}),
           ...(durable ? { durable } : {}),
           ...(queueStore ? { queue_store: queueStore } : {}),
           ...Object.fromEntries(
@@ -192,6 +197,11 @@
           <input class="input" bind:value={drainTimeout} placeholder="The cluster's drain_timeout (e.g. 30s, 5m)" />
         </label>
       {/if}
+      <label class="field" title="Where the server exports traces ([telemetry.traces]): how many of the traces starting in this scene are recorded. 0 records none, not even those a caller asks for.">
+        Share of traces recorded (0 to 1)
+        <input class="input" inputmode="decimal" bind:value={traceRate} placeholder="The server’s sample_rate" />
+        {#if traceRateBad}<span class="hint error">A number from 0 to 1.</span>{/if}
+      </label>
       <label class="field">
         Node queues keep their events in
         <select class="input" bind:value={queueStore}>
@@ -258,7 +268,7 @@
     <p class="muted hint">Saved to the draft: live changes when you submit it.</p>
     <div class="dialog-actions">
       <button class="btn" type="button" onclick={onclose}>Cancel</button>
-      <button class="btn primary" type="submit" disabled={busy || !name.trim() || groupsInvalid || blockedBy.length > 0 || tagCheck.problems.length > 0 || (mode === 'hot' && partitionCheck.problems.length > 0) || (mode === 'cool' && replicaCheck.problems.length > 0)}>Save to draft</button>
+      <button class="btn primary" type="submit" disabled={busy || !name.trim() || groupsInvalid || blockedBy.length > 0 || traceRateBad || tagCheck.problems.length > 0 || (mode === 'hot' && partitionCheck.problems.length > 0) || (mode === 'cool' && replicaCheck.problems.length > 0)}>Save to draft</button>
     </div>
   </form>
 </Modal>

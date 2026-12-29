@@ -188,6 +188,16 @@ mod imp {
             path: &[&str],
             body: Option<Json>,
         ) -> Result<(StatusCode, Json), Failure> {
+            flwrs_plugin::plugin::trace::client("schema registry")
+                .run_sync(|| self.ask(method, path, body))
+        }
+
+        fn ask(
+            &self,
+            method: Method,
+            path: &[&str],
+            body: Option<Json>,
+        ) -> Result<(StatusCode, Json), Failure> {
             let (reply, answer) = mpsc::channel();
             let request = Request {
                 method,

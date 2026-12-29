@@ -41,6 +41,8 @@ Only the matching message's part is set. JSON Schema becomes flwrs types as in t
 
 Ignored, with a warning: `send` operations (what the server would send: a push sink's job). Channel parameters must be whole path segments (`/devices/{id}`, not `/devices/{id}.json`); the document's `servers` and security schemes aren't used (the node's `listen` and `auth` apply).
 
+The upgrade request's W3C `traceparent` header goes along with the events, so a server that traces events ([`[telemetry.traces]`](../../docs/configuration.md#telemetrytraces)) continues the client's trace. WebSocket messages have no headers of their own: all of a connection's messages are part of that one trace, so for long-lived connections it's usually better not to send one.
+
 ## Delivery and backpressure
 
 Messages are read one at a time per connection, and each waits until it's sent to the hub, so a slow workflow slows its clients down through TCP; one not taken within `enqueue_timeout_ms` closes the connection with 1013. WebSocket has no acknowledgements of its own: a message the client sent just before the node or the connection failed can be lost (at most once). Application-level acks (a reply once the hub confirmed the event) are a possible later setting; connect / disconnect events too.

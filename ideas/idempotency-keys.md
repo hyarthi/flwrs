@@ -1,6 +1,6 @@
 # Idea: idempotency keys for inbound requests
 
-Status: idea, not scheduled.
+Status: partly adopted. A node can drop events by an idempotency key from their payload (`runtime.dedup`; README, *Duplicates*), in memory or in its queue store. What's left is the HTTP source's side: its own setting for the header, and answering a repeat with the first request's answer.
 
 ## Problem
 
@@ -10,8 +10,3 @@ With `ack_mode: confirmed`, an HTTP client that retries after a lost answer send
 
 - An `idempotency_key_header` setting (e.g. `Idempotency-Key`): its value is copied into the event (a field in the envelope), so downstream can dedupe.
 - Optionally, the source dedupes itself: a bounded window of recent keys (count and age) in memory, or in the node's folder for restarts; a repeated key within the window gets the first request's answer without a new event.
-- The same idea on the hub: a dedup window on the producer's event identity (the design notes' "dedup window on event_id").
-
-## Open questions
-
-- In-plugin dedup only covers one node; a key shared across several HTTP source nodes (behind a load balancer) needs the hub-side version.

@@ -29,6 +29,10 @@ Browsers can't set headers on a WebSocket: use `api_key` in the query, cookies t
 
 An event counts as delivered (for `ack_mode: delivered`) once its message is written to the connection.
 
+## Tracing
+
+When the server records the event's trace ([`[telemetry.traces]`](../../docs/configuration.md#telemetrytraces)), the JSON envelope has a `traceparent` (W3C Trace Context); the other formats have no place for it.
+
 ## Footprint
 
 Measured with `cargo test --release -p flwrs-ws-push-sink --test bench -- --ignored --nocapture` (`benches/`, `tests/bench.rs`: tokio-tungstenite clients on channel `bench` in the test process; CPU and memory are the plugin's alone) on an Apple M2 (macOS), median of three 5-second runs. At a steady rate, latency counts from when the harness woke for each send (its own timer lateness, ~0.22 ms, is reported apart). CPU per event = CPU time ÷ events. Max load is a closed loop with 64 events in flight; ~130-byte JSON events. TLS is rustls with ring (TLS 1.3, AES-GCM), with a self-signed certificate uploaded as the node's `tls_cert` / `tls_key`; connections stay open, so handshakes aren't in these numbers (each new connection costs one).

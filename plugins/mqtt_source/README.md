@@ -28,6 +28,8 @@ Subscribes to an MQTT broker, over MQTT 5 (default) or 3.1.1, and turns each mes
 
 The output schema (`schema/out.json`): `topic`, `payload` (bytes), `qos`, `retain`, `dup` (the broker may have sent it before), the MQTT 5 properties `content_type`, `response_topic`, `correlation_data`, `user_properties` (a map of string arrays) and `message_expiry_s`, and `receive_time`. Every event starts a new trace.
 
+An MQTT 5 user property named `traceparent` (W3C Trace Context) goes along with the event, so a server that traces events ([`[telemetry.traces]`](../../docs/configuration.md#telemetrytraces)) continues the publisher's trace. MQTT 3.1.1 messages can't carry one.
+
 ## Delivery and flow control
 
 - **Confirmed** (the default): events go out in the order the messages came, several at a time; each message is acknowledged after its event's confirmation, in the same order (as MQTT requires). Events the hub hasn't confirmed when its connection drops are sent again after the reconnect.

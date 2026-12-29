@@ -28,7 +28,7 @@
 //! policies drop the new event. Order between replicas isn't kept; one replica gets its
 //! leased rows oldest first.
 
-use super::{Counters, Hold, Next, Queued};
+use super::{Counters, FailedTickets, Hold, Next, Queued};
 use crate::modules::hub::wire::DataEvent;
 use crate::modules::node_config::WhenFull;
 use crate::modules::rate_limit::RateLimit;
@@ -331,7 +331,7 @@ struct State {
     writing: usize,
     writing_bytes: usize,
     next_ticket: u64,
-    failed: HashSet<u64>,
+    failed: FailedTickets,
     /// Leased, not handed out yet.
     items: VecDeque<Queued>,
     bytes: usize,
@@ -516,7 +516,7 @@ impl PullCore {
         let mut rx = self.committed.subscribe();
         loop {
             if *rx.borrow_and_update() >= ticket {
-                return !self.state.lock().failed.remove(&ticket);
+                return !self.state.lock().failed.contains(ticket);
             }
             if self.state.lock().closed && self.task.lock().is_none() {
                 return false;
@@ -1123,6 +1123,7 @@ async fn run(core: Arc<PullCore>) {
                                     event,
                                     size: row.size,
                                     row: Some(row.seq),
+                                    hop: Default::default(),
                                     epoch,
                                     _hold: Hold::None,
                                     _mark: None,

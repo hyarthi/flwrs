@@ -1,7 +1,9 @@
 name = "counts per device, exactly once, across restarts"
 launch_args = "counter.json"
+trace = true
 
 [[steps]]
+expect_spans = ["handle", "run script", "state commit", "send outputs"]
 send = "payloads/a.json"
 expect_ack = "ack"
 expect_outputs = [{ path = "n", eq = 1 }]

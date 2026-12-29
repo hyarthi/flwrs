@@ -1,7 +1,7 @@
 //! `audit`: the conformance cases. Each case starts the plugin afresh against
 //! the fake hub and checks one part of the plugin protocol (`docs/protocol.md`).
 
-use crate::hub::{Fixture, decode};
+use crate::hub::{Conn, Fixture, decode};
 use crate::payload::sample_payload;
 use crate::stimulus::{Stimulus, StimulusCtx};
 use crate::target::Target;
@@ -91,6 +91,10 @@ pub const CASES: &[(&str, &str)] = &[
     (
         "state",
         "a node keeping its state on the server offers STATE; a plugin sends no state request while the hub hasn't enabled it",
+    ),
+    (
+        "tracing",
+        "with TRACING: valid spans, in the event's trace; none while the hub hasn't enabled it (passes for plugins without it)",
     ),
     (
         "blob-ref",
@@ -183,6 +187,7 @@ impl Audit {
             "state" => state(&mut fixture).await,
             "slots" => slots(&mut fixture).await,
             "blob-ref" => blob_ref(&mut fixture).await,
+            "tracing" => tracing(&mut fixture).await,
             other => Err(format!("unknown case {other}")),
         };
         fixture.stop().await;
@@ -198,6 +203,65 @@ pub(crate) type CaseResultInner = Result<Outcome, String>;
 /// hub (`BLOB_READ`) and answers it: an ACK (with `ACKS`), a transform's
 /// outputs tied to it, or a NACK once it has read it (its contents may not
 /// suit the plugin).
+async fn tracing(f: &mut Fixture) -> CaseResultInner {
+    f.tracing = true;
+    // Without the capability, a traced event is an event like any other
+    // (reading a SPANS there is an error).
+    let (mut conn, init, _) = f.accepted_as(&[], false).await?;
+    if !init.capabilities.contains(&(Capability::Tracing as i32)) {
+        return Ok(Outcome::Pass);
+    }
+    let sample = sample_payload(&f.target.in_schema.clone().unwrap_or_default());
+    let consumes = f.target.consumes();
+    if consumes {
+        conn.writer
+            .send_event(sample.clone(), "audit-untraced", 1)
+            .await?;
+    }
+    read_for(&mut conn, Duration::from_secs(1)).await?;
+    conn.writer.close().await;
+    drop(conn);
+
+    let (mut conn, _, negotiated) = f.accepted().await?;
+    if negotiated.credits {
+        conn.writer
+            .send(&Credit {
+                events: 10,
+                bytes: 0,
+            })
+            .await?;
+    }
+    if consumes {
+        conn.writer.send_event(sample, "audit-traced", 1).await?;
+    }
+    read_for(&mut conn, Duration::from_secs(2)).await?;
+    // A consumer's spans are about the event it got.
+    let trace = crate::hub::TRACE.to_be_bytes();
+    if f.target.in_schema.is_some()
+        && !f.target.produces()
+        && let Some(span) = f.spans.lock().iter().find(|s| s.trace_id != trace)
+    {
+        return Err(format!(
+            "the span {:?} isn't in the trace of the event it got",
+            span.name
+        ));
+    }
+    Ok(Outcome::Pass)
+}
+
+/// Reads what the plugin sends for a while; it must stay connected.
+async fn read_for(conn: &mut Conn, wait: Duration) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        match tokio::time::timeout_at(deadline, conn.reader.read()).await {
+            Err(_) => return Ok(()),
+            Ok(Err(e)) => return Err(e),
+            Ok(Ok(None)) => return Err("the plugin closed the connection".into()),
+            Ok(Ok(Some(_))) => {}
+        }
+    }
+}
+
 async fn blob_ref(f: &mut Fixture) -> CaseResultInner {
     let (mut conn, init, negotiated) = f.accepted().await?;
     if !init.capabilities.contains(&(Capability::BlobRef as i32)) || !f.target.consumes() {

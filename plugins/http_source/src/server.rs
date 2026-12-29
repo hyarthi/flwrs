@@ -14,6 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodFilter, MethodRouter};
 use flwrs_plugin::plugin::blob::Blobs;
 use flwrs_plugin::plugin::core::Unconfirmed;
+use flwrs_plugin::plugin::trace::SpanKind;
 use flwrs_plugin::schema::payload::field_value::Value as Pb;
 use flwrs_plugin::schema::payload::{FieldDefinition, FieldValue, SchemaDefinition};
 use flwrs_plugin::source::local_sink::LocalSink;
@@ -297,7 +298,37 @@ fn matching<'a>(media: &'a [MediaRt], content_type: &str) -> Option<&'a MediaRt>
         .or_else(|| media.iter().find(|m| m.media_type == "*/*"))
 }
 
+/// Answers a request; its span runs from its arrival to the answer.
 async fn handle(app: &App, rt: &OpRt, request: Request) -> Response {
+    // The caller's trace, if it sent one (W3C Trace Context).
+    let traceparent = request
+        .headers()
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok());
+    let Some(sink) = app.sink.get() else {
+        return not_connected(app);
+    };
+    let method = request.method().to_string();
+    let path = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map_or("", |p| p.as_str());
+    let mut span = sink
+        .begin(SpanKind::Server, format!("{method} {path}"), traceparent)
+        .with("http.request.method", &method)
+        .with("http.route", path);
+    let sink = sink.under(&span);
+    let answer =
+        async { Ok::<_, std::convert::Infallible>(respond(app, rt, request, &sink).await) };
+    let Ok(response) = span.run(answer).await;
+    span.set("http.response.status_code", response.status().as_u16());
+    if response.status().is_server_error() {
+        span.fail(response.status());
+    }
+    response
+}
+
+async fn respond(app: &App, rt: &OpRt, request: Request, sink: &LocalSink) -> Response {
     let (mut parts, body) = request.into_parts();
     let mut problems = vec![];
 
@@ -478,7 +509,7 @@ async fn handle(app: &App, rt: &OpRt, request: Request) -> Response {
             );
         }
     };
-    emit(app, payload, rt.op.success).await
+    emit(app, payload, rt.op.success, sink).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -600,15 +631,16 @@ async fn emit(
     app: &App,
     payload: flwrs_plugin::schema::payload::PluginPayload,
     success: u16,
+    sink: &LocalSink,
 ) -> Response {
     let ok = || {
         StatusCode::from_u16(success)
             .unwrap_or(StatusCode::ACCEPTED)
             .into_response()
     };
-    let Some(sink) = app.sink.get().filter(|s| s.is_connected()) else {
+    if !sink.is_connected() {
         return not_connected(app);
-    };
+    }
     let busy = || {
         problem(
             app,
