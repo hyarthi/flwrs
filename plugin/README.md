@@ -105,7 +105,7 @@ async fn consume_event(&self, event: InboundEvent) -> Result<(), SinkError> {
 
 ```toml
 [dev-dependencies]
-flwrs-trellis = "0.0.15"
+flwrs-trellis = "0.0.16"
 ```
 
 ```rust,ignore

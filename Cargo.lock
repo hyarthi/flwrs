@@ -3215,7 +3215,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-trellis"
-version = "0.0.15"
+version = "0.0.16"
 dependencies = [
  "anyhow",
  "async-channel",
