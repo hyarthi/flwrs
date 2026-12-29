@@ -49,7 +49,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
-        with: { cache: "features-${{ matrix.group }}" }
+        with: { cache: "${{ matrix.group == 'server' && 'features-server' || '' }}" }
       - run: python3 ci/run.py ci/features.sh ${{ matrix.group }}
 
   # The SDK, the shared crates, trellis and every plugin.
@@ -96,7 +96,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
-        with: { cache: "server-${{ matrix.flavour }}" }
       - if: matrix.flavour == 'single'
         run: ci/services.sh up postgres mysql mariadb nats kafka && ci/services.sh env postgres mysql mariadb nats kafka >> "$GITHUB_ENV"
       - run: python3 ci/run.py cargo nextest run --locked -p flwrs-app --no-default-features ${{ matrix.flavour != 'barebones' && format('--features {0}', matrix.flavour) || '' }}
@@ -121,26 +120,54 @@ jobs:
         with: { cache: "platform-${{ matrix.runner }}" }
       - run: python3 ci/run.py cargo nextest run --locked --workspace --exclude flwrs-e2e
 
-  # Real servers and plugin packages, built by the tests themselves.
+  # What the end-to-end tests run (the server, plugin packages) and the tests
+  # themselves, built once for every part.
+  e2e-build:
+    name: End to end (build)
+    if: inputs.full
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      FLWRS_E2E_BUILT: ${{ github.workspace }}/e2e-built
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with: { cache: e2e }
+      - run: python3 ci/run.py cargo test --locked -p flwrs-e2e --test builds -- --ignored
+      - run: python3 ci/run.py cargo nextest archive --locked -p flwrs-e2e --archive-file e2e-built/tests.tar.zst
+      # Packed: an artifact doesn't keep programs' permissions.
+      - run: tar -c e2e-built | zstd -T0 -3 -o e2e.tar.zst && ls -l e2e.tar.zst
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-built
+          path: e2e.tar.zst
+          compression-level: 0
+          retention-days: 1
+
+  # Real servers, plugins, databases and brokers.
   e2e:
     name: End to end (${{ matrix.part }}/4)
     if: inputs.full
+    needs: e2e-build
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         part: [1, 2, 3, 4]
     env:
       NEXTEST_PROFILE: e2e-2
+      FLWRS_E2E_BUILT: ${{ github.workspace }}/e2e-built
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup
-        with: { cache: e2e }
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: cargo-nextest@0.9.152
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: e2e-built }
+      - run: zstd -dc e2e.tar.zst | tar -x
       - run: ci/services.sh up postgres mysql mariadb nats kafka && ci/services.sh env postgres mysql mariadb nats kafka >> "$GITHUB_ENV"
-      # Built before the tests, whose hang limits don't allow for it.
-      - run: python3 ci/run.py cargo test --locked -p flwrs-e2e --test builds -- --ignored
-      - run: python3 ci/run.py cargo nextest run --locked -p flwrs-e2e --partition count:${{ matrix.part }}/4
+      - run: python3 ci/run.py cargo nextest run --archive-file e2e-built/tests.tar.zst --workspace-remap . --partition count:${{ matrix.part }}/4
 
   # One result to require. It passes only if every job says it succeeded (the
   # ones a quick run leaves out: were skipped); any other answer, an unknown
@@ -148,7 +175,7 @@ jobs:
   passed:
     name: All tests
     if: always()
-    needs: [lint, features, plugins, server, flavours, platforms, e2e]
+    needs: [lint, features, plugins, server, flavours, platforms, e2e-build, e2e]
     runs-on: ubuntu-slim
     steps:
       - env:
@@ -159,5 +186,5 @@ jobs:
           echo "::notice title=Results::$(paste -sd' ' results.txt)"
           allowed='success'
           [ "$FULL" = true ] || allowed='success|skipped'
-          [ "$(wc -l < results.txt)" -eq 7 ]
+          [ "$(wc -l < results.txt)" -eq 8 ]
           ! grep -vE ": ($allowed)$" results.txt
