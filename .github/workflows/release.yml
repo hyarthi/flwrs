@@ -172,14 +172,10 @@ jobs:
     env:
       RELEASE_ENGINE: docker
       RELEASE_IMAGE: flwrs-release
-      RUST: ${{ needs.check.outputs.rust }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Free disk space
-        run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
-          python3 ci/run.py rustup toolchain install "$RUST" --no-self-update --profile minimal
-          rustup default "$RUST"
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: build-image }
       - run: zstd -dc image.tar.zst | docker load && rm image.tar.zst

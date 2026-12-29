@@ -7,10 +7,6 @@
 #                                                             plugins, installed at first start
 #   <server> is a server flavour: edge, single, cluster (the edge and cluster
 #   ones also carry edge.example.toml, cluster.example.toml).
-#   every core build's plugin packages together (with $TRELLIS, and two or
-#   more core builds) →
-#     flwrs-plugins-<version>-multi.zip   one package per plugin with a target
-#                                         per platform build (manifest v3)
 #   cv-<flavour>-<arch> (the CV source) →
 #     flwrs-cv-source-<version>-<flavour>-<arch>.zip  the plugin package
 # .tar.gz, or .zip for Windows; SHA256SUMS over them all. Notices come from
@@ -131,65 +127,10 @@ for build in "$builds"/*/; do
   esac
 done
 
-# Multi-target plugin packages: each core build's package of a plugin
-# retargeted (its programs into targets/<key>/), then merged. Targets in
-# order of preference: glibc Linux before static musl (which runs anywhere
-# but is the fallback), then Windows and macOS.
-# target_of <flavour> <arch>: "<key> <requires JSON>"
-target_of() {
-  case "$1" in
-    linux) echo "linux-gnu-$2"' {"libc":{"name":"glibc","min":"2.28"}}' ;;
-    nix-musl) echo "linux-musl-$2 {}" ;;
-    windows) echo "windows-$2 {}" ;;
-    macos) echo "macos-$2 {}" ;;
-    *) return 1 ;;
-  esac
-}
-manifest_field() { unzip -p "$1" manifest.json | sed -n "s/^ *\"$2\": *\"\([^\"]*\)\".*/\1/p" | head -1; }
-cores=
-for f in linux nix-musl windows macos; do
-  for a in x86_64 aarch64; do
-    [ -d "$builds/core-$f-$a/packages" ] && cores="$cores $f/$a"
-  done
-done
-if [ -n "${TRELLIS:-}" ] && [ "$(echo $cores | wc -w)" -ge 2 ]; then
-  echo "== multi-target plugins:$cores"
-  m=flwrs-plugins-$version-multi
-  work=$stage/.multi
-  mkdir -p "$stage/$m" "$work"
-  musl=no order=
-  for fa in $cores; do
-    f=${fa%/*}; a=${fa#*/}
-    [ "$f" = nix-musl ] && musl=yes
-    set -- $(target_of "$f" "$a")
-    key=$1 requires=$2
-    order="$order${order:+,}$key"
-    for zip in "$builds/core-$f-$a"/packages/*.zip; do
-      id=$(manifest_field "$zip" id)
-      if unzip -p "$zip" manifest.json | grep -q '"launch": *"remote"'; then
-        # A remote plugin definition: the same on every platform.
-        [ -f "$stage/$m/$(basename "$zip")" ] || cp "$zip" "$stage/$m/"
-        continue
-      fi
-      mkdir -p "$work/$id"
-      "$TRELLIS" retarget "$zip" --key "$key" --requires "$requires" --out "$work/$id" >/dev/null
-    done
-  done
-  for d in "$work"/*/; do
-    set -- "$d"*.zip
-    if [ $# -ge 2 ]; then
-      "$TRELLIS" merge "$@" --order "$order" --out "$stage/$m" >/dev/null 2>&1
-    else
-      cp "$1" "$stage/$m/"
-    fi
-  done
-  rm -rf "$work"
-  flavour=; [ $musl = yes ] && flavour=nix-musl
-  notices_into "$stage/$m" no
-  (cd "$stage" && zip -qr -X "$dist/$m.zip" "$m")
-fi
-
 cd "$dist"
+# GitHub takes release files under 2 GiB only.
+big=$(find . -type f -size +2147483647c)
+[ -z "$big" ] || { echo "bundle: too large for a GitHub release (2 GiB): $big" >&2; exit 1; }
 if command -v sha256sum >/dev/null 2>&1; then sum="sha256sum"; else sum="shasum -a 256"; fi
 ls | grep -v SHA256SUMS | sort | xargs $sum >SHA256SUMS
 ls -l "$dist"

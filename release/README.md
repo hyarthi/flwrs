@@ -54,7 +54,13 @@ Per core flavour and architecture (`.tar.gz`; `.zip` for Windows), with `<server
 
 `SERVER_FLAVOURS` (default `edge single cluster`) limits which server flavours a build makes, e.g. `SERVER_FLAVOURS=single` for a quicker test build (container builds: pass it in `release.sh`'s environment).
 
-Across the core builds (when two or more were made): `flwrs-plugins-<version>-multi.zip`, every plugin as one multi-target package (manifest version 3) holding a program per platform build, which the server picks from by what its machine is ([plugin spec](../docs/plugin-spec.md#21-targets-a-build-per-machine)). For a fleet of mixed machines, or a cluster of them, one upload covers all. Targets, in order of preference: `linux-gnu-<arch>` (the `linux` build; needs glibc 2.28 or later), `linux-musl-<arch>` (the static `nix-musl` build: any Linux, so the fallback, e.g. on Alpine), `windows-<arch>`, `macos-aarch64`. Remote plugin definitions are in it once, as they are. `bundle.sh` makes it with `trellis retarget` and `trellis merge`, from a trellis `release.sh` builds for the machine it runs on (`target/release-host/`). The per-platform `flwrs-plugins-…` archives stay as they are.
+A plugin archive is for one platform. For a cluster of mixed machines (x86-64 and ARM, say), make one package of the plugins it uses from the archives of its platforms, and upload that ([trellis](../trellis/README.md#several-targets-in-one-package)):
+
+```sh
+flwrs-trellis retarget linux-x86_64/ticker-0.1.0-linux-x86_64.zip --key linux-x86_64 --out parts/
+flwrs-trellis retarget linux-aarch64/ticker-0.1.0-linux-aarch64.zip --key linux-aarch64 --out parts/
+flwrs-trellis merge parts/ticker-*.zip        # → ticker-0.1.0-multi.zip
+```
 
 Per CV flavour and architecture: `flwrs-cv-source-<version>-<flavour>-<arch>.zip`, the plugin package itself. The glibc Linux ones (`linux`, `linux-bookworm`, `nix-tract`) also carry the GStreamer helper `flwrs-cv-gst` beside the plugin. It links GStreamer dynamically (LGPL; nothing of GStreamer is shipped), against copies of its libraries the image extracts from Debian's packages into `/opt/gst/<arch>` (`build.sh` names them through `SYSTEM_DEPS_*`, so no pkg-config or headers for the target), and runs with whatever GStreamer 1.14+ the host has.
 
@@ -101,7 +107,7 @@ macOS and Windows code signing (Developer ID and notarisation, Authenticode) isn
 - `Containerfile`: the build image (gcc and the other architecture's cross gcc, zig + cargo-zigbuild, clang / lld + cargo-xwin, Node.js, cargo-about).
 - `build.sh`: one build, inside the container or on a Mac.
 - `cargo-wrap.sh`: stands in for cargo (`$CARGO`), so trellis and the server build go through cargo-zigbuild or cargo-xwin.
-- `bundle.sh`: the artefacts and `SHA256SUMS` (the multi-target bundle with `$TRELLIS`).
+- `bundle.sh`: the artefacts and `SHA256SUMS`.
 - `image.sh`, `image/`: the container images (OCI archives) from the bundles.
 - `smoke.py`: runs the server bundles made for a platform on it (`release/smoke.py linux-x86_64 target/release-dist/dist`; Python 3.12+).
 - `notes.md`: how a draft release's notes start.

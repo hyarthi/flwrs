@@ -100,8 +100,5 @@ if [ -n "$need_image" ]; then
      && (cd app/web && npm ci --silent >/dev/null) && node release/web-licenses.mjs app/web >/out/notices/web.txt"
 fi
 
-# trellis for this machine: the multi-target plugin bundle (bundle.sh).
-echo "== trellis (host)"
-cargo build --release -q -p flwrs-trellis --manifest-path "$root/Cargo.toml" --target-dir "$root/target/release-host"
-TRELLIS="$root/target/release-host/release/flwrs-trellis" sh "$here/bundle.sh" "$root" "$out"
+sh "$here/bundle.sh" "$root" "$out"
 if [ -n "$images" ]; then sh "$here/image.sh" "$root" "$out"; fi
