@@ -18,8 +18,9 @@ runs:
     - name: Rust toolchain
       shell: bash
       run: |
-        rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
-        rustup default "$RUST_TOOLCHAIN"
+        # The runner's rustup as it is: it needn't, and can't always, update itself.
+        python3 ci/run.py rustup toolchain install "$RUST_TOOLCHAIN" --no-self-update --profile minimal --component clippy,rustfmt
+        python3 ci/run.py rustup default "$RUST_TOOLCHAIN"
         # Dependencies without debug info: smaller, faster to link. (The
         # workspace's own crates keep their line tables, for backtraces.)
         printf '[profile.dev.package."*"]\ndebug = false\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
