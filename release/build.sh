@@ -131,6 +131,15 @@ else
     upper=$(echo "$triple" | tr 'a-z-' 'A-Z_')
     eval "export CARGO_TARGET_${upper}_RUSTFLAGS=\"-L native=$libs -C link-arg=/DEBUG:NONE\"" ;;
   esac
+  # ONNX Runtime's CoreML code asks for the system's version through a function
+  # of the C compiler's runtime. Rust's standard library has one too, but
+  # link-time optimisation drops it: no Rust code calls it.
+  if [ "$flavour" = macos ]; then
+    rt=$(cc --print-runtime-dir)/libclang_rt.osx.a
+    [ -f "$rt" ] || { echo "no $rt" >&2; exit 1; }
+    upper=$(echo "$triple" | tr 'a-z-' 'A-Z_')
+    eval "export CARGO_TARGET_${upper}_RUSTFLAGS=\"-C link-arg=$rt\""
+  fi
   case "$cv_flavor" in gstreamer|compat|tract-gstreamer)
     # The helper links these by name: no pkg-config for the target needed.
     case "$arch" in x86_64) gst=/opt/gst/amd64 ;; aarch64) gst=/opt/gst/arm64 ;; esac
