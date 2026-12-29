@@ -69,8 +69,11 @@ trellis="$target/host-trellis/release/flwrs-trellis"
 
 # What's shipped is optimised as a whole program each (link-time optimisation):
 # about a quarter smaller, for a longer build. Symbols stay, so that crash
-# reports name functions.
-export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+# reports name functions. Linking the server takes more than 8 GB of memory:
+# LTO=off for a test build on a smaller machine.
+if [ "${LTO:-fat}" = fat ]; then
+  export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+fi
 
 exe=
 case "$triple" in *windows*) exe=.exe ;; esac

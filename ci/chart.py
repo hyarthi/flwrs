@@ -25,6 +25,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "release"))
@@ -103,6 +105,16 @@ class Forward(Container):
         self.close()
         self.until("the API", lambda: self.call("GET", "/health/ready"))
 
+    def status_of(self, path, token):
+        """The HTTP status of a GET with another bearer token."""
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", headers={"Authorization": f"Bearer {token}"}
+        )
+        try:
+            return urllib.request.urlopen(request, timeout=20).status
+        except urllib.error.HTTPError as e:
+            return e.code
+
     def close(self):
         if self.process:
             self.process.kill()
@@ -178,9 +190,7 @@ def single(image, packages):
         flowing(api, scene, sink)
         # Prometheus' token opens the metrics, and nothing else.
         metrics = secret("one-flwrs", "metrics-token")
-        script = 'for p in metrics api/scenes; do curl -s -o /dev/null -w "%{http_code} " -H "Authorization: Bearer $0" http://127.0.0.1:8080/$p; done'
-        codes = kubectl("exec", "one-flwrs-0", "--", "bash", "-c", script, metrics)
-        assert codes.split() == ["200", "401"], codes
+        assert [api.status_of(p, metrics) for p in ("/metrics", "/api/scenes")] == [200, 401]
     finally:
         api.close()
     helm("uninstall", "one", "--wait")

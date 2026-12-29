@@ -52,7 +52,7 @@ Per core flavour and architecture (`.tar.gz`; `.zip` for Windows), with `<server
 - `flwrs-plugins-<version>-<flavour>-<arch>`: the plugin packages, to upload in the web UI (or the API).
 - `flwrs-<server>-with-plugins-<version>-<flavour>-<arch>`: both; the packages in `plugins/` are installed at the first start (`[plugins] install_dir`), and newer ones on later starts.
 
-`SERVER_FLAVOURS` (default `edge single cluster`) limits which server flavours a build makes, and `PLUGINS` which plugins, e.g. `SERVER_FLAVOURS=single PLUGINS="ticker debug_sink"` for a quicker test build (pass them in `release.sh`'s environment).
+`SERVER_FLAVOURS` (default `edge single cluster`) limits which server flavours a build makes, and `PLUGINS` which plugins, e.g. `SERVER_FLAVOURS=single PLUGINS="ticker debug_sink"` for a quicker test build (pass them in `release.sh`'s environment). `LTO=off` leaves link-time optimisation out: linking the server with it takes more than 8 GB of memory, also in podman's or docker's machine.
 
 A plugin archive is for one platform. For a cluster of mixed machines (x86-64 and ARM, say), make one package of the plugins it uses from the archives of its platforms, and upload that ([trellis](../trellis/README.md#several-targets-in-one-package)):
 

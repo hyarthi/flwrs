@@ -79,7 +79,7 @@ for b in $builds; do
         -v "$root:/flwrs:ro" -v "$out:/out" \
         -v flwrs-release-src:/src -v flwrs-release-target:/target \
         -v flwrs-release-cargo:/usr/local/cargo/registry -v flwrs-release-cache:/root/.cache \
-        -e CARGO_BUILD_JOBS="$jobs" -e SERVER_FLAVOURS="${SERVER_FLAVOURS:-edge single cluster}" -e PLUGINS="${PLUGINS:-}" \
+        -e CARGO_BUILD_JOBS="$jobs" -e SERVER_FLAVOURS="${SERVER_FLAVOURS:-edge single cluster}" -e PLUGINS="${PLUGINS:-}" -e LTO="${LTO:-fat}" \
         "$image" sh -c "rsync -a --delete --from0 --files-from=/out/sources.list /flwrs/ /src/ \
           && sh /src/release/build.sh $what $flavour $arch /src /out/builds /target" ;;
   esac
