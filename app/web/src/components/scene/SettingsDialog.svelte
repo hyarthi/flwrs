@@ -120,6 +120,7 @@
 
 <Modal title="Scene settings" {onclose} size="sm">
   <form onsubmit={submit}>
+    <fieldset class="plain" disabled={!!view.scene.managed_by}>
     <label class="field">
       Name
       <input class="input" bind:value={name} maxlength="200" required />
@@ -265,10 +266,13 @@
         </div>
       </div>
     {/if}
-    <p class="muted hint">Saved to the draft: live changes when you submit it.</p>
+    </fieldset>
+    <p class="muted hint">{view.scene.managed_by ? `Changed only by ${view.scene.managed_by}.` : 'Saved to the draft: live changes when you submit it.'}</p>
     <div class="dialog-actions">
-      <button class="btn" type="button" onclick={onclose}>Cancel</button>
+      <button class="btn" type="button" onclick={onclose}>{view.scene.managed_by ? 'Close' : 'Cancel'}</button>
+      {#if !view.scene.managed_by}
       <button class="btn primary" type="submit" disabled={busy || !name.trim() || groupsInvalid || blockedBy.length > 0 || traceRateBad || tagCheck.problems.length > 0 || (mode === 'hot' && partitionCheck.problems.length > 0) || (mode === 'cool' && replicaCheck.problems.length > 0)}>Save to draft</button>
+      {/if}
     </div>
   </form>
 </Modal>

@@ -1,9 +1,11 @@
 //! The flwrs Kubernetes operator: `FlwrsCluster` resources become running
-//! clusters ([`objects`]: what one consists of; [`cluster`]: keeping it so).
+//! clusters ([`objects`]: what one consists of; [`cluster`]: keeping it so),
+//! `Scene` resources scenes on them ([`scene`]).
 
 mod cluster;
 mod crd;
 mod objects;
+mod scene;
 
 use clap::{Parser, Subcommand};
 use kube::CustomResourceExt;
@@ -25,6 +27,10 @@ enum Command {
         namespace: Option<String>,
         #[arg(long, env = "LOG_LEVEL", default_value = "info")]
         log_level: String,
+        /// Where the clusters' API is, {name} and {namespace} standing for
+        /// the cluster's: for an operator outside Kubernetes.
+        #[arg(long, default_value = scene::SERVER_URL)]
+        server_url: String,
     },
     /// Prints the custom resource definitions, as YAML.
     Crds,
@@ -40,7 +46,8 @@ async fn main() -> ExitCode {
         Command::Run {
             namespace,
             log_level,
-        } => match run(namespace, &log_level).await {
+            server_url,
+        } => match run(namespace, &log_level, server_url).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("flwrs-operator: {e}");
@@ -51,10 +58,18 @@ async fn main() -> ExitCode {
 }
 
 fn crds() -> String {
-    yaml_serde::to_string(&crd::FlwrsCluster::crd()).expect("a CRD serializes")
+    [crd::FlwrsCluster::crd(), crd::Scene::crd()]
+        .iter()
+        .map(|crd| yaml_serde::to_string(crd).expect("a CRD serializes"))
+        .collect::<Vec<_>>()
+        .join("---\n")
 }
 
-async fn run(namespace: Option<String>, log_level: &str) -> Result<(), Box<dyn std::error::Error>> {
+async fn run(
+    namespace: Option<String>,
+    log_level: &str,
+    server_url: String,
+) -> Result<(), Box<dyn std::error::Error>> {
     let _logger = flexi_logger::Logger::try_with_str(log_level)?
         .log_to_stdout()
         .format(flexi_logger::detailed_format)
@@ -69,6 +84,9 @@ async fn run(namespace: Option<String>, log_level: &str) -> Result<(), Box<dyn s
         version.git_version,
         namespace.as_deref().unwrap_or("every namespace")
     );
-    cluster::run(client, namespace.as_deref()).await;
+    tokio::join!(
+        cluster::run(client.clone(), namespace.as_deref()),
+        scene::run(client, namespace.as_deref(), server_url),
+    );
     Ok(())
 }

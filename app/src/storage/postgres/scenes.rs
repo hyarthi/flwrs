@@ -294,6 +294,31 @@ pub(super) async fn count_scenes(c: &impl Client, filters: &ListFilters) -> Resu
     one(c, &sql, &params, |r| Ok(r.try_get(0)?)).await
 }
 
+pub(super) async fn set_managed_by(
+    c: &impl Client,
+    id: &str,
+    managed_by: Option<&str>,
+) -> Result<()> {
+    exec(
+        c,
+        "UPDATE ~.scenes SET managed_by = $1 WHERE id = $2",
+        &[&managed_by, &id],
+    )
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn managed_scene_id(c: &impl Client, managed_by: &str) -> Result<Option<String>> {
+    let ids: Vec<String> = all(
+        c,
+        "SELECT id FROM ~.scenes WHERE managed_by = $1",
+        &[&managed_by],
+        |r| Ok(r.try_get(0)?),
+    )
+    .await?;
+    Ok(ids.into_iter().next())
+}
+
 pub(super) async fn enabled_scene_ids(c: &impl Client) -> Result<Vec<String>> {
     all(
         c,

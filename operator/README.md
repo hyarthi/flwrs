@@ -1,6 +1,6 @@
 # The flwrs operator
 
-Runs flwrs clusters on Kubernetes from a resource of their own, `FlwrsCluster`: you say which version, how many instances and which config, and the operator keeps it so. For a single server, or without an operator, use the [Helm chart](../deploy/helm/flwrs/README.md).
+Runs flwrs clusters on Kubernetes from resources of their own: a `FlwrsCluster` says which version, how many instances and which config, a `Scene` what runs on it, and the operator keeps them so. For a single server, or without an operator, use the [Helm chart](../deploy/helm/flwrs/README.md).
 
 > In the making: there's no published image or chart of the operator yet.
 
@@ -33,7 +33,7 @@ spec:
 
 `config` takes every key of [the server's configuration](../docs/configuration.md) and is merged over what the operator sets; `null` takes a key away. It must name a shared database, a queue store and a file store. Ports, `cluster.enabled` and the instance ids are the operator's. The other fields are described in the resource itself: `kubectl explain flwrscluster.spec`.
 
-## What it does
+## What it does with a cluster
 
 - **Creates** a StatefulSet with its config, Services (`<name>` for the API and web UI, `<name>-hub` with `hubService`) and a disruption budget. The keys go into the Secret `<name>-keys`, made up once and then left alone: `secret-key` (what the web UI asks for), `admin-token`, `cluster-secret` and `metrics-token`. A Secret of that name that's there first is used, with only the missing keys added.
 - **Rolls changes out** one instance at a time: a new version, config or secret restarts an instance, its scenes move to the others first, and the next one waits until it's ready. The Secret in `secretName` is looked at every minute.
@@ -43,9 +43,50 @@ spec:
 
 Deleting a `FlwrsCluster` deletes all of it, the keys included, but not the instances' volumes, the database or the file store.
 
+## Scenes
+
+```yaml
+apiVersion: flwrs.hyarthi.github.io/v1alpha1
+kind: Scene
+metadata:
+  name: readings
+spec:
+  clusterName: flwrs                 # a FlwrsCluster in this namespace
+  defaults: { durable: true }
+  nodes:
+    tick:
+      plugin: ticker
+      config: { launch_args: { interval: 10s } }
+    publish:
+      plugin: mqtt-sink
+      config:
+        launch_args: { broker_url: mqtts://broker.example.com, default_topic: readings, username: flwrs, tls_ca: ca.pem }
+      secrets:
+        - path: /launch_args/password
+          secretKeyRef: { name: broker, key: password }
+      files:
+        ca.pem: { configMapKeyRef: { name: broker-ca, key: ca.pem } }
+  edges:
+    - from: tick
+      to: publish
+      mapping:
+        mode: replace
+        rules: [{ source: ".", target: payload, encode: json }]
+```
+
+`defaults`, `groups`, a node's `config` and an edge's `mapping` are the API's own ([scenes and nodes](../README.md)); an easy way to them is to build the scene in the web UI and copy each node's settings from `GET /api/scenes/by-id/{id}/nodes`.
+
+- **The resource has the say:** in the web UI and the API the scene can only be looked at ([managed scenes](../docs/managed-scenes.md)). Its node keys are what nodes are known by: with a new key a node starts over, without its queue and state.
+- **It waits** for its cluster, its plugins, its Secrets and ConfigMaps, and says for what in the condition `Ready`. They're looked at every minute; a changed Secret or file goes to the scene then.
+- **A mistake changes nothing:** the scene runs on as it was (`Refused`, `InvalidSpec`).
+- **Plugins** aren't installed by it: upload them, or mount a volume with their packages (`pod.volumes` of the cluster).
+- **Files** come from ConfigMaps and Secrets, so they're small (1 MiB): models and the like can be uploaded to the node by a script, [as its manager](../docs/managed-scenes.md#putting-a-scene) `kubernetes:<namespace>/<name>`.
+- **Deleted,** it takes the scene and its queued events along, or with `deletionPolicy: Keep` lets it go: it runs on and can be changed in the web UI. While the cluster can't be reached, the resource waits; once the `FlwrsCluster` is deleted, it goes at once.
+- **Released in the web UI,** the scene is no longer the resource's (`Conflict`); delete it there to have it made again.
+
 ## Running it
 
-It needs Kubernetes 1.33 or newer. `flwrs-operator crds` prints the resource definitions, `flwrs-operator run` runs the operator, inside Kubernetes or with your kubeconfig, for every namespace or one (`--namespace`).
+It needs Kubernetes 1.33 or newer. `flwrs-operator crds` prints the resource definitions, `flwrs-operator run` runs the operator, inside Kubernetes or with your kubeconfig, for every namespace or one (`--namespace`). Outside, `--server-url` says how it reaches the clusters' API for `Scene`s, e.g. `http://127.0.0.1:8080` for a `kubectl port-forward service/<name> 8080`.
 
 ```sh
 cargo run -p flwrs-operator -- crds | kubectl apply -f -

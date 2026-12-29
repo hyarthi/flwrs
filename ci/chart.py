@@ -88,8 +88,8 @@ def helm(*args):
 class Forward(Container):
     """The API through `kubectl port-forward`, opened again when its pod goes."""
 
-    def __init__(self, target, key, token):
-        self.target, self.port, self.process, self.token = target, free_port(), None, token
+    def __init__(self, target, key, token, port=None):
+        self.target, self.port, self.process, self.token = target, port or free_port(), None, token
         super(Container, self).__init__(f"http://127.0.0.1:{self.port}/api", {"Authorization": f"Bearer {key}"})
 
     def ended(self):

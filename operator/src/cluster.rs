@@ -32,27 +32,32 @@ pub enum Error {
     Foreign(String, String),
 }
 
+/// The resources of a kind, everywhere or in the one namespace watched.
+pub fn watched<K>(client: &Client, namespace: Option<&str>) -> Api<K>
+where
+    K: Resource<Scope = kube::core::NamespaceResourceScope, DynamicType = ()>,
+{
+    match namespace {
+        Some(ns) => Api::namespaced(client.clone(), ns),
+        None => Api::all(client.clone()),
+    }
+}
+
 /// Runs until the process is told to stop. `namespace`: only there.
 pub async fn run(client: Client, namespace: Option<&str>) {
-    fn api<K>(client: &Client, namespace: Option<&str>) -> Api<K>
-    where
-        K: Resource<Scope = kube::core::NamespaceResourceScope, DynamicType = ()>,
-    {
-        match namespace {
-            Some(ns) => Api::namespaced(client.clone(), ns),
-            None => Api::all(client.clone()),
-        }
-    }
     let ours = watcher::Config::default().labels("app.kubernetes.io/managed-by=flwrs-operator");
     Controller::new(
-        api::<FlwrsCluster>(&client, namespace),
+        watched::<FlwrsCluster>(&client, namespace),
         watcher::Config::default(),
     )
-    .owns(api::<StatefulSet>(&client, namespace), ours.clone())
-    .owns(api::<ConfigMap>(&client, namespace), ours.clone())
-    .owns(api::<Service>(&client, namespace), ours.clone())
-    .owns(api::<PodDisruptionBudget>(&client, namespace), ours.clone())
-    .owns(api::<Secret>(&client, namespace), ours)
+    .owns(watched::<StatefulSet>(&client, namespace), ours.clone())
+    .owns(watched::<ConfigMap>(&client, namespace), ours.clone())
+    .owns(watched::<Service>(&client, namespace), ours.clone())
+    .owns(
+        watched::<PodDisruptionBudget>(&client, namespace),
+        ours.clone(),
+    )
+    .owns(watched::<Secret>(&client, namespace), ours)
     .shutdown_on_signal()
     .run(reconcile, on_error, Arc::new(client))
     .for_each(|result| async move {
@@ -110,7 +115,7 @@ async fn reconcile(cluster: Arc<FlwrsCluster>, client: Arc<Client>) -> Result<Ac
                 condition.message
             );
         }
-        let clusters: Api<FlwrsCluster> = namespaced(&cluster, &client);
+        let clusters: Api<FlwrsCluster> = namespaced(&*cluster, &client);
         clusters
             .patch_status(
                 &cluster.name_any(),
@@ -177,11 +182,12 @@ async fn apply(cluster: &FlwrsCluster, client: &Client) -> Result<Applied, Error
     Ok(Applied::Set(Box::new(set)))
 }
 
-fn namespaced<K>(cluster: &FlwrsCluster, client: &Client) -> Api<K>
+/// The resources of a kind beside this one.
+pub fn namespaced<K>(beside: &impl ResourceExt, client: &Client) -> Api<K>
 where
     K: Resource<Scope = kube::core::NamespaceResourceScope, DynamicType = ()>,
 {
-    let namespace = cluster.namespace().unwrap_or_default();
+    let namespace = beside.namespace().unwrap_or_default();
     Api::namespaced(client.clone(), &namespace)
 }
 
@@ -239,37 +245,32 @@ fn status(
     let there = set.and_then(|s| s.status.clone()).unwrap_or_default();
     // Kubernetes hasn't looked at the latest StatefulSet yet.
     let seen = set.is_some_and(|s| there.observed_generation == s.metadata.generation);
-    let ready = there.ready_replicas.unwrap_or(0);
+    let up = there.ready_replicas.unwrap_or(0);
     let updated = there.updated_replicas.unwrap_or(0);
-    let rolled_out = seen && updated == wanted && there.replicas == wanted && ready == wanted;
+    let rolled_out = seen && updated == wanted && there.replicas == wanted && up == wanted;
     let (state, reason, message) = match problem {
         Some((reason, message)) => ("False", reason, message),
         None if rolled_out => (
             "True",
             "AllReady",
-            format!("{ready} instances run {}", cluster.spec.version),
+            format!("{up} instances run {}", cluster.spec.version),
         ),
         None if seen && updated == wanted && there.replicas == wanted => (
             "False",
             "Waiting",
-            format!("{ready} of {wanted} instances are ready"),
+            format!("{up} of {wanted} instances are ready"),
         ),
         None => (
             "False",
             "RollingOut",
-            format!("{updated} of {wanted} instances run the latest spec, {ready} are ready"),
+            format!("{updated} of {wanted} instances run the latest spec, {up} are ready"),
         ),
     };
     let old = cluster.status.clone().unwrap_or_default();
-    let since = old
-        .conditions
-        .iter()
-        .find(|c| c.type_ == "Ready" && c.status == state)
-        .map(|c| c.last_transition_time.clone());
     ClusterStatus {
         observed_generation: cluster.metadata.generation,
         instances: there.replicas,
-        ready_instances: ready,
+        ready_instances: up,
         version: if rolled_out && state == "True" {
             Some(cluster.spec.version.clone())
         } else {
@@ -282,15 +283,32 @@ fn status(
                 .collect::<Vec<_>>()
                 .join(","),
         ),
-        conditions: vec![Condition {
-            type_: "Ready".into(),
-            status: state.into(),
-            reason: reason.into(),
-            message,
-            observed_generation: cluster.metadata.generation,
-            last_transition_time: since
-                .unwrap_or_else(|| Time(k8s_openapi::jiff::Timestamp::now())),
-        }],
+        conditions: vec![ready(
+            &old.conditions,
+            cluster.metadata.generation,
+            (state, reason, message),
+        )],
+    }
+}
+
+/// The `Ready` condition: its status, reason and message, since when that
+/// status holds.
+pub fn ready(
+    old: &[Condition],
+    generation: Option<i64>,
+    (status, reason, message): (&str, &str, String),
+) -> Condition {
+    let since = old
+        .iter()
+        .find(|c| c.type_ == "Ready" && c.status == status)
+        .map(|c| c.last_transition_time.clone());
+    Condition {
+        type_: "Ready".into(),
+        status: status.into(),
+        reason: reason.into(),
+        message,
+        observed_generation: generation,
+        last_transition_time: since.unwrap_or_else(|| Time(k8s_openapi::jiff::Timestamp::now())),
     }
 }
 

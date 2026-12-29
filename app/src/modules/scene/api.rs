@@ -3,8 +3,8 @@ use crate::modules::node_config::SceneDefaults;
 use crate::modules::scene::groups::SceneGroup;
 use crate::modules::scene::service::{self, Service, ServiceError};
 use crate::modules::scene::{
-    api_draft, api_graph, api_inject, api_mapping, api_preflight, api_status, api_transfer,
-    api_uploads,
+    api_draft, api_graph, api_inject, api_managed, api_mapping, api_preflight, api_status,
+    api_transfer, api_uploads,
 };
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -57,6 +57,11 @@ pub(crate) struct Scene {
     /// uploads). A draft records the one it's based on; the bulk endpoint
     /// can require it (`base_revision`).
     pub revision: i64,
+    /// Who keeps this scene from outside, e.g. `kubernetes:apps/orders`: it
+    /// can only be changed there (`PUT /api/scenes/managed/{manager}`), or
+    /// released (`POST …/release`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_by: Option<String>,
     pub create_time: i64,
     pub update_time: i64,
 }
@@ -71,6 +76,7 @@ impl From<service::Scene> for Scene {
             defaults: value.defaults,
             groups: value.groups,
             revision: value.revision,
+            managed_by: value.managed_by,
             create_time: value.create_time.timestamp_millis(),
             update_time: value.update_time.timestamp_millis(),
         }
@@ -418,6 +424,11 @@ impl Api {
             .merge(api_mapping::routes())
             .merge(super::api_usage::routes())
             .merge(super::api_tunnels::routes())
+            .merge(api_managed::routes())
+            .route_layer(axum::middleware::from_fn_with_state(
+                service,
+                api_managed::guard,
+            ))
             .with_state(service)
             .layer(axum::middleware::from_fn(undo_group))
     }

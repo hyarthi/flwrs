@@ -72,6 +72,11 @@ fieldset {
   min-width: 0;
 }
 
+/* One that only disables what's in it (a managed scene's settings). */
+fieldset.plain {
+  display: contents;
+}
+
 /* Buttons: .btn (neutral), .btn.primary, .btn.danger, .btn.ghost, .btn.icon */
 .btn {
   display: inline-flex;

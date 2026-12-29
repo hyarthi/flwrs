@@ -67,6 +67,8 @@
   let { view, status }: { view: SceneView; status: SceneStatusEvent | null } = $props();
 
   const sceneId = $derived(view.scene.id);
+  /** Kept from outside: only the layout can be changed here. */
+  const managed = $derived(!!view.scene.managed_by);
   const flow = useSvelteFlow();
 
   // ---- plugins (node icons and colours) ----
@@ -379,7 +381,7 @@
         source: e.source_node_id,
         target: e.target_node_id,
         selected: selectedEdges.has(e.id),
-        deletable: e.change !== 'removed',
+        deletable: !managed && e.change !== 'removed',
         data: {
           change: e.change,
           conflict: e.conflict,
@@ -521,7 +523,7 @@
   function ondrop(event: DragEvent) {
     const id = event.dataTransfer?.getData(PLUGIN_DRAG_TYPE);
     const plugin = id ? pluginById.get(id) : undefined;
-    if (!plugin) return;
+    if (!plugin || managed) return;
     event.preventDefault();
     const at = flow.screenToFlowPosition({ x: event.clientX, y: event.clientY });
     addNode(plugin, { x: at.x - NODE_WIDTH / 2, y: at.y - NODE_HEIGHT / 2 });
@@ -615,7 +617,7 @@
 
   const editableGroup = (id: string) => {
     const g = sceneGroups.find((x) => x.id === id);
-    return !!g && isEditable(g);
+    return !managed && !!g && isEditable(g);
   };
   const groupSize = (id: string) => groupMembers.get(id)?.size ?? 0;
 
@@ -821,6 +823,7 @@
   let pasteOffset = 0;
   /** New nodes and edges like the copied ones, a little apart, as one undo step. */
   async function paste(copied: Copied) {
+    if (managed) return;
     pasteOffset += 48;
     const label = copied.nodes.length === 1 ? `Paste ${copied.nodes[0].name ?? copied.nodes[0].plugin_id}` : `Paste ${copied.nodes.length} nodes`;
     const group = { group: `paste-${Date.now()}-${Math.random().toString(36).slice(2)}`, label };
@@ -853,7 +856,9 @@
 <svelte:window {onkeydown} {oncopy} {onpaste} />
 
 <div class="layout">
-  <Palette bind:this={palette} onloaded={knowPlugins} onadd={addAtCenter} />
+  {#if !managed}
+    <Palette bind:this={palette} onloaded={knowPlugins} onadd={addAtCenter} />
+  {/if}
   <div class="main">
     <DraftBar bind:this={draftBar} {view} {check} onfocus={(id) => flow.fitView({ nodes: [{ id }], padding: 0.6, maxZoom: 1.25, duration: 300 })} onerror={fail} />
     {#if notice}
@@ -894,7 +899,8 @@
         snapGrid={[16, 16]}
         minZoom={0.2}
         maxZoom={2}
-        deleteKey={['Backspace', 'Delete']}
+        deleteKey={managed ? null : ['Backspace', 'Delete']}
+        nodesConnectable={!managed}
         {isValidConnection}
         onbeforeconnect={(c) => {
           connect(c);
@@ -948,7 +954,7 @@
         <EdgeDialog {view} edgeId={editingEdge} onclose={() => (editingEdge = null)} onopennode={(id) => { editingEdge = null; openNode(id); }} />
       {/if}
       {#if nodes.length === 0}
-        <div class="empty muted">Drag a plugin from the palette onto the canvas to add a node.</div>
+        <div class="empty muted">{managed ? 'This scene has no nodes.' : 'Drag a plugin from the palette onto the canvas to add a node.'}</div>
       {/if}
     </div>
     {#if eventsOpen}

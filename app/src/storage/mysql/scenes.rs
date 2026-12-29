@@ -298,6 +298,26 @@ pub(super) async fn count_scenes(c: &mut Conn, filters: &ListFilters) -> Result<
     .await
 }
 
+pub(super) async fn set_managed_by(c: &mut Conn, id: &str, managed_by: Option<&str>) -> Result<()> {
+    exec(
+        c,
+        "UPDATE ~.scenes SET managed_by = ? WHERE id = ?",
+        vec![v(managed_by), v(id)],
+    )
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn managed_scene_id(c: &mut Conn, managed_by: &str) -> Result<Option<String>> {
+    let ids = all(
+        c,
+        "SELECT id FROM ~.scenes WHERE managed_by = ?",
+        vec![v(managed_by)],
+        |r| at(r, 0),
+    );
+    Ok(ids.await?.pop())
+}
+
 pub(super) async fn enabled_scene_ids(c: &mut Conn) -> Result<Vec<String>> {
     all(
         c,

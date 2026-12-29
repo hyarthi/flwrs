@@ -3052,6 +3052,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "log",
+ "reqwest",
  "rustls",
  "schemars",
  "serde",

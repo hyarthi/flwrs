@@ -133,7 +133,7 @@ Runs (each with per-scenario JSON, `summary.csv` and a Markdown report):
 | `examples/plugins/` | — | Minimal, unsupported demo plugins (HTTP sinks in Python, Go, TypeScript and Java). |
 | `trellis/` | `flwrs-trellis` | Developer toolkit for plugins (any language): `package`, `audit` (protocol conformance), `test`, `bench`, and `suite` (the benchmark suite). `cargo trellis <command>` in this repo (`cargo trellis-release …`: an optimised build). |
 | `bench/` | — | The benchmark suite's scenarios, machines and results ([below](#benchmarks)). |
-| `docs/` | — | Specifications for plugin authors: the [plugin protocol](docs/protocol.md) and the [plugin specification](docs/plugin-spec.md) (packages, manifests, launching); the server's [configuration reference](docs/configuration.md) and [sample configs](docs/config-examples/). |
+| `docs/` | — | Specifications for plugin authors: the [plugin protocol](docs/protocol.md) and the [plugin specification](docs/plugin-spec.md) (packages, manifests, launching); the server's [configuration reference](docs/configuration.md) and [sample configs](docs/config-examples/); scenes kept as data in a repository: [managed scenes](docs/managed-scenes.md). |
 | `release/` | — | Release builds: every flavour and platform, the container images. |
 | `deploy/` | — | Deployment examples: [Kubernetes](deploy/kubernetes/) (a three-instance cluster) and [systemd](deploy/systemd/). |
 | `ideas/` | — | Design notes for possible future work. |

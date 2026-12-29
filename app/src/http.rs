@@ -146,6 +146,7 @@ pub fn server() -> &'static HttpServer {
         (path = "/api/scenes", api = scene::api_scene_stream::Api),
         (path = "/api/scenes", api = scene::api_draft::Api),
         (path = "/api/scenes", api = scene::api_mapping::Api),
+        (path = "/api/scenes", api = scene::api_managed::Api),
         (path = "/api/scenes", api = scene::api_live::Api),
         (path = "/api/scenes", api = scene::api_events::Api),
         (path = "/api/plugins", api = plugin::api::Api),

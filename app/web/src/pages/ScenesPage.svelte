@@ -5,6 +5,7 @@
   import Trash from '@lucide/svelte/icons/trash-2';
   import Workflow from '@lucide/svelte/icons/workflow';
   import X from '@lucide/svelte/icons/x';
+  import ManagedMark from '../components/scene/ManagedMark.svelte';
   import ModeMark from '../components/scene/ModeMark.svelte';
   import RefreshButton from '../components/cluster/RefreshButton.svelte';
   import { age, cluster, refreshScene } from '../lib/cluster.svelte';
@@ -245,7 +246,7 @@
               {@const state = stateOf(row)}
               <tr>
                 <td>
-                  <span class="named"><ModeMark mode={row.mode ?? 'hot'} /><a class="name" href={`/scenes/by-id/${encodeURIComponent(row.id)}`}>{row.name}</a></span>
+                  <span class="named"><ModeMark mode={row.mode ?? 'hot'} /><a class="name" href={`/scenes/by-id/${encodeURIComponent(row.id)}`}>{row.name}</a>{#if row.managed_by}<ManagedMark by={row.managed_by} />{/if}</span>
                   <div class="mono muted">{row.id}</div>
                 </td>
                 <td><span class="badge {state.tone}" title={state.detail}>{state.label}</span></td>
@@ -286,7 +287,7 @@
                   <Switch
                     checked={row.enabled}
                     label={row.enabled ? `Disable ${row.name}` : `Enable ${row.name}`}
-                    disabled={!row.enabled && row.problems.length > 0}
+                    disabled={!!row.managed_by || (!row.enabled && row.problems.length > 0)}
                     busy={pending.has(row.id)}
                     onchange={(on) => toggle(row, on)}
                   />
@@ -295,7 +296,7 @@
                   <button class="btn ghost icon" type="button" title="Export" aria-label={`Export ${row.name}`} onclick={() => (exporting = row)}>
                     <Download size={16} strokeWidth={1.75} />
                   </button>
-                  <button class="btn ghost icon danger" type="button" title="Delete" aria-label={`Delete ${row.name}`} onclick={() => (deleting = row)}>
+                  <button class="btn ghost icon danger" type="button" disabled={!!row.managed_by} title={row.managed_by ? `Managed by ${row.managed_by}: delete it there` : 'Delete'} aria-label={`Delete ${row.name}`} onclick={() => (deleting = row)}>
                     <Trash size={16} strokeWidth={1.75} />
                   </button>
                 </td>

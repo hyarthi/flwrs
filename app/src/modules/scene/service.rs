@@ -9,6 +9,9 @@ pub(crate) mod draft;
 mod draft_tests;
 #[cfg(test)]
 mod groups_tests;
+pub(crate) mod managed;
+#[cfg(test)]
+mod managed_tests;
 pub(crate) mod mapping_test;
 pub(crate) mod preflight;
 #[cfg(test)]
@@ -63,6 +66,8 @@ pub(crate) struct Scene {
     /// Counts committed changes to the live graph (settings, nodes, edges,
     /// uploads); a draft remembers the one it's based on.
     pub revision: i64,
+    /// Who keeps the scene from outside (`managed.rs`): only it changes it.
+    pub managed_by: Option<String>,
     pub create_time: chrono::DateTime<Local>,
     pub update_time: chrono::DateTime<Local>,
 }

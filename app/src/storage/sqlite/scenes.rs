@@ -255,6 +255,24 @@ pub(super) fn count_scenes(c: &Connection, filters: &ListFilters) -> Result<i64>
         .query_row(params_from_iter(values), |r| r.get(0))
 }
 
+pub(super) fn set_managed_by(c: &Connection, id: &str, managed_by: Option<&str>) -> Result<()> {
+    c.execute(
+        "UPDATE scenes SET managed_by = ?1 WHERE id = ?2",
+        params![managed_by, id],
+    )?;
+    Ok(())
+}
+
+pub(super) fn managed_scene_id(c: &Connection, managed_by: &str) -> Result<Option<String>> {
+    Ok(all(
+        c,
+        "SELECT id FROM scenes WHERE managed_by = ?1",
+        [managed_by],
+        |r| r.get(0),
+    )?
+    .pop())
+}
+
 pub(super) fn enabled_scene_ids(c: &Connection) -> Result<Vec<String>> {
     all(
         c,

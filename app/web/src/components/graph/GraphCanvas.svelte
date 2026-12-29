@@ -770,7 +770,9 @@
     {#if changedElsewhere}<span class="badge warn">changed elsewhere</span>{/if}
     {#if dirty}<span class="badge accent">unsaved</span>{/if}
     <button class="btn ghost" type="button" disabled={!dirty && !changedElsewhere} onclick={revert}>Revert</button>
-    <button class="btn primary" type="button" disabled={!dirty || saving} onclick={save}>{saving ? 'Saving…' : 'Save to draft'}</button>
+    {#if !view.scene.managed_by}
+      <button class="btn primary" type="button" disabled={!dirty || saving} onclick={save}>{saving ? 'Saving…' : 'Save to draft'}</button>
+    {/if}
   </div>
 
   {#if saveError}

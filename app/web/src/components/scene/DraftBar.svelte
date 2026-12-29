@@ -96,7 +96,7 @@
       {/if}
     {:else}
       <span class="badge">Live</span>
-      <span class="muted">Edits start a draft; live changes only when you submit it.</span>
+      <span class="muted">{view.scene.managed_by ? `Changed only by ${view.scene.managed_by}.` : 'Edits start a draft; live changes only when you submit it.'}</span>
     {/if}
   </div>
 

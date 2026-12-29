@@ -12,6 +12,8 @@ export interface SceneRow {
   max_hops: number | null;
   create_time: number;
   update_time: number;
+  /** Who keeps the scene from outside (e.g. `kubernetes:apps/orders`): it can't be changed here. */
+  managed_by?: string;
   nodes: number;
   edges: number;
   /** Whether its check is stored yet (the server checks scenes as they change). */
@@ -68,6 +70,9 @@ export const createScene = (name: string) => api<Scene>('/scenes', { method: 'PO
 
 export const setEnabled = (id: string, enabled: boolean) =>
   api<Scene>(`${byId(id)}/${enabled ? 'enable' : 'disable'}`, { method: 'POST' });
+
+/** Takes a scene from its manager: it stays as it is, and can be changed. */
+export const releaseScene = (id: string) => api<Scene>(`${byId(id)}/release`, { method: 'POST' });
 
 export const deleteScene = (id: string) => api<null>(byId(id), { method: 'DELETE' });
 

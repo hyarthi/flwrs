@@ -158,6 +158,31 @@ async fn runs_on_save_and_only_when_the_settings_change() {
 }
 
 #[tokio::test]
+async fn a_managed_node_is_configured_once_for_its_settings() {
+    let (f, _) = setup().await;
+    let put = async |spec: &str| {
+        let input = managed::ManagedInput {
+            scene: SceneInput::named("m"),
+            enabled: false,
+            nodes: [(
+                "a".to_string(),
+                node_input(PLUGIN, json!({"launch_args": {"spec": spec}})),
+            )]
+            .into(),
+            edges: vec![],
+            known_id: None,
+        };
+        let put = f.service.put_managed("test", input).await.unwrap();
+        let node = f.service.get_node(&put.scene.id, &put.nodes["a"]).await;
+        (put.changed, marker(&node.unwrap()))
+    };
+    let first = put("a").await;
+    assert!(first.0);
+    assert_eq!(put("a").await, (false, first.1));
+    assert!(put("b").await.0);
+}
+
+#[tokio::test]
 async fn check_shows_the_warnings_of_the_run_behind_the_settings() {
     let (f, scene) = setup().await;
     let warned = |c: SceneCheck| {

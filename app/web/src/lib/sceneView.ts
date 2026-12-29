@@ -55,6 +55,8 @@ export interface Scene {
   defaults: SceneDefaults;
   /** Left out by servers without groups. */
   groups?: SceneGroup[];
+  /** Who keeps the scene from outside (e.g. `kubernetes:apps/orders`): it can't be changed here. */
+  managed_by?: string;
   revision: number;
   create_time: number;
   update_time: number;

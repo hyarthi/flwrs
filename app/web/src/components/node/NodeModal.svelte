@@ -48,6 +48,8 @@
   const draftNode = $derived(view.draft?.nodes.find((n) => n.id === nodeId));
   const liveNode = $derived(view.nodes.find((n) => n.id === nodeId));
   const node = $derived<GraphNode | undefined>(view.draft ? draftNode : liveNode);
+  /** Kept from outside: nothing of it can be saved here. */
+  const managed = $derived(!!view.scene.managed_by);
   const removed = $derived(draftNode?.change === 'removed');
 
   type TabId = 'graph' | 'settings' | 'uploads' | 'inject' | 'events' | 'stats' | 'logs';
@@ -206,14 +208,14 @@
         <span class="badge {draftNode.change === 'removed' ? 'danger' : 'accent'}">{draftNode.change === 'added' ? 'new' : draftNode.change} in the draft</span>
       {/if}
       <span class="spacer"></span>
-      {#if configurable && !removed}
+      {#if configurable && !removed && !managed}
         <button class="btn ghost" type="button" disabled={configuring} onclick={configure} title={`Run the plugin’s configurator again on the saved settings (sets ${plugin?.configured_fields.join(', ')}), in the draft`}>
           <Wand size={16} strokeWidth={1.75} />{configuring ? 'Configuring…' : 'Configure again'}
         </button>
       {/if}
       {#if removed}
         <button class="btn" type="button" onclick={restore}><RotateCcw size={16} strokeWidth={1.75} />Restore</button>
-      {:else}
+      {:else if !managed}
         <button class="btn ghost danger" type="button" onclick={remove} title="Remove from the draft (restorable until submitted)">
           <Trash size={16} strokeWidth={1.75} />Remove
         </button>
@@ -279,6 +281,7 @@
         {:else}
           {#key formKey}
             <NodeSettings
+              readonly={managed}
               {sceneId}
               node={formNode}
               {plugin}
@@ -308,12 +311,13 @@
       </div>
       {#if visited.has('uploads')}
         <div class="pane scroll" hidden={tab !== 'uploads'}>
-          <NodeUploads {sceneId} {nodeId} {uploads} inDraft={!!view.draft} {usedBy} onchanged={fetchLive} />
+          <NodeUploads readonly={managed} {sceneId} {nodeId} {uploads} inDraft={!!view.draft} {usedBy} onchanged={fetchLive} />
         </div>
       {/if}
       {#if node.type !== 'SINK' && formNode && visited.has('inject') && !removed}
         <div class="pane scroll" hidden={tab !== 'inject'}>
           <NodeInject
+            readonly={managed}
             {sceneId}
             node={formNode}
             presets={presets ?? []}

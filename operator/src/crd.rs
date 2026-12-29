@@ -22,6 +22,7 @@ pub const GROUP: &str = "flwrs.hyarthi.github.io";
     group = "flwrs.hyarthi.github.io",
     version = "v1alpha1",
     kind = "FlwrsCluster",
+    doc = "Several flwrs instances sharing a database and a file store",
     plural = "flwrsclusters",
     namespaced,
     status = "ClusterStatus",
@@ -178,5 +179,143 @@ pub struct ClusterStatus {
     pub version: Option<String>,
     /// The pods' label selector (for autoscalers).
     pub selector: Option<String>,
+    pub conditions: Vec<Condition>,
+}
+
+/// A scene of a `FlwrsCluster`'s, kept as this resource says: in the web UI
+/// and the API it can only be looked at.
+#[allow(
+    clippy::duplicated_attributes,
+    reason = "each printcolumn has a type_ of its own"
+)]
+#[derive(CustomResource, Serialize, Deserialize, Clone, Debug, JsonSchema)]
+#[kube(
+    group = "flwrs.hyarthi.github.io",
+    version = "v1alpha1",
+    kind = "Scene",
+    doc = "A scene kept on a FlwrsCluster",
+    plural = "scenes",
+    namespaced,
+    status = "SceneStatus",
+    printcolumn(name = "Cluster", type_ = "string", json_path = ".spec.clusterName"),
+    printcolumn(
+        name = "Ready",
+        type_ = "string",
+        json_path = ".status.conditions[?(@.type=='Ready')].status"
+    ),
+    printcolumn(
+        name = "Reason",
+        type_ = "string",
+        json_path = ".status.conditions[?(@.type=='Ready')].reason"
+    ),
+    printcolumn(
+        name = "Age",
+        type_ = "date",
+        json_path = ".metadata.creationTimestamp"
+    )
+)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SceneSpec {
+    /// The FlwrsCluster it runs on, in this namespace. It can't be changed.
+    #[schemars(extend("x-kubernetes-validations" = [
+        { "rule": "self == oldSelf", "message": "a scene can't change its cluster" }
+    ]))]
+    pub cluster_name: String,
+    /// Its name in the web UI. Default: the resource's.
+    pub name: Option<String>,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    pub max_hops: Option<u32>,
+    /// The scene's defaults, as in the API: mode, durable, tags, …
+    #[serde(default)]
+    #[schemars(schema_with = "any_object")]
+    pub defaults: Map<String, Value>,
+    #[serde(default)]
+    #[schemars(schema_with = "any_objects")]
+    pub groups: Vec<Value>,
+    /// By keys of your own (letters, digits, '-', '_', '.'). A node keeps its
+    /// queue and state while it keeps its key.
+    #[serde(default)]
+    pub nodes: BTreeMap<String, SceneNode>,
+    #[serde(default)]
+    pub edges: Vec<SceneEdge>,
+    /// What becomes of the scene when this resource is deleted.
+    #[serde(default)]
+    pub deletion_policy: DeletionPolicy,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn any_objects(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({ "type": "array", "items": any_object(generator) })
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, JsonSchema)]
+pub enum DeletionPolicy {
+    /// It's stopped and deleted, with its queued events.
+    #[default]
+    Delete,
+    /// It stays and can be changed in the web UI.
+    Keep,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SceneNode {
+    pub name: Option<String>,
+    /// The id of an installed plugin.
+    pub plugin: String,
+    /// As in the API: launch, launch_args, runtime, …
+    #[serde(default)]
+    #[schemars(schema_with = "any_object")]
+    pub config: Map<String, Value>,
+    /// Values of the config that come from Secrets.
+    #[serde(default)]
+    pub secrets: Vec<SecretValue>,
+    /// Files its settings name, by name.
+    #[serde(default)]
+    pub files: BTreeMap<String, FileSource>,
+    /// Its place on the canvas, [x, y] (as an object's key, a bare `y` is
+    /// `true` to kubectl's YAML). Left out, it's wherever people put it.
+    pub position: Option<[f64; 2]>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SecretValue {
+    /// Where it goes in the config, as a JSON pointer: /launch_args/password.
+    pub path: String,
+    pub secret_key_ref: core::SecretKeySelector,
+}
+
+/// One of the two.
+#[derive(Serialize, Deserialize, Clone, Debug, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FileSource {
+    pub config_map_key_ref: Option<core::ConfigMapKeySelector>,
+    pub secret_key_ref: Option<core::SecretKeySelector>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SceneEdge {
+    pub name: Option<String>,
+    /// The nodes' keys.
+    pub from: String,
+    pub to: String,
+    /// As in the API: when, rules, script, …
+    #[serde(default)]
+    #[schemars(schema_with = "any_object")]
+    pub mapping: Map<String, Value>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, JsonSchema)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SceneStatus {
+    pub observed_generation: Option<i64>,
+    /// The scene's id on the server.
+    pub scene_id: Option<String>,
     pub conditions: Vec<Condition>,
 }

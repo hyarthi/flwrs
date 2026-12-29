@@ -10,6 +10,7 @@
   import { formatBytes, safeUploadName } from './uploads';
 
   let {
+    readonly,
     sceneId,
     nodeId,
     uploads,
@@ -17,6 +18,8 @@
     usedBy,
     onchanged,
   }: {
+    /** Only to look at (a managed scene's node). */
+    readonly: boolean;
     sceneId: string;
     nodeId: string;
     uploads: UploadRow[];
@@ -69,7 +72,7 @@
 <div class="uploads">
   <div class="head">
     <p class="muted small">Files the node’s settings can name (they reach the plugin in its <code>config/</code> folder). Changes go to the draft.</p>
-    <button class="btn" type="button" disabled={busy !== null} onclick={() => { replacing = null; picker.click(); }}>
+    <button class="btn" type="button" disabled={readonly || busy !== null} onclick={() => { replacing = null; picker.click(); }}>
       <Upload size={16} strokeWidth={1.75} />Upload
     </button>
   </div>
@@ -104,10 +107,10 @@
               <a class="btn ghost icon" href={uploadContentUrl(sceneId, nodeId, upload.name, inDraft)} download={upload.name} title="Download (refused for a secret setting’s file)" aria-label={`Download ${upload.name}`}>
                 <Download size={16} strokeWidth={1.75} />
               </a>
-              <button class="btn ghost icon" type="button" disabled={busy !== null} title="Replace" aria-label={`Replace ${upload.name}`} onclick={() => { replacing = upload.name; picker.click(); }}>
+              <button class="btn ghost icon" type="button" disabled={readonly || busy !== null} title="Replace" aria-label={`Replace ${upload.name}`} onclick={() => { replacing = upload.name; picker.click(); }}>
                 <RefreshCw size={16} strokeWidth={1.75} />
               </button>
-              <button class="btn ghost icon" type="button" disabled={busy !== null || usedBy.has(upload.name)} title={usedBy.has(upload.name) ? 'Still named by the settings' : 'Delete'} aria-label={`Delete ${upload.name}`} onclick={() => remove(upload.name)}>
+              <button class="btn ghost icon" type="button" disabled={readonly || busy !== null || usedBy.has(upload.name)} title={usedBy.has(upload.name) ? 'Still named by the settings' : 'Delete'} aria-label={`Delete ${upload.name}`} onclick={() => remove(upload.name)}>
                 <Trash size={16} strokeWidth={1.75} />
               </button>
             </td>

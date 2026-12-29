@@ -56,6 +56,9 @@ pub(crate) struct SceneListRow {
     pub id: String,
     pub name: String,
     pub enabled: bool,
+    /// Who keeps the scene from outside; only it can change the scene.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_by: Option<String>,
     pub max_hops: Option<u32>,
     pub create_time: i64,
     pub update_time: i64,
@@ -79,6 +82,7 @@ impl From<SceneRow> for SceneListRow {
             id: row.scene.id,
             name: row.scene.name,
             enabled: row.scene.enabled,
+            managed_by: row.scene.managed_by,
             max_hops: row.scene.max_hops,
             create_time: row.scene.create_time.timestamp_millis(),
             update_time: row.scene.update_time.timestamp_millis(),

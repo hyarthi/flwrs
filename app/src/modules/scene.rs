@@ -7,6 +7,7 @@ pub(crate) mod api_events;
 pub(crate) mod api_graph;
 pub(crate) mod api_inject;
 pub(crate) mod api_live;
+pub(crate) mod api_managed;
 pub(crate) mod api_mapping;
 pub(crate) mod api_overview;
 pub(crate) mod api_preflight;
