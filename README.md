@@ -744,7 +744,7 @@ flwrs is in early development. The main things still missing, roughly in order:
 
 Beyond these, [`ideas/`](ideas) collects design notes for possible future work, one per idea with its status: for example event-time windows, keyed parallelism, byte-based credits, idempotency keys, TLS certificate hot reload, post-quantum key exchange on TLS links, HTTP/3 and WebTransport, a WebSocket client source, persistent replay for the push sinks, settings that apply without a restart, and UI history from the telemetry files. They aren't commitments: each is weighed before it's built.
 
-Smaller known gaps (no Windows CI, a busy scene can't be spread over a cluster's instances) are listed in [AGENTS.md](AGENTS.md), *Current state / known gaps*.
+Smaller known gaps are listed in [AGENTS.md](AGENTS.md), *Current state / known gaps*.
 
 ## Contributing with AI agents
 
