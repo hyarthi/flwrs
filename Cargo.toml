@@ -144,7 +144,9 @@ postgres-protocol = "0.6.13" # the SQL CDC source's replication connection (toki
 rust-embed = { version = "8.13.0", features = ["debug-embed", "interpolate-folder-path", "mime-guess"] }
 sha256 = "1.6.0"
 getrandom = "0.4.3"
-aws-lc-rs = "1.19.0" # the one crypto library: rustls' provider everywhere, and hashes, HMAC, HKDF, AEAD, randomness
+# `prebuilt-nasm`: x86_64 Windows builds without the NASM assembler installed
+# (rustls turns it on too, but not every crate has rustls).
+aws-lc-rs = { version = "1.19.0", features = ["prebuilt-nasm"] } # the one crypto library: rustls' provider everywhere, and hashes, HMAC, HKDF, AEAD, randomness
 fs4 = "1.1.0"
 flate2 = "1.1.10"
 # Lua 5.4 for edge mappings, compiled from vendored C sources (needs a C compiler for the target).
