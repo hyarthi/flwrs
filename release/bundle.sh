@@ -5,8 +5,8 @@
 #     flwrs-plugins-<version>-<flavour>-<arch>                the plugin packages alone
 #     flwrs-<server>-with-plugins-<version>-<flavour>-<arch>  the server with its
 #                                                             plugins, installed at first start
-#   <server> is a server flavour: single, cluster (the cluster ones also carry
-#   cluster.example.toml).
+#   <server> is a server flavour: edge, single, cluster (the edge and cluster
+#   ones also carry edge.example.toml, cluster.example.toml).
 #   every core build's plugin packages together (with $TRELLIS, and two or
 #   more core builds) →
 #     flwrs-plugins-<version>-multi.zip   one package per plugin with a target
@@ -73,6 +73,7 @@ extras_into() {
   fi
   case "$2" in
     cluster) cp "$root/docs/config-examples/cluster.toml" "$1/cluster.example.toml" ;;
+    edge) cp "$root/docs/config-examples/edge.toml" "$1/edge.example.toml" ;;
   esac
   return 0
 }

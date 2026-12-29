@@ -10,7 +10,10 @@
 #   clang / lld / llvm + cargo-xwin: Windows (MSVC) builds.
 #   Node.js + npm: the web UI.
 #   cargo-about: third-party licence notices.
-FROM docker.io/library/rust:1-trixie
+# The toolchain the tests ran on: the same as RUST_TOOLCHAIN in
+# .github/workflows/tests.yml (the release workflow checks that).
+ARG RUST_VERSION=1.99.1
+FROM docker.io/library/rust:${RUST_VERSION}-trixie
 
 ARG ZIG_VERSION=0.17.1
 ARG CARGO_ZIGBUILD_VERSION=0.24.1

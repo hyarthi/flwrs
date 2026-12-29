@@ -1,23 +1,30 @@
 #!/bin/sh
 # Builds release flavours and bundles them (see README.md).
-#   release/release.sh [--out <dir>] [--no-images] [<what>/<flavour>/<arch> ...]
+#   release/release.sh [--out <dir>] [--no-images] [--build-only | --bundle-only]
+#                      [<what>/<flavour>/<arch> ...]
 # With no builds named: every flavour this host can build (all the container
 # ones, plus macos on a Mac). <what> is core or cv; e.g. core/linux/aarch64,
 # cv/linux-bookworm/x86_64. Containers run with podman (or docker), with
 # volumes flwrs-release-{src,target,cargo,cache} kept between runs.
-# SERVER_FLAVOURS (default "single cluster") picks the server flavours core
+# SERVER_FLAVOURS (default "edge single cluster") picks the server flavours core
 # builds make. With podman, the glibc Linux bundles also become server images
 # (image.sh, OCI archives in dist/); --no-images skips them.
+# In parts, on several machines (the release workflow): --build-only stops
+# after the builds; --bundle-only takes the ones in <out>/builds/ and does the
+# rest. RELEASE_ENGINE picks podman or docker; RELEASE_IMAGE names a build
+# image that's already there (else it's built from the Containerfile).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 out=$root/target/release-dist
-images=1
+images=1 build=1 bundle=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --out) out=$2; shift 2 ;;
     --no-images) images=; shift ;;
-    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    --build-only) bundle=; shift ;;
+    --bundle-only) build=; shift ;;
+    -h|--help) sed -n '2,/^set -eu/p' "$0" | sed '$d'; exit 0 ;;
     *) break ;;
   esac
 done
@@ -39,9 +46,12 @@ else
   [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] && builds="$builds $mac_builds"
 fi
 
-engine=podman
-command -v podman >/dev/null 2>&1 || engine=docker
-image=flwrs-release
+engine=${RELEASE_ENGINE:-}
+if [ -z "$engine" ]; then
+  engine=podman
+  command -v podman >/dev/null 2>&1 || engine=docker
+fi
+image=${RELEASE_IMAGE:-flwrs-release}
 mkdir -p "$out/builds"
 
 need_image=
@@ -49,12 +59,15 @@ for b in $builds; do
   case "$b" in */macos/*) ;; *) need_image=1 ;; esac
 done
 if [ -n "$need_image" ]; then
-  echo "== image $image"
-  $engine build -q -t "$image" -f "$here/Containerfile" "$here" >/dev/null
+  if [ -z "${RELEASE_IMAGE:-}" ]; then
+    echo "== image $image"
+    $engine build -q -t "$image" -f "$here/Containerfile" "$here" >/dev/null
+  fi
   # Exactly git's view of the source (tracked, and untracked but not ignored).
   git -C "$root" ls-files -z --cached --others --exclude-standard >"$out/sources.list"
 fi
 
+[ -n "$build" ] || builds=
 for b in $builds; do
   what=${b%%/*}; rest=${b#*/}; flavour=${rest%/*}; arch=${rest#*/}
   case "$flavour" in
@@ -67,20 +80,23 @@ for b in $builds; do
         -v "$root:/flwrs:ro" -v "$out:/out" \
         -v flwrs-release-src:/src -v flwrs-release-target:/target \
         -v flwrs-release-cargo:/usr/local/cargo/registry -v flwrs-release-cache:/root/.cache \
-        -e CARGO_BUILD_JOBS="$jobs" -e SERVER_FLAVOURS="${SERVER_FLAVOURS:-single cluster}" \
+        -e CARGO_BUILD_JOBS="$jobs" -e SERVER_FLAVOURS="${SERVER_FLAVOURS:-edge single cluster}" \
         "$image" sh -c "rsync -a --delete --from0 --files-from=/out/sources.list /flwrs/ /src/ \
           && sh /src/release/build.sh $what $flavour $arch /src /out/builds /target" ;;
   esac
 done
 
+[ -n "$bundle" ] || exit 0
+
 # Third-party notices: the Rust crates (cargo-about) and the web UI's npm
-# packages, from the synced sources.
+# packages, from the same sources.
 if [ -n "$need_image" ]; then
   echo "== notices"
   mkdir -p "$out/notices"
-  $engine run --rm -v flwrs-release-src:/src -v "$out:/out" \
+  $engine run --rm -v "$root:/flwrs:ro" -v flwrs-release-src:/src -v "$out:/out" \
     -v flwrs-release-cargo:/usr/local/cargo/registry "$image" sh -c \
-    "cd /src && cargo about generate -c release/about.toml --workspace --all-features release/about.hbs -o /out/notices/rust.html \
+    "rsync -a --delete --from0 --files-from=/out/sources.list /flwrs/ /src/ \
+     && cd /src && cargo about generate -c release/about.toml --workspace --all-features release/about.hbs -o /out/notices/rust.html \
      && (cd app/web && npm ci --silent >/dev/null) && node release/web-licenses.mjs app/web >/out/notices/web.txt"
 fi
 

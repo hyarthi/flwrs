@@ -1,0 +1,343 @@
+# A server release. Pushing a tag v<version> tests everything, builds every
+# artefact, runs them on their platforms, and leaves a draft release for the
+# maintainer to read and publish. Started by hand (or on a branch), it does the
+# same without tests, unless asked for them, and without a release.
+name: Release
+on:
+  push:
+    tags: ['v[0-9]*']
+    branches: [release-ci] # while this workflow is being made
+  workflow_dispatch:
+    inputs:
+      tests:
+        description: Run every test too
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: Version and branch
+    runs-on: ubuntu-slim
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      rust: ${{ steps.version.outputs.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0 }
+      - id: version
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)
+          rust=$(sed -n 's/^ *RUST_TOOLCHAIN: *//p' .github/workflows/tests.yml)
+          image=$(sed -n 's/^ARG RUST_VERSION=//p' release/Containerfile)
+          [ -n "$version" ] && [ -n "$rust" ]
+          if [ "$rust" != "$image" ]; then
+            echo "::error::tests run on Rust $rust, but releases would be built with $image (release/Containerfile)"; exit 1
+          fi
+          printf 'version=%s\nrust=%s\n' "$version" "$rust" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+              echo "::error::tag $GITHUB_REF_NAME, but the workspace's version is $version"; exit 1
+            fi
+            if ! git branch -r --contains "$GITHUB_SHA" | grep -qE '^ *origin/(main|release/.*)$'; then
+              echo "::error::$GITHUB_REF_NAME isn't on main or a release/ branch"; exit 1
+            fi
+          fi
+
+  tests:
+    needs: check
+    if: github.ref_type == 'tag' || inputs.tests
+    uses: ./.github/workflows/tests.yml
+
+  # The container every Linux and Windows build runs in, made once.
+  toolchain:
+    name: Build image
+    needs: [check, tests]
+    if: ${{ !cancelled() && needs.check.result == 'success' && (needs.tests.result == 'success' || (needs.tests.result == 'skipped' && github.ref_type != 'tag')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: python3 ci/run.py docker build -t flwrs-release -f release/Containerfile release
+      - run: docker save flwrs-release | zstd -T0 -3 -o image.tar.zst && ls -l image.tar.zst
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-image
+          path: image.tar.zst
+          compression-level: 0
+          retention-days: 1
+
+  build:
+    name: ${{ matrix.build }}
+    needs: toolchain
+    if: ${{ !cancelled() && needs.toolchain.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        build:
+          - core/linux/x86_64
+          - core/linux/aarch64
+          - core/nix-musl/x86_64
+          - core/nix-musl/aarch64
+          - core/windows/x86_64
+          - core/windows/aarch64
+          - cv/linux/x86_64
+          - cv/linux/aarch64
+          - cv/linux-bookworm/x86_64
+          - cv/linux-bookworm/aarch64
+          - cv/nix-tract/x86_64
+          - cv/nix-tract/aarch64
+          - cv/nix-musl/x86_64
+          - cv/nix-musl/aarch64
+          - cv/windows/x86_64
+          - cv/windows/aarch64
+    env:
+      BUILD: ${{ matrix.build }}
+      RELEASE_ENGINE: docker
+      RELEASE_IMAGE: flwrs-release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: build-image }
+      - run: zstd -dc image.tar.zst | docker load && rm image.tar.zst
+      - run: python3 ci/run.py sh release/release.sh --build-only "$BUILD"
+      # Packed: an artifact doesn't keep programs' permissions.
+      - run: |
+          df -h /
+          echo "NAME=${BUILD//\//-}" >> "$GITHUB_ENV"
+          tar -C target/release-dist/builds -cf build.tar "${BUILD//\//-}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-${{ env.NAME }}
+          path: build.tar
+          retention-days: 3
+
+  build-macos:
+    name: ${{ matrix.build }}
+    needs: [check, toolchain]
+    if: ${{ !cancelled() && needs.toolchain.result == 'success' }}
+    runs-on: macos-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [core/macos/aarch64, cv/macos/aarch64]
+    env:
+      BUILD: ${{ matrix.build }}
+      RUST: ${{ needs.check.outputs.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          python3 ci/run.py rustup toolchain install "$RUST" --no-self-update --profile minimal
+          rustup default "$RUST"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24 }
+      - run: python3 ci/run.py sh release/release.sh --build-only "$BUILD"
+      - run: |
+          echo "NAME=${BUILD//\//-}" >> "$GITHUB_ENV"
+          tar -C target/release-dist/builds -cf build.tar "${BUILD//\//-}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-${{ env.NAME }}
+          path: build.tar
+          retention-days: 3
+
+  bundle:
+    name: Bundle
+    needs: [check, build, build-macos]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.build-macos.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      RELEASE_ENGINE: docker
+      RELEASE_IMAGE: flwrs-release
+      RUST: ${{ needs.check.outputs.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
+          python3 ci/run.py rustup toolchain install "$RUST" --no-self-update --profile minimal
+          rustup default "$RUST"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: build-image }
+      - run: zstd -dc image.tar.zst | docker load && rm image.tar.zst
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-c*
+          path: parts
+      - run: |
+          mkdir -p target/release-dist/builds
+          for part in parts/*/build.tar; do tar -C target/release-dist/builds -xf "$part"; done
+          rm -rf parts
+          ls target/release-dist/builds
+          [ "$(ls target/release-dist/builds | wc -l)" -eq 18 ]
+      - run: python3 ci/run.py sh release/release.sh --bundle-only --no-images
+      - run: |
+          df -h /
+          cd target/release-dist/dist
+          ls -l
+          echo "::notice title=Artefacts::$(ls | wc -l) files, $(du -sh . | cut -f1); largest $(ls -S | head -1) $(ls -lhS | sed -n 2p | awk '{print $5}')"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: target/release-dist/dist
+          compression-level: 0
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: servers-linux-x86_64
+          path: |
+            target/release-dist/dist/flwrs-edge-*-linux-x86_64.*
+            target/release-dist/dist/flwrs-single-*-linux-x86_64.*
+            target/release-dist/dist/flwrs-cluster-*-linux-x86_64.*
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: servers-linux-aarch64
+          path: |
+            target/release-dist/dist/flwrs-edge-*-linux-aarch64.*
+            target/release-dist/dist/flwrs-single-*-linux-aarch64.*
+            target/release-dist/dist/flwrs-cluster-*-linux-aarch64.*
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: servers-nix-musl-x86_64
+          path: |
+            target/release-dist/dist/flwrs-edge-*-nix-musl-x86_64.*
+            target/release-dist/dist/flwrs-single-*-nix-musl-x86_64.*
+            target/release-dist/dist/flwrs-cluster-*-nix-musl-x86_64.*
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: servers-nix-musl-aarch64
+          path: |
+            target/release-dist/dist/flwrs-edge-*-nix-musl-aarch64.*
+            target/release-dist/dist/flwrs-single-*-nix-musl-aarch64.*
+            target/release-dist/dist/flwrs-cluster-*-nix-musl-aarch64.*
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: servers-windows-x86_64
+          path: |
+            target/release-dist/dist/flwrs-edge-*-windows-x86_64.*
+            target/release-dist/dist/flwrs-single-*-windows-x86_64.*
+            target/release-dist/dist/flwrs-cluster-*-windows-x86_64.*
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: servers-windows-aarch64
+          path: |
+            target/release-dist/dist/flwrs-edge-*-windows-aarch64.*
+            target/release-dist/dist/flwrs-single-*-windows-aarch64.*
+            target/release-dist/dist/flwrs-cluster-*-windows-aarch64.*
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: servers-macos-aarch64
+          path: |
+            target/release-dist/dist/flwrs-edge-*-macos-aarch64.*
+            target/release-dist/dist/flwrs-single-*-macos-aarch64.*
+            target/release-dist/dist/flwrs-cluster-*-macos-aarch64.*
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  # What was built, run where it's meant to run.
+  smoke:
+    name: Runs on ${{ matrix.platform }}
+    needs: bundle
+    if: ${{ !cancelled() && needs.bundle.result == 'success' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x86_64, runner: ubuntu-24.04 }
+          - { platform: linux-aarch64, runner: ubuntu-24.04-arm }
+          - { platform: nix-musl-x86_64, runner: ubuntu-24.04 }
+          - { platform: nix-musl-aarch64, runner: ubuntu-24.04-arm }
+          - { platform: windows-x86_64, runner: windows-2025 }
+          - { platform: windows-aarch64, runner: windows-11-arm }
+          - { platform: macos-aarch64, runner: macos-latest }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: servers-${{ matrix.platform }}
+          path: dist
+      - run: python3 ci/run.py python3 release/smoke.py ${{ matrix.platform }} dist
+
+  # The draft: files, checksums and their provenance. Publishing it is the
+  # maintainer's step.
+  draft:
+    name: Draft release
+    needs: [check, tests, bundle, smoke]
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.tests.result == 'success' && needs.bundle.result == 'success' && needs.smoke.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0 }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - run: cd dist && sha256sum -c --quiet SHA256SUMS
+      - id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          cp "$BUNDLE" "dist/flwrs-$VERSION.sigstore.json"
+          # A run started again replaces its draft, never a published release.
+          if draft=$(gh release view "v$VERSION" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [ "$draft" != true ]; then echo "::error::v$VERSION is published already"; exit 1; fi
+            gh release delete "v$VERSION" --yes
+          fi
+          # The crates' tags aren't server releases: notes go from the last v tag.
+          previous=$(git tag -l 'v[0-9]*' --sort=-v:refname | grep -vx "v$VERSION" | head -1 || true)
+          set -- --draft --verify-tag --title "flwrs $VERSION" --notes-file release/notes.md
+          [ -z "$previous" ] || set -- "$@" --generate-notes --notes-start-tag "$previous"
+          case "$VERSION" in *-*) set -- "$@" --prerelease ;; esac
+          gh release create "v$VERSION" "$@" dist/*
+          echo "::notice title=Draft::The draft of v$VERSION is ready to read and publish"

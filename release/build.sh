@@ -9,6 +9,8 @@
 #
 # Server flavours (cargo features of flwrs-app; `full` is `cluster` for now,
 # so it isn't built on its own):
+#   edge      one server on a small device: no database or broker stores, no
+#             Swagger UI
 #   single    one server: no cluster mode
 #   cluster   cluster mode for data centres (docs/cluster.md)
 # Core flavours (the server and every plugin but the CV source; no ONNX
@@ -28,7 +30,7 @@
 #   macos           ONNX Runtime (CoreML), on a Mac
 set -eu
 what=$1 flavour=$2 arch=$3 src=$4 out=$5 target=$6
-SERVER_FLAVOURS=${SERVER_FLAVOURS:-single cluster}
+SERVER_FLAVOURS=${SERVER_FLAVOURS:-edge single cluster}
 here=$(cd "$(dirname "$0")" && pwd)
 
 cv_flavor=
@@ -75,8 +77,8 @@ if [ "$what" = core ]; then
     upper=$(echo "$triple" | tr 'a-z-' 'A-Z_')
     eval "export CARGO_TARGET_${upper}_RUSTFLAGS=\"-C target-feature=+crt-static\"" ;;
   esac
-  # The server flavours differ only in flwrs-app's own features (its
-  # dependencies' are the same), so the second build recompiles just it.
+  # The server flavours share their target folder: a later one recompiles
+  # only what its features change.
   for server in $SERVER_FLAVOURS; do
     log "server ($server)"
     mkdir -p "$dest/bin/$server"
