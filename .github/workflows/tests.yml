@@ -132,7 +132,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
-        with: { cache: e2e }
+        with: { cache: e2e-build }
       - run: python3 ci/run.py cargo test --locked -p flwrs-e2e --test builds -- --ignored
       - run: python3 ci/run.py cargo nextest archive --locked -p flwrs-e2e --archive-file e2e-built/tests.tar.zst
       # Packed: an artifact doesn't keep programs' permissions.
