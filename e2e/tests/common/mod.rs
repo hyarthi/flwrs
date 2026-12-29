@@ -21,27 +21,46 @@ pub fn root() -> PathBuf {
         .to_path_buf()
 }
 
-/// A port nothing listens on at 127.0.0.1. The OS hands out a port free
-/// for the address asked, which may be one a service listens on for
-/// another (a container's forwarded port on `[::]` or `0.0.0.0`, such as
-/// the test databases'): binding it would take that service's local
-/// connections. So a port something answers on is skipped.
+/// Where test servers' ports come from: below what Linux (32768 up), macOS
+/// and Windows (49152 up) give to outgoing connections. A port of theirs,
+/// free when picked, may be a database connection's by the time the server
+/// binds it.
+const PORTS: std::ops::Range<u16> = 20_000..32_000;
+
+/// The ports this process picked: a locked file each, so no other test
+/// process picks one before its server listens. The locks end with the
+/// process.
+static PICKED: parking_lot::Mutex<Vec<std::fs::File>> = parking_lot::Mutex::new(Vec::new());
+
+/// A port nothing listens on at 127.0.0.1, this caller's alone. A port may
+/// be free there and still one a service listens on for another address (a
+/// container's forwarded port on `[::]` or `0.0.0.0`): binding it would take
+/// that service's local connections, so a port something answers on is
+/// skipped.
 pub fn free_port() -> u16 {
-    loop {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let taken = TcpStream::connect_timeout(
-            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-            Duration::from_millis(200),
-        )
-        .is_ok();
+    use std::hash::{BuildHasher, Hasher};
+    let dir = std::env::temp_dir().join("flwrs-e2e-ports");
+    std::fs::create_dir_all(&dir).unwrap();
+    let start = std::hash::RandomState::new().build_hasher().finish();
+    let count = PORTS.len() as u64;
+    for i in 0..count {
+        let port = PORTS.start + ((start % count + i) % count) as u16;
+        let lock = std::fs::File::create(dir.join(port.to_string())).unwrap();
+        if lock.try_lock().is_err() {
+            continue;
+        }
+        let taken = std::net::TcpListener::bind(("127.0.0.1", port)).is_err()
+            || TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                Duration::from_millis(200),
+            )
+            .is_ok();
         if !taken {
+            PICKED.lock().push(lock);
             return port;
         }
     }
+    panic!("no free port in {PORTS:?}");
 }
 
 pub fn wait_for_port(port: u16, what: &str) {

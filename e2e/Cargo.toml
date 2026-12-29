@@ -17,6 +17,7 @@ rumqttd.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+parking_lot.workspace = true
 futures-util.workspace = true # requests at once (cluster: forwarded alongside a passed-through plugin)
 tempfile.workspace = true
 flwrs-core = { workspace = true, features = ["postgres", "mysql", "nats", "kafka"] } # dropping what the cluster tests made

@@ -2717,6 +2717,7 @@ dependencies = [
  "flwrs-core",
  "flwrs-trellis",
  "futures-util",
+ "parking_lot 0.12.5",
  "reqwest",
  "rumqttd",
  "serde_json",
