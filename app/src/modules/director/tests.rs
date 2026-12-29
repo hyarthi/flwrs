@@ -1490,7 +1490,14 @@ async fn a_purge_drops_what_a_stopped_durable_scene_kept() {
     };
     s.f.service.update_scene(&scene, &input).await.unwrap();
     let source = s.node(&scene, "t-source").await;
-    let sink = s.node(&scene, "t-gated-sink").await;
+    // Rejecting all along, however slow the machine: never dead-lettered.
+    let sink = s
+        .node_with(
+            &scene,
+            "t-gated-sink",
+            json!({"runtime": {"delivery": {"retry_delay_ms": 20, "max_attempts": 100_000}}}),
+        )
+        .await;
     s.edge(&scene, &source, &sink).await;
     s.f.service.set_enabled(&scene, true).await.unwrap();
     s.director.reload(&scene).await.unwrap();
