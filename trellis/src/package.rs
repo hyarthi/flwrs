@@ -797,6 +797,9 @@ pub(crate) fn write_zip(
         SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
             .last_modified_time(zip::DateTime::default())
+            // On Windows too: a DOS entry would lose the mode, and with it
+            // which files are programs.
+            .system(zip::System::Unix)
             .unix_permissions(mode)
     };
     zip.start_file(MANIFEST_FILE, options(0o644))

@@ -113,7 +113,7 @@ impl Pki {
         let ca =
             reqwest::Certificate::from_pem(&std::fs::read(self.path("ca.pem")).unwrap()).unwrap();
         let builder = reqwest::Client::builder()
-            .add_root_certificate(ca)
+            .tls_certs_only([ca]) // not the system's verifier
             .resolve("localhost", server.local_addr());
         match identity {
             Some(pem) => builder.identity(reqwest::Identity::from_pem(&pem).unwrap()),

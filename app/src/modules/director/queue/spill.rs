@@ -486,6 +486,7 @@ pub(super) mod tests {
         index_max_events: usize,
         when_full: WhenFull,
         max_evictions: Option<usize>,
+        block_timeout: Duration,
     }
 
     impl Default for Limits {
@@ -499,6 +500,7 @@ pub(super) mod tests {
                 index_max_events: 1 << 16,
                 when_full: WhenFull::Block,
                 max_evictions: None,
+                block_timeout: Duration::from_millis(200),
             }
         }
     }
@@ -509,7 +511,7 @@ pub(super) mod tests {
                 capacity: 0, // unused with spill
                 max_bytes: 0,
                 when_full: limits.when_full,
-                block_timeout: Duration::from_millis(200),
+                block_timeout: limits.block_timeout,
                 max_evictions: limits.max_evictions,
                 blob_over: None,
             },
@@ -576,6 +578,8 @@ pub(super) mod tests {
             // Every other round lists only two rows on disk at a time.
             let limits = Limits {
                 index_max_events: if round % 2 == 1 { 2 } else { 1 << 16 },
+                // Never the subject here, however slow the disk.
+                block_timeout: Duration::from_secs(10),
                 ..Limits::default()
             };
             let q = queue(&shared, &format!("n{round}"), limits);

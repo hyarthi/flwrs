@@ -5087,7 +5087,9 @@ async fn leased_events_of_a_killed_replica_go_to_others(
     }
     let alive: Vec<&Server> = others.iter().map(|i| &servers[*i]).collect();
     let mut logged: Vec<Vec<String>> = vec![];
-    let deadline = Instant::now() + 2 * FAILOVER;
+    // Kafka takes far longest to hand on what a dead member held (over a
+    // minute for the whole test on a fast machine, 40 s on the others).
+    let deadline = Instant::now() + 4 * FAILOVER;
     while !labels
         .iter()
         .all(|x| logged.iter().flatten().any(|y| y == x))

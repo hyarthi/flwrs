@@ -782,7 +782,7 @@ mod tests {
     #[test]
     fn paths_resolve_and_overlap() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
+        let root = without_verbatim(tmp.path().canonicalize().unwrap());
         let node = local(&root.join("node"));
         std::fs::create_dir_all(root.join("data/in")).unwrap();
         let data = path(&node, root.join("data").to_str().unwrap());
