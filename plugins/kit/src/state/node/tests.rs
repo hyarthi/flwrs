@@ -141,8 +141,10 @@ async fn a_missing_schema_is_a_problem_when_it_may_not_be_made() {
 
 #[test]
 fn settings_are_checked() {
+    // An absolute path is another one on Windows.
+    let path = std::env::temp_dir().join("x.db");
     let config: DatabaseConfig = serde_json::from_value(serde_json::json!({
-        "connection": {"type": "sqlite", "path": "/x.db"},
+        "connection": {"type": "sqlite", "path": path},
         "schema": "",
         "name": "Bad Name"
     }))

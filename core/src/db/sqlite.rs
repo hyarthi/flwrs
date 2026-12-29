@@ -402,10 +402,12 @@ mod tests {
             }
             .placed("main", &store)
             .filename
+            .map(std::path::PathBuf::from)
         };
-        assert_eq!(placed(None).as_deref(), Some("/data/main.db"));
-        assert_eq!(placed(Some("db/x.db")).as_deref(), Some("/data/db/x.db"));
-        assert_eq!(placed(Some("/abs/x.db")).as_deref(), Some("/abs/x.db"));
+        // As paths: Windows joins with its own separator.
+        assert_eq!(placed(None), Some("/data/main.db".into()));
+        assert_eq!(placed(Some("db/x.db")), Some("/data/db/x.db".into()));
+        assert_eq!(placed(Some("/abs/x.db")), Some("/abs/x.db".into()));
     }
 
     #[tokio::test]

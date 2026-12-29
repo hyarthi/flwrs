@@ -2220,7 +2220,11 @@ mod reservations {
         let mine = reservations.of("scene-1", "sink").requested;
         assert_eq!(mine.len(), 2);
         assert_eq!(mine[0].key, "s3://b/out");
-        assert!(mine[1].key.ends_with("sink/work"), "{}", mine[1].key);
+        assert!(
+            std::path::Path::new(&mine[1].key).ends_with("sink/work"),
+            "{}",
+            mine[1].key
+        );
 
         // A malformed one: an error, nothing taken.
         plugin

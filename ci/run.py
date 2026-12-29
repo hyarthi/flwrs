@@ -36,12 +36,26 @@ def failed_tests(lines):
             output.append(following)
         # Listed twice: as it fails (with its output), and at the end.
         name = f"{m[1]} {m[2].strip()}"
-        text = "\n".join(output).strip()
+        text = without_backtraces(output)
         if len(text) > len(found.get(name, "")):
             found[name] = text
         else:
             found.setdefault(name, text)
     return found
+
+
+def without_backtraces(lines):
+    """A panic's message is what tells; its backtrace stays in the log."""
+    kept, inside = [], False
+    for line in lines:
+        text = line.strip()
+        if text == "stack backtrace:":
+            inside = True
+        elif inside and not re.match(r"(\d+: |at )", text):
+            inside = False
+        if not inside and not text.startswith("note: "):
+            kept.append(line)
+    return "\n".join(kept).strip()
 
 
 def compile_errors(lines):

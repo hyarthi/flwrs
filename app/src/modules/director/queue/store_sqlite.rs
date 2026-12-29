@@ -812,7 +812,7 @@ mod tests {
     async fn a_store_shared_with_the_main_db_sets_up_only_its_own_part() {
         let dir = tempfile::tempdir().unwrap();
         let text = format!(
-            "[sqlite]\nbackend = \"sqlite\"\ndir = \"{}\"",
+            "[sqlite]\nbackend = \"sqlite\"\ndir = '{}'",
             dir.path().display()
         );
         let queues = QueueStores::new(&stores(&text), &settings("sqlite")).unwrap();

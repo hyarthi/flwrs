@@ -550,7 +550,10 @@ mod tests {
         assert_eq!(numbered("a/b.csv", 2), "a/b-2.csv");
         assert_eq!(numbered("b", 1), "b-1");
         assert_eq!(numbered(".hidden", 1), ".hidden-1");
-        assert_eq!(join_prefix("/data", "in/"), "/data/in");
+        assert_eq!(
+            Path::new(&join_prefix("/data", "in/")),
+            Path::new("/data/in")
+        );
         assert_eq!(join_prefix("/data", ""), "/data");
     }
 }
