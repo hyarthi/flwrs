@@ -18,12 +18,15 @@ runs:
     - name: Rust toolchain
       shell: bash
       run: |
+        trap 'echo "::error title=Rust toolchain::line $LINENO: $BASH_COMMAND"' ERR
         # The runner's rustup as it is: it needn't, and can't always, update itself.
         python3 ci/run.py rustup toolchain install "$RUST_TOOLCHAIN" --no-self-update --profile minimal --component clippy,rustfmt
         python3 ci/run.py rustup default "$RUST_TOOLCHAIN"
         # Dependencies without debug info: smaller, faster to link. (The
         # workspace's own crates keep their line tables, for backtraces.)
-        printf '[profile.dev.package."*"]\ndebug = false\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
+        cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+        mkdir -p "$cargo_home"
+        printf '[profile.dev.package."*"]\ndebug = false\n' >> "$cargo_home/config.toml"
     # The web UI is built into the server (app/build.rs).
     - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
