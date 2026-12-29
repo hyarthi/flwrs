@@ -1495,7 +1495,7 @@ async fn a_purge_drops_what_a_stopped_durable_scene_kept() {
         .node_with(
             &scene,
             "t-gated-sink",
-            json!({"runtime": {"delivery": {"retry_delay_ms": 20, "max_attempts": 100_000}}}),
+            json!({"runtime": {"delivery": {"max_attempts": 1000}}}),
         )
         .await;
     s.edge(&scene, &source, &sink).await;
