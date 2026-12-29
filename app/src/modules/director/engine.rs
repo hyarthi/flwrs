@@ -125,6 +125,10 @@ impl Engine {
             log::info!("Director: stopping this instance's scenes");
             drop(workers);
             tasks.join_all().await;
+            // Nothing runs here any more, whatever leases remain: a scene
+            // assigned here just before the stop was never started, so no
+            // worker reports it.
+            crate::modules::cluster::director_stopped();
             return;
         }
 
@@ -155,8 +159,6 @@ impl Engine {
         log::info!("Director: stopping all scenes");
         drop(workers); // each worker stops its scene when its channel closes
         tasks.join_all().await;
-        // Cluster mode: nothing runs here any more, whatever leases remain.
-        crate::modules::cluster::director_stopped();
         log::debug!("Director: stopped");
     }
 }

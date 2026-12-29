@@ -500,7 +500,8 @@ pub(super) mod tests {
                 index_max_events: 1 << 16,
                 when_full: WhenFull::Block,
                 max_evictions: None,
-                block_timeout: Duration::from_millis(200),
+                // Generous: only a test about the timeout sets a short one.
+                block_timeout: WAIT,
             }
         }
     }
@@ -578,8 +579,6 @@ pub(super) mod tests {
             // Every other round lists only two rows on disk at a time.
             let limits = Limits {
                 index_max_events: if round % 2 == 1 { 2 } else { 1 << 16 },
-                // Never the subject here, however slow the disk.
-                block_timeout: Duration::from_secs(10),
                 ..Limits::default()
             };
             let q = queue(&shared, &format!("n{round}"), limits);
@@ -669,6 +668,10 @@ pub(super) mod tests {
                     memory_events: 1,
                     disk_events: 2,
                     when_full,
+                    block_timeout: Duration::from_millis(match when_full {
+                        WhenFull::Block => 200,
+                        _ => 5_000,
+                    }),
                     ..Limits::default()
                 },
             );
