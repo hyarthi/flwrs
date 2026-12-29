@@ -169,7 +169,7 @@ cargo trellis package plugins/http_sink --out dist/   # release build of a plugi
 
 `--target <triple>` cross-builds either (e.g. `aarch64-unknown-linux-gnu` for a Raspberry Pi), and `--flavor edge` packages a plugin's edge flavour where it has one. Then put the server binary next to a `config.toml` (below) and start it; install the packages from the web UI's Plugins page (with `[plugins] allow_upload = true`) or with `curl` (*Plugin packages*, below).
 
-**Release builds** for every supported system (Linux glibc and musl, Windows, macOS; x86_64 and arm64) come from `release/release.sh`, in containers: the server alone (in the `single` and `cluster` flavours), the plugins alone, or both (packages put in the folder `[plugins] install_dir` names are installed at start-up), container images of the server with its plugins (OCI archives, both flavours and architectures; [deploying](docs/cluster.md#deploying), with Kubernetes and systemd examples in [`deploy/`](deploy/)), and the CV source in its own flavours, with a `SHA256SUMS` signed with minisign (public key `U0w5pulHdkpxGrx3+oJ2KyG5Xm8z2zHRT9+gx4Sy3kfSq9dReAHIfm6M`, also in `release/minisign.pub`). Other systems build from source: the BSDs, and illumos on a best-effort basis (it should work, but isn't tested or guaranteed). See [`release/README.md`](release/README.md), also for verifying a download. Hardware: [`docs/system-requirements.md`](docs/system-requirements.md) (from the Raspberry Pi 3 B+ benchmarks; a Pi Zero 2 W or Pi 3 class board runs the server, the vision source needs at least a Pi 3 B+).
+**Release builds** for every supported system (Linux glibc and musl, Windows, macOS; x86_64 and arm64) come from `release/release.sh`, in containers: the server alone (in the `single` and `cluster` flavours), the plugins alone, or both (packages put in the folder `[plugins] install_dir` names are installed at start-up), container images of the server with its plugins (OCI archives, both flavours and architectures; [deploying](docs/cluster.md#deploying), with Kubernetes and systemd examples in [`deploy/`](deploy/)), and the CV source in its own flavours, with a `SHA256SUMS`. Other systems build from source: the BSDs, and illumos on a best-effort basis (it should work, but isn't tested or guaranteed). See [`release/README.md`](release/README.md), also for verifying a download. Hardware: [`docs/system-requirements.md`](docs/system-requirements.md) (from the Raspberry Pi 3 B+ benchmarks; a Pi Zero 2 W or Pi 3 class board runs the server, the vision source needs at least a Pi 3 B+).
 
 ## Running the server
 
@@ -744,7 +744,7 @@ flwrs is in early development. The main things still missing, roughly in order:
 
 Beyond these, [`ideas/`](ideas) collects design notes for possible future work, one per idea with its status: for example event-time windows, keyed parallelism, byte-based credits, idempotency keys, TLS certificate hot reload, post-quantum key exchange on TLS links, HTTP/3 and WebTransport, a WebSocket client source, persistent replay for the push sinks, settings that apply without a restart, and UI history from the telemetry files. They aren't commitments: each is weighed before it's built.
 
-Smaller known gaps (no Windows CI, a busy scene can't be spread over a cluster's instances) are listed in [AGENTS.md](AGENTS.md), *Current state / known gaps*.
+Smaller known gaps are listed in [AGENTS.md](AGENTS.md), *Current state / known gaps*.
 
 ## Contributing with AI agents
 

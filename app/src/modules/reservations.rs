@@ -782,21 +782,18 @@ mod tests {
     #[test]
     fn paths_resolve_and_overlap() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
+        let root = without_verbatim(tmp.path().canonicalize().unwrap());
         let node = local(&root.join("node"));
         std::fs::create_dir_all(root.join("data/in")).unwrap();
         let data = path(&node, root.join("data").to_str().unwrap());
         let file = path(&node, root.join("data/in/./x/../a.csv").to_str().unwrap());
-        assert_eq!(file.key, root.join("data/in/a.csv").to_string_lossy());
+        assert_eq!(Path::new(&file.key), root.join("data/in/a.csv"));
         assert!(data.overlaps(&file) && file.overlaps(&data));
         // A sibling with a common name prefix doesn't.
         let other = path(&node, root.join("data2").to_str().unwrap());
         assert!(!data.overlaps(&other));
         // Relative: in the node's folder.
-        assert_eq!(
-            path(&node, "out").key,
-            root.join("node/out").to_string_lossy()
-        );
+        assert_eq!(Path::new(&path(&node, "out").key), root.join("node/out"));
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(root.join("data"), root.join("alias")).unwrap();

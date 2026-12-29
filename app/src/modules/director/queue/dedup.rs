@@ -784,12 +784,14 @@ mod tests {
         let q = queue(10, settings(config.clone(), Some(sqlite(dir.path()))));
         assert_eq!(q.push(event(Some("a")), 1).await, Pushed::Queued);
         q.finish(false).await;
+        drop(q); // with its store, as a restart: its file is closed
 
         let q = queue(10, settings(config.clone(), Some(sqlite(dir.path()))));
         assert_eq!(q.push(event(Some("a")), 1).await, Pushed::Duplicate);
         assert_eq!(q.push(event(Some("b")), 1).await, Pushed::Queued);
         q.purge().await;
         q.finish(false).await;
+        drop(q); // with its store, as a restart: its file is closed
 
         let q = queue(10, settings(config, Some(sqlite(dir.path()))));
         assert_eq!(q.push(event(Some("a")), 1).await, Pushed::Queued);

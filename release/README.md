@@ -61,24 +61,13 @@ Every artefact carries the licences: flwrs' own, the Rust crates' (`cargo about`
 
 With podman on the machine, `release.sh` also makes the server images, from the glibc Linux bundles with plugins (`image.sh`): for each server flavour, one image per architecture built (`linux/amd64`, `linux/arm64`) under a multi-arch manifest, saved as an OCI archive in `dist/`, `flwrs-<server>-<version>-image.oci.tar` (named `flwrs-<server>:<version>` inside; listed in `SHA256SUMS`). `--no-images` skips them. The image (`image/Containerfile`) is Debian bookworm-slim with the bundle in `/opt/flwrs`, its own config (`image/config.toml`: a single server writing to the `/data` volume, the bundle's plugins installed from `/opt/flwrs/plugins`), user 10001, ports 8080 / 7400 / 7402, and a health check on `/api/health/ready`. It has no `RUN` steps, so the other architecture's image needs no emulation. Nothing is pushed: to publish, `skopeo copy --all oci-archive:<archive> docker://<registry>/flwrs-<server>:<version>`. Using it: [docs/cluster.md](../docs/cluster.md#deploying), and the examples in [`deploy/`](../deploy/).
 
-## Signing and verifying
+## Verifying
 
-`SHA256SUMS` lists every artefact's SHA-256 and is signed with [minisign](https://jedisct1.github.io/minisign/) (`SHA256SUMS.minisig`); the public key is `release/minisign.pub` (key ID `1A714A7647E9A639`):
-
-```
-U0w5pulHdkpxGrx3+oJ2KyG5Xm8z2zHRT9+gx4Sy3kfSq9dReAHIfm6M
-```
-
-The signature says the files are the ones the flwrs maintainers released; it isn't an OS code signature (macOS Gatekeeper and Windows SmartScreen still warn about downloaded binaries; see below).
-
-To verify a download (minisign is packaged for most systems: `brew install minisign`, `apt install minisign`, `scoop install minisign`):
+`SHA256SUMS` lists every artefact's SHA-256:
 
 ```sh
-minisign -V -m SHA256SUMS -P U0w5pulHdkpxGrx3+oJ2KyG5Xm8z2zHRT9+gx4Sy3kfSq9dReAHIfm6M
 sha256sum -c --ignore-missing SHA256SUMS                   # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
 ```
-
-The maintainer's key, once: `minisign -G` (it asks for a password and writes the secret key under `~/.minisign/` and the public key into the current folder); commit the public key as `release/minisign.pub` and put it in this section and the README, and keep the secret key and its password safe and out of the repo (`FLWRS_MINISIGN_KEY` points elsewhere). `release.sh` checks the set-up before building, signs after bundling (asking for the password), and refuses a signature that doesn't verify against `release/minisign.pub`; `--no-sign` builds without signing (tests).
 
 macOS and Windows code signing (Developer ID and notarisation, Authenticode) isn't done yet. Until then, a binary downloaded with a browser is quarantined on macOS: allow it in System Settings → Privacy & Security, or `xattr -dr com.apple.quarantine <folder>` (plugins the server installs aren't affected: it unpacks them itself). On Windows, SmartScreen may ask once ("More info" → "Run anyway").
 
@@ -90,5 +79,4 @@ macOS and Windows code signing (Developer ID and notarisation, Authenticode) isn
 - `cargo-wrap.sh`: stands in for cargo (`$CARGO`), so trellis and the server build go through cargo-zigbuild or cargo-xwin.
 - `bundle.sh`: the artefacts and `SHA256SUMS` (the multi-target bundle with `$TRELLIS`).
 - `image.sh`, `image/`: the container images (OCI archives) from the bundles.
-- `minisign.pub`: the release signing key (public).
 - `config.toml`: the bundles' starting configuration.

@@ -24,8 +24,9 @@ pub(crate) struct SqliteQueues {
     name: String,
     root: PathBuf,
     min_free_bytes: u64,
-    /// Open key files (`<node-id>.dedup`), by path.
-    keys: parking_lot::Mutex<std::collections::HashMap<PathBuf, Pool>>,
+    /// Open key files (`<node-id>.dedup`), by path. Held while one is opened
+    /// or deleted, so nobody opens it twice or while it goes.
+    keys: tokio::sync::Mutex<std::collections::HashMap<PathBuf, Pool>>,
 }
 
 impl SqliteQueues {
@@ -50,7 +51,8 @@ impl SqliteQueues {
         create: bool,
     ) -> Result<Option<Pool>, StoreError> {
         let file = self.keys_file(scene, node);
-        if let Some(pool) = self.keys.lock().get(&file) {
+        let mut open = self.keys.lock().await;
+        if let Some(pool) = open.get(&file) {
             return Ok(Some(pool.clone()));
         }
         if !create && !file.exists() {
@@ -78,18 +80,22 @@ impl SqliteQueues {
             )
         })
         .await?;
-        Ok(Some(self.keys.lock().entry(file).or_insert(pool).clone()))
+        open.insert(file, pool.clone());
+        Ok(Some(pool))
     }
 
-    /// Closes the key files under `dir` that are open.
-    fn close_keys(&self, dir: &Path) {
-        self.keys.lock().retain(|file, pool| {
-            let close = file.starts_with(dir);
+    /// Closes the key files under `path` that are open. Nobody opens one
+    /// until the returned guard goes: after they were deleted.
+    async fn close_keys(&self, path: &Path) -> impl Sized + '_ {
+        let mut open = self.keys.lock().await;
+        open.retain(|file, pool| {
+            let close = file.starts_with(path);
             if close {
                 pool.close();
             }
             !close
         });
+        open
     }
 
     fn scene_dir(&self, scene: &str) -> PathBuf {
@@ -229,7 +235,7 @@ impl QueueBackend for SqliteQueues {
 
     async fn remove_scene(&self, scene: &str) {
         let dir = self.scene_dir(scene);
-        self.close_keys(&dir);
+        let _closed = self.close_keys(&dir).await;
         if let Err(err) = tokio::fs::remove_dir_all(&dir).await
             && err.kind() != std::io::ErrorKind::NotFound
         {
@@ -354,7 +360,7 @@ impl super::dedup::DedupStore for SqliteQueues {
         for (s, n) in self.nodes().await? {
             if s == scene && node.is_none_or(|node| node == n) {
                 let file = self.keys_file(&s, &n);
-                self.close_keys(&file);
+                let _closed = self.close_keys(&file).await;
                 delete_files(&file).await;
             }
         }
@@ -667,10 +673,8 @@ pub(crate) fn queue_file(spool_dir: &Path, scene: &str, node: &str) -> Option<Pa
 
 /// Deletes a queue file and its WAL companions.
 pub(super) async fn delete_files(file: &Path) {
-    for suffix in ["", "-wal", "-shm"] {
-        let mut path = file.as_os_str().to_owned();
-        path.push(suffix);
-        let _ = tokio::fs::remove_file(PathBuf::from(path)).await;
+    if let Err(err) = flwrs_core::sqlite::delete_files(file).await {
+        log::warn!("Spool: couldn't delete {}: {err}", file.display());
     }
 }
 
@@ -808,11 +812,45 @@ mod tests {
         assert_eq!(roomy.has_room("scene", 1).await, Ok(()));
     }
 
+    /// Keys seen are read, trimmed and written by several tasks, while a
+    /// purge clears them: none may keep the deleted file open and go on
+    /// writing there, where no restart finds the keys.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keys_written_after_a_purge_are_in_the_file() {
+        use crate::modules::director::queue::dedup::DedupStore;
+        for round in 0..100u8 {
+            let dir = tempfile::tempdir().unwrap();
+            let open = || SqliteQueues::new("sqlite", dir.path().to_path_buf(), 0);
+            open().mark("s", "n", &[([0; 16], 100)]).await.unwrap();
+
+            let queues = std::sync::Arc::new(open());
+            let trims: Vec<_> = (0..4)
+                .map(|_| {
+                    let queues = queues.clone();
+                    // Refused when its connection was closed under it: fine.
+                    tokio::spawn(async move { drop(queues.trim("s", "n", 0, 10).await) })
+                })
+                .collect();
+            tokio::task::yield_now().await;
+            queues.clear("s", Some("n")).await.unwrap();
+            for trim in trims {
+                trim.await.unwrap();
+            }
+            queues.mark("s", "n", &[([1; 16], 200)]).await.unwrap();
+            drop(queues);
+            assert_eq!(
+                open().load("s", "n", 0, 10).await.unwrap(),
+                [([1; 16], 200)],
+                "round {round}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_store_shared_with_the_main_db_sets_up_only_its_own_part() {
         let dir = tempfile::tempdir().unwrap();
         let text = format!(
-            "[sqlite]\nbackend = \"sqlite\"\ndir = \"{}\"",
+            "[sqlite]\nbackend = \"sqlite\"\ndir = '{}'",
             dir.path().display()
         );
         let queues = QueueStores::new(&stores(&text), &settings("sqlite")).unwrap();

@@ -3447,10 +3447,11 @@ async fn counts_follow_their_slots(backbone: Backbone) {
         }
     };
 
-    // Three hosts; three rounds.
+    // Three hosts; three rounds, one through each: the source runs on slot
+    // 0's alone, and the others pass it on.
     until_hosts(&servers[0], "never on 3 hosts", &|h| h.len() == 3).await;
-    for round in 0..3 {
-        send_round(&servers[0], &format!("round {round}")).await;
+    for (round, via) in servers.iter().enumerate() {
+        send_round(via, &format!("round {round}")).await;
     }
     until_handled(3 * DEVICES as i64).await;
 
@@ -5087,7 +5088,9 @@ async fn leased_events_of_a_killed_replica_go_to_others(
     }
     let alive: Vec<&Server> = others.iter().map(|i| &servers[*i]).collect();
     let mut logged: Vec<Vec<String>> = vec![];
-    let deadline = Instant::now() + 2 * FAILOVER;
+    // Kafka takes far longest to hand on what a dead member held (over a
+    // minute for the whole test on a fast machine, 40 s on the others).
+    let deadline = Instant::now() + 4 * FAILOVER;
     while !labels
         .iter()
         .all(|x| logged.iter().flatten().any(|y| y == x))

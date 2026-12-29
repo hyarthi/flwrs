@@ -1,0 +1,163 @@
+# Every check and test, called by ci.yml (pushes, pull requests) and by the
+# release workflow as its gate.
+name: Tests
+on:
+  workflow_call:
+    inputs:
+      full:
+        description: Everything; false = the quick subset for pull requests.
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: 1.99.1
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with: { cache: lint }
+      - run: python3 ci/run.py cargo fmt --all --check
+      - name: Web UI
+        working-directory: app/web
+        run: python3 ../../ci/run.py bash -c 'npm ci && npm run check && npm test'
+      - run: python3 ci/run.py cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  features:
+    name: Features (${{ matrix.group }})
+    if: inputs.full
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [server, libraries, kit, plugins]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with: { cache: "features-${{ matrix.group }}" }
+      - run: python3 ci/run.py ci/features.sh ${{ matrix.group }}
+
+  # The SDK, the shared crates, trellis and every plugin.
+  plugins:
+    name: Plugins and libraries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with: { cache: plugins }
+      - run: ci/services.sh up all && ci/services.sh env all >> "$GITHUB_ENV"
+      - run: python3 ci/run.py cargo nextest run --locked --workspace --exclude flwrs-app --exclude flwrs-e2e
+
+  # The server's whole suite with its main database on each backend, queues
+  # and cluster bookkeeping on every database and broker.
+  server:
+    name: Server (${{ matrix.db }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        db: ${{ fromJSON(inputs.full && '["sqlite", "postgres", "mysql", "mariadb"]' || '["sqlite"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with: { cache: server }
+      - run: ci/services.sh up postgres mysql mariadb nats kafka && ci/services.sh env postgres mysql mariadb nats kafka >> "$GITHUB_ENV"
+      - if: matrix.db != 'sqlite'
+        run: echo "FLWRS_TEST_MAIN_DB=${{ matrix.db }}" >> "$GITHUB_ENV"
+      - run: python3 ci/run.py cargo nextest run --locked -p flwrs-app
+
+  # The other build flavours (`cluster` is the default build, above).
+  flavours:
+    name: Server flavour ${{ matrix.flavour }}
+    if: inputs.full
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        flavour: [single, edge, barebones]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with: { cache: "server-${{ matrix.flavour }}" }
+      - if: matrix.flavour == 'single'
+        run: ci/services.sh up postgres mysql mariadb nats kafka && ci/services.sh env postgres mysql mariadb nats kafka >> "$GITHUB_ENV"
+      - run: python3 ci/run.py cargo nextest run --locked -p flwrs-app --no-default-features ${{ matrix.flavour != 'barebones' && format('--features {0}', matrix.flavour) || '' }}
+
+  # The other platforms releases are built for. No containers there: tests
+  # that need a database or a broker are skipped, SQLite covers the rest.
+  platforms:
+    name: ${{ matrix.name }}
+    if: inputs.full
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux arm64, runner: ubuntu-24.04-arm }
+          - { name: macOS arm64, runner: macos-latest }
+          - { name: Windows x64, runner: windows-2025 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with: { cache: "platform-${{ matrix.runner }}" }
+      - run: python3 ci/run.py cargo nextest run --locked --workspace --exclude flwrs-e2e
+
+  # Real servers and plugin packages, built by the tests themselves.
+  e2e:
+    name: End to end (${{ matrix.part }}/4)
+    if: inputs.full
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    env:
+      NEXTEST_PROFILE: e2e-2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with: { cache: e2e }
+      - run: ci/services.sh up postgres mysql mariadb nats kafka && ci/services.sh env postgres mysql mariadb nats kafka >> "$GITHUB_ENV"
+      # Built before the tests, whose hang limits don't allow for it.
+      - run: python3 ci/run.py cargo test --locked -p flwrs-e2e --test builds -- --ignored
+      - run: python3 ci/run.py cargo nextest run --locked -p flwrs-e2e --partition count:${{ matrix.part }}/4
+
+  # One result to require. It passes only if every job says it succeeded (the
+  # ones a quick run leaves out: were skipped); any other answer, an unknown
+  # one too, fails it.
+  passed:
+    name: All tests
+    if: always()
+    needs: [lint, features, plugins, server, flavours, platforms, e2e]
+    runs-on: ubuntu-slim
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs) }}
+          FULL: ${{ inputs.full }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS" | tee results.txt
+          echo "::notice title=Results::$(paste -sd' ' results.txt)"
+          allowed='success'
+          [ "$FULL" = true ] || allowed='success|skipped'
+          [ "$(wc -l < results.txt)" -eq 7 ]
+          ! grep -vE ": ($allowed)$" results.txt

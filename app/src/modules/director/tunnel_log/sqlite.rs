@@ -141,16 +141,13 @@ impl TunnelLogBackend for SqliteLogs {
 
     async fn drop_tunnel(&self, broadcast_id: &str) -> Result<(), StoreError> {
         let file = self.file(broadcast_id);
-        self.open.lock().remove(&file.display().to_string());
-        for suffix in ["", "-wal", "-shm"] {
-            let path = PathBuf::from(format!("{}{suffix}", file.display()));
-            if let Err(e) = tokio::fs::remove_file(&path).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(StoreError::Unavailable(format!("{}: {e}", path.display())));
-            }
+        let open = self.open.lock().remove(&file.display().to_string());
+        if let Some(log) = open {
+            log.pool.close();
         }
-        Ok(())
+        flwrs_core::sqlite::delete_files(&file)
+            .await
+            .map_err(|e| StoreError::Unavailable(format!("{}: {e}", file.display())))
     }
 }
 
