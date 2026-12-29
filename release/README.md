@@ -73,7 +73,7 @@ With podman on the machine, `release.sh` also makes the server images, from the 
 3. The workflow checks that the tag is the version and on such a branch, runs every test, builds every flavour (Linux and Windows in the container, macOS on a Mac), makes the artefacts, runs each server bundle on its own platform (`smoke.py`: it starts, installs its plugins and runs a scene), attests where they were built, and leaves a **draft release** with all files.
 4. Read the draft, edit its notes, publish it. Nothing is public before that.
 
-A failed run can be started again on the same tag: it replaces its own draft, never a published release. Started by hand (Actions → Release → Run workflow), it's a rehearsal: everything is built and run, the artefacts stay on the run's page for a week, and no release is made; tests only if asked for.
+A failed run can be started again on the same tag: it replaces its own draft, never a published release. macOS jobs GitHub has no machine for are started again by themselves (`retry-macs.yml`), for up to 5 hours. Started by hand (Actions → Release → Run workflow), it's a rehearsal: everything is built and run, the artefacts stay on the run's page for a week, and no release is made; tests only if asked for.
 
 The container's Rust (`RUST_VERSION` in the `Containerfile`) must be the one the tests run on (`RUST_TOOLCHAIN` in `tests.yml`); the workflow refuses otherwise.
 

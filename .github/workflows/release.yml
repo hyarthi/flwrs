@@ -76,6 +76,7 @@ jobs:
           path: image.tar.zst
           compression-level: 0
           retention-days: 1
+          overwrite: true
 
   build:
     name: ${{ matrix.build }}
@@ -127,6 +128,7 @@ jobs:
           name: build-${{ env.NAME }}
           path: build.tar
           retention-days: 3
+          overwrite: true
 
   build-macos:
     name: ${{ matrix.build }}
@@ -157,6 +159,7 @@ jobs:
           name: build-${{ env.NAME }}
           path: build.tar
           retention-days: 3
+          overwrite: true
 
   # A rehearsal goes on without the macOS builds: GitHub sometimes has no Mac
   # free, and gives a job up after 15 minutes. A release needs them all.
@@ -206,6 +209,7 @@ jobs:
           path: target/release-dist/dist
           compression-level: 0
           retention-days: 7
+          overwrite: true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: servers-linux-x86_64
@@ -215,6 +219,7 @@ jobs:
             target/release-dist/dist/flwrs-cluster-*-linux-x86_64.*
           compression-level: 0
           retention-days: 1
+          overwrite: true
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -225,6 +230,7 @@ jobs:
             target/release-dist/dist/flwrs-cluster-*-linux-aarch64.*
           compression-level: 0
           retention-days: 1
+          overwrite: true
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -235,6 +241,7 @@ jobs:
             target/release-dist/dist/flwrs-cluster-*-nix-musl-x86_64.*
           compression-level: 0
           retention-days: 1
+          overwrite: true
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -245,6 +252,7 @@ jobs:
             target/release-dist/dist/flwrs-cluster-*-nix-musl-aarch64.*
           compression-level: 0
           retention-days: 1
+          overwrite: true
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -255,6 +263,7 @@ jobs:
             target/release-dist/dist/flwrs-cluster-*-windows-x86_64.*
           compression-level: 0
           retention-days: 1
+          overwrite: true
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -265,6 +274,7 @@ jobs:
             target/release-dist/dist/flwrs-cluster-*-windows-aarch64.*
           compression-level: 0
           retention-days: 1
+          overwrite: true
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -275,6 +285,7 @@ jobs:
             target/release-dist/dist/flwrs-cluster-*-macos-aarch64.*
           compression-level: 0
           retention-days: 1
+          overwrite: true
           if-no-files-found: ${{ github.ref_type == 'tag' && 'error' || 'warn' }}
 
   # What was built, run where it's meant to run.

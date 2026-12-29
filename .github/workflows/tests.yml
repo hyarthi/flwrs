@@ -143,6 +143,7 @@ jobs:
           path: e2e.tar.zst
           compression-level: 0
           retention-days: 1
+          overwrite: true
 
   # Real servers, plugins, databases and brokers.
   e2e:
