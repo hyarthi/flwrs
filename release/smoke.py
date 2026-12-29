@@ -49,23 +49,18 @@ def free_port():
         return s.getsockname()[1]
 
 
-class Server:
-    def __init__(self, folder):
-        config = folder / "config.toml"
-        port = free_port()
-        text = config.read_text(encoding="utf-8")
-        assert text.count("port = 8080") == 1, "the bundle's config changed: update smoke.py"
-        config.write_text(text.replace("port = 8080", f"port = {port}"), encoding="utf-8")
-        self.base = f"http://127.0.0.1:{port}/api"
-        self.log = open(folder / "server.log", "w+b")
-        [exe] = [p for p in folder.iterdir() if p.name in ("flwrs-app", "flwrs-app.exe")]
-        self.process = subprocess.Popen(
-            [str(exe)], cwd=folder, stdout=self.log, stderr=subprocess.STDOUT
-        )
+class Api:
+    """A running server's API."""
+
+    def __init__(self, base, headers=None):
+        self.base, self.headers = base, headers or {}
+
+    def ended(self):
+        """What the server exited with, None while it runs."""
 
     def call(self, method, path, body=None):
         data = None if body is None else json.dumps(body).encode()
-        request = urllib.request.Request(self.base + path, data=data, method=method)
+        request = urllib.request.Request(self.base + path, data=data, method=method, headers=self.headers)
         if data is not None:
             request.add_header("Content-Type", "application/json")
         try:
@@ -79,8 +74,8 @@ class Server:
         """Waits until `check` returns something true."""
         deadline, last = time.monotonic() + seconds, None
         while time.monotonic() < deadline:
-            if self.process.poll() is not None:
-                raise RuntimeError(f"the server exited with {self.process.returncode}")
+            if (code := self.ended()) is not None:
+                raise RuntimeError(f"the server exited with {code}")
             try:
                 last = check()
                 if last:
@@ -89,6 +84,26 @@ class Server:
                 last = e
             time.sleep(0.3)
         raise RuntimeError(f"{what}: not within {seconds} s ({last})")
+
+
+class Server(Api):
+    """A bundle's server, started in its folder."""
+
+    def __init__(self, folder):
+        config = folder / "config.toml"
+        port = free_port()
+        text = config.read_text(encoding="utf-8")
+        assert text.count("port = 8080") == 1, "the bundle's config changed: update smoke.py"
+        config.write_text(text.replace("port = 8080", f"port = {port}"), encoding="utf-8")
+        super().__init__(f"http://127.0.0.1:{port}/api")
+        self.log = open(folder / "server.log", "w+b")
+        [exe] = [p for p in folder.iterdir() if p.name in ("flwrs-app", "flwrs-app.exe")]
+        self.process = subprocess.Popen(
+            [str(exe)], cwd=folder, stdout=self.log, stderr=subprocess.STDOUT
+        )
+
+    def ended(self):
+        return self.process.poll()
 
     def stop(self):
         self.process.terminate()
@@ -102,6 +117,12 @@ class Server:
         self.log.flush()
         self.log.seek(0)
         return self.log.read().decode("utf-8", "replace")[-6000:]
+
+
+def check_features(server, flavour):
+    features = set(server.call("GET", "/server/info")["features"])
+    has, lacks = SERVERS[flavour]
+    assert has <= features and not lacks & features, f"not {flavour}: {sorted(features)}"
 
 
 def run_scene(server):
@@ -131,9 +152,7 @@ def check(archive, flavour, scene):
         server = Server(folder)
         try:
             server.until("ready", lambda: server.call("GET", "/health/ready"))
-            features = set(server.call("GET", "/server/info")["features"])
-            has, lacks = SERVERS[flavour]
-            assert has <= features and not lacks & features, f"not {flavour}: {sorted(features)}"
+            check_features(server, flavour)
             # The list has the built-in node types too.
             def installed():
                 found = server.call("GET", "/plugins?limit=200")["plugins"]

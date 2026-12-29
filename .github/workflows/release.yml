@@ -193,7 +193,7 @@ jobs:
             echo "::warning::$count of 18 builds"
             [ "$GITHUB_REF_TYPE" != tag ]
           fi
-      - run: python3 ci/run.py sh release/release.sh --bundle-only --no-images
+      - run: python3 ci/run.py sh release/release.sh --bundle-only
       - run: |
           df -h /
           cd target/release-dist/dist
@@ -295,10 +295,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: linux-x86_64, runner: ubuntu-24.04 }
-          - { platform: linux-aarch64, runner: ubuntu-24.04-arm }
-          - { platform: nix-musl-x86_64, runner: ubuntu-24.04 }
-          - { platform: nix-musl-aarch64, runner: ubuntu-24.04-arm }
+          - { platform: linux-x86_64, runner: ubuntu-24.04, images: single cluster }
+          - { platform: linux-aarch64, runner: ubuntu-24.04-arm, images: single cluster }
+          - { platform: nix-musl-x86_64, runner: ubuntu-24.04, images: edge }
+          - { platform: nix-musl-aarch64, runner: ubuntu-24.04-arm, images: edge }
           - { platform: windows-x86_64, runner: windows-2025 }
           - { platform: windows-aarch64, runner: windows-11-arm }
           - { platform: macos-aarch64, runner: macos-latest }
@@ -309,6 +309,16 @@ jobs:
           name: servers-${{ matrix.platform }}
           path: dist
       - run: python3 ci/run.py python3 release/smoke.py ${{ matrix.platform }} dist
+      # The server images, as publish-images.yml will make them.
+      - if: matrix.images
+        env:
+          RELEASE_ENGINE: docker
+          SERVERS: ${{ matrix.images }}
+        run: |
+          read -ra servers <<< "$SERVERS"
+          arch=$(uname -m)
+          python3 ci/run.py sh release/image.sh dist "$arch" "${servers[@]}"
+          python3 ci/run.py python3 release/smoke_image.py "$arch" dist "${servers[@]}"
 
   # The draft: files, checksums and their provenance. Publishing it is the
   # maintainer's step.

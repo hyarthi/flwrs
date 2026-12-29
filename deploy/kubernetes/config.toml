@@ -42,9 +42,8 @@ port = 7400
 
 [plugins]
 dir = "/data/plugins"
-install_dir = "/opt/flwrs/plugins"   # the image's plugin packages, installed at start
-allow_upload = true                  # needs admin_token from outside loopback
-# admin_token = "…"
+install_dir = "/opt/flwrs/plugins"   # packages of an image of your own, installed at start
+allow_upload = true                  # with the admin token (FLWRS_ADMIN_TOKEN, from the Secret)
 
 [capabilities]
 probes_dir = "/opt/flwrs/probes"

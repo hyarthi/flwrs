@@ -1,52 +1,66 @@
 #!/bin/sh
-# Builds the server images from the release artefacts in <out>/dist/: for
-# each server flavour (single, cluster) whose glibc Linux bundles with
-# plugins are there (flwrs-<server>-with-plugins-<version>-linux-<arch>.tar.gz),
-# one image per architecture under a multi-arch manifest, saved as an OCI
-# archive: <out>/dist/flwrs-<server>-<version>-image.oci.tar (named
-# flwrs-<server>:<version> inside; load it with `podman load` or
-# `skopeo copy oci-archive:… docker://…`). SHA256SUMS is written again.
-# Needs podman. Nothing is pushed to a registry.
-#   image.sh <flwrs checkout> <out>
+# Builds the server images from release artefacts, for one architecture:
+#   image.sh <folder with the artefacts> <x86_64|aarch64> [<server> ...]
+#     flwrs:<version>-single, flwrs:<version>-cluster   Debian, from the glibc bundles
+#     flwrs:<version>-edge                              Alpine, from the static musl bundle
+# from flwrs-<server>-<version>-<linux|nix-musl>-<arch>.tar.gz, without
+# plugins. They stay in this machine's podman or docker (RELEASE_ENGINE picks
+# one). With PUSH_TO=<repository> (docker with buildx, logged in) each is also
+# pushed there, by its digest alone, which goes to <folder>/digests/<server>-<arch>:
+# the publishing workflow then gives the tags, once every image was tested.
 set -eu
-root=$1 out=$2
-dist=$out/dist
-here=$(cd "$(dirname "$0")" && pwd)
-version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' "$root/Cargo.toml")
-command -v podman >/dev/null 2>&1 || { echo "image: podman isn't installed, no images" >&2; exit 0; }
+dist=$(cd "$1" && pwd) arch=$2
+shift 2
+[ $# -gt 0 ] || set -- edge single cluster
+here=$(cd "$(dirname "$0")" && pwd)/image
+engine=${RELEASE_ENGINE:-}
+if [ -z "$engine" ]; then
+  engine=podman
+  command -v podman >/dev/null 2>&1 || engine=docker
+fi
+case "$arch" in
+  x86_64) platform=linux/amd64 ;;
+  aarch64) platform=linux/arm64 ;;
+  *) echo "image: unknown architecture: $arch" >&2; exit 2 ;;
+esac
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 
-made=
-for server in single cluster; do
-  bundles=$(ls "$dist"/flwrs-$server-with-plugins-$version-linux-*.tar.gz 2>/dev/null) || continue
-  [ -n "$bundles" ] || continue
-  name=flwrs-$server:$version
-  echo "== image $name"
-  podman manifest rm "$name" >/dev/null 2>&1 || true
-  podman manifest create "$name" >/dev/null
-  for tgz in $bundles; do
-    arch=${tgz%.tar.gz}; arch=${arch##*-}
-    case "$arch" in x86_64) platform=linux/amd64 ;; aarch64) platform=linux/arm64 ;; *) continue ;; esac
-    ctx=$stage/$server-$arch
-    mkdir -p "$ctx/data"
-    tar -C "$ctx" -xzf "$tgz"
-    mv "$ctx/flwrs-$server-with-plugins-$version-linux-$arch" "$ctx/bundle"
-    # The image has its own config (/etc/flwrs/config.toml).
-    rm -f "$ctx/bundle/config.toml"
-    cp "$here/image/Containerfile" "$here/image/config.toml" "$ctx/"
-    podman build -q --platform "$platform" --format docker \
-      --build-arg VERSION="$version" --build-arg FLAVOUR="$server" \
-      --manifest "$name" "$ctx" >/dev/null
-    echo "   $platform"
-  done
-  archive=$dist/flwrs-$server-$version-image.oci.tar
-  rm -f "$archive"
-  podman manifest push -q --all "$name" "oci-archive:$archive:$name"
-  made=1
+for server in "$@"; do
+  case "$server" in
+    edge) flavour=nix-musl base=docker.io/library/alpine:3.25 ;;
+    single|cluster) flavour=linux base=docker.io/library/debian:trixie-slim ;;
+    *) echo "image: unknown server flavour: $server" >&2; exit 2 ;;
+  esac
+  # A version starts with a digit: not the bundles with plugins.
+  tgz=$(ls "$dist"/flwrs-"$server"-[0-9]*-"$flavour-$arch".tar.gz)
+  [ "$(echo "$tgz" | wc -l)" -eq 1 ] || { echo "image: more than one version in $dist" >&2; exit 1; }
+  name=$(basename "$tgz" .tar.gz)
+  version=${name#"flwrs-$server-"}; version=${version%"-$flavour-$arch"}
+  ctx=$stage/$server
+  mkdir -p "$ctx/data"
+  tar -C "$ctx" -xzf "$tgz"
+  mv "$ctx/$name" "$ctx/bundle"
+  # The image has its own config (/etc/flwrs/config.toml).
+  rm -f "$ctx/bundle/config.toml"
+  mkdir "$ctx/bundle/plugins"
+  cp "$here/healthcheck.sh" "$ctx/bundle/"
+  cp "$here/Containerfile" "$here/config.toml" "$ctx/"
+  with_args() {
+    "$@" --platform "$platform" -f "$ctx/Containerfile" \
+      --build-arg BASE="$base" --build-arg VERSION="$version" --build-arg FLAVOUR="$server"
+  }
+  echo "== flwrs:$version-$server ($platform)"
+  case "$engine" in
+    podman) with_args podman build -q --pull=newer --format docker -t "localhost/flwrs:$version-$server" "$ctx" ;;
+    *) with_args docker buildx build -q --pull --load --provenance=false -t "flwrs:$version-$server" "$ctx" ;;
+  esac
+  if [ -n "${PUSH_TO:-}" ]; then
+    mkdir -p "$dist/digests"
+    with_args docker buildx build -q --provenance=false \
+      --output "type=image,name=$PUSH_TO,push-by-digest=true,name-canonical=true,push=true" \
+      --metadata-file "$ctx/pushed.json" "$ctx"
+    sed -n 's/^ *"containerimage.digest": *"\(sha256:[0-9a-f]*\)".*/\1/p' "$ctx/pushed.json" >"$dist/digests/$server-$arch"
+    [ -s "$dist/digests/$server-$arch" ] || { echo "image: no digest for $server" >&2; exit 1; }
+  fi
 done
-[ -n "$made" ] || { echo "image: no glibc Linux bundles with plugins in $dist, no images" >&2; exit 0; }
-
-cd "$dist"
-if command -v sha256sum >/dev/null 2>&1; then sum="sha256sum"; else sum="shasum -a 256"; fi
-ls | grep -v SHA256SUMS | sort | xargs $sum >SHA256SUMS

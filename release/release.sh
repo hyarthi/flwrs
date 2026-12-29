@@ -1,14 +1,14 @@
 #!/bin/sh
 # Builds release flavours and bundles them (see README.md).
-#   release/release.sh [--out <dir>] [--no-images] [--build-only | --bundle-only]
+#   release/release.sh [--out <dir>] [--build-only | --bundle-only]
 #                      [<what>/<flavour>/<arch> ...]
 # With no builds named: every flavour this host can build (all the container
 # ones, plus macos on a Mac). <what> is core or cv; e.g. core/linux/aarch64,
 # cv/linux-bookworm/x86_64. Containers run with podman (or docker), with
 # volumes flwrs-release-{src,target,cargo,cache} kept between runs.
 # SERVER_FLAVOURS (default "edge single cluster") picks the server flavours core
-# builds make. With podman, the glibc Linux bundles also become server images
-# (image.sh, OCI archives in dist/); --no-images skips them.
+# builds make, PLUGINS (e.g. "ticker debug_sink") the plugins: for quick tests.
+# image.sh makes server images from the artefacts.
 # In parts, on several machines (the release workflow): --build-only stops
 # after the builds; --bundle-only takes the ones in <out>/builds/ and does the
 # rest. RELEASE_ENGINE picks podman or docker; RELEASE_IMAGE names a build
@@ -17,11 +17,10 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 out=$root/target/release-dist
-images=1 build=1 bundle=1
+build=1 bundle=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --out) out=$2; shift 2 ;;
-    --no-images) images=; shift ;;
     --build-only) bundle=; shift ;;
     --bundle-only) build=; shift ;;
     -h|--help) sed -n '2,/^set -eu/p' "$0" | sed '$d'; exit 0 ;;
@@ -80,7 +79,7 @@ for b in $builds; do
         -v "$root:/flwrs:ro" -v "$out:/out" \
         -v flwrs-release-src:/src -v flwrs-release-target:/target \
         -v flwrs-release-cargo:/usr/local/cargo/registry -v flwrs-release-cache:/root/.cache \
-        -e CARGO_BUILD_JOBS="$jobs" -e SERVER_FLAVOURS="${SERVER_FLAVOURS:-edge single cluster}" \
+        -e CARGO_BUILD_JOBS="$jobs" -e SERVER_FLAVOURS="${SERVER_FLAVOURS:-edge single cluster}" -e PLUGINS="${PLUGINS:-}" \
         "$image" sh -c "rsync -a --delete --from0 --files-from=/out/sources.list /flwrs/ /src/ \
           && sh /src/release/build.sh $what $flavour $arch /src /out/builds /target" ;;
   esac
@@ -101,4 +100,3 @@ if [ -n "$need_image" ]; then
 fi
 
 sh "$here/bundle.sh" "$root" "$out"
-if [ -n "$images" ]; then sh "$here/image.sh" "$root" "$out"; fi

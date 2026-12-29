@@ -67,6 +67,11 @@ log trellis
 CARGO_TARGET_DIR="$target/host-trellis" cargo build --release -q -p flwrs-trellis
 trellis="$target/host-trellis/release/flwrs-trellis"
 
+# What's shipped is optimised as a whole program each (link-time optimisation):
+# about a quarter smaller, for a longer build. Symbols stay, so that crash
+# reports name functions.
+export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+
 exe=
 case "$triple" in *windows*) exe=.exe ;; esac
 
@@ -93,6 +98,7 @@ if [ "$what" = core ]; then
     p=$(basename "$dir")
     [ -f "$dir/manifest.json" ] && [ -f "$dir/Cargo.toml" ] || continue
     [ "$p" = cv_source ] && continue
+    case " ${PLUGINS:-$p} " in *" $p "*) ;; *) continue ;; esac
     log "$p"
     CARGO_TARGET_DIR="$tdir" "$trellis" package "plugins/$p" --target "$triple" --out "$dest/packages"
     # Remote plugin definitions (no executable: the same on every platform).

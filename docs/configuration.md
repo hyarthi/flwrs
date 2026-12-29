@@ -386,7 +386,7 @@ The plugin registry. Installing a plugin installs code this server runs, so chan
 |---|---|---|
 | `dir` | `"./plugins"` | Where packages are installed, `<dir>/<plugin-id>/<version>/`. Locked against editing from the web UI. |
 | `allow_upload` | `false` | Turns on the upload, upgrade and delete endpoints for packages. Locked against editing from the web UI. Remote plugin definitions (which run nothing here) don't need it. |
-| `admin_token` | none | If set, those endpoints also need `X-Flwrs-Admin-Token: <token>`, on top of `[http.auth]`; if not, they accept only loopback clients. A secret, locked against editing from the web UI. |
+| `admin_token` | none | If set, those endpoints also need `X-Flwrs-Admin-Token: <token>`, on top of `[http.auth]`; if not, they accept only loopback clients. `FLWRS_ADMIN_TOKEN` sets it when this key doesn't. A secret, locked against editing from the web UI. |
 | `max_upload_bytes` | `268435456` (256 MiB) | The largest package ZIP. |
 | `max_unpacked_bytes` | `1073741824` (1 GiB) | The most a package may unpack to. |
 | `max_entries` | `10000` | The most entries in a package. |
@@ -512,6 +512,7 @@ To local files (builds with the `telemetry-file` feature), one entry per format.
 | Variable | What it does |
 |---|---|
 | `FLWRS_SECRET_KEY` | The API's key, when neither `[http.auth] secret_key` nor `secret_key_file` is set. |
+| `FLWRS_ADMIN_TOKEN` | The token plugin changes need, when `[plugins] admin_token` isn't set. |
 | `FLWRS_INSTANCE_ID` | This instance's id in cluster mode, over `[cluster] instance_id` (empty = unset). |
 | `FLWRS_CLUSTER_SECRET` | The cluster secret, when neither `[cluster] secret` nor `secret_file` is set. |
 | `FLWRS_CLUSTER_ADVERTISE` | The host other instances reach this one at, over `[cluster.internal] advertise`. |
@@ -519,5 +520,7 @@ To local files (builds with the `telemetry-file` feature), one entry per format.
 | `OTEL_EXPORTER_OTLP_*`, `OTEL_METRIC_EXPORT_INTERVAL`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_SERVICE_NAME` | `[telemetry.otlp]` keys left unset (only when the section is present). |
 | `OTEL_EXPORTER_OTLP_TRACES_*`, `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | `[telemetry.traces]` keys left unset (only when the section is present; it also takes the generic `OTEL_EXPORTER_OTLP_*` ones). |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` | Proxies for the server's outgoing HTTP (OTLP export, remote configurators). The OS proxy settings aren't read. |
+
+Local plugins get the server's environment, except `FLWRS_SECRET_KEY`, `FLWRS_ADMIN_TOKEN` and `FLWRS_CLUSTER_SECRET`.
 
 Each scene and node has settings of its own on top of these: a scene's hop limit and `defaults` (queue kind, store, remote auth, pre-flight retries, the share of traces recorded), and a node's `runtime` (queue, delivery, timings, threads). They're set through the API and the web UI, not this file.

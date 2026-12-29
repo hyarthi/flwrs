@@ -52,7 +52,7 @@ Per core flavour and architecture (`.tar.gz`; `.zip` for Windows), with `<server
 - `flwrs-plugins-<version>-<flavour>-<arch>`: the plugin packages, to upload in the web UI (or the API).
 - `flwrs-<server>-with-plugins-<version>-<flavour>-<arch>`: both; the packages in `plugins/` are installed at the first start (`[plugins] install_dir`), and newer ones on later starts.
 
-`SERVER_FLAVOURS` (default `edge single cluster`) limits which server flavours a build makes, e.g. `SERVER_FLAVOURS=single` for a quicker test build (container builds: pass it in `release.sh`'s environment).
+`SERVER_FLAVOURS` (default `edge single cluster`) limits which server flavours a build makes, and `PLUGINS` which plugins, e.g. `SERVER_FLAVOURS=single PLUGINS="ticker debug_sink"` for a quicker test build (pass them in `release.sh`'s environment).
 
 A plugin archive is for one platform. For a cluster of mixed machines (x86-64 and ARM, say), make one package of the plugins it uses from the archives of its platforms, and upload that ([trellis](../trellis/README.md#several-targets-in-one-package)):
 
@@ -68,7 +68,16 @@ Every artefact carries the licences: flwrs' own, the Rust crates' (`cargo about`
 
 ## Container images
 
-With podman on the machine, `release.sh` also makes the server images, from the glibc Linux bundles with plugins (`image.sh`): for `single` and `cluster`, one image per architecture built (`linux/amd64`, `linux/arm64`) under a multi-arch manifest, saved as an OCI archive in `dist/`, `flwrs-<server>-<version>-image.oci.tar` (named `flwrs-<server>:<version>` inside; listed in `SHA256SUMS`). `--no-images` skips them. The image (`image/Containerfile`) is Debian bookworm-slim with the bundle in `/opt/flwrs`, its own config (`image/config.toml`: a single server writing to the `/data` volume, the bundle's plugins installed from `/opt/flwrs/plugins`), user 10001, ports 8080 / 7400 / 7402, and a health check on `/api/health/ready`. It has no `RUN` steps, so the other architecture's image needs no emulation. Nothing is pushed: to publish, `skopeo copy --all oci-archive:<archive> docker://<registry>/flwrs-<server>:<version>`. Using it: [docs/cluster.md](../docs/cluster.md#deploying), and the examples in [`deploy/`](../deploy/).
+The server without plugins, for amd64 and arm64, on Docker Hub: `hyarthi/flwrs:<version>-<server>`, with `<version>` and `latest` for `single`. `single` and `cluster` are the `linux` bundles on Debian (trixie-slim), `edge` the `nix-musl` one on Alpine. Using them: [`image/README.md`](image/README.md) (also the text for the Docker Hub page); in a cluster: [docs/cluster.md](../docs/cluster.md#deploying).
+
+`image.sh` makes them from the artefacts, for one architecture, in the machine's own podman or docker (no `RUN` steps, so the other architecture needs no emulation to build), and `smoke_image.py` tries them:
+
+```sh
+release/image.sh target/release-dist/dist aarch64           # → flwrs:<version>-edge, -single, -cluster
+release/smoke_image.py aarch64 target/release-dist/dist
+```
+
+The release workflow does both before a draft is made. Publishing the release starts `.github/workflows/publish-images.yml`: it takes the release's files, checks their attestations, makes and tries the images again on each architecture, pushes them, and only then sets the tags and attests the images. Run it by hand on a release's tag to make that release's images again on newer base images (security fixes in Debian or Alpine): the tags move to the new ones. It needs an environment `docker-hub` in the repository's settings, with the secret `DOCKERHUB_TOKEN` (an access token that may read and write), the variable `DOCKERHUB_USERNAME`, and `DOCKERHUB_REPOSITORY` if it isn't `hyarthi/flwrs`; limit the environment to tags `v*`.
 
 ## Making a release
 
@@ -77,7 +86,7 @@ With podman on the machine, `release.sh` also makes the server images, from the 
 1. Set the version (`[workspace.package] version` in the root `Cargo.toml`), and get it onto `main` (or a `release/…` branch).
 2. Tag that commit and push the tag: `git tag -a v0.1.0 -m "flwrs 0.1.0" && git push origin v0.1.0`.
 3. The workflow checks that the tag is the version and on such a branch, runs every test, builds every flavour (Linux and Windows in the container, macOS on a Mac), makes the artefacts, runs each server bundle on its own platform (`smoke.py`: it starts, installs its plugins and runs a scene), attests where they were built, and leaves a **draft release** with all files.
-4. Read the draft, edit its notes, publish it. Nothing is public before that.
+4. Read the draft, edit its notes, publish it. Nothing is public before that. Publishing starts the [container images](#container-images).
 
 A failed run can be started again on the same tag: it replaces its own draft, never a published release. macOS jobs GitHub has no machine for are started again by themselves (`retry-macs.yml`), for up to 5 hours. Started by hand (Actions → Release → Run workflow), it's a rehearsal: everything is built and run, the artefacts stay on the run's page for a week, and no release is made; tests only if asked for.
 
@@ -105,10 +114,10 @@ macOS and Windows code signing (Developer ID and notarisation, Authenticode) isn
 
 - `release.sh`: the driver (image, builds, notices, bundles).
 - `Containerfile`: the build image (gcc and the other architecture's cross gcc, zig + cargo-zigbuild, clang / lld + cargo-xwin, Node.js, cargo-about).
-- `build.sh`: one build, inside the container or on a Mac.
+- `build.sh`: one build, inside the container or on a Mac. Programs are built with full link-time optimisation (smaller downloads, slower builds) and keep their symbols, for crash reports.
 - `cargo-wrap.sh`: stands in for cargo (`$CARGO`), so trellis and the server build go through cargo-zigbuild or cargo-xwin.
 - `bundle.sh`: the artefacts and `SHA256SUMS`.
-- `image.sh`, `image/`: the container images (OCI archives) from the bundles.
+- `image.sh`, `image/`, `smoke_image.py`: the container images from the bundles, and their test.
 - `smoke.py`: runs the server bundles made for a platform on it (`release/smoke.py linux-x86_64 target/release-dist/dist`; Python 3.12+).
 - `notes.md`: how a draft release's notes start.
 - `config.toml`: the bundles' starting configuration.
