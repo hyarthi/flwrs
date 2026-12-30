@@ -3,6 +3,8 @@
 # artefacts, once per server flavour and architecture; no RUN steps, so the
 # other architecture's image builds without emulation.
 ARG BASE=docker.io/library/debian:trixie-slim
+ARG CERTS=docker.io/library/alpine:3.25
+FROM $CERTS AS certs
 FROM $BASE
 
 ARG VERSION
@@ -13,6 +15,10 @@ LABEL org.opencontainers.image.title="flwrs ($FLAVOUR)" \
       org.opencontainers.image.documentation="https://github.com/hyarthi/flwrs/blob/main/release/image/README.md" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.description="flwrs: pluggable workflows, the server without plugins"
+
+# CA certificates, which Debian's slim image doesn't have: without any, no HTTPS
+# client starts (object stores, telemetry, plugins).
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
 # The bundle: flwrs-app, probes/, licenses/. plugins/ is empty: packages put
 # there are installed at each start.

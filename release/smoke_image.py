@@ -112,6 +112,7 @@ def check(server, arch, dist):
         try:
             c = start(mounted)
             check_features(c, server)
+            engine("exec", c.id, "test", "-s", "/etc/ssl/certs/ca-certificates.crt")  # else no HTTPS client starts
             try:
                 Api(c.base).call("GET", "/scenes")
                 raise AssertionError("the API answers without the key")

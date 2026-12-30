@@ -327,7 +327,8 @@ jobs:
           arch=$(uname -m)
           python3 ci/run.py sh release/image.sh dist "$arch" "${servers[@]}"
           python3 ci/run.py python3 release/smoke_image.py "$arch" dist "${servers[@]}"
-      # The Helm chart with those images, on a Kubernetes cluster (kind).
+      # The Helm chart with those images, and the example without Helm, on a
+      # Kubernetes cluster (kind).
       - if: matrix.platform == 'linux-x86_64'
         env:
           RELEASE_ENGINE: docker

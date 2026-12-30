@@ -26,12 +26,13 @@ case "$arch" in
 esac
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
+alpine=docker.io/library/alpine:3.25
 
 for server in "$@"; do
   file=Containerfile suffix= tag=-$server
   case "$server" in
-    operator) flavour=nix-musl base=docker.io/library/alpine:3.25 file=operator.Containerfile suffix=-operator tag= ;;
-    edge) flavour=nix-musl base=docker.io/library/alpine:3.25 ;;
+    operator) flavour=nix-musl base=$alpine file=operator.Containerfile suffix=-operator tag= ;;
+    edge) flavour=nix-musl base=$alpine ;;
     single|cluster) flavour=linux base=docker.io/library/debian:trixie-slim ;;
     *) echo "image: unknown server flavour: $server" >&2; exit 2 ;;
   esac
@@ -45,7 +46,9 @@ for server in "$@"; do
   tar -C "$ctx" -xzf "$tgz"
   mv "$ctx/$name" "$ctx/bundle"
   cp "$here/$file" "$ctx/Containerfile"
+  certs=
   if [ "$server" != operator ]; then
+    certs="--build-arg CERTS=$alpine"
     # The image has its own config (/etc/flwrs/config.toml).
     rm -f "$ctx/bundle/config.toml"
     mkdir "$ctx/bundle/plugins"
@@ -54,7 +57,7 @@ for server in "$@"; do
   fi
   with_args() {
     "$@" --platform "$platform" -f "$ctx/Containerfile" \
-      --build-arg BASE="$base" --build-arg VERSION="$version" --build-arg FLAVOUR="$server"
+      --build-arg BASE="$base" --build-arg VERSION="$version" --build-arg FLAVOUR="$server" $certs
   }
   echo "== flwrs$suffix:$version$tag ($platform)"
   case "$engine" in
