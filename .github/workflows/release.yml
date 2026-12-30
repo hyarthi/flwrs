@@ -6,7 +6,6 @@ name: Release
 on:
   push:
     tags: ['v[0-9]*']
-    branches: [release-ci] # while this workflow is being made
   workflow_dispatch:
     inputs:
       tests:
