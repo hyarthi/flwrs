@@ -32,6 +32,22 @@
     "watchNamespace": {
       "type": "string"
     },
+    "pluginSources": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^(s3|gcs|azure)://[^/,]"
+      }
+    },
+    "scratch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sizeLimit": {
+          "type": "string"
+        }
+      }
+    },
     "crds": {
       "type": "object",
       "additionalProperties": false,

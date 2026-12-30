@@ -1,11 +1,14 @@
 //! The flwrs Kubernetes operator: `FlwrsCluster` resources become running
 //! clusters ([`objects`]: what one consists of; [`cluster`]: keeping it so),
-//! `Scene` resources scenes on them ([`scene`]).
+//! `Scene` resources scenes on them ([`scene`]), `Plugin` resources plugins
+//! installed there ([`plugin`]).
 
 mod cluster;
 mod crd;
 mod objects;
+mod plugin;
 mod scene;
+mod server;
 
 use clap::{Parser, Subcommand};
 use kube::CustomResourceExt;
@@ -29,8 +32,14 @@ enum Command {
         log_level: String,
         /// Where the clusters' API is, {name} and {namespace} standing for
         /// the cluster's: for an operator outside Kubernetes.
-        #[arg(long, default_value = scene::SERVER_URL)]
+        #[arg(long, default_value = server::SERVER_URL)]
         server_url: String,
+        /// Where Plugins may be read from with the operator's own cloud
+        /// identity: s3://bucket/prefix, gcs://bucket/prefix,
+        /// azure://account/container/prefix, separated by commas. None:
+        /// every Plugin needs a Secret.
+        #[arg(long, env = "PLUGIN_SOURCES", value_delimiter = ',')]
+        plugin_sources: Vec<String>,
     },
     /// Prints the custom resource definitions, as YAML.
     Crds,
@@ -47,7 +56,8 @@ async fn main() -> ExitCode {
             namespace,
             log_level,
             server_url,
-        } => match run(namespace, &log_level, server_url).await {
+            plugin_sources,
+        } => match run(namespace, &log_level, server_url, plugin_sources).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("flwrs-operator: {e}");
@@ -58,22 +68,28 @@ async fn main() -> ExitCode {
 }
 
 fn crds() -> String {
-    [crd::FlwrsCluster::crd(), crd::Scene::crd()]
-        .iter()
-        .map(|crd| yaml_serde::to_string(crd).expect("a CRD serializes"))
-        .collect::<Vec<_>>()
-        .join("---\n")
+    [
+        crd::FlwrsCluster::crd(),
+        crd::Scene::crd(),
+        crd::Plugin::crd(),
+    ]
+    .iter()
+    .map(|crd| yaml_serde::to_string(crd).expect("a CRD serializes"))
+    .collect::<Vec<_>>()
+    .join("---\n")
 }
 
 async fn run(
     namespace: Option<String>,
     log_level: &str,
     server_url: String,
+    plugin_sources: Vec<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _logger = flexi_logger::Logger::try_with_str(log_level)?
         .log_to_stdout()
         .format(flexi_logger::detailed_format)
         .start()?;
+    let plugin_sources = plugin::own_sources(&plugin_sources)?;
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let namespace = namespace.filter(|n| !n.is_empty());
     let client = kube::Client::try_default().await?;
@@ -86,7 +102,8 @@ async fn run(
     );
     tokio::join!(
         cluster::run(client.clone(), namespace.as_deref()),
-        scene::run(client, namespace.as_deref(), server_url),
+        scene::run(client.clone(), namespace.as_deref(), server_url.clone()),
+        plugin::run(client, namespace.as_deref(), server_url, plugin_sources),
     );
     Ok(())
 }

@@ -12,12 +12,14 @@ publish = false
 aws-lc-rs.workspace = true
 clap = { workspace = true, features = ["env"] }
 futures-util.workspace = true
+flwrs-plugin-kit = { workspace = true, features = ["storage-s3", "storage-gcs", "storage-azure"] } # the buckets plugins come from
 hex.workspace = true
 k8s-openapi.workspace = true
 kube.workspace = true
 log.workspace = true
 flexi_logger.workspace = true
-reqwest.workspace = true
+parking_lot.workspace = true
+reqwest = { workspace = true, features = ["multipart", "stream"] }
 rustls.workspace = true
 schemars.workspace = true
 serde.workspace = true
@@ -26,6 +28,12 @@ thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true
 yaml_serde.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+flwrs-plugin-kit = { workspace = true, features = ["s3-test-server"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true

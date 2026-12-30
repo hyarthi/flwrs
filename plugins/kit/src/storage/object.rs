@@ -64,6 +64,19 @@ pub enum S3Provider {
     Custom,
 }
 
+/// How an S3 location signs in. Without one: with the key if one is set, else
+/// with what the environment or the machine has (`AWS_*` keys included).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum S3Auth {
+    /// `access_key_id` and the secret, both from the settings.
+    Key,
+    /// The machine's IAM role (nothing secret): a pod's (EKS: IRSA, Pod
+    /// Identity), an ECS task's or an EC2 instance's; never a key, not even
+    /// one in the environment.
+    Identity,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct S3Config {
@@ -81,8 +94,9 @@ pub struct S3Config {
     /// Path-style addressing (`endpoint/bucket/key`); default: on for MinIO
     /// and custom endpoints.
     pub path_style: Option<bool>,
-    /// Without one, credentials come from the environment, the instance or
-    /// the task role (AWS).
+    pub auth: Option<S3Auth>,
+    /// Without one (and without `auth`), credentials come from the
+    /// environment, the instance or the task role (AWS).
     pub access_key_id: Option<String>,
     /// Whether the service honours `If-None-Match: *` (conditional create);
     /// default: as the provider is known to.
@@ -211,6 +225,15 @@ impl S3Config {
         if self.account_id.is_some() && self.provider != S3Provider::R2 {
             problems.push("location.account_id: for provider r2".into());
         }
+        match (self.auth, &self.access_key_id) {
+            (Some(S3Auth::Key), None) => {
+                problems.push("location.access_key_id: needed for auth key".into())
+            }
+            (Some(S3Auth::Identity), Some(_)) => problems.push(
+                "location.access_key_id: for auth key (identity signs in without one)".into(),
+            ),
+            _ => {}
+        }
     }
 
     /// `s3://<endpoint host>/<bucket>/<prefix>` (AWS: `s3.amazonaws.com`).
@@ -318,14 +341,68 @@ fn config_error(e: object_store::Error) -> StorageError {
     StorageError::refused(format!("location: {e}"))
 }
 
+/// The process' environment, but for what isn't text.
+#[cfg(any(feature = "storage-s3", feature = "storage-azure"))]
+fn process_env() -> impl Iterator<Item = (String, String)> {
+    std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+}
+
 #[cfg(feature = "storage-s3")]
 pub fn open_s3(config: &S3Config, secrets: &Secrets) -> Result<ObjectLocation> {
-    use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
+    open_s3_in(config, secrets, process_env())
+}
+
+/// [`open_s3`] with `env` as the environment.
+#[cfg(feature = "storage-s3")]
+fn open_s3_in(
+    config: &S3Config,
+    secrets: &Secrets,
+    env: impl Iterator<Item = (String, String)>,
+) -> Result<ObjectLocation> {
+    use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut};
     let endpoint = config.endpoint().map_err(StorageError::refused)?;
-    // The environment's AWS_* settings first, ours over them.
-    let mut b = AmazonS3Builder::from_env()
+    match config.auth {
+        Some(S3Auth::Key) if config.access_key_id.is_none() || secrets.secret.is_none() => {
+            return Err(StorageError::refused(
+                "location: auth key needs access_key_id and the secret",
+            ));
+        }
+        Some(S3Auth::Identity) if config.access_key_id.is_some() || secrets.secret.is_some() => {
+            return Err(StorageError::refused(
+                "location: auth identity takes no access_key_id and no secret",
+            ));
+        }
+        _ => {}
+    }
+    // The environment's AWS_* settings first, ours over them. Its key (with a
+    // session token) must not mix with ours, nor stand in for a role.
+    let own_key = config.access_key_id.is_some() && secrets.secret.is_some();
+    let no_env_key = own_key || config.auth == Some(S3Auth::Identity);
+    let mut b = AmazonS3Builder::new();
+    for (name, value) in env.filter(|(name, _)| name.starts_with("AWS_")) {
+        let Ok(key) = name.to_ascii_lowercase().parse::<AmazonS3ConfigKey>() else {
+            continue;
+        };
+        let is_key = matches!(
+            key,
+            AmazonS3ConfigKey::AccessKeyId
+                | AmazonS3ConfigKey::SecretAccessKey
+                | AmazonS3ConfigKey::Token
+        );
+        if !(is_key && no_env_key) {
+            b = b.with_config(key, value);
+        }
+    }
+    // On AWS, the environment knows the region where the settings don't (EKS
+    // and ECS set AWS_REGION).
+    if config.region.is_some()
+        || config.provider != S3Provider::Aws
+        || b.get_config_value(&AmazonS3ConfigKey::Region).is_none()
+    {
+        b = b.with_region(config.region());
+    }
+    let mut b = b
         .with_bucket_name(&config.bucket)
-        .with_region(config.region())
         .with_virtual_hosted_style_request(!config.path_style())
         .with_client_options(client_options(secrets, is_http(&endpoint))?)
         .with_retry(retry())
@@ -377,8 +454,28 @@ pub fn open_gcs(config: &GcsConfig, secrets: &Secrets) -> Result<ObjectLocation>
 
 #[cfg(feature = "storage-azure")]
 pub fn open_azure(config: &AzureConfig, secrets: &Secrets) -> Result<ObjectLocation> {
-    use object_store::azure::MicrosoftAzureBuilder;
-    let mut b = MicrosoftAzureBuilder::from_env()
+    open_azure_in(config, secrets, process_env())
+}
+
+/// [`open_azure`] with `env` as the environment.
+#[cfg(feature = "storage-azure")]
+fn open_azure_in(
+    config: &AzureConfig,
+    secrets: &Secrets,
+    env: impl Iterator<Item = (String, String)>,
+) -> Result<ObjectLocation> {
+    use object_store::azure::{AzureConfigKey, MicrosoftAzureBuilder};
+    let mut b = MicrosoftAzureBuilder::new();
+    for (name, value) in env {
+        if name == "IDENTITY_ENDPOINT" {
+            b = b.with_msi_endpoint(value);
+        } else if name.starts_with("AZURE_")
+            && let Ok(key) = name.to_ascii_lowercase().parse::<AzureConfigKey>()
+        {
+            b = b.with_config(key, value);
+        }
+    }
+    b = b
         .with_account(&config.account)
         .with_container_name(&config.container)
         .with_client_options(client_options(secrets, is_http(&config.endpoint))?)
@@ -395,6 +492,17 @@ pub fn open_azure(config: &AzureConfig, secrets: &Secrets) -> Result<ObjectLocat
             )
         })
     };
+    // Said outright: left to itself, the store prefers an identity it finds
+    // in the environment (a pod's) to a SAS token or a client secret.
+    let kind = match config.auth {
+        AzureAuth::Key => Some("access_key"),
+        AzureAuth::Sas => Some("sas_token"),
+        AzureAuth::ClientSecret => Some("client_secret"),
+        AzureAuth::Identity => None,
+    };
+    if let Some(kind) = kind {
+        b = b.with_config(AzureConfigKey::CredentialType, kind);
+    }
     b = match config.auth {
         AzureAuth::Key => b.with_access_key(secret()?),
         AzureAuth::Sas => {
@@ -1007,6 +1115,15 @@ impl Location for ObjectLocation {
             .map_err(|e| error(from, e))
     }
 }
+
+#[cfg(all(
+    test,
+    feature = "s3-test-server",
+    feature = "storage-azure",
+    feature = "http"
+))]
+#[path = "identity_tests.rs"]
+mod identity_tests;
 
 #[cfg(test)]
 mod tests {

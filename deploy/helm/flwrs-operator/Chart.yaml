@@ -1,6 +1,6 @@
 apiVersion: v2
 name: flwrs-operator
-description: Runs flwrs clusters, and the scenes on them, from FlwrsCluster and Scene resources
+description: Runs flwrs clusters, and the scenes and plugins on them, from FlwrsCluster, Scene and Plugin resources
 type: application
 # The chart's own version: raise it with every change to the chart.
 version: 0.1.0
@@ -30,3 +30,8 @@ annotations:
       name: scenes.flwrs.hyarthi.github.io
       displayName: Scene
       description: A workflow on a flwrs cluster
+    - kind: Plugin
+      version: v1alpha1
+      name: plugins.flwrs.hyarthi.github.io
+      displayName: Plugin
+      description: A plugin installed on a flwrs cluster from a package in a bucket

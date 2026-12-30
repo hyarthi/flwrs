@@ -55,7 +55,7 @@ type = "s3"                  # or "local" (root: a folder every instance mounts)
 provider = "aws"
 region = "eu-central-1"
 bucket = "flwrs-files"
-access_key_id = "AKIA…"
+access_key_id = "AKIA…"      # or no key and no secret, but auth = "identity": the machine's IAM role
 secret_file = "/run/secrets/flwrs-files"
 # grace = "1h"               # unused files kept this long before they're deleted
 # share_packages = true      # false: every instance keeps its own plugin installs

@@ -219,7 +219,7 @@
           "additionalProperties": false,
           "properties": {
             "access_key_id": {
-              "description": "With the secret access key (Secret). Without one, credentials come from the environment (AWS_*), the instance or the task role.",
+              "description": "With the secret access key (Secret).",
               "title": "Access key id",
               "type": "string"
             },
@@ -227,6 +227,14 @@
               "description": "r2: the Cloudflare account.",
               "title": "Account id",
               "type": "string"
+            },
+            "auth": {
+              "description": "key: the access key id and the secret access key (Secret); identity: the IAM role of the pod, task or machine the server runs on. Default: the key if one is set, else what the environment (AWS_*) or the machine has.",
+              "enum": [
+                "key",
+                "identity"
+              ],
+              "title": "Sign in with"
             },
             "bucket": {
               "minLength": 1,
@@ -269,7 +277,7 @@
               "title": "Provider"
             },
             "region": {
-              "description": "Default: us-east-1 (r2: auto).",
+              "description": "Default: aws: the environment's (AWS_REGION), else us-east-1; r2: auto; others: us-east-1.",
               "title": "Region",
               "type": "string"
             },

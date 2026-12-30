@@ -42,6 +42,8 @@ secrets:
   files-secret: …
 ```
 
+On EKS, GKE and AKS the file store needs no key: `auth: identity` instead of `access_key_id` and `secret_file` (S3), with the role in `serviceAccount.annotations` ([how](https://github.com/hyarthi/flwrs/blob/main/docs/cluster.md#the-file-store-without-a-key)).
+
 How clusters work, what the database must allow, and sizing: [clusters](https://github.com/hyarthi/flwrs/blob/main/docs/cluster.md).
 
 - **Upgrades and restarts** go one instance at a time: each hands its scenes over before it stops (within `[cluster] drain_timeout`; keep `terminationGracePeriodSeconds` above it), and the next one follows once it's ready.

@@ -38,7 +38,7 @@ port = 7402                  # UDP and TCP, open between instances
 [cluster.files]              # where every instance finds uploaded files and plugin packages
 type = "s3"                  # or "local" (a folder every instance mounts), "gcs", "azure"
 bucket = "flwrs"
-access_key_id = "…"
+access_key_id = "…"          # or auth = "identity": the machine's IAM role, no key
 secret_file = "/run/secrets/flwrs-s3"
 ```
 
@@ -1472,7 +1472,7 @@ instance at a time, and takes the config as values.
 
 **Kubernetes, with the operator:** its [chart](../deploy/helm/flwrs-operator/README.md)
 installs it once; then clusters are [`FlwrsCluster` resources](../operator/README.md),
-and scenes can be resources beside them.
+and scenes and plugins can be resources beside them.
 
 **Kubernetes, without Helm:** [`deploy/kubernetes/`](../deploy/kubernetes/), applied with
 `kubectl apply -k`: a StatefulSet of three instances, each taking its id
@@ -1492,6 +1492,58 @@ from an environment file; restarts from the web UI use
 instance, add the cluster sections of
 [`config-examples/cluster.toml`](config-examples/cluster.toml) and its id,
 secret and address to the environment file.
+
+### The file store without a key
+
+In a cloud, an instance can reach the file store as the role of its pod or
+machine, with no key to keep or replace. Leave the key and the secret out
+and say so:
+
+```toml
+[cluster.files]
+type = "s3"
+bucket = "flwrs-files"
+auth = "identity"
+# region: AWS_REGION, which EKS and ECS set, unless given here
+```
+
+`auth = "identity"` never uses a key, not even one in the environment.
+`auth = "key"` insists on `access_key_id` and the secret, so a forgotten one
+is an error at the start. Without `auth`, S3 takes the key if there is one,
+else `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, else the role. Azure's
+`auth` is `identity` unless set; GCS uses the machine's identity unless
+`credentials_file` names a key.
+
+What gives a pod its role, with the Helm chart's values:
+
+| | Set up in the cloud | Values |
+|---|---|---|
+| **EKS, Pod Identity** | an association of the role with the namespace and service account (the Pod Identity agent runs in the cluster) | none |
+| **EKS, IRSA** | a role that trusts the cluster's OIDC provider for the service account | `serviceAccount.annotations`: `eks.amazonaws.com/role-arn: arn:aws:iam::…:role/flwrs` |
+| **GKE, Workload Identity** | a Google service account the Kubernetes one may act as | `serviceAccount.annotations`: `iam.gke.io/gcp-service-account: flwrs@….iam.gserviceaccount.com` |
+| **AKS, Workload ID** | a managed identity with a federated credential for the service account | `serviceAccount.annotations`: `azure.workload.identity/client-id: …`; `podLabels`: `azure.workload.identity/use: "true"` |
+
+With the operator, make the service account yourself, with the annotation,
+and name it in `spec.pod.serviceAccountName`; labels go in `spec.pod.labels`.
+Outside Kubernetes, an EC2 instance's role, an ECS task's role, a Google VM's
+service account and an Azure VM's managed identity work without more.
+
+- **Rights:** on S3 the role needs `s3:ListBucket` on the bucket, and
+  `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and
+  `s3:AbortMultipartUpload` on its objects. On Azure: *Storage Blob Data
+  Contributor*. On Google Cloud: *Storage Object User*, and *Service Account
+  Token Creator* on itself, to sign URLs.
+- **Signed URLs end with the role's session.** Plugins may read
+  [blobs](configuration.md#blobs) by signed URLs, good for `[blobs] url_ttl`.
+  One signed with a role's temporary keys stops working when those keys
+  expire, which can be sooner. Keys are renewed when they have five minutes
+  left, so a URL is good for that long at least.
+- **Local plugins run with the same role.** They inherit the server's
+  environment and network, so a file plugin's location can use
+  `auth = "identity"` as well; but so can any plugin installed here. Give the
+  role only what flwrs needs, and a node its own key where it needs another
+  bucket.
+- AWS profiles and single sign-on (`~/.aws`) aren't read.
 
 ## The database server
 

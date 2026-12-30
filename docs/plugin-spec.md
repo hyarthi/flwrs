@@ -406,6 +406,7 @@ Only plugins declaring `preflight` are ever run in this mode, so an existing con
 
 - The arguments are `--mode preflight --request request.json --response response.json`.
 - `request.json` has `"contract": 2` and `"mode": "preflight"`, and `launch_args` are the node's whole settings, **with** the configured fields (still without secrets, which arrive as they do for the plugin). `config/` holds their files.
+- The environment also has the server's cloud variables (`AWS_*`, `AZURE_*`, `GOOGLE_*`, `GCE_METADATA_*`, `IDENTITY_ENDPOINT`, `IDENTITY_HEADER`), which the plugin will run with too: a check of a bucket signs in as the plugin will.
 - `request.json` also has `releasing`: a list of `{"node_id", "launch_args"}` for the nodes of the **same plugin** in the **same scene** that are running now and that this change will stop (changed or removed nodes), secrets left out. It's empty for a scene that isn't running. Nodes that keep running aren't listed, and neither are other scenes' nodes, so a real clash with one of them still shows.
 - `response.json` is:
   ```json
