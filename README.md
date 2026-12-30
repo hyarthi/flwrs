@@ -23,8 +23,6 @@ With flwrs you build workflows (data flows) of any complexity from **pre-compile
 >
 > Ready-made demos live in [flwrs-demos](https://github.com/hyarthi/flwrs-demos) (below).
 >
-> See the [roadmap](#roadmap) for what's missing.
-> 
 > I'm using this project as a learning/test bed to experiment with Rust, edge and heavy-load event systems and various ML/AI models.
 
 ## Quickstart (5 minutes)
@@ -738,20 +736,6 @@ Plugins are packaged and run as described in the [plugin specification](docs/plu
 [`plugins/http_sink`](plugins/http_sink) (a sink) and [`plugins/ticker`](plugins/ticker) (a source) are complete examples, including its package files and its trellis tests (`tests/trellis.rs`, with trellis as a dev-dependency). Package it with `cargo trellis package plugins/http_sink` (`--target <triple>` to cross-build, e.g. for a Raspberry Pi).
 
 **In any other language:** build an executable that follows the [plugin protocol](docs/protocol.md). Generate message types from `plugin/schema/*.proto`, implement the framing (a few dozen lines in most languages), and follow the lifecycle and reconnect rule; section 16 of the spec lists the minimum. [`examples/plugins/`](examples/plugins) has minimal demo HTTP sinks in Python, Go, TypeScript (Node.js) and Java, each with a `build.sh` that produces an uploadable package. Check yours with trellis (`cargo trellis audit <package>`; `test` and `bench` too), and package it with `cargo trellis package` and a `[build]` command in `trellis.toml`.
-
-## Roadmap
-
-What's next after 0.1.0, roughly in order:
-
-1. **More base plugins.** Common sources, transforms and sinks, so typical workflows need no custom plugin: still missing is general ML inference as a transform, among others. What there is today is listed in [docs/plugins.md](docs/plugins.md).
-2. **More storage back-ends.** The main database and node queues can live in SQLite, PostgreSQL or MySQL / MariaDB (see *Stores*); next are tools to move a server's data between stores.
-3. **Clusters, beyond placement.** Cluster mode is in ([docs/cluster.md](docs/cluster.md)): scenes spread across instances by what they need and by load, busy scenes split over several instances, failover, drains and rolling upgrades. The operator installs plugins from packages in buckets; next are `https://` and OCI registries as sources, with checks of where a package comes from.
-4. **Profiling and optimisation.** Throughput, latency and memory are measured per plugin with `trellis bench` (each plugin's README has a *Footprint* section), and for the server with its plugins by the [benchmark suite](#benchmarks): so far on a Raspberry Pi 3; more machines (an Intel NUC, a laptop, a server) are next. Done so far: credit handed to a source's waiting senders in order, longest-waiting first (up to 1.7× for sources whose clients outrun their credit); per-connection buffer settings for the WebSocket plugins (~130 → ~11 KiB per push-sink client); a small HTTP/2 send buffer for the server plugins (1 000 HTTP/2 SSE subscribers: ~3.7× the throughput at a fifth of the memory); trellis's own timer lateness kept out of its latency numbers. Open: batching writes to many WebSocket clients, durable queues' fixed 5 ms batching window, keyed parallelism in the script transforms, TLS handshake cost when connections churn, and the HTTP and WebSocket sources' binary sizes (18–22 MB). See `ideas/` for the designs.
-5. **The web UI, beyond a single admin.** The UI itself is in: login with the secret key, the overview (live charts while it's open), the scenes list, the scene editor (canvas, drafts with undo and review, node settings with templates, the edge mapping editor with a live test, live flow and health on the canvas), node logs and stats, plugin pages and the remote plugin wizard, and the server's configuration with guarded restarts. Next: users in a database and single sign-on (OIDC), drafts per user (today one per scene), history beyond what an open page has seen (from the telemetry files), and settings that apply without a restart.
-
-Beyond these, [`ideas/`](ideas) collects design notes for possible future work, one per idea with its status: for example event-time windows, keyed parallelism, byte-based credits, idempotency keys, TLS certificate hot reload, post-quantum key exchange on TLS links, HTTP/3 and WebTransport, a WebSocket client source, persistent replay for the push sinks, settings that apply without a restart, and UI history from the telemetry files. They aren't commitments: each is weighed before it's built.
-
-Smaller known gaps are listed in [AGENTS.md](AGENTS.md), *Current state / known gaps*.
 
 ## Contributing with AI agents
 
