@@ -116,7 +116,7 @@ send_secrets = false
 
 In Rust: `Target::with_remote(RemoteLaunch { … })`.
 
-A source that only emits when something outside happens (an HTTP request, an MQTT message) needs a **stimulus**, otherwise `data-events` is skipped. Set one in `trellis.toml` (`[audit] stimulus`) or, in Rust, pass one to `Audit::stimulus`.
+A source that only emits when something outside happens (an HTTP request, an MQTT message) needs a **stimulus**, otherwise `data-events` is skipped. Set one in `trellis.toml` (`[audit] stimulus`) or, in Rust, pass one to `Audit::stimulus`. It fires once the plugin has taken its acceptance (it answered a `PING` sent after it), so a server that refuses requests until then doesn't lose the one it gets.
 
 The exit status is 1 if a case fails, so it fits in CI.
 
