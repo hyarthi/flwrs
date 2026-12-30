@@ -48,6 +48,7 @@ members = [
     "plugins/sql_transform",
     "e2e",
     "trellis",
+    "operator",
 ]
 
 # Shared package metadata; crates opt in with `<field>.workspace = true`.
@@ -144,7 +145,9 @@ postgres-protocol = "0.6.13" # the SQL CDC source's replication connection (toki
 rust-embed = { version = "8.13.0", features = ["debug-embed", "interpolate-folder-path", "mime-guess"] }
 sha256 = "1.6.0"
 getrandom = "0.4.3"
-aws-lc-rs = "1.19.0" # the one crypto library: rustls' provider everywhere, and hashes, HMAC, HKDF, AEAD, randomness
+# `prebuilt-nasm`: x86_64 Windows builds without the NASM assembler installed
+# (rustls turns it on too, but not every crate has rustls).
+aws-lc-rs = { version = "1.19.0", features = ["prebuilt-nasm"] } # the one crypto library: rustls' provider everywhere, and hashes, HMAC, HKDF, AEAD, randomness
 fs4 = "1.1.0"
 flate2 = "1.1.10"
 # Lua 5.4 for edge mappings, compiled from vendored C sources (needs a C compiler for the target).
@@ -219,6 +222,13 @@ hex = "0.4.3"
 roas-asyncapi = { version = "0.5.2", default-features = false, features = ["v3_0", "v3_1"] }
 enumset = "1.1.13"
 x509-parser = "0.18.1"
+
+# The Kubernetes operator: the client and controller runtime (rustls on
+# aws-lc-rs, no ring), the API types of the oldest Kubernetes supported, and
+# the JSON Schemas in its CRDs
+kube = { version = "5.3.0", default-features = false, features = ["client", "config", "rustls-tls", "aws-lc-rs", "derive", "runtime"] }
+k8s-openapi = { version = "0.29.0", features = ["v1_33", "schemars"] }
+schemars = "1"
 
 # Computer vision (cv source): ONNX Runtime (pinned: a release candidate, its
 # API moves between them; the build downloads the runtime, over rustls, so

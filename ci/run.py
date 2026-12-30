@@ -58,15 +58,32 @@ def without_backtraces(lines):
     return "\n".join(kept).strip()
 
 
+def build_script_errors(lines):
+    """What a failed build script wrote to stderr (cargo indents it)."""
+    for i, line in enumerate(lines):
+        if line.strip() == "--- stderr":
+            said = []
+            for following in lines[i + 1 :]:
+                if following and not following.startswith("  "):
+                    break
+                said.append(following)
+            return said[-40:]
+    return []
+
+
 def compile_errors(lines):
     errors = []
     for i, line in enumerate(lines):
         if re.match(r"error(\[E\d+\])?: ", line) and "could not compile" not in line and "aborting" not in line:
             block = []
-            for following in lines[i : i + 30]:
-                if not following.strip():
+            for following in lines[i:]:
+                if not following.strip() or len(block) == 30:
                     break
-                block.append(following)
+                # A linker warns by the hundred before it says what's wrong.
+                if "ld: warning: " not in following:
+                    block.append(following)
+            if "custom build command" in line:
+                block += build_script_errors(lines[i:])
             errors.append("\n".join(block))
     return list(dict.fromkeys(errors))
 

@@ -1,0 +1,161 @@
+# One server on SQLite, unless cluster.enabled. Every value has its comment
+# here; the chart's README explains how they fit together.
+
+image:
+  repository: docker.io/hyarthi/flwrs
+  # Default: <the chart's appVersion>-<flavour>.
+  tag: ""
+  # single, edge or cluster. Default: cluster with cluster.enabled, else single.
+  flavour: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Several instances sharing a database and a file store. Needs `config` to name
+# them: config.stores.<name> with config.db.main.store and
+# config.director.queue_store, and config.cluster.files.
+cluster:
+  enabled: false
+  # Three or more, so that a scene moves when its instance goes.
+  replicas: 3
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
+
+# The server's config file (config.toml), as YAML: merged over what the chart
+# sets itself. Every key:
+# https://github.com/hyarthi/flwrs/blob/main/docs/configuration.md
+# Passwords don't belong here: put them in `secrets` (or `existingSecret`) and
+# name the file, e.g. password_file: /etc/flwrs/secrets/postgres-password
+config: {}
+  # stores:
+  #   pg:
+  #     backend: postgres
+  #     url: postgres://flwrs@postgres.example.com:5432/flwrs
+  #     password_file: /etc/flwrs/secrets/postgres-password
+  # db:
+  #   main: { store: pg }
+  # director:
+  #   queue_store: pg
+  # cluster:
+  #   files:
+  #     type: s3
+  #     provider: aws
+  #     region: eu-central-1
+  #     bucket: flwrs-files
+  #     access_key_id: AKIA…
+  #     secret_file: /etc/flwrs/secrets/files-secret
+
+# Every key of the Secret is a file in /etc/flwrs/secrets. Three have a meaning
+# of their own (a fourth, metrics-token, with metrics.enabled):
+#   secret-key      what the API and the web UI ask for (16 bytes or more)
+#   admin-token     what plugin uploads need as well
+#   cluster-secret  what a cluster's instances share (16 bytes or more)
+# Left out, they're made up once and kept across upgrades. That needs Helm
+# talking to the cluster: with `helm template`, Argo CD and the like, set them
+# or use existingSecret, or they change each time.
+secrets: {}
+  # postgres-password: …
+  # files-secret: …
+# A Secret of your own instead, with those keys (cluster-secret in a cluster only).
+existingSecret: ""
+
+# /data: a single server's database, queues, plugins and files. In a cluster,
+# each instance's caches and node folders.
+persistence:
+  enabled: true
+  size: 10Gi
+  # Default: the cluster's default storage class.
+  storageClass: ""
+  accessModes: [ReadWriteOnce]
+  annotations: {}
+  # Without persistence: the size limit of the temporary folder.
+  emptyDirSizeLimit: 20Gi
+
+service:
+  type: ClusterIP
+  port: 8080
+  annotations: {}
+
+# Where plugins on other machines connect (the chart's own plugins don't).
+hub:
+  service:
+    enabled: false
+    type: ClusterIP
+    port: 7400
+    nodePort: null
+    annotations: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: flwrs.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+# /metrics for Prometheus: every pod answers for itself, to holders of the
+# Secret's `metrics-token` (which opens nothing else).
+metrics:
+  enabled: false
+  # Has the Prometheus Operator scrape them (it brings the ServiceMonitor type).
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    # What your Prometheus selects ServiceMonitors by, e.g. release: prometheus
+    labels: {}
+
+# In a cluster, scenes are placed by what instances request.
+resources:
+  requests:
+    cpu: 500m
+    memory: 512Mi
+  limits:
+    memory: 2Gi
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+podAnnotations: {}
+# In a cluster these are also the instance's labels, which scenes' placement
+# groups select by.
+podLabels: {}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+# Longer than [cluster] drain_timeout (60s): a stopping instance hands its
+# scenes over first.
+terminationGracePeriodSeconds: 90
+# A first start may install plugins: 60 tries, 5 seconds apart.
+startupProbe:
+  periodSeconds: 5
+  failureThreshold: 60
+
+nodeSelector: {}
+tolerations: []
+# Default in a cluster: instances on different nodes where possible.
+affinity: {}
+topologySpreadConstraints: []
+priorityClassName: ""
+
+extraEnv: []
+# E.g. a volume with plugin packages, mounted at /opt/flwrs/plugins: they're
+# installed at each start.
+extraVolumes: []
+extraVolumeMounts: []
+initContainers: []

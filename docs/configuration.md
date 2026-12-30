@@ -386,7 +386,7 @@ The plugin registry. Installing a plugin installs code this server runs, so chan
 |---|---|---|
 | `dir` | `"./plugins"` | Where packages are installed, `<dir>/<plugin-id>/<version>/`. Locked against editing from the web UI. |
 | `allow_upload` | `false` | Turns on the upload, upgrade and delete endpoints for packages. Locked against editing from the web UI. Remote plugin definitions (which run nothing here) don't need it. |
-| `admin_token` | none | If set, those endpoints also need `X-Flwrs-Admin-Token: <token>`, on top of `[http.auth]`; if not, they accept only loopback clients. A secret, locked against editing from the web UI. |
+| `admin_token` | none | If set, those endpoints also need `X-Flwrs-Admin-Token: <token>`, on top of `[http.auth]`; if not, they accept only loopback clients. `FLWRS_ADMIN_TOKEN` sets it when this key doesn't. A secret, locked against editing from the web UI. |
 | `max_upload_bytes` | `268435456` (256 MiB) | The largest package ZIP. |
 | `max_unpacked_bytes` | `1073741824` (1 GiB) | The most a package may unpack to. |
 | `max_entries` | `10000` | The most entries in a package. |
@@ -429,7 +429,7 @@ It runs with a clean environment (`PATH` kept, `FLWRS_PROBE_FORMAT=1`) in an emp
 
 ## `[telemetry]`
 
-The server's stats (per node: events, drops, queues, restarts, heartbeats, connections; hub-wide: memory and disk use) exported to a collector or to files. Without an entry, nothing is exported; the status API and the web UI still show the current numbers.
+The server's stats (per node: events, drops, queues, restarts, heartbeats, connections; hub-wide: memory and disk use) exported to a collector or to files, or read by Prometheus. Without an entry, nothing is exported; the status API and the web UI still show the current numbers.
 
 ### `[telemetry.otlp]`
 
@@ -491,6 +491,29 @@ Spans carry `scene.id`, `node.id` and `plugin.id`, the server's also `event.id`,
 
 **What it costs.** Spans never hold up events: they wait in a bounded queue, and are dropped (with a WARN) when the collector can't keep up. An event whose trace isn't recorded costs a few bytes in its header. A recorded one makes about five spans per node, and a few more in the plugin, so keep the rate low where events are many. In a cluster, a hop between instances is timed by both their clocks, so keep them in step (NTP), or spans may seem to start before the one that caused them.
 
+### `[telemetry.prometheus]`
+
+`GET /metrics` on the server's HTTP port, for Prometheus and everything that reads its format (OpenMetrics for clients that accept it, else the text format). Present = on; every build has it. Counters end in `_total`, units are part of the name (`flwrs_node_queue_size_bytes`), and the labels are `scene_id`, `node_id`, `plugin_id` and `plugin_version`. In a cluster every instance reports its own figures: scrape each of them, not a load balancer in front.
+
+Whoever may use the API may read the metrics too ([`[http.auth]`](#httpauth): the secret key, or loopback clients without one). Better give Prometheus a token of its own:
+
+| Key | Default | What it does |
+|---|---|---|
+| `token` | none | A bearer token (16 bytes or more) that opens `/metrics` and nothing else. |
+| `token_file` | none | A file holding the token, instead of `token`. |
+| `public` | `false` | Anyone who reaches the port may read the metrics (ids and figures, no names or payloads). Not together with a token. |
+
+With a wrong setting here (say, a missing `token_file`), the server logs an error and answers only the API's clients.
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: flwrs
+    authorization: { credentials_file: /etc/prometheus/flwrs-token }
+    static_configs:
+      - targets: ["flwrs.example.com:8080"]
+```
+
 ### `[[telemetry.file]]`
 
 To local files (builds with the `telemetry-file` feature), one entry per format. Two entries with the same `dir` and `format` are refused.
@@ -512,6 +535,7 @@ To local files (builds with the `telemetry-file` feature), one entry per format.
 | Variable | What it does |
 |---|---|
 | `FLWRS_SECRET_KEY` | The API's key, when neither `[http.auth] secret_key` nor `secret_key_file` is set. |
+| `FLWRS_ADMIN_TOKEN` | The token plugin changes need, when `[plugins] admin_token` isn't set. |
 | `FLWRS_INSTANCE_ID` | This instance's id in cluster mode, over `[cluster] instance_id` (empty = unset). |
 | `FLWRS_CLUSTER_SECRET` | The cluster secret, when neither `[cluster] secret` nor `secret_file` is set. |
 | `FLWRS_CLUSTER_ADVERTISE` | The host other instances reach this one at, over `[cluster.internal] advertise`. |
@@ -519,5 +543,7 @@ To local files (builds with the `telemetry-file` feature), one entry per format.
 | `OTEL_EXPORTER_OTLP_*`, `OTEL_METRIC_EXPORT_INTERVAL`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_SERVICE_NAME` | `[telemetry.otlp]` keys left unset (only when the section is present). |
 | `OTEL_EXPORTER_OTLP_TRACES_*`, `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | `[telemetry.traces]` keys left unset (only when the section is present; it also takes the generic `OTEL_EXPORTER_OTLP_*` ones). |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` | Proxies for the server's outgoing HTTP (OTLP export, remote configurators). The OS proxy settings aren't read. |
+
+Local plugins get the server's environment, except `FLWRS_SECRET_KEY`, `FLWRS_ADMIN_TOKEN` and `FLWRS_CLUSTER_SECRET`.
 
 Each scene and node has settings of its own on top of these: a scene's hop limit and `defaults` (queue kind, store, remote auth, pre-flight retries, the share of traces recorded), and a node's `runtime` (queue, delivery, timings, threads). They're set through the API and the web UI, not this file.

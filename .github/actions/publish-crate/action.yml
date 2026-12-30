@@ -1,0 +1,37 @@
+name: Publish a crate
+description: Publishes a crate to crates.io from its tag, <crate>-v<version>, by trusted publishing (no stored token).
+inputs:
+  crate:
+    description: The crate's name.
+    required: true
+  folder:
+    description: Its folder.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: The tag fits the crate
+      shell: bash
+      env:
+        CRATE: ${{ inputs.crate }}
+        FOLDER: ${{ inputs.folder }}
+      run: |
+        version=$(sed -n '/^\[package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' "$FOLDER/Cargo.toml")
+        if [ "$GITHUB_REF" != "refs/tags/$CRATE-v$version" ]; then
+          echo "::error::$GITHUB_REF, but $CRATE's version is $version"; exit 1
+        fi
+        git fetch -q origin main
+        if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+          echo "::error::the tag isn't on main"; exit 1
+        fi
+        rust=$(sed -n 's/^ *RUST_TOOLCHAIN: *//p' .github/workflows/tests.yml)
+        python3 ci/run.py rustup toolchain install "$rust" --no-self-update --profile minimal
+        rustup default "$rust"
+        python3 ci/run.py cargo publish --locked --dry-run -p "$CRATE"
+    - id: auth
+      uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+    - shell: bash
+      env:
+        CRATE: ${{ inputs.crate }}
+        CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+      run: python3 ci/run.py cargo publish --locked -p "$CRATE"

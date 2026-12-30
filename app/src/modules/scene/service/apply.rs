@@ -20,7 +20,7 @@ pub(crate) struct TargetGraph {
 }
 
 impl TargetGraph {
-    fn settings(&self) -> SceneSettings<'_> {
+    pub(super) fn settings(&self) -> SceneSettings<'_> {
         SceneSettings {
             defaults: &self.defaults,
             groups: &self.groups,
@@ -59,7 +59,7 @@ impl TargetNode {
         }
     }
 
-    fn hash(&self) -> String {
+    pub(super) fn hash(&self) -> String {
         content_hash(
             self.name.as_deref(),
             &self.node_type,
@@ -81,7 +81,7 @@ impl TargetNode {
     }
 
     /// As the node model (for checks within a batch).
-    fn as_node(&self, scene_id: &str) -> Result<Node, ServiceError> {
+    pub(super) fn as_node(&self, scene_id: &str) -> Result<Node, ServiceError> {
         let now = Local::now();
         let mut node: Node = NodeRow {
             id: self.id.clone(),
@@ -125,7 +125,7 @@ impl TargetEdge {
         }
     }
 
-    fn hash(&self) -> String {
+    pub(super) fn hash(&self) -> String {
         edge_content_hash(
             self.name.as_deref(),
             &self.source_node_id,
@@ -405,31 +405,7 @@ impl Service {
             ));
         }
 
-        let mut uploads: HashMap<String, Vec<NodeUpload>> = HashMap::new();
-        for u in conn.list_scene_uploads(Store::Live, scene_id).await? {
-            uploads.entry(u.node_id.clone()).or_default().push(u);
-        }
-        let mut target = TargetGraph {
-            name: scene.name.clone(),
-            max_hops: scene.max_hops,
-            defaults: scene.defaults.clone(),
-            groups: scene.groups.clone(),
-            nodes: conn
-                .list_nodes(Store::Live, scene_id)
-                .await?
-                .into_iter()
-                .map(|n| {
-                    let files = uploads.remove(&n.id).unwrap_or_default();
-                    TargetNode::from_row(n, files)
-                })
-                .collect(),
-            edges: conn
-                .list_edges(Store::Live, scene_id)
-                .await?
-                .into_iter()
-                .map(TargetEdge::from_row)
-                .collect(),
-        };
+        let mut target = live_target(&mut *conn, &scene).await?;
         drop(conn);
 
         let mut keys: BTreeMap<String, String> = BTreeMap::new();
@@ -479,15 +455,6 @@ impl Service {
         keys: &mut BTreeMap<String, String>,
         op: BatchOp,
     ) -> Result<Option<String>, ServiceError> {
-        // `$key` → the id it got; anything else is an id.
-        let resolve = |keys: &BTreeMap<String, String>, r: &str| -> Result<String, ServiceError> {
-            match r.strip_prefix('$') {
-                Some(key) => keys.get(key).cloned().ok_or_else(|| {
-                    ServiceError::Invalid(vec![format!("no earlier operation has key {key:?}")])
-                }),
-                None => Ok(r.to_string()),
-            }
-        };
         let add_key = |keys: &mut BTreeMap<String, String>, key: Option<String>, id: &str| match key
         {
             Some(key) if key.is_empty() || keys.contains_key(&key) => {
@@ -573,9 +540,7 @@ impl Service {
             BatchOp::CreateEdge { key, input } => {
                 let id = Ulid::generate().to_string();
                 add_key(keys, key, &id)?;
-                let edge = self
-                    .batch_edge(scene_id, target, keys, &id, input, &resolve)
-                    .await?;
+                let edge = self.batch_edge(scene_id, target, keys, &id, input).await?;
                 target.edges.push(edge);
                 check_rules(scene_id, target)?;
                 Ok(Some(id))
@@ -587,9 +552,7 @@ impl Service {
                     .iter()
                     .position(|e| e.id == id)
                     .ok_or(ServiceError::NotFound("edge"))?;
-                let edge = self
-                    .batch_edge(scene_id, target, keys, &id, input, &resolve)
-                    .await?;
+                let edge = self.batch_edge(scene_id, target, keys, &id, input).await?;
                 target.edges[index] = edge;
                 check_rules(scene_id, target)?;
                 Ok(Some(id))
@@ -607,14 +570,13 @@ impl Service {
     }
 
     /// An edge for a batch, checked as `write_edge` checks one.
-    async fn batch_edge(
+    pub(super) async fn batch_edge(
         &self,
         scene_id: &str,
         target: &TargetGraph,
         keys: &BTreeMap<String, String>,
         id: &str,
         input: EdgeInput,
-        resolve: &impl Fn(&BTreeMap<String, String>, &str) -> Result<String, ServiceError>,
     ) -> Result<TargetEdge, ServiceError> {
         let mut errors = vec![];
         let name = optional_name(input.name, &mut errors);
@@ -679,7 +641,53 @@ impl Service {
     }
 }
 
-fn target_node(id: &str, prepared: PreparedNode, uploads: Vec<NodeUpload>) -> TargetNode {
+/// The live graph as it is, to be changed and applied.
+pub(super) async fn live_target(
+    conn: &mut (impl Ops + ?Sized),
+    scene: &Scene,
+) -> Result<TargetGraph, ServiceError> {
+    let mut uploads: HashMap<String, Vec<NodeUpload>> = HashMap::new();
+    for u in conn.list_scene_uploads(Store::Live, &scene.id).await? {
+        uploads.entry(u.node_id.clone()).or_default().push(u);
+    }
+    Ok(TargetGraph {
+        name: scene.name.clone(),
+        max_hops: scene.max_hops,
+        defaults: scene.defaults.clone(),
+        groups: scene.groups.clone(),
+        nodes: conn
+            .list_nodes(Store::Live, &scene.id)
+            .await?
+            .into_iter()
+            .map(|n| {
+                let files = uploads.remove(&n.id).unwrap_or_default();
+                TargetNode::from_row(n, files)
+            })
+            .collect(),
+        edges: conn
+            .list_edges(Store::Live, &scene.id)
+            .await?
+            .into_iter()
+            .map(TargetEdge::from_row)
+            .collect(),
+    })
+}
+
+/// `$key` → the id it got; anything else is an id.
+fn resolve(keys: &BTreeMap<String, String>, r: &str) -> Result<String, ServiceError> {
+    match r.strip_prefix('$') {
+        Some(key) => keys.get(key).cloned().ok_or_else(|| {
+            ServiceError::Invalid(vec![format!("no earlier operation has key {key:?}")])
+        }),
+        None => Ok(r.to_string()),
+    }
+}
+
+pub(super) fn target_node(
+    id: &str,
+    prepared: PreparedNode,
+    uploads: Vec<NodeUpload>,
+) -> TargetNode {
     TargetNode {
         id: id.to_string(),
         name: prepared.name,
@@ -694,7 +702,7 @@ fn target_node(id: &str, prepared: PreparedNode, uploads: Vec<NodeUpload>) -> Ta
 }
 
 /// A node input's position as the `ui` column holds it (checked).
-fn layout(input: &NodeInput) -> Result<Option<Position>, ServiceError> {
+pub(super) fn layout(input: &NodeInput) -> Result<Option<Position>, ServiceError> {
     input
         .position
         .map(|p| {
@@ -705,7 +713,7 @@ fn layout(input: &NodeInput) -> Result<Option<Position>, ServiceError> {
 }
 
 /// The graph rules (`check_graph`) on a batch's graph in memory.
-fn check_rules(scene_id: &str, target: &TargetGraph) -> Result<(), ServiceError> {
+pub(super) fn check_rules(scene_id: &str, target: &TargetGraph) -> Result<(), ServiceError> {
     let nodes = target
         .nodes
         .iter()
@@ -725,7 +733,7 @@ fn check_rules(scene_id: &str, target: &TargetGraph) -> Result<(), ServiceError>
 }
 
 /// Puts `context: ` before an error's details (or message).
-fn prefix_error(e: ServiceError, context: &str) -> ServiceError {
+pub(super) fn prefix_error(e: ServiceError, context: &str) -> ServiceError {
     match e {
         ServiceError::Invalid(details) => ServiceError::Invalid(
             details

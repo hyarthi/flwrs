@@ -8,6 +8,13 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 
+/// The server's own secrets, when they come from its environment.
+const SERVER_SECRETS: [&str; 3] = [
+    "FLWRS_SECRET_KEY",
+    "FLWRS_CLUSTER_SECRET",
+    crate::modules::plugin::config::ADMIN_TOKEN_ENV,
+];
+
 /// Longer output lines are cut (and the rest of the line skipped), so a
 /// plugin can't make the server buffer without bound.
 const MAX_OUTPUT_LINE: usize = 8 * 1024;
@@ -56,6 +63,10 @@ impl PluginProcess {
         tag: &str,
     ) -> io::Result<Self> {
         let mut command = Command::new(&launch.program);
+        // Plugins get the server's environment, but not its secrets.
+        for secret in SERVER_SECRETS {
+            command.env_remove(secret);
+        }
         command
             .args(launch.argv(node_id))
             .current_dir(&launch.workdir.dir)

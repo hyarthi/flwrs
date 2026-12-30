@@ -1,0 +1,161 @@
+# The server's and the operator's images of a published release, on Docker Hub: made from the
+# release's own files, for amd64 and arm64, each tried on a machine of its kind
+# before any tag names it. Started by publishing a release, or by hand on a
+# release's tag: that makes them again on today's base images.
+#
+# Needs an environment `docker-hub` with the secret DOCKERHUB_TOKEN (an access
+# token that may read and write) and the variable DOCKERHUB_USERNAME; the
+# variable DOCKERHUB_REPOSITORY names another repository than hyarthi/flwrs. The
+# operator's is the same name with -operator.
+name: Publish images
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-images
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  images:
+    name: Images for ${{ matrix.arch }}
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    environment: docker-hub
+    permissions:
+      contents: read
+      attestations: read
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    env:
+      ARCH: ${{ matrix.arch }}
+      RELEASE_ENGINE: docker
+      REPOSITORY: ${{ vars.DOCKERHUB_REPOSITORY || 'hyarthi/flwrs' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The release's files
+        run: |
+          version=${TAG#v}
+          gh release download "$TAG" --dir dist \
+            --pattern "flwrs-edge-$version-nix-musl-$ARCH.tar.gz" \
+            --pattern "flwrs-single-$version-linux-$ARCH.tar.gz" \
+            --pattern "flwrs-cluster-$version-linux-$ARCH.tar.gz" \
+            --pattern "flwrs-operator-$version-nix-musl-$ARCH.tar.gz" \
+            --pattern "flwrs-plugins-$version-nix-musl-$ARCH.tar.gz" \
+            --pattern "flwrs-plugins-$version-linux-$ARCH.tar.gz"
+          [ "$(ls dist | wc -l)" -eq 6 ]
+          for file in dist/*; do
+            gh attestation verify "$file" --repo "$GH_REPO" --signer-workflow "$GH_REPO/.github/workflows/release.yml"
+          done
+      - run: python3 ci/run.py sh release/image.sh dist "$ARCH"
+      - run: python3 ci/run.py python3 release/smoke_image.py "$ARCH" dist
+      - name: Push, without tags
+        env:
+          USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -z "$USERNAME" ] || [ -z "$TOKEN" ]; then
+            echo "::error::the environment docker-hub needs DOCKERHUB_USERNAME and DOCKERHUB_TOKEN"; exit 1
+          fi
+          docker login -u "$USERNAME" --password-stdin <<< "$TOKEN"
+          docker buildx create --use
+          PUSH_TO="docker.io/$REPOSITORY" sh release/image.sh dist "$ARCH"
+          docker logout
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ matrix.arch }}
+          path: dist/digests
+          retention-days: 1
+          overwrite: true
+
+  tags:
+    name: Tags
+    needs: images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: docker-hub
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      REPOSITORY: ${{ vars.DOCKERHUB_REPOSITORY || 'hyarthi/flwrs' }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digests-*
+          path: digests
+          merge-multiple: true
+      - id: tag
+        env:
+          USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          docker login -u "$USERNAME" --password-stdin <<< "$TOKEN"
+          version=${TAG#v}
+          image=docker.io/$REPOSITORY
+          # `latest` follows GitHub's: not a pre-release, nor a fix of an older one.
+          latest=$(gh release view --json tagName --jq .tagName)
+          for server in edge cluster single; do
+            tags=(-t "$image:$version-$server")
+            if [ "$server" = single ]; then
+              tags+=(-t "$image:$version")
+              if [ "$latest" = "$TAG" ]; then tags+=(-t "$image:latest"); fi
+            fi
+            docker buildx imagetools create "${tags[@]}" \
+              "$image@$(cat "digests/$server-x86_64")" "$image@$(cat "digests/$server-aarch64")"
+            digest=$(docker buildx imagetools inspect "$image:$version-$server" --format '{{.Manifest.Digest}}')
+            echo "$server=$digest" >> "$GITHUB_OUTPUT"
+            echo "::notice title=$version-$server::$REPOSITORY@$digest"
+          done
+          image=$image-operator
+          tags=(-t "$image:$version")
+          if [ "$latest" = "$TAG" ]; then tags+=(-t "$image:latest"); fi
+          docker buildx imagetools create "${tags[@]}" \
+            "$image@$(cat digests/operator-x86_64)" "$image@$(cat digests/operator-aarch64)"
+          digest=$(docker buildx imagetools inspect "$image:$version" --format '{{.Manifest.Digest}}')
+          echo "operator=$digest" >> "$GITHUB_OUTPUT"
+          echo "::notice title=operator $version::$REPOSITORY-operator@$digest"
+          docker logout
+      # Where each image was made: `gh attestation verify oci://…` checks it.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: index.docker.io/${{ env.REPOSITORY }}
+          subject-digest: ${{ steps.tag.outputs.single }}
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: index.docker.io/${{ env.REPOSITORY }}
+          subject-digest: ${{ steps.tag.outputs.edge }}
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: index.docker.io/${{ env.REPOSITORY }}
+          subject-digest: ${{ steps.tag.outputs.cluster }}
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: index.docker.io/${{ env.REPOSITORY }}-operator
+          subject-digest: ${{ steps.tag.outputs.operator }}
+
+  # The Helm charts that install them.
+  chart:
+    needs: tags
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/publish-chart.yml

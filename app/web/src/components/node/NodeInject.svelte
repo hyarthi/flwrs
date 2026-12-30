@@ -27,6 +27,7 @@
   } from '../../lib/sceneView';
 
   let {
+    readonly,
     sceneId,
     node,
     presets,
@@ -34,6 +35,8 @@
     running,
     onsaved,
   }: {
+    /** Events can be sent, but presets not saved (a managed scene's node). */
+    readonly: boolean;
     sceneId: string;
     /** The node as last saved (its config is what a preset save sends back). */
     node: GraphNode;
@@ -237,6 +240,7 @@
       </button>
     </div>
 
+    {#if !readonly}
     <details class="save">
       <summary>Save as a preset</summary>
       <div class="save-row">
@@ -261,6 +265,7 @@
       </div>
       <span class="hint muted">Saved with the node, in the draft. A repeating preset sends while the scene runs.</span>
     </details>
+    {/if}
   </section>
 
   {#if error}
@@ -303,7 +308,7 @@
               <td>
                 {#if p.repeat}
                   <span class="repeat">
-                    <Switch checked={p.repeat.enabled !== false} label={`Repeat ${p.name}`} busy={saving} onchange={(on) => toggle(p, on)} />
+                    <Switch checked={p.repeat.enabled !== false} label={`Repeat ${p.name}`} disabled={readonly} busy={saving} onchange={(on) => toggle(p, on)} />
                     <Repeat size={14} strokeWidth={1.75} />{describeRepeat(p.repeat)}
                   </span>
                 {:else}
@@ -317,7 +322,7 @@
                 <button class="btn ghost icon" type="button" title="Edit (in the editor above)" aria-label={`Edit ${p.name}`} onclick={() => edit(p)}>
                   <Pencil size={16} strokeWidth={1.75} />
                 </button>
-                <button class="btn ghost icon" type="button" disabled={saving} title="Delete (in the draft)" aria-label={`Delete ${p.name}`} onclick={() => remove(p)}>
+                <button class="btn ghost icon" type="button" disabled={readonly || saving} title="Delete (in the draft)" aria-label={`Delete ${p.name}`} onclick={() => remove(p)}>
                   <Trash size={16} strokeWidth={1.75} />
                 </button>
               </td>

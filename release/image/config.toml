@@ -27,11 +27,11 @@ port = 7400
 
 [plugins]
 dir = "/data/plugins"
-# The image's plugin packages, installed (or upgraded to newer versions) at
-# each start.
+# Packages mounted (or copied, in an image made from this one) here are
+# installed, or upgraded to newer versions, at each start. It's empty at first.
 install_dir = "/opt/flwrs/plugins"
-# Uploads run code on this server: they need [plugins] admin_token (or a
-# loopback client).
+# Uploads run code on this server: from outside the container they need the
+# admin token, FLWRS_ADMIN_TOKEN (or admin_token here).
 allow_upload = true
 
 [director]

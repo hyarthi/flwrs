@@ -24,3 +24,6 @@ target
 # plugin packages, scene spool files, logs. Never committed.
 /.data/
 .DS_Store
+
+# Python's compiled files (ci/, release/)
+__pycache__/

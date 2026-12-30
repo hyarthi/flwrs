@@ -49,6 +49,7 @@ pub(super) fn scene(r: &Row<'_>) -> Result<Scene> {
         defaults: r.get::<_, Json<_>>("defaults")?.0,
         groups: r.get::<_, Json<_>>("groups")?.0,
         revision: r.get("revision")?,
+        managed_by: r.get("managed_by")?,
         create_time: time(r, "create_time")?,
         update_time: time(r, "update_time")?,
     })

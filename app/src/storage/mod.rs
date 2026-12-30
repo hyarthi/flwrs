@@ -565,6 +565,16 @@ pub(crate) trait SceneOps: Send {
 
     async fn delete_scene(&mut self, id: &str) -> Result<u64, StoreError>;
 
+    /// Who keeps the scene from outside (`Scene::managed_by`); `None`: nobody.
+    async fn set_managed_by(
+        &mut self,
+        id: &str,
+        managed_by: Option<&str>,
+    ) -> Result<(), StoreError>;
+
+    /// The scene `managed_by` keeps, if there's one.
+    async fn managed_scene_id(&mut self, managed_by: &str) -> Result<Option<String>, StoreError>;
+
     /// Every scene, newest first (ids are ULIDs: within a second, too; the live
     /// list; no paging).
     async fn all_scenes(&mut self) -> Result<Vec<Scene>, StoreError>;

@@ -527,9 +527,11 @@
     </div>
 
     <div class="dialog-actions footer">
-      <span class="muted small grow">Saved to the draft: live changes when you submit it.</span>
-      <button class="btn" type="button" onclick={onclose}>Cancel</button>
+      <span class="muted small grow">{view.scene.managed_by ? `Changed only by ${view.scene.managed_by}.` : 'Saved to the draft: live changes when you submit it.'}</span>
+      <button class="btn" type="button" onclick={onclose}>{view.scene.managed_by ? 'Close' : 'Cancel'}</button>
+      {#if !view.scene.managed_by}
       <button class="btn primary" type="button" disabled={busy || current.errors.length > 0 || removed} onclick={save}>Save to draft</button>
+      {/if}
     </div>
   {/if}
 </Modal>

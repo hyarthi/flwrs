@@ -229,6 +229,18 @@ impl SceneOps for Handle<'_> {
         run!(self, scenes::delete_scene, (&id))
     }
 
+    async fn set_managed_by(
+        &mut self,
+        id: &str,
+        managed_by: Option<&str>,
+    ) -> Result<(), StoreError> {
+        run!(self, scenes::set_managed_by, (&id, ?managed_by))
+    }
+
+    async fn managed_scene_id(&mut self, managed_by: &str) -> Result<Option<String>, StoreError> {
+        run!(self, scenes::managed_scene_id, (&managed_by))
+    }
+
     async fn all_scenes(&mut self) -> Result<Vec<Scene>, StoreError> {
         run!(self, scenes::all_scenes, ())
     }

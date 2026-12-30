@@ -2,8 +2,10 @@ name: Set up a build
 description: Disk space, the Rust toolchain, Node.js, cargo-nextest and the build cache.
 inputs:
   cache:
-    description: The build cache's name (jobs that build the same share one).
-    required: true
+    description: >-
+      The build cache's name (jobs that build the same share one); none for
+      quick jobs, since 10 GB hold every cache.
+    default: ''
 runs:
   using: composite
   steps:
@@ -36,8 +38,9 @@ runs:
     - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
       with:
         tool: cargo-nextest@0.9.152
-    # Saved from main only: 10 GB hold every job's, and pull requests read them.
-    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+    # Saved from main only: pull requests, branches and tags read them.
+    - if: inputs.cache != ''
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         shared-key: ${{ inputs.cache }}
         save-if: ${{ github.ref == 'refs/heads/main' }}

@@ -15,8 +15,8 @@ mod common;
 
 use common::cluster::{Backbone, cluster_config, dropped_after, mysql, postgres, shared_files};
 use common::{
-    Server, base_config, call, free_port, install, package, run_to_exit, server_binary, spawn,
-    start_server, target_dir, unique_name, wait_for_port, wait_ready,
+    Server, base_config, call, free_port, install, package, plugin_program, run_to_exit,
+    server_binary, spawn, start_server, unique_name, wait_for_port, wait_ready,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -1300,9 +1300,7 @@ async fn remote_plugins_follow_their_scene(backbone: Backbone, redirect: bool) {
         .collect();
     let hosts = vec!["127.0.0.1"; ports.len()].join(",");
     let hub_port = ports.join(",");
-    let ticker = target_dir("ticker")
-        .join("debug")
-        .join(format!("flwrs-ticker{}", std::env::consts::EXE_SUFFIX));
+    let ticker = plugin_program("ticker");
     let _plugin = Killed(
         std::process::Command::new(&ticker)
             .args([
@@ -1619,9 +1617,7 @@ impl SinkScene {
     /// The remote debug sink, started against `hubs` (`--host` / `--port`
     /// lists).
     fn start_sink(&self, hosts: &str, ports: &str) -> Killed {
-        let program = target_dir("debug_sink")
-            .join("debug")
-            .join(format!("flwrs-debug-sink{}", std::env::consts::EXE_SUFFIX));
+        let program = plugin_program("debug_sink");
         Killed(
             std::process::Command::new(&program)
                 .args([

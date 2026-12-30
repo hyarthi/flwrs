@@ -52,6 +52,7 @@
   import { familyLabel, isEditable, joinGroup, leaveGroup, policySummary, threadsText, withGroups, type NodeThreads, type SceneGroup } from '../../lib/groups';
 
   let {
+    readonly = false,
     sceneId,
     node,
     plugin,
@@ -71,6 +72,8 @@
     inject = [],
     onsaved,
   }: {
+    /** Only to look at (a managed scene's node). */
+    readonly?: boolean;
     sceneId: string;
     node: GraphNode;
     plugin: Plugin | null;
@@ -623,6 +626,7 @@
 </script>
 
 <form class="settings" onsubmit={save}>
+  <fieldset class="plain" disabled={readonly}>
   <div class="scroll">
     <div class="row">
       <label class="field grow">
@@ -1099,11 +1103,14 @@
     </div>
   {/if}
 
+  </fieldset>
+  {#if !readonly}
   <div class="actions">
     {#if saveMessage}<span class="muted small">{saveMessage}</span>{/if}
     {#if dirty}<span class="muted small">Unsaved changes</span>{/if}
     <button class="btn primary" type="submit" disabled={saving || !dirty || (cool && (replicaCheck.problems.length > 0 || !!partitionsProblem))}>{saving ? 'Saving…' : 'Save to draft'}</button>
   </div>
+  {/if}
 </form>
 
 <style>

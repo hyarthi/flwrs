@@ -1,0 +1,8 @@
+The flwrs operator {{ .Chart.AppVersion }} is starting, for {{ with .Values.watchNamespace }}the namespace {{ . }}{{ else }}every namespace{{ end }}.
+
+  kubectl -n {{ .Release.Namespace }} logs deployment/{{ include "operator.fullname" . }}
+
+Next, a FlwrsCluster, and Scenes on it:
+https://github.com/hyarthi/flwrs/blob/main/operator/README.md
+
+  kubectl explain flwrscluster.spec

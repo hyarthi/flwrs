@@ -1091,6 +1091,9 @@ Every list below comes a page at a time (`offset`, `limit` up to 200,
   next occurrence of its kind on that instance opens a new issue. A
   `plugin_unrunnable` issue closed while it still holds comes back when
   what's missing changes or the instance restarts.
+- Prometheus scrapes each instance's own `/metrics`
+  ([`[telemetry.prometheus]`](configuration.md#telemetryprometheus)); no
+  instance answers for the others.
 - Telemetry (`[telemetry]`): `flwrs.cluster.member.up`,
   `flwrs.cluster.members`, `flwrs.cluster.assigner`,
   `flwrs.cluster.scenes.owned`, counters of membership and assigner changes,
@@ -1454,37 +1457,32 @@ it; migrations aren't undone by an older build.
 
 ## Deploying
 
-**The container image.** Each release has an image per server flavour
-(`single`, `cluster`), for x86_64 and aarch64, as OCI archives:
-`flwrs-<flavour>-<version>-image.oci.tar`. Load one with
-`podman load -i …`, or push it to a registry with
-`skopeo copy --all oci-archive:flwrs-cluster-<version>-image.oci.tar docker://registry.example.com/flwrs-cluster:<version>`.
-It's Debian (bookworm-slim) with the server and its plugin bundle
-(installed or upgraded at each start, `[plugins] install_dir`), running as
-user 10001:
+**The container image.** `hyarthi/flwrs:<version>-cluster` on Docker Hub,
+for amd64 and arm64: Debian with the server, running as user 10001,
+without plugins. What it holds, its ports, and how plugins get in:
+[the image's README](../release/image/README.md). A cluster's config is
+mounted at `/etc/flwrs/config.toml`; secrets come as files or from the
+[environment](configuration.md#environment-variables). A plugin uploaded
+to one instance is there for all of them
+([shared packages](#shared-plugin-packages)).
 
-| | |
-|---|---|
-| `/etc/flwrs/config.toml` | The config: a single server on SQLite. Mount your own (cluster mode: as below). |
-| `/data` | A volume: everything the server writes. |
-| `8080` | The API and web UI. From outside the container they need a secret key: `FLWRS_SECRET_KEY` (16 bytes or more). |
-| `7400` | The hub, for remote plugins. |
-| `7402` (TCP and UDP) | Cluster mode's internal channel. |
-| `/opt/flwrs/` | The server, `plugins/`, `probes/`, the licences. |
+**Kubernetes, with Helm:** the [chart](../deploy/helm/flwrs/README.md)
+installs one server or a cluster (`cluster.enabled`), upgrades it an
+instance at a time, and takes the config as values.
 
-The image has a health check on `/api/health/ready`. Plugins are the
-server's child processes; if a plugin dies leaving processes of its own,
-only an init reaps them (`podman run --init`).
+**Kubernetes, with the operator:** its [chart](../deploy/helm/flwrs-operator/README.md)
+installs it once; then clusters are [`FlwrsCluster` resources](../operator/README.md),
+and scenes can be resources beside them.
 
-**Kubernetes:** [`deploy/kubernetes/`](../deploy/kubernetes/), applied with
+**Kubernetes, without Helm:** [`deploy/kubernetes/`](../deploy/kubernetes/), applied with
 `kubectl apply -k`: a StatefulSet of three instances, each taking its id
 from its pod's name (`FLWRS_INSTANCE_ID`) and its address from its IP
 (`FLWRS_CLUSTER_ADVERTISE`), its labels from its pod's (a downward API
 file, `[cluster] labels_file`); a headless service for the instances' own
 channel, services for the API and the hub, the config as a ConfigMap and
 the secrets as files from a Secret; readiness, liveness and start-up probes;
-Postgres and the shared file store outside. Fill in `config.toml`,
-`secret.yaml` and the image, then apply. The hub service is a shared
+Postgres and the shared file store outside. Fill in `config.toml` and
+`secret.yaml`, then apply; plugins are uploaded with the admin token. The hub service is a shared
 address, so the config sets `[cluster.remote_plugins] redirect = false`.
 
 **systemd:** [`deploy/systemd/`](../deploy/systemd/): a unit for a release

@@ -710,7 +710,7 @@ pub(crate) fn check_admin(
         None => Err(api_error(
             StatusCode::FORBIDDEN,
             "plugin changes are only allowed from loopback without an admin token",
-            vec!["set [plugins] admin_token to allow remote clients".into()],
+            vec!["set [plugins] admin_token (or FLWRS_ADMIN_TOKEN) to allow remote clients".into()],
         )),
     }
 }

@@ -8,8 +8,10 @@
 //!   format; needs the `telemetry-file` feature (on by default).
 //! - `[telemetry.traces]`: the hub's spans of events' ways ([`traces`]), to
 //!   an OpenTelemetry collector; needs the `otel` feature.
+//! - `[telemetry.prometheus]`: `GET /metrics` on the HTTP server, to be
+//!   scraped ([`prometheus`]).
 //!
-//! No sink configured: nothing runs.
+//! Nothing configured: nothing runs.
 
 pub(crate) mod config;
 #[cfg(feature = "telemetry-file")]
@@ -18,6 +20,7 @@ pub(crate) mod file;
 pub(crate) mod otlp;
 #[cfg(feature = "otel")]
 pub(crate) mod otlp_traces;
+pub(crate) mod prometheus;
 pub(crate) mod samples;
 pub(crate) mod traces;
 
@@ -76,6 +79,11 @@ impl registry::Service for Service {
             allow(unused_mut)
         )]
         let mut sinks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+        if self.config.prometheus.is_some() && !flwrs_core::http::ServerConfig::read().enabled() {
+            log::warn!(
+                "Telemetry: [telemetry.prometheus] is set, but [http] enabled = false: nothing serves /metrics"
+            );
+        }
         #[cfg(feature = "telemetry-file")]
         {
             let mut seen = std::collections::HashSet::new();

@@ -1,0 +1,27 @@
+{{- with .Values.metrics }}
+{{- if .serviceMonitor.enabled }}
+{{- if not .enabled }}{{ fail "metrics.serviceMonitor.enabled needs metrics.enabled" }}{{ end }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "flwrs.fullname" $ }}
+  labels:
+    {{- include "flwrs.labels" $ | nindent 4 }}
+    {{- with .serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "flwrs.selector" $ | nindent 6 }}
+  endpoints:
+    # Only the API's Service has a port of this name; its endpoints are the pods.
+    - port: http
+      path: /metrics
+      interval: {{ .serviceMonitor.interval }}
+      authorization:
+        credentials:
+          name: {{ include "flwrs.secretName" $ }}
+          key: metrics-token
+{{- end }}
+{{- end }}

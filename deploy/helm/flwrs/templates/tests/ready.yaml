@@ -1,0 +1,37 @@
+# `helm test`: the API answers through its service, and only with the key.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "flwrs.fullname" . }}-test
+  labels:
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/name: {{ .Chart.Name }}-test
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    {{- toYaml .Values.podSecurityContext | nindent 4 }}
+  containers:
+    - name: test
+      image: docker.io/library/busybox:1.37
+      env:
+        - name: KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "flwrs.secretName" . }}
+              key: secret-key
+        - name: API
+          value: http://{{ include "flwrs.fullname" . }}:{{ .Values.service.port }}/api
+      command:
+        - sh
+        - -ec
+        - |
+          wget -q -T 10 -O - "$API/health/ready"
+          wget -q -T 10 -O /dev/null --header "Authorization: Bearer $KEY" "$API/status"
+          ! wget -q -T 10 -O /dev/null "$API/status" 2>/dev/null
+      securityContext:
+        {{- toYaml .Values.securityContext | nindent 8 }}

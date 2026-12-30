@@ -31,8 +31,14 @@ spec:
                     app.kubernetes.io/name: flwrs
       containers:
         - name: flwrs
-          image: flwrs-cluster
+          image: flwrs
           env:
+            # Uploading plugins needs it (the web UI asks), besides the key.
+            - name: FLWRS_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: flwrs-secrets
+                  key: admin-token
             - name: FLWRS_INSTANCE_ID
               valueFrom:
                 fieldRef:
@@ -77,7 +83,7 @@ spec:
             - name: internal-udp
               containerPort: 7402
               protocol: UDP
-          startupProbe:             # the first start installs the plugins
+          startupProbe:             # a first start may install plugins
             httpGet:
               path: /api/health/ready
               port: http

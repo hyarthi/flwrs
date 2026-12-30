@@ -6,6 +6,8 @@
   import ArrowLeft from '@lucide/svelte/icons/arrow-left';
   import Server from '@lucide/svelte/icons/server';
   import MonitorCheck from '@lucide/svelte/icons/monitor-check';
+  import ConfirmDialog from '../components/ConfirmDialog.svelte';
+  import ManagedMark from '../components/scene/ManagedMark.svelte';
   import ModeMark from '../components/scene/ModeMark.svelte';
   import Page from '../components/Page.svelte';
   import SceneStats from '../components/scene/SceneStats.svelte';
@@ -17,7 +19,7 @@
   import { ApiError } from '../lib/api';
   import { navigate } from '../lib/router.svelte';
   import { openStream } from '../lib/stream.svelte';
-  import { setEnabled } from '../lib/scenes';
+  import { releaseScene, setEnabled } from '../lib/scenes';
   import type { SceneStatusEvent, SceneView } from '../lib/sceneView';
 
   let { id, tab, nodeId }: { id: string; tab: 'layout' | 'stats'; nodeId?: string } = $props();
@@ -83,6 +85,7 @@
     return nodes.find((n) => n.id === nodeId)?.name ?? nodeId;
   }
 
+  let releasing = $state(false);
   let toggling = $state(false);
   let toggleError = $state<ApiError | null>(null);
   async function toggle(enabled: boolean) {
@@ -117,6 +120,7 @@
         {#if shownState}
           <span class="badge {shownState.tone}" title={shownState.detail}>{shownState.label}</span>
         {/if}
+        {#if view.scene.managed_by}<ManagedMark by={view.scene.managed_by} />{/if}
         {#if status?.answered_by}
           <a class="badge owner" href={instancePath(status.answered_by)} title="The cluster instance running this scene">
             <Server size={12} strokeWidth={2} />{status.answered_by}
@@ -133,13 +137,19 @@
         <Switch
           checked={view.scene.enabled}
           label={view.scene.enabled ? 'Disable the scene' : 'Enable the scene'}
-          disabled={!view.scene.enabled && view.check.problems.length > 0}
+          disabled={!!view.scene.managed_by || (!view.scene.enabled && view.check.problems.length > 0)}
           busy={toggling}
           onchange={toggle}
         />
         <span class="small">{view.scene.enabled ? 'Enabled' : 'Disabled'}</span>
       </div>
     </header>
+    {#if view.scene.managed_by}
+      <div class="notice" role="status">
+        <span class="managed">Managed by <code>{view.scene.managed_by}</code>: change it there. Here it can be looked at and its nodes moved about.</span>
+        <button class="btn" type="button" onclick={() => (releasing = true)}>Release…</button>
+      </div>
+    {/if}
     {#if toggleError}
       <div class="notice danger" role="alert">
         <div>
@@ -179,6 +189,19 @@
   {/if}
 </Page>
 
+{#if releasing && view}
+  <ConfirmDialog
+    title="Release the scene?"
+    confirm="Release"
+    onconfirm={async () => {
+      await releaseScene(id);
+    }}
+    onclose={() => (releasing = false)}
+  >
+    <p>“{view.scene.name}” stays as it is and can be changed here. <code>{view.scene.managed_by}</code> doesn’t change it any more, and can’t have it back unless the scene is deleted here first.</p>
+  </ConfirmDialog>
+{/if}
+
 {#if checking && view}
   <PreflightDialog sceneId={view.scene.id} draft={!!view.draft} nameOf={nodeName} onclose={() => (checking = false)} />
 {/if}
@@ -188,6 +211,12 @@
 {/if}
 
 <style>
+  .managed {
+    flex: 1;
+    align-self: center;
+    overflow-wrap: anywhere;
+  }
+
   .owner {
     display: inline-flex;
     align-items: center;

@@ -1,0 +1,34 @@
+# Starts macOS jobs again that GitHub had no Mac for (ci/retry_macs.py says
+# when). It runs as it is on main, whatever branch or tag the run was for.
+name: Retry macOS
+on:
+  workflow_run:
+    workflows: [CI, Release, Publish flwrs-plugin, Publish flwrs-trellis]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run:
+        description: The run's id (the number in its page's address)
+        required: true
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+# One at a time per run: an attempt that ends starts this workflow again.
+concurrency:
+  group: retry-macs-${{ github.event.workflow_run.id || inputs.run }}
+
+jobs:
+  retry:
+    name: Retry
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id || inputs.run }}
+        run: python3 ci/retry_macs.py "$RUN"

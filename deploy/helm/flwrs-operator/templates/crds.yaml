@@ -1,0 +1,5 @@
+{{- /* As templates, not in crds/: Helm installs what's there once and never
+       upgrades it. files/crds.yaml is what `flwrs-operator crds` prints. */ -}}
+{{- if .Values.crds.install }}
+{{ .Files.Get "files/crds.yaml" | replace "\nmetadata:\n" "\nmetadata:\n  annotations:\n    helm.sh/resource-policy: keep\n" }}
+{{- end }}

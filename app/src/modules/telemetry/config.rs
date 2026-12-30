@@ -14,9 +14,59 @@ pub(crate) struct TelemetryConfig {
     pub otlp: Option<OtlpConfig>,
     /// Distributed tracing (spans over OTLP/HTTP). Present = on.
     pub traces: Option<TracesConfig>,
+    /// `GET /metrics` for Prometheus. Present = on.
+    pub prometheus: Option<PrometheusConfig>,
     /// Local files (`[[telemetry.file]]`), one entry per output format.
     #[serde(rename = "file")]
     pub files: Vec<FileConfig>,
+}
+
+/// `[telemetry.prometheus]`: who may read `GET /metrics`, besides the API's
+/// clients (the secret key, a session; loopback without a key).
+#[derive(Deserialize, Clone, Debug, Default, PartialEq, serde::Serialize, utoipa::ToSchema)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct PrometheusConfig {
+    /// A bearer token that opens /metrics and nothing else (16 bytes or more).
+    pub token: Option<String>,
+    /// A file holding the token (surrounding whitespace ignored).
+    #[schema(value_type = Option<String>)]
+    pub token_file: Option<PathBuf>,
+    /// Anyone who reaches the server may read them: scene, node and plugin
+    /// ids and figures, no names or payloads.
+    pub public: bool,
+}
+
+/// Who may read the metrics.
+#[derive(Debug, PartialEq)]
+pub(crate) enum PrometheusAccess {
+    Public,
+    Token(String),
+    /// Only whoever may use the API.
+    Api,
+}
+
+impl PrometheusConfig {
+    pub(crate) fn resolve(&self) -> Result<PrometheusAccess, String> {
+        let token = match (&self.token, &self.token_file) {
+            (Some(_), Some(_)) => return Err("set token or token_file, not both".into()),
+            (Some(token), None) => token.clone(),
+            (None, Some(file)) => std::fs::read_to_string(file)
+                .map_err(|e| format!("token_file {}: {e}", file.display()))?,
+            (None, None) if self.public => return Ok(PrometheusAccess::Public),
+            (None, None) => return Ok(PrometheusAccess::Api),
+        };
+        if self.public {
+            return Err("set a token or public = true, not both".into());
+        }
+        let token = token.trim();
+        if token.len() < 16 {
+            return Err(
+                "the token is shorter than 16 bytes; `openssl rand -hex 32` makes a good one"
+                    .into(),
+            );
+        }
+        Ok(PrometheusAccess::Token(token.to_string()))
+    }
 }
 
 /// The format of a file sink; each has its own file extension, so several
@@ -607,5 +657,27 @@ mod tests {
             "http://m:9/custom",
         )]));
         assert_eq!(o.endpoint, "http://m:9/custom");
+    }
+
+    #[test]
+    fn who_may_read_the_metrics() {
+        let resolve = |toml: &str| toml::from_str::<PrometheusConfig>(toml).unwrap().resolve();
+        assert_eq!(resolve(""), Ok(PrometheusAccess::Api));
+        assert_eq!(resolve("public = true"), Ok(PrometheusAccess::Public));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "0123456789abcdef\n").unwrap();
+        let named = format!("token_file = {:?}", file.path());
+        assert_eq!(
+            resolve(&named),
+            Ok(PrometheusAccess::Token("0123456789abcdef".into()))
+        );
+        for bad in [
+            "token = \"short\"".to_string(),
+            "token_file = \"/nowhere/token\"".into(),
+            "public = true\ntoken = \"0123456789abcdef\"".into(),
+            format!("{named}\ntoken = \"0123456789abcdef\""),
+        ] {
+            assert!(resolve(&bad).is_err(), "{bad}");
+        }
     }
 }

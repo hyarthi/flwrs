@@ -2,6 +2,9 @@ use flwrs_core::config::{self, main_config};
 use serde::Deserialize;
 use std::path::PathBuf;
 
+/// The admin token, when `[plugins] admin_token` isn't set.
+pub(crate) const ADMIN_TOKEN_ENV: &str = "FLWRS_ADMIN_TOKEN";
+
 /// `[plugins]` config section. Every field is optional.
 #[derive(Deserialize, Clone, Debug, serde::Serialize, utoipa::ToSchema)]
 #[serde(default)]
@@ -81,6 +84,42 @@ impl Default for PluginsConfig {
 
 impl PluginsConfig {
     pub(crate) fn read() -> Self {
-        config::read_struct(main_config(), &["plugins".to_string()]).unwrap_or_default()
+        config::read_struct::<Self>(main_config(), &["plugins".to_string()])
+            .unwrap_or_default()
+            .or_admin_token(std::env::var(ADMIN_TOKEN_ENV).ok())
+    }
+
+    /// The config's token, else this one (blank = none).
+    fn or_admin_token(mut self, env: Option<String>) -> Self {
+        self.admin_token = self
+            .admin_token
+            .or_else(|| env.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()));
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_admin_token_may_come_from_the_environment() {
+        let token = |config: Option<&str>, env: Option<&str>| {
+            let config = PluginsConfig {
+                admin_token: config.map(str::to_string),
+                ..Default::default()
+            };
+            config.or_admin_token(env.map(str::to_string)).admin_token
+        };
+        assert_eq!(
+            token(None, Some(" from-env\n")).as_deref(),
+            Some("from-env")
+        );
+        assert_eq!(
+            token(Some("mine"), Some("from-env")).as_deref(),
+            Some("mine")
+        );
+        assert_eq!(token(None, Some(" ")), None);
+        assert_eq!(token(None, None), None);
     }
 }

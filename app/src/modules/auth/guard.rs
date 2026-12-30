@@ -175,7 +175,7 @@ impl Auth {
 }
 
 /// The token of `Bearer <token>` (scheme case-insensitive).
-fn bearer(value: &str) -> Option<&str> {
+pub(super) fn bearer(value: &str) -> Option<&str> {
     let (scheme, token) = value.trim().split_once(' ')?;
     scheme
         .eq_ignore_ascii_case("bearer")

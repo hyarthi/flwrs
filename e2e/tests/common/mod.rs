@@ -21,27 +21,46 @@ pub fn root() -> PathBuf {
         .to_path_buf()
 }
 
-/// A port nothing listens on at 127.0.0.1. The OS hands out a port free
-/// for the address asked, which may be one a service listens on for
-/// another (a container's forwarded port on `[::]` or `0.0.0.0`, such as
-/// the test databases'): binding it would take that service's local
-/// connections. So a port something answers on is skipped.
+/// Where test servers' ports come from: below what Linux (32768 up), macOS
+/// and Windows (49152 up) give to outgoing connections. A port of theirs,
+/// free when picked, may be a database connection's by the time the server
+/// binds it.
+const PORTS: std::ops::Range<u16> = 20_000..32_000;
+
+/// The ports this process picked: a locked file each, so no other test
+/// process picks one before its server listens. The locks end with the
+/// process.
+static PICKED: parking_lot::Mutex<Vec<std::fs::File>> = parking_lot::Mutex::new(Vec::new());
+
+/// A port nothing listens on at 127.0.0.1, this caller's alone. A port may
+/// be free there and still one a service listens on for another address (a
+/// container's forwarded port on `[::]` or `0.0.0.0`): binding it would take
+/// that service's local connections, so a port something answers on is
+/// skipped.
 pub fn free_port() -> u16 {
-    loop {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let taken = TcpStream::connect_timeout(
-            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-            Duration::from_millis(200),
-        )
-        .is_ok();
+    use std::hash::{BuildHasher, Hasher};
+    let dir = std::env::temp_dir().join("flwrs-e2e-ports");
+    std::fs::create_dir_all(&dir).unwrap();
+    let start = std::hash::RandomState::new().build_hasher().finish();
+    let count = PORTS.len() as u64;
+    for i in 0..count {
+        let port = PORTS.start + ((start % count + i) % count) as u16;
+        let lock = std::fs::File::create(dir.join(port.to_string())).unwrap();
+        if lock.try_lock().is_err() {
+            continue;
+        }
+        let taken = std::net::TcpListener::bind(("127.0.0.1", port)).is_err()
+            || TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                Duration::from_millis(200),
+            )
+            .is_ok();
         if !taken {
+            PICKED.lock().push(lock);
             return port;
         }
     }
+    panic!("no free port in {PORTS:?}");
 }
 
 pub fn wait_for_port(port: u16, what: &str) {
@@ -104,10 +123,40 @@ pub fn turn_blocking() -> tokio::sync::SemaphorePermit<'static> {
 /// The server binary, built like the rest of this test run (debug), with
 /// the default features (`full`: cluster mode included).
 pub fn server_binary() -> PathBuf {
-    let target = target_dir("flwrs-app");
+    if let Some(built) = built() {
+        return built.join(format!("flwrs-app{}", std::env::consts::EXE_SUFFIX));
+    }
+    build_server(&target_dir("flwrs-app"))
+}
+
+/// Everything the tests run, built ahead of them into one folder (CI builds
+/// once for several machines): `FLWRS_E2E_BUILT` names it, `builds.rs` fills
+/// it. It holds the server and, per plugin, `<plugin>/` with its package and
+/// its program. Unset: each test builds what it needs.
+pub fn built() -> Option<PathBuf> {
+    std::env::var_os("FLWRS_E2E_BUILT").map(PathBuf::from)
+}
+
+/// The plugin's program on its own, for tests that start it themselves
+/// (after [`package`] built it).
+pub fn plugin_program(plugin: &str) -> PathBuf {
+    let name = program_name(plugin);
+    match built() {
+        Some(built) => built.join(plugin).join(name),
+        None => target_dir(plugin).join("debug").join(name),
+    }
+}
+
+pub fn program_name(plugin: &str) -> String {
+    let name = plugin.replace('_', "-");
+    format!("flwrs-{name}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// Builds the server in the target folder `target`.
+pub fn build_server(target: &Path) -> PathBuf {
     let status = Command::new(env!("CARGO"))
         .args(["build", "-q", "-p", "flwrs-app"])
-        .env("CARGO_TARGET_DIR", &target)
+        .env("CARGO_TARGET_DIR", target)
         .current_dir(root())
         .status()
         .unwrap();
@@ -333,8 +382,26 @@ pub fn unique_name(prefix: &str) -> String {
     format!("{prefix}_{nanos:x}_{}", std::process::id())
 }
 
-/// A plugin package (ZIP), built with trellis into `out`.
+/// A plugin package (ZIP) in `out`: built with trellis, or the one built
+/// ahead ([`built`]).
 pub fn package(plugin: &str, out: &Path) -> PathBuf {
+    let Some(built) = built() else {
+        return build_package(plugin, out, &target_dir(plugin));
+    };
+    let folder = built.join(plugin);
+    let zip = std::fs::read_dir(&folder)
+        .unwrap_or_else(|e| panic!("{}: {e} (is {plugin} in builds.rs?)", folder.display()))
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|e| e == "zip"))
+        .unwrap_or_else(|| panic!("no package in {}", folder.display()));
+    let path = out.join(zip.file_name().unwrap());
+    std::fs::create_dir_all(out).unwrap();
+    std::fs::copy(&zip, &path).unwrap();
+    path
+}
+
+/// Builds a plugin package into `out`, in the target folder `target`.
+pub fn build_package(plugin: &str, out: &Path, target: &Path) -> PathBuf {
     let options = flwrs_trellis::package::PackageOptions {
         dir: root().join("plugins").join(plugin),
         targets: vec![],
@@ -343,14 +410,13 @@ pub fn package(plugin: &str, out: &Path) -> PathBuf {
         release: false,
         out: Some(out.to_path_buf()),
         config: None,
-        target_dir: Some(target_dir(plugin)),
+        target_dir: Some(target.to_path_buf()),
     };
     // Tests run as processes of their own, several packaging the same plugin
     // at once: one build per folder at a time (cargo's own lock doesn't
     // cover the packing that reads its output).
-    let dir = target_dir(plugin);
-    std::fs::create_dir_all(&dir).unwrap();
-    let lock = std::fs::File::create(dir.join(".e2e-package.lock")).unwrap();
+    std::fs::create_dir_all(target).unwrap();
+    let lock = std::fs::File::create(target.join(".e2e-package.lock")).unwrap();
     lock.lock().unwrap();
     let path = flwrs_trellis::package::package(&options)
         .unwrap_or_else(|e| panic!("packaging {plugin}: {e}"))

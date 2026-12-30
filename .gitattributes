@@ -1,0 +1,2 @@
+# Compared byte for byte with what the operator prints (its test), on Windows too.
+deploy/helm/flwrs-operator/files/crds.yaml text eol=lf

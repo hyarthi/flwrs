@@ -206,7 +206,14 @@ async fn config() -> Result<Json<ConfigView>, ApiError> {
     let text = super::current_text().map_err(internal)?;
     let parsed = document::parse(&text).ok();
     let table: toml::Table = toml::from_str(&text).unwrap_or_default();
-    let env_key = std::env::var("FLWRS_SECRET_KEY").is_ok();
+    let from_env = |section: &str, key: &str| {
+        let name = match (section, key) {
+            ("http.auth", "secret_key") => "FLWRS_SECRET_KEY",
+            ("plugins", "admin_token") => crate::modules::plugin::config::ADMIN_TOKEN_ENV,
+            _ => return false,
+        };
+        std::env::var(name).is_ok()
+    };
     let views = sections()
         .iter()
         .map(|s| {
@@ -224,7 +231,7 @@ async fn config() -> Result<Json<ConfigView>, ApiError> {
                 for key in props.keys() {
                     let source = if set.contains(key) {
                         "file"
-                    } else if s.key == "http.auth" && key == "secret_key" && env_key {
+                    } else if from_env(s.key, key) {
                         "env"
                     } else {
                         "default"

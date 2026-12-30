@@ -1,0 +1,20 @@
+{{- $config := mustMergeOverwrite (include "flwrs.config" . | fromYaml) (deepCopy .Values.config) }}
+{{- if .Values.cluster.enabled }}
+{{- $main := dig "db" "main" "store" "" $config }}
+{{- if not $main }}{{ fail "cluster.enabled needs a shared database: config.stores.<name> and config.db.main.store" }}{{ end }}
+{{- if not (dig "stores" $main "backend" "" $config) }}{{ fail (printf "config.db.main.store names %q, which config.stores doesn't have" $main) }}{{ end }}
+{{- if not (dig "director" "queue_store" "" $config) }}{{ fail "cluster.enabled needs config.director.queue_store: a store every instance shares" }}{{ end }}
+{{- if not (dig "cluster" "files" "type" "" $config) }}{{ fail "cluster.enabled needs config.cluster.files: a file store every instance shares" }}{{ end }}
+{{- else if dig "cluster" "enabled" false $config }}
+{{- fail "set cluster.enabled, not config.cluster.enabled" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "flwrs.fullname" . }}
+  labels:
+    {{- include "flwrs.labels" . | nindent 4 }}
+data:
+  config.toml: |
+    # Made by Helm from the chart's values (config).
+    {{- include "flwrs.toml" (list "" $config) | trim | nindent 4 }}
