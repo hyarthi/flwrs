@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "dedupe",
   "name": "Dedupe",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "TRANSFORM",
   "description": "Drops repeats: an event whose key (a field, or the whole payload) was seen within a time window.",
   "executable": "bin/flwrs-dedupe",

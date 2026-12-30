@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "nats-request",
   "name": "NATS request",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "TRANSFORM",
   "description": "Sends a NATS request per event and emits the reply (its data and headers, optionally decoded by a format), keeping the event's chosen fields.",
   "executable": "bin/flwrs-nats-request",

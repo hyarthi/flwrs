@@ -338,7 +338,22 @@ fn is_http(endpoint: &Option<String>) -> bool {
 }
 
 fn config_error(e: object_store::Error) -> StorageError {
-    StorageError::refused(format!("location: {e}"))
+    StorageError::refused(format!("location: {}", with_causes(&e)))
+}
+
+/// An error with what caused it: an HTTP client that can't be made only says
+/// "builder error" itself (e.g. on a system without CA certificates).
+fn with_causes(e: &dyn std::error::Error) -> String {
+    let mut text = e.to_string();
+    let mut cause = e.source();
+    while let Some(e) = cause {
+        let message = e.to_string();
+        if !text.contains(&message) {
+            text = format!("{text}: {message}");
+        }
+        cause = e.source();
+    }
+    text
 }
 
 /// The process' environment, but for what isn't text.
@@ -1136,6 +1151,33 @@ mod tests {
             "s3://mem/bucket/base/dir".into(),
             true,
         )
+    }
+
+    #[test]
+    fn a_wrong_setting_names_its_cause() {
+        let cause = std::io::Error::other("no CA certificates");
+        let error = object_store::Error::Generic {
+            store: "S3",
+            source: Box::new(Hidden(cause)),
+        };
+        let text = config_error(error).to_string();
+        assert!(text.contains("builder error: no CA certificates"), "{text}");
+    }
+
+    /// An error that doesn't show its cause, as reqwest's.
+    #[derive(Debug)]
+    struct Hidden(std::io::Error);
+
+    impl std::fmt::Display for Hidden {
+        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("builder error")
+        }
+    }
+
+    impl std::error::Error for Hidden {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
     }
 
     #[tokio::test]

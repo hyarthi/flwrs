@@ -1,0 +1,60 @@
+# The project's site, https://hyarthi.github.io/flwrs: a start page and the
+# Helm chart repository, put together by ci/site.sh. Every deployment replaces
+# the whole site, so whatever changes a part of it calls this workflow, which
+# collects all of them; by hand on main for a change to the start page. It
+# takes the parts from where they're kept, never from the caller's commit.
+#
+# Needs Settings → Pages → Source "GitHub Actions", and an environment
+# `github-pages` that allows the branch main and tags v* (a release's charts
+# are published on its tag).
+name: Pages
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  site:
+    name: Site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: main }
+      - name: The published charts
+        id: charts
+        run: |
+          status=0
+          git ls-remote --exit-code origin refs/heads/gh-pages > /dev/null || status=$?
+          case $status in
+            0) echo "ref=gh-pages" >> "$GITHUB_OUTPUT" ;;
+            2) echo "::notice::no chart is published yet: the site goes out without them" ;;
+            *) exit "$status" ;;
+          esac
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.charts.outputs.ref
+        with: { ref: gh-pages, path: charts }
+      - name: Put together
+        env:
+          CHARTS: ${{ steps.charts.outputs.ref && 'charts' }}
+        run: ci/site.sh _site $CHARTS
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with: { path: _site }
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

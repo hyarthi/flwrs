@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "ws-sink",
   "name": "WebSocket sink",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SINK",
   "description": "Sends each event as a WebSocket message over a long-lived connection; acknowledged when written, or when the server replies.",
   "executable": "bin/flwrs-ws-sink",

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "accumulator",
   "name": "Accumulator",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "TRANSFORM",
   "description": "Aggregates events per key, over tumbling, hopping or session windows, with a Lua step and finish.",
   "executable": "bin/flwrs-accumulator",

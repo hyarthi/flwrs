@@ -27,7 +27,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const version = "0.0.1" // must match manifest.json
+const version = "0.1.0" // must match manifest.json
 
 // conn is one connection to the hub. Writes come from the reader loop and the
 // request goroutine, so they're serialized.

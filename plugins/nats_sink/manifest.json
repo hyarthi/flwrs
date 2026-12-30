@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "nats-sink",
   "name": "NATS sink",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SINK",
   "description": "Sends each event to NATS: core publishes, replies to requests and requests (acknowledged once answered), JetStream publishes (deduplicated by event id), KV writes and object store puts; data as bytes, text or encoded by a format.",
   "executable": "bin/flwrs-nats-sink",

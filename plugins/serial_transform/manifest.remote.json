@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "serial-transform-remote",
   "name": "Serial transform (remote)",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "TRANSFORM",
   "description": "A serial transform running on another machine (built with --features tls), connecting to this server's hub. Set the node's in and out schemas to what `flwrs-serial-transform in-schema` and `out-schema` print for its settings.",
   "launch": "remote",

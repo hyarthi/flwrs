@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "kafka-source",
   "name": "Kafka source",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SOURCE",
   "partitioning": "every_host",
   "description": "Turns Apache Kafka records into events: a consumer group, a share group (Kafka 4.2+) or assigned partitions; offsets committed once the hub has the events. Values as bytes or text, or decoded from JSON, Avro, Protobuf and more (also through a schema registry).",

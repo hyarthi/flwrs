@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "debug-sink",
   "name": "Debug",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SINK",
   "description": "Keeps every event it receives, so you can look through them, search them and watch them arrive.",
   "executable": "bin/flwrs-debug-sink",

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "file-sink",
   "name": "File sink",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SINK",
   "description": "Writes files at paths made from each event, locally or in S3, GCS or Azure: one per event, appended to, or batches of records as CSV, JSON, Parquet, Avro and more.",
   "executable": "bin/flwrs-file-sink",

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Tries the Helm chart on a throwaway Kubernetes cluster (kind).
+"""Tries the Helm chart, and the example without Helm, on a throwaway
+Kubernetes cluster (kind).
 
-    ci/chart.py <folder with the release artefacts> [single] [cluster]
+    ci/chart.py <folder with the release artefacts> [single] [cluster] [example]
 
 Needs kind, kubectl, helm, and docker or podman with the images image.sh made
 (flwrs:<version>-single and -cluster); the folder is for its plugin packages.
@@ -12,6 +13,8 @@ single: installed as it comes, tested, a plugin uploaded and a scene run; an
 upgrade keeps the key, and the scene survives its pod.
 cluster: three instances on a Postgres of its own; plugins uploaded once; a
 scene goes on elsewhere when its pod is deleted, and through a rolling upgrade.
+example: the same with deploy/kubernetes/ (kubectl apply -k), its placeholders
+filled in, on a Postgres and an S3 store (versitygw) of its own.
 """
 
 import base64
@@ -61,6 +64,34 @@ apiVersion: v1
 kind: PersistentVolumeClaim
 metadata: { name: shared }
 spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 1Gi } } }
+"""
+S3 = """
+apiVersion: v1
+kind: Service
+metadata: { name: s3 }
+spec: { selector: { app: s3 }, ports: [{ port: 7070 }] }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: s3 }
+spec:
+  selector: { matchLabels: { app: s3 } }
+  template:
+    metadata: { labels: { app: s3 } }
+    spec:
+      initContainers:   # a bucket is a folder
+        - name: bucket
+          image: docker.io/library/busybox:1.37
+          command: [mkdir, -p, /data/flwrs-files]
+          volumeMounts: [{ name: data, mountPath: /data }]
+      containers:
+        - name: s3
+          image: docker.io/versity/versitygw:v1.12.0
+          args: [--port, ":7070", posix, /data]
+          env: [{ name: ROOT_ACCESS_KEY, value: example }, { name: ROOT_SECRET_KEY, value: example-files-secret }]
+          readinessProbe: { tcpSocket: { port: 7070 }, periodSeconds: 1 }
+          volumeMounts: [{ name: data, mountPath: /data }]
+      volumes: [{ name: data, emptyDir: {} }]
 """
 
 
@@ -197,9 +228,54 @@ def single(image, packages):
     print("ok   one server", flush=True)
 
 
+def goes_on(api, name, packages, upgrade):
+    """The three instances of the StatefulSet `name`: a scene goes on elsewhere
+    when its pod is deleted, and through `upgrade`, which sets max_hops to 20."""
+
+    def alive():
+        found = api.call("GET", "/cluster/instances?alive=true")["instances"]
+        return sorted(i["id"] for i in found)
+
+    def host(scene):
+        status = api.call("GET", f"/scenes/by-id/{scene}/status")
+        return status["answered_by"] if status["state"] == "RUNNING" else None
+
+    everyone = [f"{name}-{n}" for n in range(3)]
+    api.until("three instances", lambda: alive() == everyone)
+    check_features(api, "cluster")
+    upload(api, packages)
+    scene, sink = scene_of(api)
+    flowing(api, scene, sink)
+    first = api.until("the scene's instance", lambda: host(scene))
+    # No room for its replacement at first: a pod back at once under the
+    # same name may keep its scene.
+    node = f"{NAME}-control-plane"
+    kubectl("cordon", node)
+    kubectl("delete", "pod", first, "--wait=true")
+    api.again()
+    second = api.until("the scene elsewhere", lambda: (h := host(scene)) and h != first and h, 120)
+    flowing(api, scene, sink)
+    kubectl("uncordon", node)
+    kubectl("rollout", "status", f"statefulset/{name}", "--timeout=180s")
+    # A rolling upgrade: every instance restarts, the scene goes on.
+    upgrade()
+    api.again()
+    api.until("three instances", lambda: alive() == everyone)
+    assert api.call("GET", "/server/info")["max_hops"] == 20
+    flowing(api, scene, sink)
+    return f"the scene went {first} → {second}"
+
+
+def databases(*manifests):
+    """An empty Postgres (and what else is named)."""
+    kubectl("delete", "deployment/postgres", "--ignore-not-found", "--wait=true")
+    kubectl("apply", "-f", "-", stdin="---".join([POSTGRES, *manifests]))
+    for name in ["postgres", *(["s3"] if manifests else [])]:
+        kubectl("rollout", "status", f"deployment/{name}", "--timeout=180s")
+
+
 def cluster(image, packages):
-    kubectl("apply", "-f", "-", stdin=POSTGRES)
-    kubectl("rollout", "status", "deployment/postgres", "--timeout=180s")
+    databases()
     config = {
         "stores": {"pg": {
             "backend": "postgres", "url": "postgres://flwrs@postgres:5432/flwrs", "tls": "disable",
@@ -225,53 +301,73 @@ def cluster(image, packages):
             f.flush()
             install("many", "-f", f.name)
 
-    apply()
-    helm("test", "many")
-    key, token = secret("many-flwrs", "secret-key"), secret("many-flwrs", "admin-token")
-    api = Forward("service/many-flwrs", key, token)
-
-    def alive():
-        found = api.call("GET", "/cluster/instances?alive=true")["instances"]
-        return sorted(i["id"] for i in found)
-
-    def host(scene):
-        status = api.call("GET", f"/scenes/by-id/{scene}/status")
-        return status["answered_by"] if status["state"] == "RUNNING" else None
-
-    try:
-        everyone = [f"many-flwrs-{n}" for n in range(3)]
-        api.until("three instances", lambda: alive() == everyone)
-        check_features(api, "cluster")
-        upload(api, packages)
-        scene, sink = scene_of(api)
-        flowing(api, scene, sink)
-        first = api.until("the scene's instance", lambda: host(scene))
-        # No room for its replacement at first: a pod back at once under the
-        # same name may keep its scene.
-        node = f"{NAME}-control-plane"
-        kubectl("cordon", node)
-        kubectl("delete", "pod", first, "--wait=true")
-        api.again()
-        second = api.until("the scene elsewhere", lambda: (h := host(scene)) and h != first and h, 120)
-        flowing(api, scene, sink)
-        kubectl("uncordon", node)
-        kubectl("rollout", "status", "statefulset/many-flwrs", "--timeout=180s")
-        # A rolling upgrade: every instance restarts, the scene goes on.
+    def upgrade():
         config["director"]["max_hops"] = 20
         apply()
-        api.again()
-        api.until("three instances", lambda: alive() == everyone)
-        assert api.call("GET", "/server/info")["max_hops"] == 20
-        flowing(api, scene, sink)
-        print(f"ok   a cluster (the scene went {first} → {second})", flush=True)
+
+    apply()
+    helm("test", "many")
+    api = Forward("service/many-flwrs", secret("many-flwrs", "secret-key"), secret("many-flwrs", "admin-token"))
+    try:
+        done = goes_on(api, "many-flwrs", packages, upgrade)
+        print(f"ok   a cluster ({done})", flush=True)
     finally:
         api.close()
     helm("uninstall", "many", "--wait")
 
 
+def example(image, packages):
+    databases(S3)
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = pathlib.Path(shutil.copytree(ROOT / "deploy/kubernetes", f"{tmp}/kubernetes"))
+
+        def fill(file, *changes):
+            """As its comments tell a user to. A pattern that's gone is an error."""
+            text = (folder / file).read_text()
+            for pattern, value in changes:
+                text, found = re.subn(pattern, lambda _: value, text, flags=re.M)
+                assert found == 1, f"{file}: {pattern} is there {found} times"
+            (folder / file).write_text(text)
+
+        def apply():
+            kubectl("apply", "-k", str(folder))
+            kubectl("rollout", "status", "statefulset/flwrs", "--timeout=120s")
+
+        def upgrade():
+            fill("config.toml", (r'^spool_dir = .*', 'spool_dir = "/data/scenes"\nmax_hops = 20'))
+            apply()
+
+        key, token = "example-secret-key", "example-admin-token"
+        fill(
+            "secret.yaml",
+            (r'^  secret-key: .*', f"  secret-key: {key}"),
+            (r'^  admin-token: .*', f"  admin-token: {token}"),
+            (r'^  cluster-secret: .*', "  cluster-secret: example-cluster-secret"),
+            (r'^  postgres-password: .*', "  postgres-password: flwrs"),
+            (r'^  files-secret: .*', "  files-secret: example-files-secret"),
+        )
+        fill(
+            "config.toml",
+            (r'^url = "postgres:.*', 'url = "postgres://flwrs@postgres:5432/flwrs"'),
+            (r'^tls = "verify_full".*', 'tls = "disable"'),
+            (r'^provider = "aws"', 'provider = "custom"\nendpoint = "http://s3:7070"\npath_style = true'),
+            (r'^region = .*', 'region = "us-east-1"'),
+            (r'^access_key_id = .*', 'access_key_id = "example"'),
+        )
+        fill("kustomization.yaml", (r'^    newName: .*', f"    newName: {image[0]}"), (r'^    newTag: .*', f"    newTag: {image[1]}-cluster"))
+        apply()
+        api = Forward("service/flwrs", key, token)
+        try:
+            done = goes_on(api, "flwrs", packages, upgrade)
+            print(f"ok   the example without Helm ({done})", flush=True)
+        finally:
+            api.close()
+        kubectl("delete", "-k", str(folder), "--wait=true")
+
+
 def main():
     dist = pathlib.Path(sys.argv[1])
-    what = sys.argv[2:] or ["single", "cluster"]
+    what = sys.argv[2:] or ["single", "cluster", "example"]
     [bundle] = dist.glob(f"flwrs-single-[0-9]*-linux-{ARCH}.tar.gz")
     version = re.fullmatch(r"flwrs-single-(.+)-linux-\w+?\.tar\.gz", bundle.name)[1].removesuffix("-linux")
     repository = "localhost/flwrs" if ENGINE == "podman" else "docker.io/library/flwrs"
@@ -281,9 +377,11 @@ def main():
     try:
         run("kind", "create", "cluster", "--name", NAME, "--wait", "180s")
         packages = packages_of(dist, "linux", ARCH, tmp)
+        cases = {"single": (single, "single"), "cluster": (cluster, "cluster"), "example": (example, "cluster")}
+        for flavour in sorted({cases[name][1] for name in what}):
+            load(f"{local}:{version}-{flavour}")
         for name in what:
-            load(f"{local}:{version}-{name}")
-            {"single": single, "cluster": cluster}[name]((repository, version), packages)
+            cases[name][0]((repository, version), packages)
     except Exception:
         for args in (["get", "pods,pvc,events", "-A"], ["describe", "pods"], ["logs", "-l", "app.kubernetes.io/name=flwrs", "--tail=60", "--prefix"]):
             shown = subprocess.run(["kubectl", "--context", CONTEXT, *args], capture_output=True, text=True)

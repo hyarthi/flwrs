@@ -64,7 +64,7 @@ Target: **2–3 scenes of 5–10 nodes (up to 30 nodes)**, running comfortably (
 | Architecture | 64-bit: x86_64 or aarch64 | Release builds are 64-bit only; 32-bit ARM has to be built from source and is untested. |
 | Memory | **256 MB** with the small-device settings below and scenes that use a handful of plugins; **512 MB** otherwise | flwrs ≈ 65–110 MB (above) + up to 6 MB per node that runs a plugin no other node runs + what the queues may hold (see below) + the OS (about 100–150 MB for a minimal Linux). |
 | Disk | about **300 MB** for the server and its plugins, plus free space for queues that spill to disk | The spill and durable queues refuse writes below `[director] spill_min_free_bytes` (1 GiB by default); lower it on small cards. |
-| OS | Linux (glibc 2.28+, or any with the static musl build), macOS on Apple silicon, Windows 10+ | See [`release/README.md`](../release/README.md) for each build's requirements. |
+| OS | Linux (glibc 2.28+, or any with the static musl build; with the system's CA certificates, usually the package `ca-certificates`, for object stores and other HTTPS), macOS on Apple silicon, Windows 10+ | See [`release/README.md`](../release/README.md) for each build's requirements. |
 
 What raises the cost per handover above these figures: Lua scripts in mappings or in script transforms (`script_transform`: about 4–5 ms per event on the Pi 3 in the [measured runs](../bench/results/pi3/20261205-112828-c67f4f1/report.md)), template rules, large payloads (the 4 KB events of `hub.l` cost about the same as 100 B, but megabyte payloads won't), and durable queues on slow storage. A node that emits more than it receives, such as a split, multiplies the handovers after it.
 

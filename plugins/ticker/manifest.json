@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "ticker",
   "name": "Ticker",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SOURCE",
   "description": "Emits a tick at an interval or on a cron schedule.",
   "executable": "bin/flwrs-ticker",

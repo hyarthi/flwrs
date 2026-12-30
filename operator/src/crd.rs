@@ -55,7 +55,7 @@ pub const GROUP: &str = "flwrs.hyarthi.github.io";
 )]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FlwrsClusterSpec {
-    /// The flwrs version to run, e.g. 0.0.1. Changing it upgrades the
+    /// The flwrs version to run, e.g. 0.1.0. Changing it upgrades the
     /// cluster, one instance at a time.
     pub version: String,
     /// The image, when it isn't docker.io/hyarthi/flwrs:<version>-cluster.

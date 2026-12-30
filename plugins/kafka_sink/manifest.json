@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "kafka-sink",
   "name": "Kafka sink",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SINK",
   "description": "Writes each event to Apache Kafka as a record (topic, key, partition, headers, timestamp), with the idempotent producer or in transactions, acknowledged once the brokers have it. Values as bytes or text, or encoded as JSON, Avro, Protobuf and more (also through a schema registry).",
   "executable": "bin/flwrs-kafka-sink",

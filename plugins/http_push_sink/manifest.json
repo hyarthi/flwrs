@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "http-push-sink",
   "name": "HTTP push sink",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SINK",
   "description": "An HTTP server broadcasting events to subscribers over Server-Sent Events and long polling, with replay.",
   "executable": "bin/flwrs-http-push-sink",

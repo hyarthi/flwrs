@@ -1,7 +1,8 @@
-# The Helm charts (flwrs, flwrs-operator), into the chart repository on GitHub Pages (the branch
-# gh-pages; Settings → Pages serves it). Runs once a release's images are on
-# Docker Hub, and by hand on main for a change to a chart alone. A published
-# version is never changed: raise `version` in its Chart.yaml.
+# The Helm charts (flwrs, flwrs-operator), into the chart repository (kept on
+# the branch gh-pages), then the site that serves it (pages.yml). Runs once a
+# release's images are on Docker Hub, and by hand on main for a change to a
+# chart alone. A published version is never changed: raise `version` in its
+# Chart.yaml.
 name: Publish chart
 on:
   workflow_call:
@@ -19,7 +20,7 @@ defaults:
 
 jobs:
   chart:
-    name: GitHub Pages
+    name: Chart repository
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -65,3 +66,12 @@ jobs:
           version() { sed -n 's/^version: *//p' "../deploy/helm/$1/Chart.yaml"; }
           git commit -qm "Charts: flwrs $(version flwrs), flwrs-operator $(version flwrs-operator)"
           git push origin gh-pages
+
+  # A push with the workflow's own token doesn't make GitHub deploy the site.
+  site:
+    needs: chart
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml

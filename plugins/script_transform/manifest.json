@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "script-transform",
   "name": "Script",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "TRANSFORM",
   "description": "Runs a Lua script on each event, with keyed state kept exactly once.",
   "executable": "bin/flwrs-script-transform",

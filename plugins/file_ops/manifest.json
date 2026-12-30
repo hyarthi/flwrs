@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "file-ops",
   "name": "File operations",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "TRANSFORM",
   "description": "Runs file operations per event: read, stat, list, write, delete, copy and move, on local files or an object store (S3, GCS, Azure), at paths made from the event.",
   "executable": "bin/flwrs-file-ops",

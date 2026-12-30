@@ -8,5 +8,5 @@ rm -rf gen dist && mkdir -p gen dist
 python3 -m grpc_tools.protoc -I ../../../plugin --python_out=gen \
   schema/payload.proto schema/protocol.proto
 chmod +x plugin.py
-zip -qr dist/http-sink-python-example-0.0.1.zip manifest.json plugin.py schema gen
-echo "dist/http-sink-python-example-0.0.1.zip"
+zip -qr dist/http-sink-python-example-0.1.0.zip manifest.json plugin.py schema gen
+echo "dist/http-sink-python-example-0.1.0.zip"

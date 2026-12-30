@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "http-source-server",
   "name": "HTTP source (server)",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SOURCE",
   "partitioning": "every_host",
   "description": "An HTTP server that turns requests into events, routed and validated by an OpenAPI 3.1 document. Server build: with Swagger UI (opt-in per node).",

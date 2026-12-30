@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "serial-sink",
   "name": "Serial sink",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SINK",
   "description": "Writes each event to a device on a serial port as a command: bytes or text as they come, or encoded by a packet schema (or a Lua script), and waits for the device's reply.",
   "executable": "bin/flwrs-serial-sink",

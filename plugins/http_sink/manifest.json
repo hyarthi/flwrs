@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "http-sink",
   "name": "HTTP sink",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SINK",
   "description": "Sends an HTTP request for each event.",
   "executable": "bin/flwrs-http-sink",

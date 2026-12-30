@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "serial-source-remote",
   "name": "Serial source (remote)",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SOURCE",
   "description": "A serial source running on another machine (built with --features tls), connecting to this server's hub. Set the node's out schema to what `flwrs-serial-source out-schema` prints for its settings.",
   "launch": "remote",
