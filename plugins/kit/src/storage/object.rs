@@ -492,6 +492,17 @@ fn open_azure_in(
             )
         })
     };
+    // Said outright: left to itself, the store prefers an identity it finds
+    // in the environment (a pod's) to a SAS token or a client secret.
+    let kind = match config.auth {
+        AzureAuth::Key => Some("access_key"),
+        AzureAuth::Sas => Some("sas_token"),
+        AzureAuth::ClientSecret => Some("client_secret"),
+        AzureAuth::Identity => None,
+    };
+    if let Some(kind) = kind {
+        b = b.with_config(AzureConfigKey::CredentialType, kind);
+    }
     b = match config.auth {
         AzureAuth::Key => b.with_access_key(secret()?),
         AzureAuth::Sas => {

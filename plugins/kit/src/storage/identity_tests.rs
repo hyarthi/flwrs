@@ -376,3 +376,86 @@ async fn azures_managed_identity() {
     let location = open_azure_in(&config, &Secrets::default(), env).unwrap();
     assert!(location.list("", true).await.unwrap().is_empty());
 }
+
+/// A node's or a resource's own secret is what signs in, also where the pod
+/// has an identity of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn azures_secrets_win_over_the_pods_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("token");
+    std::fs::write(&file, "the-pods-token").unwrap();
+    let env = || {
+        vars(&[
+            ("AZURE_CLIENT_ID", "pod"),
+            ("AZURE_TENANT_ID", "tenant"),
+            ("AZURE_FEDERATED_TOKEN_FILE", file.to_str().unwrap()),
+            ("AZURE_AUTHORITY_HOST", "http://127.0.0.1:9"),
+        ])
+    };
+    // Answers a request signed with a SAS token or an account key alone.
+    let answers = |sign: fn(&str, &HeaderMap) -> bool| {
+        serve(
+            Router::new().fallback(any(move |request: axum::extract::Request| async move {
+                let query = request.uri().query().unwrap_or_default();
+                if !sign(query, request.headers()) {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                "<EnumerationResults><Prefix/><Blobs></Blobs><NextMarker/></EnumerationResults>"
+                    .into_response()
+            })),
+        )
+    };
+    let sas = answers(|query, headers| {
+        query.contains("sig=mine") && !headers.contains_key(header::AUTHORIZATION)
+    })
+    .await;
+    let key = answers(|_, headers| {
+        headers[header::AUTHORIZATION]
+            .to_str()
+            .unwrap()
+            .starts_with("SharedKey acct:")
+    })
+    .await;
+    for (auth, secret, endpoint) in [
+        (AzureAuth::Sas, "sv=1&sig=mine", sas),
+        (AzureAuth::Key, "a2V5", key),
+    ] {
+        let config = AzureConfig {
+            auth,
+            ..azure(&endpoint)
+        };
+        let secrets = Secrets {
+            secret: Some(secret.into()),
+            ..Default::default()
+        };
+        let location = open_azure_in(&config, &secrets, env()).unwrap();
+        let listed = location.list("", true).await;
+        assert!(listed.unwrap().is_empty(), "{auth:?}");
+    }
+    // A client secret: an application's sign-in, not the pod's token.
+    let entra = serve(Router::new().route(
+        "/theirs/oauth2/v2.0/token",
+        post(|body: String| async move {
+            if !body.contains("client_id=app") || !body.contains("client_secret=mine") {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            r#"{"access_token": "application", "expires_in": 3600}"#.into_response()
+        }),
+    ))
+    .await;
+    let config = AzureConfig {
+        auth: AzureAuth::ClientSecret,
+        client_id: Some("app".into()),
+        tenant_id: Some("theirs".into()),
+        ..azure(&blobs("application").await)
+    };
+    let secrets = Secrets {
+        secret: Some("mine".into()),
+        ..Default::default()
+    };
+    let env = env()
+        .filter(|(k, _)| k != "AZURE_AUTHORITY_HOST")
+        .chain(vars(&[("AZURE_AUTHORITY_HOST", &entra)]));
+    let location = open_azure_in(&config, &secrets, env).unwrap();
+    assert!(location.list("", true).await.unwrap().is_empty());
+}
