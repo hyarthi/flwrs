@@ -51,44 +51,53 @@
             "type": {
               "const": "s3"
             },
+            "auth": {
+              "description": "key: the access key id and the secret access key (Secret); identity: the IAM role of the pod, task or machine the server runs on. Default: the key if one is set, else what the environment (AWS_*) or the machine has.",
+              "enum": [
+                "key",
+                "identity"
+              ],
+              "title": "Sign in with"
+            },
             "access_key_id": {
+              "description": "With the secret access key (Secret).",
               "title": "Access key id",
-              "type": "string",
-              "description": "With the secret access key (Secret). Without one, credentials come from the environment (AWS_*), the instance or the task role."
+              "type": "string"
             },
             "account_id": {
+              "description": "r2: the Cloudflare account.",
               "title": "Account id",
-              "type": "string",
-              "description": "r2: the Cloudflare account."
+              "type": "string"
             },
             "bucket": {
+              "minLength": 1,
               "title": "Bucket",
-              "type": "string",
-              "minLength": 1
+              "type": "string"
             },
             "conditional_writes": {
+              "description": "The service refuses to replace an object on request (If-None-Match). Default: on for aws, r2 and minio. Off: a write that mustn't replace looks first.",
               "title": "Conditional writes",
-              "type": "boolean",
-              "description": "The service refuses to replace an object on request (If-None-Match). Default: on for aws, r2 and minio. Off: a write that mustn't replace looks first."
+              "type": "boolean"
             },
             "endpoint": {
+              "description": "The service's URL, e.g. http://minio:9000 (overrides the provider's).",
               "title": "Endpoint",
-              "type": "string",
-              "description": "The service's URL, e.g. http://minio:9000 (overrides the provider's)."
+              "type": "string"
             },
             "path_style": {
+              "description": "endpoint/bucket/key rather than bucket.endpoint/key. Default: on for minio and custom.",
               "title": "Path-style URLs",
-              "type": "boolean",
-              "description": "endpoint/bucket/key rather than bucket.endpoint/key. Default: on for minio and custom."
+              "type": "boolean"
             },
             "prefix": {
-              "title": "Prefix",
-              "type": "string",
               "default": "",
-              "description": "Everything is below this key prefix (a \"folder\" of the bucket)."
+              "description": "Everything is below this key prefix (a \"folder\" of the bucket).",
+              "title": "Prefix",
+              "type": "string"
             },
             "provider": {
-              "title": "Provider",
+              "default": "aws",
+              "description": "Fills in the endpoint: aws (Amazon S3), r2 (Cloudflare: account_id), b2 (Backblaze), wasabi, spaces (DigitalOcean): region; minio, custom: endpoint.",
               "enum": [
                 "aws",
                 "r2",
@@ -98,13 +107,12 @@
                 "minio",
                 "custom"
               ],
-              "default": "aws",
-              "description": "Fills in the endpoint: aws (Amazon S3), r2 (Cloudflare: account_id), b2 (Backblaze), wasabi, spaces (DigitalOcean): region; minio, custom: endpoint."
+              "title": "Provider"
             },
             "region": {
+              "description": "Default: aws: the environment's (AWS_REGION), else us-east-1; r2: auto; others: us-east-1.",
               "title": "Region",
-              "type": "string",
-              "description": "Default: us-east-1 (r2: auto)."
+              "type": "string"
             }
           }
         },

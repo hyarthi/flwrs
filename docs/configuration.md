@@ -268,7 +268,7 @@ Where every instance keeps and finds the files uploaded to nodes and, unless `sh
 |---|---|---|
 | `type` | required | `local` (a folder every instance mounts: NFS, a cloud file share), `s3` (AWS and S3-compatible stores), `gcs`, `azure`. |
 | `root` | | `local`: the folder (relative to the server's working folder). `follow_links` (false): follow symlinks out of it. |
-| `bucket`, `prefix`, `provider`, `region`, `endpoint`, `account_id`, `path_style`, `access_key_id`, `conditional_writes` | | `s3`: as the file plugins' S3 location (`provider` aws / r2 / b2 / wasabi / spaces / minio / custom fills in the rest). |
+| `bucket`, `prefix`, `provider`, `region`, `endpoint`, `account_id`, `path_style`, `auth`, `access_key_id`, `conditional_writes` | | `s3`: as the file plugins' S3 location (`provider` aws / r2 / b2 / wasabi / spaces / minio / custom fills in the rest). `auth`: `key` (`access_key_id` and the secret) or `identity` ([the machine's IAM role](cluster.md#the-file-store-without-a-key)); unset: the key if there is one, else what the environment or the machine has. `region` on AWS: `AWS_REGION` unless set, else `us-east-1`. |
 | `bucket`, `prefix`, `endpoint` | | `gcs`: as the file plugins' GCS location. |
 | `account`, `container`, `prefix`, `endpoint`, `auth`, … | | `azure`: as the file plugins' Azure location. |
 | `secret` / `secret_file` | none | S3's secret access key, Azure's account key, SAS token or client secret (`secret_file`: read from a file, trimmed). One or the other. |

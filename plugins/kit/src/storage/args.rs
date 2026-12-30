@@ -174,11 +174,13 @@ fn s3_variant() -> Json {
                 "description": "Fills in the endpoint: aws (Amazon S3), r2 (Cloudflare: account_id), b2 (Backblaze), wasabi, spaces (DigitalOcean): region; minio, custom: endpoint." },
             "bucket": { "title": "Bucket", "type": "string", "minLength": 1 },
             "prefix": { "title": "Prefix", "type": "string", "default": "", "description": "Everything is below this key prefix (a \"folder\" of the bucket)." },
-            "region": { "title": "Region", "type": "string", "description": "Default: us-east-1 (r2: auto)." },
+            "region": { "title": "Region", "type": "string", "description": "Default: aws: the environment's (AWS_REGION), else us-east-1; r2: auto; others: us-east-1." },
             "endpoint": { "title": "Endpoint", "type": "string", "description": "The service's URL, e.g. http://minio:9000 (overrides the provider's)." },
             "account_id": { "title": "Account id", "type": "string", "description": "r2: the Cloudflare account." },
             "path_style": { "title": "Path-style URLs", "type": "boolean", "description": "endpoint/bucket/key rather than bucket.endpoint/key. Default: on for minio and custom." },
-            "access_key_id": { "title": "Access key id", "type": "string", "description": "With the secret access key (Secret). Without one, credentials come from the environment (AWS_*), the instance or the task role." },
+            "auth": { "title": "Sign in with", "enum": ["key", "identity"],
+                "description": "key: the access key id and the secret access key (Secret); identity: the IAM role of the pod, task or machine the server runs on. Default: the key if one is set, else what the environment (AWS_*) or the machine has." },
+            "access_key_id": { "title": "Access key id", "type": "string", "description": "With the secret access key (Secret)." },
             "conditional_writes": { "title": "Conditional writes", "type": "boolean",
                 "description": "The service refuses to replace an object on request (If-None-Match). Default: on for aws, r2 and minio. Off: a write that mustn't replace looks first." }
         }

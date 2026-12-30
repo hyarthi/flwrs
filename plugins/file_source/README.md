@@ -16,10 +16,10 @@ with the same settings around them (SFTP and FTP may follow).
 | Setting | |
 |---|---|
 | `location` | `{"type": "local", "root": "/data/in"}`: the folder (relative: in the node's folder, made if missing). `follow_links`: symbolic links are followed, also out of the folder (else they're left out). |
-| | `{"type": "s3", "bucket": "b", "prefix": "in"}`: S3 or an S3-compatible service (`provider`: `aws` (default), `r2` (`account_id`), `b2`, `wasabi`, `spaces` (`region`), `minio`, `custom` (`endpoint`); `region`, `endpoint`, `path_style`, `access_key_id`, `conditional_writes`). |
+| | `{"type": "s3", "bucket": "b", "prefix": "in"}`: S3 or an S3-compatible service (`provider`: `aws` (default), `r2` (`account_id`), `b2`, `wasabi`, `spaces` (`region`), `minio`, `custom` (`endpoint`); `region`, `endpoint`, `path_style`, `conditional_writes`; `auth`: `key` (`access_key_id` and the secret) or `identity`; unset: the key if there is one, else what the environment (`AWS_*`) or the machine has). |
 | | `{"type": "gcs", "bucket": "b", "prefix": "in"}`: Google Cloud Storage (`endpoint` for an emulator). |
 | | `{"type": "azure", "account": "a", "container": "c", "prefix": "in"}`: Azure Blob Storage (`auth`: `identity` (default), `key`, `sas`, `client_secret` with `client_id` and `tenant_id`; `endpoint`). |
-| `location_secret` | A secret, given to the plugin in an environment variable (never on its command line): S3's secret access key; Azure's account key, SAS token or client secret. Without one, S3 credentials come from the environment (`AWS_*`), the instance or the task role. |
+| `location_secret` | A secret, given to the plugin in an environment variable (never on its command line): S3's secret access key; Azure's account key, SAS token or client secret. Not needed with S3's `auth` `identity`: the IAM role of the pod, task or machine the server runs on. |
 | `location_credentials` | An uploaded GCS service account key (JSON). Without one: `GOOGLE_APPLICATION_CREDENTIALS`, or the instance's. |
 | `location_ca` | An uploaded PEM file: CAs an object store's certificate is checked with, besides the system's. |
 | `recursive` | Files in its subfolders too. |

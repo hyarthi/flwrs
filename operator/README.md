@@ -36,6 +36,8 @@ spec:
         secret_file: /etc/flwrs/secrets/files-secret
 ```
 
+Instead of a key, the file store can use the pods' cloud role: `auth: identity`, and a service account that has it in `spec.pod.serviceAccountName` ([how](../docs/cluster.md#the-file-store-without-a-key)).
+
 `config` takes every key of [the server's configuration](../docs/configuration.md) and is merged over what the operator sets; `null` takes a key away. It must name a shared database, a queue store and a file store. Ports, `cluster.enabled` and the instance ids are the operator's. The other fields are described in the resource itself: `kubectl explain flwrscluster.spec`.
 
 ## What it does with a cluster

@@ -69,5 +69,7 @@ type = "s3"
 provider = "aws"
 region = "eu-central-1"
 bucket = "flwrs-files"
+# The pod's IAM role instead (docs/cluster.md, "The file store without a key"):
+# auth = "identity" in place of the two lines below.
 access_key_id = "AKIA…"
 secret_file = "/etc/flwrs/secrets/files-secret"

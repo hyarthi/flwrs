@@ -44,6 +44,8 @@ config: {}
   #     bucket: flwrs-files
   #     access_key_id: AKIA…
   #     secret_file: /etc/flwrs/secrets/files-secret
+  #     # or the pod's cloud role, without a key: auth: identity
+  #     # (and the role in serviceAccount.annotations)
 
 # Every key of the Secret is a file in /etc/flwrs/secrets. Three have a meaning
 # of their own (a fourth, metrics-token, with metrics.enabled):

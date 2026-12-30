@@ -47,6 +47,7 @@ use super::manifest::{Fit, Manifest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -494,6 +495,7 @@ pub fn configure(inv: &Invocation) -> Result<Configured, Vec<String>> {
         dir.path(),
         &plan,
         &args,
+        &[],
         None,
     )
     .map_err(|failure| vec![failure.message()])?;
@@ -561,15 +563,27 @@ impl RunFailure {
 /// process it left behind may keep the pipe open.
 const STDERR_GRACE: Duration = Duration::from_millis(500);
 
-/// Runs the configurator in `dir` with a clean environment, until it exits,
-/// its time is up or `cancel` is set (then it's killed). Returns its status
-/// and the end of its stderr.
+/// Environment variables a pre-flight check gets besides the clean
+/// environment: how a pod, task or machine signs in to its cloud. The plugin
+/// runs with them too, so without them the check would refuse nodes that work.
+fn is_cloud_identity(name: &str) -> bool {
+    ["AWS_", "AZURE_", "GOOGLE_"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        || matches!(name, "IDENTITY_ENDPOINT" | "IDENTITY_HEADER")
+        || name.starts_with("GCE_METADATA_")
+}
+
+/// Runs the configurator in `dir` with a clean environment (and `inherited`),
+/// until it exits, its time is up or `cancel` is set (then it's killed).
+/// Returns its status and the end of its stderr.
 fn run_program(
     inv: &Invocation,
     executable: &str,
     dir: &Path,
     plan: &LaunchPlan,
     args: &[&str],
+    inherited: &[(OsString, OsString)],
     cancel: Option<&AtomicBool>,
 ) -> Result<(ExitStatus, String), RunFailure> {
     let executable = match inv.executable {
@@ -589,6 +603,7 @@ fn run_program(
         .args(args)
         .current_dir(dir)
         .env_clear()
+        .envs(inherited.iter().map(|(k, v)| (k, v)))
         .envs(plan.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .env("TMPDIR", dir)
         .env("TEMP", dir)
@@ -771,6 +786,19 @@ pub fn preflight_with(
     releasing: &[ReleasingNode],
     cancel: &AtomicBool,
 ) -> PreflightReport {
+    preflight_in(inv, releasing, cancel, std::env::vars_os())
+}
+
+/// [`preflight_with`] with `env` as the server's environment.
+fn preflight_in(
+    inv: &Invocation,
+    releasing: &[ReleasingNode],
+    cancel: &AtomicBool,
+    env: impl Iterator<Item = (OsString, OsString)>,
+) -> PreflightReport {
+    let inherited: Vec<_> = env
+        .filter(|(name, _)| name.to_str().is_some_and(is_cloud_identity))
+        .collect();
     let Some(configurator) = inv
         .manifest
         .configurator
@@ -843,6 +871,7 @@ pub fn preflight_with(
         dir.path(),
         &plan,
         &args,
+        &inherited,
         Some(cancel),
     ) {
         Ok(ran) => ran,
@@ -938,6 +967,7 @@ pub fn describe(inv: &Invocation) -> Result<Option<Map<String, Value>>, Vec<Stri
         dir.path(),
         &plan,
         &args,
+        &[],
         None,
     )
     .map_err(|f| vec![f.message()])?;
@@ -1419,6 +1449,15 @@ mod tests {
 
     /// Runs the fixture's script in pre-flight mode (declared in its manifest).
     fn preflight_of(script: &str, args: Value, timeout: Duration) -> PreflightReport {
+        preflight_of_in(script, args, timeout, &[])
+    }
+
+    fn preflight_of_in(
+        script: &str,
+        args: Value,
+        timeout: Duration,
+        env: &[(&str, &str)],
+    ) -> PreflightReport {
         let mut f = Fixture::new(script);
         f.manifest.configurator.as_mut().unwrap().preflight = true;
         let (spec, _) = LaunchSpec::new(&f.manifest, Some(&f.schema));
@@ -1426,7 +1465,7 @@ mod tests {
             timeout,
             ..Limits::default()
         };
-        preflight(&Invocation {
+        let inv = Invocation {
             package_dir: f.dir.path(),
             fit: Fit::Anywhere,
             executable: None,
@@ -1438,7 +1477,9 @@ mod tests {
             node_id: "n1",
             limits: &limits,
             machines: &[],
-        })
+        };
+        let env = env.iter().map(|(k, v)| (k.into(), v.into()));
+        preflight_in(&inv, &[], &AtomicBool::new(false), env)
     }
 
     const T: Duration = Duration::from_secs(5);
@@ -1461,6 +1502,30 @@ mod tests {
         assert!(report.problems[0].retryable);
         assert!(!report.problems[1].retryable);
         assert!(report.is_permanent());
+    }
+
+    /// As the plugin will: with the pod's or machine's cloud identity, and
+    /// nothing else of the server's environment.
+    #[test]
+    fn preflight_signs_in_as_the_plugin_will() {
+        let report = preflight_of_in(
+            r#"[ "$AWS_ROLE_ARN" = role ] && [ "$AZURE_CLIENT_ID" = app ] || exit 9
+               [ "$GOOGLE_APPLICATION_CREDENTIALS" = key.json ] || exit 8
+               [ -z "$FLWRS_SECRET_KEY$HOME$DATABASE_URL" ] || exit 7
+               [ "$TOKEN" = set ] || exit 6
+               echo '{}' > response.json"#,
+            json!({"spec": "x", "token": "set"}),
+            T,
+            &[
+                ("AWS_ROLE_ARN", "role"),
+                ("AZURE_CLIENT_ID", "app"),
+                ("GOOGLE_APPLICATION_CREDENTIALS", "key.json"),
+                ("FLWRS_SECRET_KEY", "x"),
+                ("HOME", "/root"),
+                ("DATABASE_URL", "x"),
+            ],
+        );
+        assert!(report.problems.is_empty(), "{report:?}");
     }
 
     #[test]
