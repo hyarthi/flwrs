@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "sql-sink",
   "name": "SQL writer",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SINK",
   "description": "Writes events to a SQL database (PostgreSQL): rows of a table inserted, upserted or deleted, or a statement per event, in batches of one transaction.",
   "executable": "bin/flwrs-sql-sink",

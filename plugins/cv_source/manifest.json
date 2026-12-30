@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "cv-source",
   "name": "Vision source",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SOURCE",
   "description": "Runs computer-vision models on a camera or video and emits what they see as events.",
   "executable": "bin/flwrs-cv-source",

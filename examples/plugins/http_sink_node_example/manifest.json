@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "http-sink-node-example",
   "name": "HTTP sink (Node.js / TypeScript example)",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SINK",
   "description": "Demo only: sends an HTTP request for each event.",
   "executable": "plugin.ts",

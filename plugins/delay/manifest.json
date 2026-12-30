@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "delay",
   "name": "Delay",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "TRANSFORM",
   "description": "Holds events back: a fixed delay, a rate limit, or a debounce (the last event of a burst, once it's quiet).",
   "executable": "bin/flwrs-delay",

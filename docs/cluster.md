@@ -460,8 +460,7 @@ plugin's own), tunnel sinks or location reservations: each is a check
 problem. Its sources without a key are a warning (their events stay on
 the instance that made them), and so is this: events in memory queues are
 lost when a host goes away. A drop at the receiving instance isn't
-reported to its error catch nodes, and rebalancing still moves a scene as
-a whole.
+reported to its error catch nodes.
 
 - **What an instance must have.** The assigner picks among live, active
   instances that can run every one of the scene's local nodes:

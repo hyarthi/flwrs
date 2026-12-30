@@ -2097,7 +2097,7 @@ spec:
                 type: object
               version:
                 description: |-
-                  The flwrs version to run, e.g. 0.0.1. Changing it upgrades the
+                  The flwrs version to run, e.g. 0.1.0. Changing it upgrades the
                   cluster, one instance at a time.
                 type: string
             required:

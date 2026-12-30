@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "join",
   "name": "Join",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "TRANSFORM",
   "description": "Collects events per group into one event with a list: by count, by a count field (e.g. a split's), or a timeout.",
   "executable": "bin/flwrs-join",

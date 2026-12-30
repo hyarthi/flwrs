@@ -15,7 +15,7 @@ kind: FlwrsCluster
 metadata:
   name: flwrs
 spec:
-  version: 0.0.1
+  version: 0.1.0
   instances: 3
   secretName: flwrs-passwords        # keys become files in /etc/flwrs/secrets
   config:                            # the server's config.toml

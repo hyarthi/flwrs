@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "sql-cdc",
   "name": "SQL changes",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SOURCE",
   "description": "Streams a PostgreSQL, MySQL or MariaDB database's changes (logical replication, the binary log): rows inserted, updated and deleted, and tables truncated, as events, each sent at least once.",
   "executable": "bin/flwrs-sql-cdc",

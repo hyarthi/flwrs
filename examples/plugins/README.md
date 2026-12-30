@@ -12,7 +12,7 @@
 Each `build.sh` writes a plugin package to `dist/`, ready to upload:
 
 ```sh
-curl -F file=@dist/http-sink-python-example-0.0.1.zip http://localhost:8080/api/plugins
+curl -F file=@dist/http-sink-python-example-0.1.0.zip http://localhost:8080/api/plugins
 ```
 
 At run time the server's host needs the language's runtime: `python3` with `protobuf` (`requirements.txt`), `node` or `java`. The Go package is a native binary for the machine it was built on.
@@ -30,6 +30,6 @@ At run time the server's host needs the language's runtime: `python3` with `prot
 - answers `Shutdown` with `Exit` once the request in hand is done, and exits; a `Shutdown` before `InitializeResponse` (a rejection) means exit with status 1, without reconnecting;
 - reconnects with the same `Initialize` if the connection drops (1 s, doubling up to 30 s).
 
-Each passes the conformance suite: `cargo trellis audit <folder>/dist/<id>-0.0.1.zip` from the repo root (Python needs `protobuf` on the `python3` it runs with).
+Each passes the conformance suite: `cargo trellis audit <folder>/dist/<id>-0.1.0.zip` from the repo root (Python needs `protobuf` on the `python3` it runs with).
 
 Left out on purpose: `CREDITS` (a sink produces nothing), `LogEvent`s (stdout and stderr already go to the server log), launch arguments, log levels, TLS, and a proper HTTP client configuration.

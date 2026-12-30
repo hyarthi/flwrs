@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "sql-transform",
   "name": "SQL query",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "TRANSFORM",
   "description": "Runs a SQL statement per event (PostgreSQL) with the event's fields as parameters, and adds the rows it returns: lookups, enrichment, writes that return rows.",
   "executable": "bin/flwrs-sql-transform",

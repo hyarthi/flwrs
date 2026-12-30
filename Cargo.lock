@@ -2424,7 +2424,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-accumulator"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-plugin",
@@ -2443,7 +2443,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-app"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -2508,7 +2508,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-codec"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "apache-avro",
  "axum 0.8.9",
@@ -2540,7 +2540,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-core"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -2579,7 +2579,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-crypto"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -2607,7 +2607,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-cv-source"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -2656,7 +2656,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-debug-sink"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-plugin",
@@ -2678,7 +2678,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-dedupe"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-accumulator",
@@ -2695,7 +2695,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-delay"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-accumulator",
@@ -2712,7 +2712,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-e2e"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "flwrs-core",
  "flwrs-trellis",
@@ -2727,7 +2727,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-file-ops"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-plugin",
@@ -2747,7 +2747,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-file-sink"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -2769,7 +2769,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-file-source"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-codec",
@@ -2794,7 +2794,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-http-push-sink"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "axum 0.8.9",
  "bytes",
@@ -2819,7 +2819,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-http-sink"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "bytes",
  "clap",
@@ -2834,7 +2834,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-http-source"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "axum 0.8.9",
  "bytes",
@@ -2865,7 +2865,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-join"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-accumulator",
@@ -2882,7 +2882,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-kafka-sink"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "bytes",
  "clap",
@@ -2902,7 +2902,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-kafka-source"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "bytes",
  "clap",
@@ -2924,7 +2924,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-kv"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-plugin",
@@ -2941,7 +2941,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-mqtt-sink"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-plugin",
@@ -2963,7 +2963,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-mqtt-source"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-plugin",
@@ -2985,7 +2985,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-nats-request"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-codec",
@@ -3004,7 +3004,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-nats-sink"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-codec",
@@ -3023,7 +3023,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-nats-source"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-codec",
@@ -3043,7 +3043,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-operator"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "axum 0.8.9",
@@ -3071,7 +3071,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-plugin"
-version = "0.0.17"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3103,7 +3103,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-plugin-kit"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -3162,7 +3162,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-script-transform"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-plugin",
@@ -3182,7 +3182,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-serial-sink"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-plugin",
@@ -3198,7 +3198,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-serial-source"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-plugin",
@@ -3214,7 +3214,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-serial-transform"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-plugin",
@@ -3230,7 +3230,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-split"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-accumulator",
@@ -3247,7 +3247,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-sql-cdc"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-plugin",
@@ -3267,7 +3267,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-sql-sink"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-plugin",
@@ -3285,7 +3285,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-sql-source"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "clap",
@@ -3306,7 +3306,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-sql-transform"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-plugin",
@@ -3323,7 +3323,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-ticker"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-plugin",
@@ -3341,7 +3341,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-trellis"
-version = "0.0.16"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3378,7 +3378,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-trigger"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-accumulator",
@@ -3395,7 +3395,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-types"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -3416,7 +3416,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-validate"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-plugin",
@@ -3434,7 +3434,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-ws-push-sink"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "axum 0.8.9",
  "bytes",
@@ -3457,7 +3457,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-ws-sink"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "flwrs-plugin",
@@ -3479,7 +3479,7 @@ dependencies = [
 
 [[package]]
 name = "flwrs-ws-source"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "axum 0.8.9",
  "clap",

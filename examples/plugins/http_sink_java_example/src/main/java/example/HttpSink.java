@@ -29,7 +29,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 public final class HttpSink {
-    static final String VERSION = "0.0.1"; // must match manifest.json
+    static final String VERSION = "0.1.0"; // must match manifest.json
     static final int FRAMING_VERSION = 2;
 
     static long delay = 1_000; // reconnect backoff: 1 s doubling to 30 s, reset once accepted

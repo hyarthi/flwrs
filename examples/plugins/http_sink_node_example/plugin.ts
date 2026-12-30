@@ -12,7 +12,7 @@ import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import protobuf from "protobufjs";
 
-const VERSION = "0.0.1"; // must match manifest.json
+const VERSION = "0.1.0"; // must match manifest.json
 const FRAMING_VERSION = 2;
 const PROTOCOL_VERSION = 2;
 const MAX_PACKET = 256 * 1024 * 1024;

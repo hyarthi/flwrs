@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "codec",
   "name": "Codec",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "TRANSFORM",
   "description": "Decodes documents (JSON, YAML, MessagePack, CSV, XML) into typed records, or encodes values into documents.",
   "executable": "bin/flwrs-codec",

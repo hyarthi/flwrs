@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "serial-source",
   "name": "Serial source",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SOURCE",
   "description": "Reads a serial port, cuts the stream into messages and sends them as bytes, or decoded into typed fields by a packet schema.",
   "executable": "bin/flwrs-serial-source",

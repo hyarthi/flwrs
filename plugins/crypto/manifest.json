@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "crypto",
   "name": "Crypto",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "TRANSFORM",
   "description": "Hashes, HMAC signatures (sign and verify webhooks), authenticated encryption, compression and byte encodings on payload fields.",
   "executable": "bin/flwrs-crypto",

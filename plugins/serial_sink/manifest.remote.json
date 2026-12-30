@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "serial-sink-remote",
   "name": "Serial sink (remote)",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SINK",
   "description": "A serial sink running on another machine (built with --features tls), connecting to this server's hub. Set the node's in schema to what `flwrs-serial-sink in-schema` prints for its settings.",
   "launch": "remote",

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "nats-source",
   "name": "NATS source",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SOURCE",
   "partitioning": "one_host",
   "description": "Turns NATS messages into events: core subjects (queue groups, requests' reply subjects), JetStream consumers (acknowledged once the hub has the events), KV bucket changes and object store objects; data as bytes, text or decoded by a format.",

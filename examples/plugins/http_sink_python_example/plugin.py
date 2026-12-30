@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.join(HERE, "gen"))
 from google.protobuf import json_format  # noqa: E402
 from schema import protocol_pb2 as pb  # noqa: E402
 
-VERSION = "0.0.1"  # must match manifest.json
+VERSION = "0.1.0"  # must match manifest.json
 FRAMING = 2  # framing version byte
 MAX_PACKET = 256 * 1024 * 1024
 MAX_HEADER = 4096

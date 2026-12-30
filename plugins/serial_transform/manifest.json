@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "serial-transform",
   "name": "Serial transform",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "TRANSFORM",
   "description": "Talks to a device on a serial port both ways: each event is a command (bytes or text, or encoded by a packet schema or a Lua script), the device's replies are the outputs, and messages nobody asked for become events of their own.",
   "executable": "bin/flwrs-serial-transform",

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "mqtt-source",
   "name": "MQTT source",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SOURCE",
   "partitioning": "every_host",
   "description": "Turns MQTT messages into events (MQTT 5 or 3.1.1), acknowledged to the broker once the hub has them.",

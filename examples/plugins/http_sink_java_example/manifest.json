@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "http-sink-java-example",
   "name": "HTTP sink (Java example)",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SINK",
   "description": "Demo only: sends an HTTP request for each event.",
   "executable": "bin/http-sink-java-example",

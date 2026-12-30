@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "validate",
   "name": "Validate",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "TRANSFORM",
   "description": "Checks events against a JSON Schema: refuses, drops or annotates the ones that fail.",
   "executable": "bin/flwrs-validate",

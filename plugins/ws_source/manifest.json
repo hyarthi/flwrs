@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "ws-source",
   "name": "WebSocket source",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SOURCE",
   "partitioning": "every_host",
   "description": "A WebSocket server that turns messages into events, typed by an AsyncAPI 3.x document.",

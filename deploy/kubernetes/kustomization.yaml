@@ -17,4 +17,4 @@ configMapGenerator:
 images:
   - name: flwrs
     newName: docker.io/hyarthi/flwrs
-    newTag: 0.0.1-cluster
+    newTag: 0.1.0-cluster

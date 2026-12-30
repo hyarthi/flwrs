@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "mqtt-sink",
   "name": "MQTT sink",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SINK",
   "description": "Publishes each event to an MQTT broker (MQTT 5 or 3.1.1), acknowledged once the broker has it.",
   "executable": "bin/flwrs-mqtt-sink",

@@ -10,5 +10,5 @@ rm -rf dist && mkdir -p dist/pkg/proto
 cp -R ../../../plugin/schema dist/pkg/proto/
 cp -R manifest.json package.json plugin.ts schema dist/pkg/
 chmod +x dist/pkg/plugin.ts
-(cd dist/pkg && npm install --omit=dev --no-fund --no-audit --no-package-lock && zip -qr ../http-sink-node-example-0.0.1.zip .)
-echo "dist/http-sink-node-example-0.0.1.zip"
+(cd dist/pkg && npm install --omit=dev --no-fund --no-audit --no-package-lock && zip -qr ../http-sink-node-example-0.1.0.zip .)
+echo "dist/http-sink-node-example-0.1.0.zip"

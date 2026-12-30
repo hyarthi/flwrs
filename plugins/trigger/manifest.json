@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "id": "trigger",
   "name": "Trigger",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "TRANSFORM",
   "description": "Acts on time: a watchdog that reports when events stop (and resume), or a trigger that sends an event now and again after a while.",
   "executable": "bin/flwrs-trigger",

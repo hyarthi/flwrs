@@ -1,17 +1,23 @@
 # flwrs
 
+[![CI](https://github.com/hyarthi/flwrs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hyarthi/flwrs/actions/workflows/ci.yml?query=branch%3Amain)
+[![Release](https://img.shields.io/github/v/release/hyarthi/flwrs?filter=v*&label=release)](https://github.com/hyarthi/flwrs/releases)
+[![Docker](https://img.shields.io/docker/v/hyarthi/flwrs?sort=semver&label=docker)](https://hub.docker.com/r/hyarthi/flwrs)
+[![flwrs-plugin](https://img.shields.io/crates/v/flwrs-plugin?label=flwrs-plugin)](https://crates.io/crates/flwrs-plugin)
+[![flwrs-trellis](https://img.shields.io/crates/v/flwrs-trellis?label=flwrs-trellis)](https://crates.io/crates/flwrs-trellis)
+
 <img src="flwrs-logo.svg" alt="flwrs logo" width="100" height="100">
 
 A lightweight framework and server for running pluggable dynamic workflows, inspired by [Node-RED](https://nodered.org/).
 
 With flwrs you build workflows (data flows) of any complexity from **pre-compiled plugins** and **configuration**, with little to no code. The same runtime is meant to run both in the data centre and at the edge, for anything from simple automation to complex pipelines, such as running ML/AI models as workflow steps.
 
-> **Status:** early development; expect breaking changes. What works today:
+> **Status:** 0.1.0 [released](https://github.com/hyarthi/flwrs/releases), the first official release. What's in it:
 >
 > - the server core, the [plugin protocol](docs/protocol.md) (version 2) with its Rust SDK ([`flwrs-plugin`](https://crates.io/crates/flwrs-plugin)) and a plugin developer toolkit ([`flwrs-trellis`](https://crates.io/crates/flwrs-trellis): package, audit, test, bench, and a benchmark suite for a server and its plugins on a machine; [results](#benchmarks) on a Raspberry Pi 3), and the plugin registry (package upload);
 > - a **web UI** served by the server: a visual scene editor (drafts with undo, review and submit; node settings generated from each plugin's schema; an edge mapping editor with a live test; groups with shared core budgets; a canvas for plugins whose settings are a graph, with live per-node stats and video), the live scenes list, plugin pages, an overview with live charts, and the server's own configuration; everything it does is also in the REST API;
 > - running scenes: the director launches and supervises plugins (local, or remote over TLS with tokens or client certificates), checks each node before it starts (pre-flight), routes events through bounded queues (credit-based flow control, at-least-once delivery with acks, optionally durable on disk), applies edge mappings (dot notation and Lua), and applies edits to a running scene as a diff, restarting only what changed;
-> - **clusters** for data centres ([docs/cluster.md](docs/cluster.md)): several servers on a shared Postgres or MySQL / MariaDB database, scenes placed on the instances that have what they need (plugin builds, devices, labels, accelerators) and moved when one dies, stops or is drained, durable queues taken over safely, remote plugins reaching any instance, any instance answering the API for the whole cluster, rolling upgrades, and a container image with Kubernetes and systemd examples ([`deploy/`](deploy/));
+> - **clusters** for data centres ([docs/cluster.md](docs/cluster.md)): several servers on a shared Postgres or MySQL / MariaDB database, scenes placed on the instances that have what they need (plugin builds, devices, labels, accelerators) and moved when one dies, stops or is drained, durable queues taken over safely, remote plugins reaching any instance, any instance answering the API for the whole cluster, rolling upgrades, container images, [Helm charts](deploy/helm/flwrs/README.md) and a [Kubernetes operator](operator/README.md), with plain Kubernetes and systemd examples ([`deploy/`](deploy/));
 > - scene export / import between servers, status endpoints, and telemetry export (OpenTelemetry, or local files);
 > - thirty-seven base plugins in Rust (HTTP, WebSocket and MQTT in and out, Kafka in and out, NATS in, out and as requests (core, JetStream, KV, object store), push to browsers, files in and out, locally or in object stores (S3, GCS, Azure: watched folders, files followed as they grow, records streamed, batches, resumable transfers, file operations per event), serial devices in, out and both ways by a packet schema, a ticker, Lua scripting, a key-value store (SQLite or Redis: lookups, counters, seen-before checks), SQL databases in, out and per event (PostgreSQL: queries on a schedule or on NOTIFY, new or changed rows, a change stream (logical replication), lookups, batched writes), data formats (CSV, XML, YAML, MessagePack, spreadsheets, Parquet, Avro, Protobuf, schema registries), JSON Schema validation, hashes, webhook signatures, encryption and compression, windowed aggregation, flow control presets, a debug sink with an event log) and a **vision source** (ML models on a camera, an IP camera over RTSP, a GStreamer pipeline or a video: detection, pose, hands and gestures, tracking, rules), plus minimal demo plugins in Python, Go, TypeScript and Java.
 >
@@ -23,7 +29,7 @@ With flwrs you build workflows (data flows) of any complexity from **pre-compile
 
 ## Quickstart (5 minutes)
 
-There are no release binaries yet, so this builds from source. You need Rust 1.95+, a C compiler, and Node.js 20.19+ with npm (for the web UI); see *Building* for details. The first builds take a few minutes (on an Apple M2, about 2 for the server and 3 for the two plugins, plus downloading the crates); everything after them takes seconds.
+This builds from source; ready-made builds for Linux, macOS and Windows, with or without the plugins, are on the [releases page](https://github.com/hyarthi/flwrs/releases). You need Rust 1.95+, a C compiler, and Node.js 20.19+ with npm (for the web UI); see *Building* for details. The first builds take a few minutes (on an Apple M2, about 2 for the server and 3 for the two plugins, plus downloading the crates); everything after them takes seconds.
 
 A tiny scene: a ticker sends an event every second, and an HTTP push sink serves them to anyone subscribed over Server-Sent Events.
 
@@ -164,7 +170,7 @@ A release build of the server, and a package of each plugin to install into it:
 
 ```sh
 cargo build --release -p flwrs-app                    # full flavour → target/release/flwrs-app (web UI embedded)
-cargo trellis package plugins/http_sink --out dist/   # release build of a plugin → dist/http-sink-0.0.1-<platform>.zip
+cargo trellis package plugins/http_sink --out dist/   # release build of a plugin → dist/http-sink-0.1.0-<platform>.zip
 ```
 
 `--target <triple>` cross-builds either (e.g. `aarch64-unknown-linux-gnu` for a Raspberry Pi), and `--flavor edge` packages a plugin's edge flavour where it has one. Then put the server binary next to a `config.toml` (below) and start it; install the packages from the web UI's Plugins page (with `[plugins] allow_upload = true`) or with `curl` (*Plugin packages*, below).
@@ -689,7 +695,7 @@ Plugins are installed into the server as **packages**: a ZIP with `manifest.json
   "manifest_version": 3,
   "id": "ticker",
   "name": "Ticker",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "SOURCE",
   "executable": "bin/flwrs-ticker",
   "launch_args_schema": "schema/launch_args.json",
@@ -713,8 +719,8 @@ The manifest names the plugin's type and version, its payload schemas (fixed, or
 | `DELETE /api/plugins/by-id/{id}` | Deregister and remove the files. Refused (409) while scene nodes use the plugin. |
 
 ```sh
-cargo trellis package plugins/http_sink                 # → target/plugins/http-sink-0.0.1-<platform>.zip
-curl -F file=@target/plugins/http-sink-0.0.1-macos-aarch64.zip http://localhost:8080/api/plugins
+cargo trellis package plugins/http_sink                 # → target/plugins/http-sink-0.1.0-<platform>.zip
+curl -F file=@target/plugins/http-sink-0.1.0-macos-aarch64.zip http://localhost:8080/api/plugins
 ```
 
 > **Security:** an uploaded plugin is code the server will run. Upload, upgrade and delete are **off by default** (`[plugins] allow_upload = true` turns them on). When they're on, callers need, on top of the API's own auth, the admin token in `X-Flwrs-Admin-Token: <[plugins] admin_token>`, or, if no token is configured, must connect from loopback. `config.dev.toml` enables uploads from loopback for development.
@@ -735,11 +741,11 @@ Plugins are packaged and run as described in the [plugin specification](docs/plu
 
 ## Roadmap
 
-flwrs is in early development. The main things still missing, roughly in order:
+What's next after 0.1.0, roughly in order:
 
-1. **More base plugins.** Common sources, transforms and sinks, so typical workflows need no custom plugin: still missing are files, databases and general ML inference as a transform, among others. What there is today is listed in [docs/plugins.md](docs/plugins.md).
+1. **More base plugins.** Common sources, transforms and sinks, so typical workflows need no custom plugin: still missing is general ML inference as a transform, among others. What there is today is listed in [docs/plugins.md](docs/plugins.md).
 2. **More storage back-ends.** The main database and node queues can live in SQLite, PostgreSQL or MySQL / MariaDB (see *Stores*); next are tools to move a server's data between stores.
-3. **Clusters, beyond placement.** Cluster mode is in ([docs/cluster.md](docs/cluster.md)): scenes spread across instances by what they need, failover, drains and rolling upgrades. A scene still runs whole on one instance and stays where it was placed; next are balancing load across instances and spreading a busy scene's work over several.
+3. **Clusters, beyond placement.** Cluster mode is in ([docs/cluster.md](docs/cluster.md)): scenes spread across instances by what they need and by load, busy scenes split over several instances, failover, drains and rolling upgrades. The operator installs plugins from packages in buckets; next are `https://` and OCI registries as sources, with checks of where a package comes from.
 4. **Profiling and optimisation.** Throughput, latency and memory are measured per plugin with `trellis bench` (each plugin's README has a *Footprint* section), and for the server with its plugins by the [benchmark suite](#benchmarks): so far on a Raspberry Pi 3; more machines (an Intel NUC, a laptop, a server) are next. Done so far: credit handed to a source's waiting senders in order, longest-waiting first (up to 1.7× for sources whose clients outrun their credit); per-connection buffer settings for the WebSocket plugins (~130 → ~11 KiB per push-sink client); a small HTTP/2 send buffer for the server plugins (1 000 HTTP/2 SSE subscribers: ~3.7× the throughput at a fifth of the memory); trellis's own timer lateness kept out of its latency numbers. Open: batching writes to many WebSocket clients, durable queues' fixed 5 ms batching window, keyed parallelism in the script transforms, TLS handshake cost when connections churn, and the HTTP and WebSocket sources' binary sizes (18–22 MB). See `ideas/` for the designs.
 5. **The web UI, beyond a single admin.** The UI itself is in: login with the secret key, the overview (live charts while it's open), the scenes list, the scene editor (canvas, drafts with undo and review, node settings with templates, the edge mapping editor with a live test, live flow and health on the canvas), node logs and stats, plugin pages and the remote plugin wizard, and the server's configuration with guarded restarts. Next: users in a database and single sign-on (OIDC), drafts per user (today one per scene), history beyond what an open page has seen (from the telemetry files), and settings that apply without a restart.
 

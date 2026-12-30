@@ -15,5 +15,5 @@ protoc -I ../../../plugin --go_out=pb --go_opt=paths=source_relative $M $PROTOS
 mv pb/schema/*.go pb/ && rmdir pb/schema
 go mod tidy
 go build -o bin/http-sink-go-example .
-zip -qr dist/http-sink-go-example-0.0.1.zip manifest.json bin schema
-echo "dist/http-sink-go-example-0.0.1.zip"
+zip -qr dist/http-sink-go-example-0.1.0.zip manifest.json bin schema
+echo "dist/http-sink-go-example-0.1.0.zip"
