@@ -41,12 +41,21 @@ spec:
             {{- with .Values.watchNamespace }}
             - { name: WATCH_NAMESPACE, value: {{ . | quote }} }
             {{- end }}
+            {{- with .Values.pluginSources }}
+            - { name: PLUGIN_SOURCES, value: {{ join "," . | quote }} }
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: { drop: [ALL] }
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+          # Plugin packages between their bucket and their cluster.
+          volumeMounts:
+            - { name: scratch, mountPath: /tmp }
+      volumes:
+        - name: scratch
+          emptyDir: { sizeLimit: {{ .Values.scratch.sizeLimit }} }
       {{- with .Values.priorityClassName }}
       priorityClassName: {{ . }}
       {{- end }}

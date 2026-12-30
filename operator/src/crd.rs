@@ -319,3 +319,168 @@ pub struct SceneStatus {
     pub scene_id: Option<String>,
     pub conditions: Vec<Condition>,
 }
+
+/// A plugin installed on a `FlwrsCluster` from a package in a bucket.
+#[allow(
+    clippy::duplicated_attributes,
+    reason = "each printcolumn has a type_ of its own"
+)]
+#[derive(CustomResource, Serialize, Deserialize, Clone, Debug, JsonSchema)]
+#[kube(
+    group = "flwrs.hyarthi.github.io",
+    version = "v1alpha1",
+    kind = "Plugin",
+    doc = "A plugin installed on a FlwrsCluster from a package in a bucket",
+    plural = "plugins",
+    namespaced,
+    status = "PluginStatus",
+    printcolumn(name = "Cluster", type_ = "string", json_path = ".spec.clusterName"),
+    printcolumn(name = "Version", type_ = "string", json_path = ".status.version"),
+    printcolumn(
+        name = "Ready",
+        type_ = "string",
+        json_path = ".status.conditions[?(@.type=='Ready')].status"
+    ),
+    printcolumn(
+        name = "Reason",
+        type_ = "string",
+        json_path = ".status.conditions[?(@.type=='Ready')].reason"
+    ),
+    printcolumn(
+        name = "Age",
+        type_ = "date",
+        json_path = ".metadata.creationTimestamp"
+    )
+)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginSpec {
+    /// The FlwrsCluster it's installed on, in this namespace. It can't be
+    /// changed.
+    #[schemars(extend("x-kubernetes-validations" = [
+        { "rule": "self == oldSelf", "message": "a plugin can't change its cluster" }
+    ]))]
+    pub cluster_name: String,
+    /// The plugin's id, as its package's manifest has it. Default: this
+    /// resource's name. It can't be changed.
+    pub id: Option<String>,
+    pub source: PluginSource,
+    /// The package's SHA-256 (hex): then nothing else is installed.
+    #[schemars(regex(pattern = "^[0-9a-f]{64}$"))]
+    pub sha256: Option<String>,
+    /// How often the package is looked at for a change: 5m, 1h30m; at least
+    /// 10s.
+    #[serde(default = "five_minutes")]
+    pub check_every: String,
+    /// What becomes of the plugin when this resource is deleted.
+    #[serde(default)]
+    pub deletion_policy: PluginDeletionPolicy,
+}
+
+fn five_minutes() -> String {
+    "5m".into()
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, JsonSchema)]
+pub enum PluginDeletionPolicy {
+    /// It's removed, once no scene uses it.
+    #[default]
+    Delete,
+    /// It stays installed.
+    Keep,
+}
+
+/// Where the package (a ZIP) is: one of the three. Without a Secret, the
+/// operator's own cloud identity reads it, which its settings must allow
+/// for the location.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(extend("x-kubernetes-validations" = [{
+    "rule": "[has(self.s3), has(self.gcs), has(self.azure)].filter(x, x).size() == 1",
+    "message": "one of s3, gcs and azure"
+}]))]
+pub struct PluginSource {
+    pub s3: Option<S3Source>,
+    pub gcs: Option<GcsSource>,
+    pub azure: Option<AzureSource>,
+    /// CA certificates (PEM) to trust besides the system's.
+    pub ca: Option<FileSource>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct S3Source {
+    pub bucket: String,
+    /// The package's key in the bucket: plugins/my-plugin.zip.
+    pub path: String,
+    #[serde(default)]
+    pub provider: S3Provider,
+    pub region: Option<String>,
+    /// The service's URL (minio, custom).
+    pub endpoint: Option<String>,
+    /// r2: the Cloudflare account.
+    pub account_id: Option<String>,
+    pub path_style: Option<bool>,
+    pub access_key_id: Option<String>,
+    pub secret_access_key_ref: Option<core::SecretKeySelector>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum S3Provider {
+    #[default]
+    Aws,
+    R2,
+    B2,
+    Wasabi,
+    Spaces,
+    Minio,
+    Custom,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GcsSource {
+    pub bucket: String,
+    /// The package's name in the bucket: plugins/my-plugin.zip.
+    pub path: String,
+    /// Another service URL.
+    pub endpoint: Option<String>,
+    /// A service account's JSON key.
+    pub credentials_ref: Option<core::SecretKeySelector>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AzureSource {
+    /// The storage account.
+    pub account: String,
+    pub container: String,
+    /// The package's name in the container: plugins/my-plugin.zip.
+    pub path: String,
+    /// Another service URL.
+    pub endpoint: Option<String>,
+    /// The storage account's key.
+    pub key_ref: Option<core::SecretKeySelector>,
+    pub sas_token_ref: Option<core::SecretKeySelector>,
+    /// An Entra ID application's secret, with clientId and tenantId.
+    pub client_secret_ref: Option<core::SecretKeySelector>,
+    pub client_id: Option<String>,
+    pub tenant_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, JsonSchema)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PluginStatus {
+    pub observed_generation: Option<i64>,
+    /// The plugin's id on the server, once it's installed.
+    pub plugin_id: Option<String>,
+    /// The version installed.
+    pub version: Option<String>,
+    /// Where it came from, and which content that was.
+    pub source: Option<String>,
+    pub source_etag: Option<String>,
+    pub source_sha256: Option<String>,
+    /// What the server calls the content it has.
+    pub installed_sha256: Option<String>,
+    pub conditions: Vec<Condition>,
+}

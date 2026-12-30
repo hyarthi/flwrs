@@ -3046,22 +3046,27 @@ name = "flwrs-operator"
 version = "0.0.1"
 dependencies = [
  "aws-lc-rs",
+ "axum 0.8.9",
  "clap",
  "flexi_logger",
+ "flwrs-plugin-kit",
  "futures-util",
  "hex",
  "k8s-openapi",
  "kube",
  "log",
+ "parking_lot 0.12.5",
  "reqwest",
  "rustls",
  "schemars",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "toml 1.2.0+spec-1.1.0",
  "yaml_serde",
+ "zip",
 ]
 
 [[package]]
@@ -7815,6 +7820,7 @@ dependencies = [
  "js-sys",
  "log",
  "mime",
+ "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "quinn",

@@ -4,7 +4,7 @@
 
 use crate::cluster::{namespaced, ready, watched};
 use crate::crd::{DeletionPolicy, FileSource, FlwrsCluster, GROUP, Scene, SceneStatus};
-use crate::objects;
+use crate::server::{Failure, Server, Servers, texts};
 use futures_util::StreamExt;
 use k8s_openapi::api::core::v1::{ConfigMap, Secret};
 use kube::api::{Patch, PatchParams};
@@ -19,8 +19,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// A cluster's API as pods reach it.
-pub const SERVER_URL: &str = "http://{name}.{namespace}.svc:8080";
 /// How often a scene that runs is looked at: Secrets, ConfigMaps and the
 /// server aren't watched.
 const RECHECK: Duration = Duration::from_secs(60);
@@ -37,30 +35,13 @@ pub enum Error {
     Server(#[from] Failure),
 }
 
-/// Why the server didn't do what it was asked.
-#[derive(thiserror::Error, Debug)]
-pub enum Failure {
-    #[error("the server doesn't answer: {0}")]
-    Unreachable(String),
-    #[error("{message}")]
-    Refused { status: u16, message: String },
-}
-
 struct Context {
     client: Client,
-    http: reqwest::Client,
-    server_url: String,
+    servers: Servers,
 }
 
 /// Runs until the process is told to stop. `namespace`: only there.
 pub async fn run(client: Client, namespace: Option<&str>, server_url: String) {
-    let http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        // Configurators may run in a request.
-        .timeout(Duration::from_secs(120))
-        .no_proxy()
-        .build()
-        .expect("an HTTP client");
     let controller = Controller::new(
         watched::<Scene>(&client, namespace),
         watcher::Config::default(),
@@ -68,8 +49,7 @@ pub async fn run(client: Client, namespace: Option<&str>, server_url: String) {
     let scenes = controller.store();
     let context = Context {
         client: client.clone(),
-        http,
-        server_url,
+        servers: Servers::new(client.clone(), server_url),
     };
     controller
         .watches(
@@ -173,7 +153,7 @@ async fn keep(scene: &Scene, context: &Context) -> Result<Action, Error> {
 }
 
 async fn apply(scene: &Scene, context: &Context) -> Result<Outcome, Error> {
-    let server = match Server::of(scene, context).await? {
+    let server = match OnServer::of(scene, context).await? {
         Ok(server) => server,
         Err(outcome) => return Ok(outcome),
     };
@@ -198,7 +178,7 @@ async fn apply(scene: &Scene, context: &Context) -> Result<Outcome, Error> {
 
 /// The scene goes, or is let go, before its resource does.
 async fn clean_up(scene: &Scene, context: &Context) -> Result<Action, Error> {
-    let server = match Server::of(scene, context).await? {
+    let server = match OnServer::of(scene, context).await? {
         Ok(server) => server,
         // Its cluster is gone, or never ran: so is the scene.
         Err(_) => return Ok(Action::await_change()),
@@ -362,97 +342,35 @@ fn set_at(config: &mut Value, pointer: &str, text: String) -> Result<(), String>
     Ok(())
 }
 
-/// The API of a scene's cluster, for the scene.
-struct Server {
-    http: reqwest::Client,
-    base: reqwest::Url,
-    key: String,
+/// A scene as its cluster's server knows it.
+struct OnServer {
+    server: Server,
     /// The operator's name for the scene there.
     manager: String,
 }
 
-impl Server {
-    /// `Err`: there's none to talk to, and why.
+impl OnServer {
+    /// `Err`: there's no server to talk to, and why.
     async fn of(scene: &Scene, context: &Context) -> Result<Result<Self, Outcome>, Error> {
-        let name = &scene.spec.cluster_name;
-        let namespace = scene.namespace().unwrap_or_default();
-        let clusters: Api<FlwrsCluster> = namespaced(scene, &context.client);
-        let Some(cluster) = clusters.get_opt(name).await? else {
-            return Ok(Err(Outcome::no(
-                "ClusterNotFound",
-                format!("there's no FlwrsCluster {name} in the namespace {namespace}"),
-            )));
-        };
-        let secrets: Api<Secret> = namespaced(scene, &context.client);
-        let keys = secrets.get_opt(&objects::keys_name(&cluster)).await?;
-        let key = keys
-            .and_then(|s| s.data?.remove("secret-key"))
-            .and_then(|k| String::from_utf8(k.0).ok());
-        let Some(key) = key else {
-            return Ok(Err(Outcome::no(
-                "ClusterUnavailable",
-                format!("the FlwrsCluster {name} isn't set up yet"),
-            )));
-        };
-        let url = context
-            .server_url
-            .replace("{name}", name)
-            .replace("{namespace}", &namespace);
-        let base = match reqwest::Url::parse(&url) {
-            Ok(base) if !base.cannot_be_a_base() => base,
-            _ => {
-                return Ok(Err(Outcome::no(
-                    "ClusterUnavailable",
-                    format!("{url:?} is no server URL"),
-                )));
-            }
-        };
-        Ok(Ok(Self {
-            http: context.http.clone(),
-            base,
-            key,
-            manager: format!("kubernetes:{}", path(scene)),
-        }))
+        let server = context.servers.of(scene, &scene.spec.cluster_name).await?;
+        Ok(match server {
+            Ok(server) => Ok(Self {
+                server,
+                manager: format!("kubernetes:{}", path(scene)),
+            }),
+            Err((reason, message)) => Err(Outcome::no(reason, message)),
+        })
     }
 
+    /// Calls `/api/scenes/<path>`.
     async fn call(
         &self,
         method: Method,
         path: &[&str],
         fill: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
     ) -> Result<Value, Failure> {
-        let mut url = self.base.clone();
-        url.path_segments_mut()
-            .expect("checked: a base URL")
-            .pop_if_empty()
-            .extend(["api", "scenes"])
-            .extend(path);
-        let request = self.http.request(method, url).bearer_auth(&self.key);
-        let unreachable = |e: reqwest::Error| {
-            let e = e.without_url();
-            let cause = std::error::Error::source(&e).map(|c| format!(": {c}"));
-            Failure::Unreachable(format!("{e}{}", cause.unwrap_or_default()))
-        };
-        let response = fill(request).send().await.map_err(unreachable)?;
-        let status = response.status();
-        let bytes = response.bytes().await.map_err(unreachable)?;
-        let answer: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        if status.is_success() {
-            return Ok(answer);
-        }
-        let error = answer["error"].as_str().unwrap_or("no reason given");
-        let details = texts(&answer["details"]);
-        // Instances starting or stopping, and proxies.
-        if matches!(status.as_u16(), 502..=504) {
-            return Err(Failure::Unreachable(format!("{status}: {error}")));
-        }
-        Err(Failure::Refused {
-            status: status.as_u16(),
-            message: match details.is_empty() {
-                true => format!("{error} ({status})"),
-                false => format!("{error}: {}", details.join("; ")),
-            },
-        })
+        let path = [&["scenes"], path].concat();
+        self.server.call(method, &path, fill).await
     }
 
     async fn put(&self, body: &Value, files: &[File]) -> Result<Outcome, Failure> {
@@ -532,11 +450,6 @@ impl Server {
             Err(e) => Err(e),
         }
     }
-}
-
-fn texts(list: &Value) -> Vec<String> {
-    let items = list.as_array().into_iter().flatten();
-    items.filter_map(|v| v.as_str().map(String::from)).collect()
 }
 
 /// How an enabled scene stands, from the server's status of it.

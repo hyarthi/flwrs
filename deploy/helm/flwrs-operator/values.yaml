@@ -11,21 +11,32 @@ imagePullSecrets: []
 # ClusterRole). Empty: every namespace's.
 watchNamespace: ""
 
-# The resource definitions (FlwrsCluster, Scene), upgraded with the chart and
-# kept when it's uninstalled: deleting them would delete every cluster and
-# scene. false: they're installed some other way.
+# The resource definitions (FlwrsCluster, Scene, Plugin), upgraded with the
+# chart and kept when it's uninstalled: deleting them would delete every
+# cluster, scene and plugin. false: they're installed some other way.
 crds:
   install: true
 
 # error, warn, info, debug or trace.
 logLevel: info
 
+# Where Plugin resources may be read from with the operator's own cloud
+# identity (serviceAccount.annotations give it one): s3://bucket/prefix,
+# gcs://bucket/prefix, azure://account/container/prefix. Whoever may make a
+# Plugin anywhere the operator watches can have any package there installed.
+# Empty: every Plugin names a Secret with a key.
+pluginSources: []
+
+# Room for plugin packages on their way from a bucket to a cluster: two at once.
+scratch:
+  sizeLimit: 2Gi
+
 serviceAccount:
   create: true
   # Default: the release's name.
   name: ""
   annotations: {}
-# Its rights: what it does with clusters and scenes, no more. false: they're
+# Its rights: what it does with clusters, scenes and plugins, no more. false: they're
 # given some other way.
 rbac:
   create: true

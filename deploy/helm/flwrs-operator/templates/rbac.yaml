@@ -13,12 +13,12 @@ rules:
   - apiGroups: [flwrs.hyarthi.github.io]
     resources: [flwrsclusters]
     verbs: [get, list, watch]
-  # patch: a scene's finalizer.
+  # patch: their finalizers.
   - apiGroups: [flwrs.hyarthi.github.io]
-    resources: [scenes]
+    resources: [scenes, plugins]
     verbs: [get, list, watch, patch]
   - apiGroups: [flwrs.hyarthi.github.io]
-    resources: [flwrsclusters/status, scenes/status]
+    resources: [flwrsclusters/status, scenes/status, plugins/status]
     verbs: [patch]
   # To own the objects below, where Kubernetes checks that (OpenShift).
   - apiGroups: [flwrs.hyarthi.github.io]
@@ -30,7 +30,7 @@ rules:
   - apiGroups: [policy]
     resources: [poddisruptionbudgets]
     verbs: [get, list, watch, create, patch]
-  # Secrets: the keys it makes up, and those clusters and scenes name.
+  # Secrets: the keys it makes up, and those clusters, scenes and plugins name.
   - apiGroups: [""]
     resources: [configmaps, secrets]
     verbs: [get, list, watch, create, patch]

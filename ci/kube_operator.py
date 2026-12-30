@@ -14,11 +14,14 @@ and runs a scene; an upgrade to the next version, a changed config and a
 scale-down roll through while the scene goes on; what isn't the operator's is
 left alone; deleted, everything but the volumes goes. A Scene waits for its
 cluster, its plugins and its Secret, runs, follows its changes, can't be changed
-by others, and goes with its resource. An upgrade of the chart upgrades the
+by others, and goes with its resource. A Plugin waits for its cluster and its
+package in a bucket (versitygw), follows the package under running scenes, and
+goes once none uses it. An upgrade of the chart upgrades the
 resource definitions; uninstalled, it leaves them, and can be installed again,
 for one namespace too.
 """
 
+import hashlib
 import json
 import os
 import pathlib
@@ -28,21 +31,49 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "release"))
 from smoke import free_port  # noqa: E402
 
 from chart import (
-    ARCH, ENGINE, NAME, POSTGRES, ROOT, Forward, flowing, helm, kubectl, load, packages_of, run, scene_of, secret, upload,
+    ARCH, CONTEXT, ENGINE, NAME, POSTGRES, ROOT, Forward, flowing, helm, kubectl, load, packages_of, run, scene_of, secret, upload,
 )
 
 CLUSTER = "flwrscluster/demo"
-DEFINITIONS = ("crd/flwrsclusters.flwrs.hyarthi.github.io", "crd/scenes.flwrs.hyarthi.github.io")
+DEFINITIONS = tuple(f"crd/{k}.flwrs.hyarthi.github.io" for k in ("flwrsclusters", "scenes", "plugins"))
 OPERATOR = "flwrs-operator"  # its release, namespace and Deployment
+S3_KEY, S3_SECRET = "flwrs", "flwrs-secret"
+S3 = f"""
+apiVersion: v1
+kind: Service
+metadata: {{ name: s3 }}
+spec: {{ selector: {{ app: s3 }}, ports: [{{ port: 7070 }}] }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {{ name: s3 }}
+spec:
+  selector: {{ matchLabels: {{ app: s3 }} }}
+  template:
+    metadata: {{ labels: {{ app: s3 }} }}
+    spec:
+      containers:
+        - name: s3
+          image: docker.io/versity/versitygw:v1.12.0
+          args: [--port, ":7070", posix, /data]
+          env: [{{ name: ROOT_ACCESS_KEY, value: {S3_KEY} }}, {{ name: ROOT_SECRET_KEY, value: {S3_SECRET} }}]
+          readinessProbe: {{ tcpSocket: {{ port: 7070 }}, periodSeconds: 1 }}
+          volumeMounts: [{{ name: data, mountPath: /data }}]
+      volumes: [{{ name: data, emptyDir: {{}} }}]
+"""
 
 
 class Installed:
     """The operator in the cluster, by its chart: an older one at first."""
+
+    def bucket_at(self, port):
+        return "http://s3.default.svc:7070"  # the operator has a namespace of its own
 
     def __init__(self, repository, version, tmp):
         self.values = ["--set", f"image.repository={repository},image.tag={version}"]
@@ -50,10 +81,10 @@ class Installed:
         shutil.copytree(ROOT / "deploy/helm/flwrs-operator", old)
         definitions = old / "files/crds.yaml"
         text = definitions.read_text()
-        assert text.count("name: Reason\n") == 2
+        assert text.count("name: Reason\n") == 3
         definitions.write_text(text.replace("name: Reason\n", "name: Why\n"))
         self.install(old)
-        assert self.columns() == ["Why", "Why"]
+        assert self.columns() == ["Why"] * 3
 
     def install(self, chart, *more):
         helm("upgrade", "--install", OPERATOR, str(chart), "-n", OPERATOR, "--create-namespace", "--wait", "--timeout", "3m", *self.values, *more)
@@ -65,7 +96,7 @@ class Installed:
 
     def upgrade(self):
         self.install(ROOT / "deploy/helm/flwrs-operator", "--set", "logLevel=debug")
-        assert self.columns() == ["Reason", "Reason"], "the definitions weren't upgraded"
+        assert self.columns() == ["Reason"] * 3, "the definitions weren't upgraded"
 
     def assert_well(self):
         restarts = kubectl("get", "pods", "-n", OPERATOR, "-o", "jsonpath={.items[*].status.containerStatuses[*].restartCount}")
@@ -97,6 +128,9 @@ class Installed:
 
 class Here:
     """The operator as a program on this machine."""
+
+    def bucket_at(self, port):
+        return f"http://127.0.0.1:{port}"
 
     def __init__(self, program, port, tmp):
         self.file = tmp / "operator.log"
@@ -139,7 +173,7 @@ def main():
         run("kind", "create", "cluster", "--name", NAME, "--wait", "180s")
         for image in [f"{local}{new}", old or f"{local}flwrs:before", *([] if program else [f"{local}flwrs-operator:{version}"])]:
             load(image)
-        kubectl("apply", "-f", "-", stdin=POSTGRES)
+        kubectl("apply", "-f", "-", stdin=POSTGRES + "---" + S3)
         kubectl("create", "secret", "generic", "demo-files", "--from-literal=postgres-password=flwrs")
         operator = Here(program, port, tmp) if program else Installed(f"{seen}flwrs-operator", version, tmp)
         check(version, f"{seen}{new}", old or f"{seen}flwrs:before", packages_of(dist, "linux", ARCH, tmp), port, operator)
@@ -152,7 +186,7 @@ def main():
     except BaseException:
         if operator:
             print("---- operator\n" + operator.log()[-5000:], flush=True)
-        for args in (["get", "flwrsclusters,scenes.flwrs.hyarthi.github.io,statefulsets,pods,services", "-A", "-o", "wide"], ["get", CLUSTER, "-o", "jsonpath={.status}"], ["logs", "-l", "app.kubernetes.io/name=flwrs", "--tail=25", "--prefix"]):
+        for args in (["get", "flwrsclusters,scenes.flwrs.hyarthi.github.io,plugins.flwrs.hyarthi.github.io,statefulsets,pods,services", "-A", "-o", "wide"], ["get", CLUSTER, "-o", "jsonpath={.status}"], ["logs", "-l", "app.kubernetes.io/name=flwrs", "--tail=25", "--prefix"]):
             shown = subprocess.run(["kubectl", *args], capture_output=True, text=True)
             print(f"---- {' '.join(args)}\n{shown.stdout[-4000:]}{shown.stderr[-500:]}", flush=True)
         raise
@@ -203,6 +237,10 @@ def check(version, image, old_image, packages, port, operator):
     declared = DeclaredScene()
     declared.apply()
     declared.until("ClusterNotFound")
+    ticker, sink_package = packages
+    plugin = DeclaredPlugin(ticker, operator)
+    plugin.apply()
+    plugin.until("ClusterNotFound")
 
     # No main database named.
     apply()
@@ -216,7 +254,8 @@ def check(version, image, old_image, packages, port, operator):
     api = Forward("service/demo", key, token, port)
     try:
         api.until("the API", lambda: api.call("GET", "/health/ready"))
-        upload(api, packages)
+        upload(api, [sink_package])
+        plugin.install(api)
         scene, sink = scene_of(api)
         flowing(api, scene, sink)
 
@@ -237,6 +276,8 @@ def check(version, image, old_image, packages, port, operator):
         assert running == {"demo-0", "demo-1", "demo-2"}, running
         flowing(api, scene, sink)
         declared.check(api)
+        plugin.follow(api)
+        flowing(api, scene, sink)
 
         operator.upgrade()
 
@@ -257,7 +298,9 @@ def check(version, image, old_image, packages, port, operator):
         api.again()
         api.until("two instances", lambda: api.call("GET", "/cluster/instances?alive=true")["total"] == 2)
         flowing(api, scene, sink)
+        plugin.go(api)
     finally:
+        plugin.close()
         api.close()
 
     # A Service of somebody else's with the name the hub's would have.
@@ -276,10 +319,119 @@ def check(version, image, old_image, packages, port, operator):
     assert "data-demo-0" in kubectl("get", "pvc", "-o", "name"), "the volumes went too"
 
 
-class DeclaredScene:
+class Declared:
+    """A resource of the operator's."""
+
+    def apply(self, name=None):
+        kubectl("apply", "-f", "-", stdin=json.dumps({
+            "apiVersion": "flwrs.hyarthi.github.io/v1alpha1", "kind": self.KIND.split(".")[0].capitalize(),
+            "metadata": {"name": name or self.NAME}, "spec": self.spec,
+        }))
+
+    def status(self, name=None):
+        return json.loads(kubectl("get", f"{self.KIND}/{name or self.NAME}", "-o", "jsonpath={.status}"))
+
+    def until(self, reason, name=None):
+        at = f"{self.KIND}/{name or self.NAME}"
+        generation = kubectl("get", at, "-o", "jsonpath={.metadata.generation}")
+        for path in (f"{{.status.observedGeneration}}={generation}", f"{{.status.conditions[0].reason}}={reason}"):
+            kubectl("wait", f"--for=jsonpath={path}", at, "--timeout=120s")
+        return self.status(name)
+
+
+class DeclaredPlugin(Declared):
+    """A Plugin resource: the ticker, from a bucket."""
+
+    KIND, NAME = "plugin.flwrs.hyarthi.github.io", "ticker"
+
+    def __init__(self, package, operator):
+        self.package, self.port, self.forward = package, free_port(), None
+        self.spec = {
+            "clusterName": "demo", "checkEvery": "10s",
+            "source": {"s3": {
+                "bucket": "packages", "path": "plugins/ticker.zip", "provider": "custom", "endpoint": operator.bucket_at(self.port),
+                "accessKeyId": S3_KEY, "secretAccessKeyRef": {"name": "bucket", "key": "secret"},
+            }},
+        }
+
+    def curl(self, *args):
+        for _ in range(60):
+            if self.forward is None or self.forward.poll() is not None:
+                self.forward = subprocess.Popen(
+                    ["kubectl", "--context", CONTEXT, "port-forward", "service/s3", f"{self.port}:7070"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            url = f"http://127.0.0.1:{self.port}/packages"
+            done = subprocess.run(
+                ["curl", "-sS", "--fail-with-body", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", f"{S3_KEY}:{S3_SECRET}", *args[:-1], url + args[-1]],
+                capture_output=True, text=True,
+            )
+            if done.returncode == 0:
+                return
+            time.sleep(1)
+        raise RuntimeError(f"the bucket: {done.stdout} {done.stderr}")
+
+    def close(self):
+        if self.forward:
+            self.forward.kill()
+            self.forward.wait()
+
+    def put(self, package):
+        self.curl("-T", str(package), "/plugins/ticker.zip")
+
+    def install(self, api):
+        self.until("InvalidSpec")  # its Secret isn't there
+        kubectl("create", "secret", "generic", "bucket", f"--from-literal=secret={S3_SECRET}")
+        self.curl("-X", "PUT", "")
+        self.until("SourceMissing")
+        self.put(self.package)
+        version = self.until("Installed")["version"]
+        assert api.call("GET", "/plugins/by-id/ticker")["version"] == version
+
+        # Without a Secret, and nothing said of where that's fine.
+        kubectl("apply", "-f", "-", stdin=json.dumps({
+            "apiVersion": "flwrs.hyarthi.github.io/v1alpha1", "kind": "Plugin", "metadata": {"name": "nobodys"},
+            "spec": {"clusterName": "demo", "source": {"s3": {"bucket": "packages", "path": "x.zip"}}},
+        }))
+        self.until("SourceNotAllowed", "nobodys")
+        kubectl("delete", f"{self.KIND}/nobodys", "--timeout=60s")
+
+    def follow(self, api):
+        """Another package in its place, under running scenes. Its version stays: the program has to say the same."""
+        newer = self.package.with_name("newer.zip")
+        with zipfile.ZipFile(self.package) as old, zipfile.ZipFile(newer, "w", zipfile.ZIP_DEFLATED) as new:
+            for entry in old.infolist():
+                data = old.read(entry)
+                if entry.filename == "manifest.json":
+                    data = json.dumps(json.loads(data) | {"x-rebuilt": True})
+                new.writestr(entry, data)
+        self.put(newer)
+        sha256 = hashlib.sha256(newer.read_bytes()).hexdigest()
+        kubectl("wait", f"--for=jsonpath={{.status.sourceSha256}}={sha256}", f"{self.KIND}/ticker", "--timeout=120s")
+
+        def installed():
+            return api.call("GET", "/plugins/by-id/ticker")["archive_sha256"]
+
+        assert installed() == sha256
+        self.curl("-X", "DELETE", "/plugins/ticker.zip")
+        self.until("SourceMissing")
+        assert installed() == sha256, "the plugin went with its package"
+
+    def go(self, api):
+        kubectl("delete", f"{self.KIND}/ticker", "--wait=false")
+        kubectl("wait", "--for=jsonpath={.status.conditions[0].reason}=InUse", f"{self.KIND}/ticker", "--timeout=60s")
+        for left in api.call("GET", "/scenes")["scenes"]:
+            if left["enabled"]:
+                api.call("POST", f"/scenes/by-id/{left['id']}/disable")
+            api.call("DELETE", f"/scenes/by-id/{left['id']}")
+        kubectl("wait", "--for=delete", f"{self.KIND}/ticker", "--timeout=60s")
+        assert "ticker" not in {p["id"] for p in api.call("GET", "/plugins?limit=200")["plugins"]}
+
+
+class DeclaredScene(Declared):
     """A Scene resource: ticker to debug sink, the ticker's label from a Secret."""
 
-    KIND = "scene.flwrs.hyarthi.github.io"
+    KIND, NAME = "scene.flwrs.hyarthi.github.io", "declared"
 
     def __init__(self):
         label = {"path": "/launch_args/label", "secretKeyRef": {"name": "label", "key": "text"}}
@@ -292,20 +444,6 @@ class DeclaredScene:
             },
             "edges": [{"from": "tick", "to": "log"}],
         }
-
-    def apply(self, name="declared"):
-        kubectl("apply", "-f", "-", stdin=json.dumps({
-            "apiVersion": "flwrs.hyarthi.github.io/v1alpha1", "kind": "Scene", "metadata": {"name": name}, "spec": self.spec,
-        }))
-
-    def status(self, name="declared"):
-        return json.loads(kubectl("get", f"{self.KIND}/{name}", "-o", "jsonpath={.status}"))
-
-    def until(self, reason, name="declared"):
-        generation = kubectl("get", f"{self.KIND}/{name}", "-o", "jsonpath={.metadata.generation}")
-        for path in (f"{{.status.observedGeneration}}={generation}", f"{{.status.conditions[0].reason}}={reason}"):
-            kubectl("wait", f"--for=jsonpath={path}", f"{self.KIND}/{name}", "--timeout=120s")
-        return self.status(name)
 
     def check(self, api):
         self.until("InvalidSpec")  # neither the Secret nor the ConfigMap
