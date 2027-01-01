@@ -46,7 +46,7 @@
               {#each a.replicas as r (r.node_id)}
                 <li>
                   <a class="mono small" href={`/scenes/by-id/${encodeURIComponent(a.scene_id)}/nodes/by-id/${encodeURIComponent(r.node_id)}`} title="The node">{r.node_id.slice(-6)}</a>:
-                  {#each r.instances as i, k (i)}{k ? ', ' : ''}{@render instance(i)}{@const p = r.partitions?.find((h) => h.instance_id === i)}{#if p}<span class="small muted" title="Its partitions"> ({describeSlots(p.slots)})</span>{/if}{/each}
+                  {#each r.instances as i, k (i)}{k ? ', ' : ''}{@render instance(i)}{@const p = r.partitions?.find((h) => h.instance_id === i)}{#if p && !r.single}<span class="small muted" title="Its partitions"> ({describeSlots(p.slots)})</span>{/if}{/each}
                   {#if !r.instances.length}<span class="badge danger">nowhere</span>{/if}
                 </li>
               {/each}

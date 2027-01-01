@@ -923,7 +923,10 @@ impl Session {
     async fn open(target: &Target, file: &TestFile, port: u16) -> Result<Self, String> {
         let mut fixture = Fixture::start(target).await?;
         fixture.tracing = file.trace;
-        let (conn, _, negotiated) = fixture.accepted().await?;
+        let (mut conn, _, negotiated) = fixture.accepted().await?;
+        if target.produces() {
+            conn.settled().await?;
+        }
         let mut session = Self {
             fixture,
             conn,
@@ -977,9 +980,12 @@ impl Session {
         }
         self.conn.writer.close().await;
         // Replace the connection: dropping the old one closes it.
-        let (conn, _, negotiated) = self.fixture.accepted().await.map_err(|e| {
+        let (mut conn, _, negotiated) = self.fixture.accepted().await.map_err(|e| {
             format!("{e} (after a disconnect the SDK reconnects within its backoff, at most 30 s)")
         })?;
+        if self.target.produces() {
+            conn.settled().await?;
+        }
         self.conn = conn;
         self.negotiated = negotiated;
         // Seqs start over on a new connection: answers and outputs keyed by

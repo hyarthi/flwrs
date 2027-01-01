@@ -230,3 +230,72 @@ fn spread_scenes_need_state_on_the_server_split_by_slots() {
         assert!(problem.contains(&format!("({kind})")), "{problem}");
     }
 }
+
+/// The NATS source's own manifest: core subjects and JetStream keep nothing
+/// and can be shared by several instances, KV and object watches neither.
+#[test]
+fn the_nats_source_runs_on_several_instances_but_for_its_watches() {
+    let manifest: flwrs_plugin::package::Manifest = serde_json::from_str(include_str!(
+        "../../../../../plugins/nats_source/manifest.json"
+    ))
+    .unwrap();
+    for args in [
+        json!({}),
+        json!({"mode": "core"}),
+        json!({"mode": "jetstream"}),
+    ] {
+        assert_eq!(spread_state_problem(&manifest, &args), None, "{args}");
+        assert!(manifest.shares_input(&args), "{args}");
+    }
+    for mode in ["kv", "object"] {
+        let args = json!({"mode": mode});
+        assert!(spread_state_problem(&manifest, &args).is_some(), "{mode}");
+        assert!(!manifest.shares_input(&args), "{mode}");
+    }
+}
+
+/// Which nodes of a cool scene run alone, by the plugins' own manifests:
+/// sources that keep their place on the server and can't share their input.
+#[test]
+fn sources_with_their_place_on_the_server_run_alone() {
+    use crate::modules::cool::runs_alone;
+    let manifest =
+        |text: &str| -> flwrs_plugin::package::Manifest { serde_json::from_str(text).unwrap() };
+    let cdc = manifest(include_str!("../../../../../plugins/sql_cdc/manifest.json"));
+    let nats = manifest(include_str!(
+        "../../../../../plugins/nats_source/manifest.json"
+    ));
+    let kv = manifest(include_str!("../../../../../plugins/kv/manifest.json"));
+    let on = |backend: &str| json!({"mode": "kv", "state": {"backend": backend}});
+    for m in [&cdc, &nats] {
+        assert!(runs_alone("SOURCE", &m.id, Some(m), &on("server")));
+        assert!(!runs_alone("SOURCE", &m.id, Some(m), &on("local")));
+        assert!(!runs_alone("SOURCE", &m.id, Some(m), &on("database")));
+        assert_eq!(spread_state_problem(m, &on("server")), None);
+    }
+    // JetStream keeps nothing, and shares its input.
+    let jetstream = json!({"mode": "jetstream", "state": {"backend": "server"}});
+    assert!(!runs_alone(
+        "SOURCE",
+        "nats-source",
+        Some(&nats),
+        &jetstream
+    ));
+    // A kv node is no source: it's split by key, or shares its Redis.
+    let backend = |kind: &str| json!({"backend": {"type": kind}});
+    assert!(!runs_alone(
+        "TRANSFORM",
+        "kv",
+        Some(&kv),
+        &backend("server")
+    ));
+    for kind in ["server", "redis"] {
+        assert_eq!(spread_state_problem(&kv, &backend(kind)), None, "{kind}");
+    }
+    for kind in ["sqlite", "database"] {
+        assert!(
+            spread_state_problem(&kv, &backend(kind)).is_some(),
+            "{kind}"
+        );
+    }
+}

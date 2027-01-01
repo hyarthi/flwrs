@@ -180,6 +180,57 @@ impl Threads {
     }
 }
 
+/// Nodes picked by one of their settings (manifest `state.when`,
+/// `shares_input`).
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SettingMatch {
+    /// A JSON pointer into a node's launch args.
+    pub setting: String,
+    /// The values that match (as text: strings as they are, booleans and
+    /// numbers written out).
+    pub values: Vec<String>,
+    /// A node that leaves the setting out matches too (its default is one
+    /// of `values`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub or_unset: bool,
+}
+
+impl SettingMatch {
+    /// Whether a node with these launch args matches.
+    pub fn matches(&self, launch_args: &Value) -> bool {
+        match launch_args.pointer(&self.setting) {
+            None | Some(Value::Null) => self.or_unset,
+            Some(value) => scalar_text(value).is_some_and(|text| self.values.contains(&text)),
+        }
+    }
+
+    fn validate(&self, at: &str) -> Vec<String> {
+        let mut errors = vec![];
+        if !self.setting.starts_with('/') || self.setting.len() < 2 {
+            errors.push(format!(
+                "{at}.setting {:?} must be a JSON pointer into the launch args (\"/name\")",
+                self.setting
+            ));
+        }
+        if self.values.is_empty() {
+            errors.push(format!("{at}.values: at least one"));
+        }
+        errors
+    }
+}
+
+/// A setting's value as manifests write it: strings as they are, booleans
+/// and numbers written out.
+fn scalar_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 /// Whether a plugin's nodes keep state, and where (manifest `state`). Absent:
 /// its nodes keep none worth moving.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
@@ -196,6 +247,9 @@ pub struct StateDecl {
     /// The setting unset, or a value not listed.
     #[serde(default)]
     pub default: StateKind,
+    /// Only nodes with these settings keep state (none: every node).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<SettingMatch>,
     /// Once drained (its queue empty, nothing in flight), a node holds
     /// nothing a move would lose, even with local state.
     #[serde(default)]
@@ -251,6 +305,9 @@ pub enum StateKind {
     Server,
     /// In a durable store the plugin talks to itself (Redis, a database).
     Durable,
+    /// In such a store, used safely by any number of a node's instances at
+    /// once (each write atomic, none fenced): they all see the same state.
+    Shared,
     /// On the machine the node runs on (its folder): lost when it moves.
     #[default]
     Local,
@@ -261,26 +318,28 @@ impl StateKind {
         match self {
             Self::Server => "server",
             Self::Durable => "durable",
+            Self::Shared => "shared",
             Self::Local => "local",
         }
     }
 }
 
 impl StateDecl {
-    /// Where a node with these launch args keeps its state.
-    pub fn kind_for(&self, launch_args: &Value) -> StateKind {
-        self.listed_value(launch_args)
-            .map_or(self.default, |value| self.values[&value])
+    /// Where a node with these launch args keeps its state; `None`: it keeps
+    /// none (`when`).
+    pub fn kind_for(&self, launch_args: &Value) -> Option<StateKind> {
+        if self.when.as_ref().is_some_and(|w| !w.matches(launch_args)) {
+            return None;
+        }
+        Some(
+            self.listed_value(launch_args)
+                .map_or(self.default, |value| self.values[&value]),
+        )
     }
 
     /// The setting's value (as text) when it's one of `values`.
     fn listed_value(&self, launch_args: &Value) -> Option<String> {
-        let text = match launch_args.pointer(self.setting.as_deref()?)? {
-            Value::String(s) => s.clone(),
-            Value::Bool(b) => b.to_string(),
-            Value::Number(n) => n.to_string(),
-            _ => return None,
-        };
+        let text = scalar_text(launch_args.pointer(self.setting.as_deref()?)?)?;
         self.values.contains_key(&text).then_some(text)
     }
 
@@ -290,9 +349,10 @@ impl StateDecl {
     /// kind), when they differ. Another kind is another place; so is
     /// another durable store (e.g. Redis → a database).
     pub fn moves(&self, before: &Value, after: &Value) -> Option<(String, String)> {
-        let (old_kind, new_kind) = (self.kind_for(before), self.kind_for(after));
+        let (old_kind, new_kind) = (self.kind_for(before)?, self.kind_for(after)?);
         let (old, new) = (self.listed_value(before), self.listed_value(after));
-        let moved = old_kind != new_kind || (new_kind == StateKind::Durable && old != new);
+        let moved = old_kind != new_kind
+            || (matches!(new_kind, StateKind::Durable | StateKind::Shared) && old != new);
         moved.then(|| {
             (
                 old.unwrap_or_else(|| old_kind.as_str().into()),
@@ -311,6 +371,9 @@ impl StateDecl {
                 errors.push("state.values needs state.setting".into());
             }
             _ => {}
+        }
+        if let Some(when) = &self.when {
+            errors.extend(when.validate("state.when"));
         }
         errors
     }
@@ -439,6 +502,11 @@ pub struct Manifest {
     /// instances at once (version 2 and up; none: one instance).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partitioning: Option<Partitioning>,
+    /// A source that runs on one instance unless told otherwise: the nodes
+    /// that can take a share of the input each when they are run on several
+    /// (version 2 and up; `partitioning: every_host` says it of all).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shares_input: Option<SettingMatch>,
     /// With `partitioning: filtered`: the kinds of key it can filter by
     /// (none: `fields`). A node keyed otherwise runs on one instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -479,6 +547,16 @@ impl Manifest {
         self.filter_keys
             .clone()
             .unwrap_or_else(|| vec![FilterKey::Fields])
+    }
+
+    /// Whether a source node with these launch args takes only a share of its
+    /// input when several instances run it (so none is read twice).
+    pub fn shares_input(&self, launch_args: &Value) -> bool {
+        self.partitioning == Some(Partitioning::EveryHost)
+            || self
+                .shares_input
+                .as_ref()
+                .is_some_and(|s| s.matches(launch_args))
     }
 
     /// A remote plugin definition (`"launch": "remote"`): nothing to run here.
@@ -701,6 +779,21 @@ impl Manifest {
             if self.plugin_type != PluginType::Source {
                 errors.push("partitioning is for sources".into());
             }
+        }
+        if let Some(shares) = &self.shares_input {
+            if self.manifest_version < 2 {
+                errors.push("shares_input needs manifest_version 2 or later".into());
+            }
+            if self.plugin_type != PluginType::Source
+                || !matches!(self.partitioning, None | Some(Partitioning::OneHost))
+            {
+                errors.push(
+                    "shares_input is for sources that run on one instance by default \
+                     (partitioning: one_host)"
+                        .into(),
+                );
+            }
+            errors.extend(shares.validate("shares_input"));
         }
         if let Some(keys) = &self.filter_keys {
             if self.partitioning != Some(Partitioning::Filtered) {
@@ -1145,9 +1238,9 @@ mod tests {
         }))
         .unwrap();
         let on = |t: &str| json!({"backend": {"type": t}});
-        assert_eq!(decl.kind_for(&on("redis")), StateKind::Durable);
-        assert_eq!(decl.kind_for(&json!({})), StateKind::Local);
-        assert_eq!(decl.kind_for(&on("other")), StateKind::Local);
+        assert_eq!(decl.kind_for(&on("redis")), Some(StateKind::Durable));
+        assert_eq!(decl.kind_for(&json!({})), Some(StateKind::Local));
+        assert_eq!(decl.kind_for(&on("other")), Some(StateKind::Local));
         assert_eq!(
             decl.moves(&on("sqlite"), &on("server")),
             Some(("sqlite".into(), "server".into()))
@@ -1164,6 +1257,44 @@ mod tests {
             decl.moves(&json!({}), &on("server")),
             Some(("local".into(), "server".into()))
         );
+    }
+
+    #[test]
+    fn settings_say_which_nodes_keep_state_and_share_their_input() {
+        let mut m = manifest(PluginType::Source);
+        m.manifest_version = 2;
+        m.payload_schemas = PayloadSchemas {
+            input: None,
+            output: Some(path("schema/out.json")),
+        };
+        m.partitioning = Some(Partitioning::OneHost);
+        m.state = serde_json::from_value(json!({
+            "when": {"setting": "/mode", "values": ["kv", "object"]},
+            "setting": "/state/backend", "values": {"server": "server"}
+        }))
+        .unwrap();
+        m.shares_input = serde_json::from_value(json!({
+            "setting": "/mode", "values": ["core"], "or_unset": true
+        }))
+        .unwrap();
+        assert_eq!(m.validate(), Vec::<String>::new());
+        let state = m.state.clone().unwrap();
+        let kv = json!({"mode": "kv"});
+        assert_eq!(state.kind_for(&kv), Some(StateKind::Local));
+        assert_eq!(state.kind_for(&json!({"mode": "core"})), None);
+        assert_eq!(state.kind_for(&json!({})), None);
+        // From keeping none to keeping some: nothing is left behind.
+        assert_eq!(state.moves(&json!({}), &kv), None);
+        assert!(m.shares_input(&json!({})));
+        assert!(m.shares_input(&json!({"mode": "core"})));
+        assert!(!m.shares_input(&kv));
+        // Every host: always.
+        m.partitioning = Some(Partitioning::EveryHost);
+        assert!(m.shares_input(&kv));
+        assert!(m.validate().iter().any(|e| e.contains("shares_input is")));
+        m.partitioning = None;
+        m.shares_input.as_mut().unwrap().values.clear();
+        assert!(m.validate().iter().any(|e| e.contains("at least one")));
     }
 
     fn manifest(plugin_type: PluginType) -> Manifest {
@@ -1192,6 +1323,7 @@ mod tests {
             state: None,
             slots: false,
             partitioning: None,
+            shares_input: None,
             filter_keys: None,
             extensions: Default::default(),
         }

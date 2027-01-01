@@ -446,7 +446,10 @@ impl Bencher {
         let mut stages = vec![];
         for _ in 0..file.repetitions.max(1) {
             let mut fixture = Fixture::start(target).await?;
-            let (conn, _, negotiated) = fixture.accepted().await?;
+            let (mut conn, _, negotiated) = fixture.accepted().await?;
+            if target.produces() {
+                conn.settled().await?;
+            }
             if target.consumes() && !negotiated.acks {
                 warnings.push(
                     "the plugin didn't negotiate ACKS: no latency, and throughput is the send rate"

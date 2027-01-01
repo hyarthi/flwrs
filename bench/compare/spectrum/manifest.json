@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "id": "compare-spectrum",
+  "name": "Compare: spectrum",
+  "version": "0.1.0",
+  "type": "TRANSFORM",
+  "description": "bench/compare's analysis of one axis: statistics, FFT and the closest known signature.",
+  "executable": "bin/flwrs-compare-spectrum",
+  "threads": { "via": "arg", "name": "threads" },
+  "launch_args_schema": "schema/launch_args.json",
+  "payload_schemas": { "in": "schema/in.json", "out": "schema/out.json" }
+}

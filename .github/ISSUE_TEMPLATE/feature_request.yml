@@ -1,0 +1,27 @@
+name: Feature or plugin request
+description: Something flwrs should be able to do.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The problem, rather than the solution. What does the workflow look like, and where does it get stuck?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help?
+      description: An idea for how it could work, if you have one.
+  - type: textarea
+    id: today
+    attributes:
+      label: How do you do it today?
+      description: Workarounds, or other tools that do this well.
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Would you like to work on it?
+      options:
+        - label: Yes, with some guidance.

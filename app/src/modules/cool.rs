@@ -99,6 +99,30 @@ pub(crate) struct NodeReplicas {
     /// it holds (none for other nodes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub partitions: Vec<crate::modules::slots::HostSlots>,
+    /// A node that runs alone ([`runs_alone`]): one replica, which runs only
+    /// while it holds the node's lease (its one partition's).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub single: bool,
+}
+
+/// Whether a cool scene's node runs on one instance at a time, whatever its
+/// `replicas` say, under a lease of its own: a tunnel node, and a source that
+/// remembers on the server how far it has read and can't share its input (two
+/// of them would read everything twice and write over each other's place).
+pub(crate) fn runs_alone(
+    node_type: &str,
+    plugin_id: &str,
+    manifest: Option<&flwrs_plugin::package::Manifest>,
+    launch_args: &serde_json::Value,
+) -> bool {
+    crate::modules::tunnel::is_tunnel(plugin_id)
+        || (node_type == "SOURCE"
+            && manifest.is_some_and(|m| {
+                m.slots
+                    && !m.shares_input(launch_args)
+                    && m.state.as_ref().and_then(|s| s.kind_for(launch_args))
+                        == Some(flwrs_plugin::package::StateKind::Server)
+            }))
 }
 
 /// The most partitions a keyed node may have.
@@ -121,6 +145,20 @@ pub(crate) enum Delivery {
     /// Every replica gets every event (one copy in the queue, a read
     /// position per replica).
     Broadcast {},
+}
+
+impl Delivery {
+    /// A tunnel sink's: its one replica reads its queue under the node's
+    /// lease (one partition, no key).
+    pub(crate) fn single() -> Self {
+        Self::Keyed(Keyed {
+            partitions: 1,
+            key: vec![],
+            constant: None,
+            template: None,
+            lua: None,
+        })
+    }
 }
 
 /// A keyed node's partitions and key.

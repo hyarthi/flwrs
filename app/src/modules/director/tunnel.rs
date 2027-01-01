@@ -19,6 +19,7 @@
 use super::queue::{NodeQueue, Pushed, Queued};
 use super::tunnel_log::Fence;
 use super::tunnel_log::{TunnelLog, TunnelLogs, now_ms};
+use crate::modules::hub::slots::SceneSlots;
 use crate::modules::hub::wire::DataEvent;
 use crate::modules::rate_limit::RateLimit;
 use crate::modules::tunnel::{LogSettings, StartFrom};
@@ -298,6 +299,13 @@ pub(super) struct Publisher {
 }
 
 pub(super) async fn publish(p: Publisher) {
+    #[cfg(feature = "cluster")]
+    if let Some(outbound) = &p.outbound {
+        tokio::select! {
+            _ = p.stop.cancelled() => return,
+            () = outbound.known() => {}
+        }
+    }
     loop {
         let item = tokio::select! {
             _ = p.stop.cancelled() => return,
@@ -507,9 +515,37 @@ pub(super) struct LogPublisher {
     pub logs: TunnelLogs,
     /// The sink scene's lease epoch (cluster mode).
     pub fence: Fence,
+    /// A sink on several hosts (a partitioned scene): the slots held here,
+    /// each event appended under its own's epoch.
+    pub slots: Option<SceneSlots>,
     pub published: Arc<AtomicU64>,
     pub last_seq: Arc<AtomicI64>,
     pub stop: CancellationToken,
+}
+
+/// How long events of slots that aren't held here (any more) wait for them
+/// before they're given up: the slots' next host has their stored rows.
+const UNHELD_FOR: Duration = Duration::from_secs(10);
+
+const UNHELD_POLL: Duration = Duration::from_millis(100);
+
+/// What of `batch` may be appended: its events in slots held here, those
+/// slots with their epochs, and the rest.
+type Held = (Vec<Queued>, Vec<(i32, i64)>, Vec<Queued>);
+
+fn held_of(slots: &SceneSlots, batch: Vec<Queued>) -> Held {
+    let held = slots.held();
+    let mut under = std::collections::BTreeMap::new();
+    let (ours, rest) = batch.into_iter().partition(|q| {
+        let hash = q.event.metadata.as_ref().and_then(|m| m.partition_hash);
+        let slot = held.slot_of(hash);
+        let epoch = held.epoch(slot).and_then(|e| i64::try_from(e).ok());
+        if let (Some(epoch), Ok(slot)) = (epoch, i32::try_from(slot)) {
+            under.insert(slot, epoch);
+        }
+        epoch.is_some()
+    });
+    (ours, under.into_iter().collect(), rest)
 }
 
 pub(super) async fn log_publish(p: LogPublisher) {
@@ -519,7 +555,8 @@ pub(super) async fn log_publish(p: LogPublisher) {
     };
     let warned = RateLimit::new(Duration::from_secs(60));
     // The writer epoch is claimed before the first append.
-    loop {
+    // (Several hosts: each append raises its slots' epochs.)
+    while p.slots.is_none() {
         match log.claim_writer(p.fence).await {
             Ok(()) => break,
             Err(err) => {
@@ -542,6 +579,7 @@ pub(super) async fn log_publish(p: LogPublisher) {
         log.describe()
     );
     let mut trim_at = tokio::time::Instant::now();
+    let mut unheld_since: Option<tokio::time::Instant> = None;
     loop {
         if tokio::time::Instant::now() >= trim_at {
             trim_at = tokio::time::Instant::now() + LOG_TRIM_EVERY;
@@ -573,6 +611,38 @@ pub(super) async fn log_publish(p: LogPublisher) {
                 _ => break,
             }
         }
+        let mut under = vec![];
+        if let Some(slots) = &p.slots {
+            let (ours, epochs, rest) = held_of(slots, batch);
+            (batch, under) = (ours, epochs);
+            if rest.is_empty() {
+                unheld_since = None;
+            } else {
+                let since = *unheld_since.get_or_insert_with(tokio::time::Instant::now);
+                if since.elapsed() > UNHELD_FOR {
+                    log::warn!(
+                        "{} gave up {} event(s) of slots that went to another instance",
+                        p.tag,
+                        rest.len()
+                    );
+                    for item in rest {
+                        p.queue.delivered(item);
+                    }
+                } else {
+                    for item in rest.into_iter().rev() {
+                        p.queue.requeue(item);
+                    }
+                }
+            }
+            if batch.is_empty() {
+                p.queue.set_in_flight(0);
+                tokio::select! {
+                    _ = p.stop.cancelled() => return,
+                    _ = tokio::time::sleep(UNHELD_POLL) => {}
+                }
+                continue;
+            }
+        }
         p.queue.set_in_flight(batch.len());
         // The log keeps its own copy of a blob event's blob (the queue's goes
         // when it's delivered): readers read it later, so it lives until the
@@ -594,7 +664,10 @@ pub(super) async fn log_publish(p: LogPublisher) {
             .iter()
             .filter_map(|q| p.queue.step(&q.event, "append"))
             .collect();
-        let appended = log.append(&events, now_ms(), p.fence).await;
+        let appended = match &p.slots {
+            Some(_) => log.append_slots(&events, now_ms(), &under).await,
+            None => log.append(&events, now_ms(), p.fence).await,
+        };
         if let Err(e) = &appended {
             for step in &mut steps {
                 step.error = Some(e.to_string());

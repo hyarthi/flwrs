@@ -201,6 +201,19 @@ impl TunnelLog for SqliteLog {
         }
     }
 
+    async fn append_slots(
+        &self,
+        _: &[(DataEvent, usize)],
+        _: i64,
+        _: &[(i32, i64)],
+    ) -> Result<i64, StoreError> {
+        Err(StoreError::Refused(
+            "a SQLite log has one writer: only a cluster's scenes have several, and those need a \
+             store every instance shares"
+                .into(),
+        ))
+    }
+
     async fn append(
         &self,
         events: &[(DataEvent, usize)],
@@ -250,6 +263,9 @@ impl TunnelLog for SqliteLog {
         let (raw, last_seq): (Vec<(i64, i64, Vec<u8>, Vec<u8>)>, i64) = self
             .pool
             .call(move |c| {
+                // Before the rows: one appended in between is then found, or read
+                // next time, never taken for a gap.
+                let last: i64 = c.query_row("SELECT last_seq FROM meta", [], |r| r.get(0))?;
                 let rows = c
                     .prepare_cached(
                         "SELECT seq, size, header, event FROM events WHERE seq > ?1 ORDER BY seq LIMIT ?2",
@@ -258,7 +274,6 @@ impl TunnelLog for SqliteLog {
                         Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                let last: i64 = c.query_row("SELECT last_seq FROM meta", [], |r| r.get(0))?;
                 Ok((rows, last))
             })
             .await?;
@@ -429,6 +444,7 @@ pub(crate) fn read_of(
         Some((first, ..)) => (first - after - 1).max(0),
         None => (last_seq - after).max(0),
     };
+    let newest = raw.last().map(|(seq, ..)| *seq);
     let keep = fitting(
         raw.iter()
             .map(|(_, size, ..)| usize::try_from(*size).unwrap_or(0)),
@@ -446,7 +462,8 @@ pub(crate) fn read_of(
     Read {
         rows,
         skipped: u64::try_from(skipped).unwrap_or(0),
-        last_seq,
+        // (Rows may have come since it was read.)
+        last_seq: newest.unwrap_or(0).max(last_seq),
     }
 }
 
@@ -460,5 +477,6 @@ mod tests {
         let logs = SqliteLogs::new("files", dir.path().join("tunnels"));
         logs.init().await.unwrap();
         super::super::conformance::run(&logs, &logs).await;
+        super::super::conformance::check_reading_while_appending(&logs, &logs).await;
     }
 }

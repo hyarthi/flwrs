@@ -125,6 +125,7 @@ impl<T: Sink> SinkRunner<T> {
         }
         self.client.attach_blobs(request.blobs());
         tokio::spawn(trace::run(self.client.clone()));
+        tokio::spawn(self.client.clone().write_rest());
         let mut init = request.into_initialize(PluginType::Sink);
         init.token = self.connection.resolved_token();
         init.max_unacked = self.max_unacked;

@@ -25,8 +25,8 @@ use crate::modules::rate_limit::RateLimit;
 use crate::modules::reservations::{self, Reservations, Scope};
 use crate::modules::telemetry::traces;
 use flwrs_plugin::plugin::frame::{
-    Frame, LimitedFrame, PROTOCOL_VERSION, SeqCounter, WireMessage, encode_frame, encode_message,
-    read_frame_limited,
+    Frame, LimitedFrame, PROTOCOL_VERSION, READ_BUFFER, SeqCounter, WRITE_BATCH, WireMessage,
+    encode_frame, encode_message, read_frame_limited,
 };
 use flwrs_plugin::schema::payload::{Field, SchemaDefinition, field_value::Value};
 use flwrs_plugin::schema::protocol::{
@@ -103,10 +103,15 @@ pub(crate) struct ExpectedNode {
     /// The key's paths when the plugin is to emit only its slots' share
     /// (sent in its slot claims; empty: it emits everything).
     pub filter_key: crate::modules::slots::Filter,
-    /// A cool scene's remote node with replicas on other instances: while a
-    /// plugin is connected as it, another one is sent to a replica that has
-    /// none (`Redirector::locate_replica`) instead of replacing it.
+    /// A remote node that runs on other instances too (a cool scene's
+    /// replicas, a partitioned scene's hosts): while a plugin is connected as
+    /// it, another one is sent to an instance that has none
+    /// (`Redirector::locate_replica`) instead of replacing it.
     pub replicated: bool,
+    /// It handles only some of its scene's slots (or its own partitions) and
+    /// must know which: it filters its input by them, or keeps state per
+    /// slot. A plugin that doesn't offer `SLOTS` is refused.
+    pub needs_slots: bool,
     /// Its scene's `defaults.blob_fallback` (else `[blobs] fallback`): an
     /// event over the size limit travels as a blob instead of being refused.
     pub blob_fallback: bool,
@@ -1197,6 +1202,13 @@ fn check_declaration(expected: &ExpectedNode, init: &InitInfo) -> Vec<String> {
             expected.plugin_version, init.plugin_version
         ));
     }
+    if expected.needs_slots && !init.capabilities.contains(&Capability::Slots) {
+        reasons.push(
+            "capabilities: its node runs on several instances, each with a share of the slots, \
+             so the plugin must offer SLOTS"
+                .into(),
+        );
+    }
     let sides: &[(&str, &Option<SchemaDefinition>, &Option<SchemaDefinition>)] =
         match expected.plugin_type {
             PluginType::Source => &[("out", &expected.out_schema, &init.out_schema)],
@@ -1256,12 +1268,17 @@ fn describe(transport: &Transport) -> String {
     }
 }
 
+/// `reader`, read in larger steps than a frame's parts ([`READ_BUFFER`]).
+fn buffered(reader: impl AsyncRead + Send + Unpin + 'static) -> BoxedReader {
+    Box::new(tokio::io::BufReader::with_capacity(READ_BUFFER, reader))
+}
+
 async fn serve_tcp(inner: Arc<Inner>, stream: TcpStream, peer: SocketAddr, slot: PendingSlot) {
     let _ = stream.set_nodelay(true);
     let (reader, writer) = stream.into_split();
     serve_connection(
         inner,
-        Box::new(reader),
+        buffered(reader),
         Box::new(writer),
         peer,
         Transport::default(),
@@ -1295,7 +1312,7 @@ async fn serve_tls(
     };
     serve_connection(
         inner,
-        Box::new(reader),
+        buffered(reader),
         Box::new(writer),
         peer,
         transport,
@@ -2612,7 +2629,15 @@ async fn write_frames(
                 encode_message(&LiveFeedControl { channels })
             }
             frame = frames.recv() => match frame {
-                Some(frame) => frame,
+                Some(mut frame) => {
+                    // What else is waiting goes with it, in one write.
+                    while frame.len() < WRITE_BATCH
+                        && let Ok(next) = frames.try_recv()
+                    {
+                        frame.extend_from_slice(&next);
+                    }
+                    frame
+                }
                 None => break,
             },
             _ = tick => {

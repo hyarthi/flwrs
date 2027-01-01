@@ -376,7 +376,7 @@ impl StateBackend for SqliteState {
     }
 
     fn applied(&self, event_id: &str) -> Result<Option<Vec<u8>>, String> {
-        for p in self.partitions.iter().rev() {
+        for p in self.partitions.iter().rev().filter(|p| p.rows > 0) {
             let blob: Option<Vec<u8>> = self
                 .conn
                 .query_row(

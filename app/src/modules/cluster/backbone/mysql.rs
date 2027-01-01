@@ -150,7 +150,19 @@ impl MysqlBackbone {
             })
             .collect();
         let resource = slot_lease(scene, range);
-        let grant = match plan_slots(scene, &rows, range, id, incarnation) {
+        let floor = match super::unit_floor(scene) {
+            Some((of, prefix)) => {
+                let rows: Vec<(String, i64)> = tx
+                    .exec(
+                        "SELECT resource, epoch FROM ~.leases WHERE resource LIKE ? ESCAPE '!'",
+                        (super::like_prefix(&prefix),),
+                    )
+                    .await?;
+                super::floor_of(of, &rows)
+            }
+            None => 0,
+        };
+        let grant = match plan_slots(scene, &rows, range, id, incarnation, floor) {
             SlotsPlan::Refused => {
                 tx.rollback().await?;
                 return Ok(None);

@@ -75,6 +75,7 @@ pub(super) fn expected(node_id: &str, plugin_type: PluginType) -> ExpectedNode {
         tracer: None,
         filter_key: Default::default(),
         replicated: false,
+        needs_slots: false,
         blob_fallback: false,
         local: true,
     }
@@ -511,6 +512,26 @@ async fn a_replicated_nodes_second_plugin_goes_to_another_replica() {
     third.send(&sink_init("sink", TOKEN)).await;
     assert!(third.recv().await.is_none(), "closed without Shutdown");
     assert!(on_a.is_connected() && on_b.is_connected());
+}
+
+#[tokio::test]
+async fn a_node_with_a_share_of_the_slots_needs_a_plugin_that_knows_slots() {
+    let hub = start_hub(config()).await;
+    let mut link = hub.hub.expect(ExpectedNode {
+        needs_slots: true,
+        ..expected("sink", PluginType::Sink)
+    });
+    let mut plugin = FakePlugin::connect(&hub.hub).await;
+    plugin.send(&sink_init("sink", TOKEN)).await;
+    let shutdown: Shutdown = plugin.recv_msg().await;
+    assert!(shutdown.reason.contains("SLOTS"), "{}", shutdown.reason);
+    assert!(matches!(link.recv().await, Some(HubEvent::Rejected { .. })));
+    // One that offers it is taken.
+    let mut plugin = FakePlugin::connect(&hub.hub).await;
+    plugin
+        .send(&with_caps(sink_init("sink", TOKEN), &[Capability::Slots]))
+        .await;
+    let _: InitializeResponse = plugin.recv_msg().await;
 }
 
 #[tokio::test]

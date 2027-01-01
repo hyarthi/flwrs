@@ -79,7 +79,7 @@ pub(crate) enum FileFormat {
     /// OTLP JSON Lines (`.jsonl`): one OTLP `MetricsData` per line, as the
     /// OpenTelemetry file exporter writes it. Needs the `otel` feature.
     OtlpJson,
-    /// SQLite (`.db`), with the schema documented in README.md.
+    /// SQLite (`.db`), with the schema documented in docs/operations.md.
     Sqlite,
     /// InfluxDB line protocol (`.lp`).
     Influx,
@@ -226,6 +226,33 @@ pub(crate) enum Temporality {
     Delta,
 }
 
+/// The headers, with those whose values are in files; and why one isn't
+/// sent (never its value).
+pub(crate) fn with_files(
+    headers: &BTreeMap<String, String>,
+    files: &BTreeMap<String, String>,
+) -> (BTreeMap<String, String>, Vec<String>) {
+    let (mut all, mut problems) = (headers.clone(), vec![]);
+    for (name, file) in files {
+        if headers.keys().any(|h| h.eq_ignore_ascii_case(name)) {
+            problems.push(format!(
+                "header {name}: in headers and in header_files; header_files' is ignored"
+            ));
+            continue;
+        }
+        match std::fs::read_to_string(file) {
+            Ok(value) if value.trim().is_empty() => {
+                problems.push(format!("header {name} isn't sent: {file} is empty"));
+            }
+            Ok(value) => {
+                all.insert(name.clone(), value.trim().to_string());
+            }
+            Err(e) => problems.push(format!("header {name} isn't sent: {file}: {e}")),
+        }
+    }
+    (all, problems)
+}
+
 /// Every key is optional; unset keys fall back to the standard
 /// `OTEL_*` environment variables, then to the defaults.
 #[derive(Deserialize, Clone, Debug, Default, PartialEq, serde::Serialize, utoipa::ToSchema)]
@@ -235,6 +262,9 @@ pub(crate) struct OtlpConfig {
     pub endpoint: Option<String>,
     /// Extra HTTP headers, e.g. `Authorization`. Values aren't logged.
     pub headers: BTreeMap<String, String>,
+    /// Extra HTTP headers whose values are in files (header → file; read at
+    /// start, surrounding whitespace ignored): for secrets.
+    pub header_files: BTreeMap<String, String>,
     pub interval_ms: Option<u64>,
     pub timeout_ms: Option<u64>,
     pub temporality: Option<Temporality>,
@@ -267,6 +297,13 @@ pub(crate) struct Otlp {
 // that it's ignored), but never resolved.
 #[cfg_attr(not(feature = "otel"), allow(dead_code))]
 impl OtlpConfig {
+    /// Its headers, those in files too.
+    fn headers_sent(&self, warnings: &mut Vec<String>) -> BTreeMap<String, String> {
+        let (headers, problems) = with_files(&self.headers, &self.header_files);
+        warnings.extend(problems);
+        headers
+    }
+
     /// Precedence like the OpenTelemetry SDKs: this config, then the
     /// metrics-specific variable, then the generic one, then the default.
     pub(crate) fn resolve(&self, env: impl Fn(&str) -> Option<String>) -> Otlp {
@@ -297,7 +334,7 @@ impl OtlpConfig {
                 headers.extend(parse_list(&list));
             }
         }
-        headers.extend(self.headers.clone());
+        headers.extend(self.headers_sent(&mut warnings));
         let millis = |own: Option<u64>, vars: &[&str], default: u64| {
             own.or_else(|| vars.iter().find_map(|v| env(v)?.trim().parse().ok()))
                 .unwrap_or(default)
@@ -394,6 +431,8 @@ pub(crate) struct TracesConfig {
     /// Extra HTTP headers, e.g. `Authorization`. Values aren't logged.
     /// `[telemetry.otlp]`'s are sent too when the endpoint is its.
     pub headers: BTreeMap<String, String>,
+    /// Extra HTTP headers whose values are in files, as `[telemetry.otlp]`'s.
+    pub header_files: BTreeMap<String, String>,
     pub timeout_ms: Option<u64>,
     /// The share of traces recorded (0 to 1; 0.01 = one in a hundred), decided
     /// where a trace starts. A scene can set its own.
@@ -444,7 +483,7 @@ impl TelemetryConfig {
         let endpoint = match (&config.endpoint, sibling) {
             (Some(own), _) => own.clone(),
             (None, Some(sibling)) => {
-                headers.extend(otlp.headers.clone());
+                headers.extend(otlp.headers_sent(&mut warnings));
                 sibling
             }
             (None, None) => env("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
@@ -454,7 +493,9 @@ impl TelemetryConfig {
                 })
                 .unwrap_or_else(|| "http://localhost:4318/v1/traces".into()),
         };
-        headers.extend(config.headers.clone());
+        let own = with_files(&config.headers, &config.header_files);
+        headers.extend(own.0);
+        warnings.extend(own.1);
         if let Some(protocol) =
             env("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL").or_else(|| env("OTEL_EXPORTER_OTLP_PROTOCOL"))
             && protocol != "http/protobuf"
@@ -679,5 +720,34 @@ mod tests {
         ] {
             assert!(resolve(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn headers_come_from_files_too() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "Bearer t\n").unwrap();
+        let path = file.path().display().to_string();
+        let config: TelemetryConfig = toml::from_str(&format!(
+            "[otlp]\nendpoint = \"http://c:4318/v1/metrics\"\nheaders = {{ x-team = \"core\" }}\n\
+             header_files = {{ authorization = {path:?}, api-key = \"/nowhere/key\", X-Team = {path:?} }}\n\
+             [traces]\nheader_files = {{ x-own = {path:?} }}\n"
+        ))
+        .unwrap();
+        let o = config.otlp.as_ref().unwrap().resolve(|_| None);
+        assert_eq!(o.headers["authorization"], "Bearer t");
+        assert_eq!(o.headers["x-team"], "core", "a plain value wins");
+        assert_eq!(o.headers.len(), 2);
+        assert_eq!(o.warnings.len(), 2, "{:?}", o.warnings);
+        assert!(o.warnings.iter().any(|w| w.contains("api-key isn't sent")));
+        assert!(!o.warnings.iter().any(|w| w.contains("Bearer")));
+        // The same collector: its headers go with the traces, and their own.
+        let traces = config.traces(|_| None).unwrap();
+        assert_eq!(traces.headers["authorization"], "Bearer t");
+        assert_eq!(traces.headers["x-own"], "Bearer t");
+        // Another collector never gets them.
+        let mut elsewhere = config.clone();
+        elsewhere.traces.as_mut().unwrap().endpoint = Some("http://other/v1/traces".into());
+        let traces = elsewhere.traces(|_| None).unwrap();
+        assert_eq!(traces.headers.keys().collect::<Vec<_>>(), ["x-own"]);
     }
 }

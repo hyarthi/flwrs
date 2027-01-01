@@ -64,6 +64,8 @@ pub(crate) struct NodeSpec {
     /// A cool scene's remote node with replicas on other instances (set by
     /// the director): a second plugin for it is sent to another replica.
     pub replicated: bool,
+    /// Its plugin must offer `SLOTS` (set by the director).
+    pub needs_slots: bool,
     /// The scene's `defaults.blob_fallback`, else `[blobs] fallback`.
     pub blob_fallback: bool,
     /// Records its spans (set by the director).
@@ -694,11 +696,12 @@ impl NodeSpec {
             state: manifest
                 .state
                 .as_ref()
-                .map(|s| s.kind_for(&config.launch_args)),
+                .and_then(|s| s.kind_for(&config.launch_args)),
             slots: None,
             tracer: None,
             filter_key: Default::default(),
             replicated: false,
+            needs_slots: false,
             blob_fallback: scene_defaults
                 .blob_fallback
                 .unwrap_or_else(|| crate::modules::blobs::get().is_some_and(|b| b.fallback())),
@@ -734,6 +737,7 @@ impl NodeSpec {
             tracer: self.tracer.clone(),
             filter_key: self.filter_key.clone(),
             replicated: self.replicated,
+            needs_slots: self.needs_slots,
             blob_fallback: self.blob_fallback,
             local: matches!(self.launch, Launch::Local(_)),
         }

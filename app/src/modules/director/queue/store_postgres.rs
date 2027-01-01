@@ -509,7 +509,7 @@ impl QueueBackend for PostgresQueues {
                 return Err(StoreError::Unavailable(format!(
                     "store \"{}\": can't create the node queues' tables in schema {} ({err}); \
                      with [director] queue_tables = \"shared\", an administrator can create them \
-                     beforehand (see the README)",
+                     beforehand (see docs/storage.md)",
                     self.name, self.schema
                 )));
             }
@@ -1053,7 +1053,8 @@ impl PostgresQueue {
                 .unwrap_or_default();
             let mut off = self.fenced_off.lock();
             for pair in slots {
-                if !now.contains(pair) {
+                // (Not one that's just not raised yet.)
+                if now.iter().any(|(s, e)| *s == pair.0 && *e > pair.1) {
                     off.insert(*pair);
                 }
             }
@@ -1701,12 +1702,12 @@ mod tests {
         let role = format!("r_{}", &schema[5..]);
         // An administrator makes the schema and the tables, and a role that
         // may only use them.
-        // The README's script, as it's written there.
-        let readme = include_str!("../../../../../README.md");
-        let start = readme
+        // The script in docs/storage.md, as it's written there.
+        let page = include_str!("../../../../../docs/storage.md");
+        let start = page
             .find("CREATE SCHEMA flwrs_queues;")
-            .expect("the README's script");
-        let script = &readme[start..start + readme[start..].find("```").unwrap()];
+            .expect("the script in docs/storage.md");
+        let script = &page[start..start + page[start..].find("```").unwrap()];
         // Its `SET search_path` is for the session: one of our own.
         let client = flwrs_core::postgres::open_direct(&store, "public")
             .await

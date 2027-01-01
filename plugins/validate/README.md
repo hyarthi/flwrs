@@ -40,6 +40,10 @@ The configurator can't tell such a property from an ordinary object, so a node w
 
 When the node is typed from the JSON Schema, the fields come in name order, with the types the HTTP and WebSocket sources use for JSON Schema: `integer` is `I64`, `number` `F64`, `string` with `format: date-time` a `DATETIME`, `contentEncoding: base64` `BYTES`, arrays and objects as theirs. A property the schema names but a declared `payload_schema` lacks gets a warning: it's always missing.
 
+## Several events at once
+
+A node works on one event at a time. With `runtime.threads` set to more (the node's *Threads* setting), it works on that many at once, and its outputs still come in the order of the events. It pays off once an event takes about 0.1 ms of computing or more (large events with long schemas); most checks take far less. Cheaper events are handled faster one at a time, by up to a third. Leave cores free for the workflows next to it.
+
 ## Example
 
 Refuse readings outside the sensor's range, and send the rest on:

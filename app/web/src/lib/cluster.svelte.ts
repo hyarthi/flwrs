@@ -146,6 +146,8 @@ export interface NodeReplicas {
   node_id: string;
   instances: string[];
   partitions?: HostSlots[];
+  /** A tunnel node: on one instance at a time. */
+  single?: boolean;
 }
 
 /** Where an operator sends a scene: an instance, or any instance meeting `requires` (exactly one of the two). */

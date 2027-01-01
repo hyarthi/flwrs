@@ -68,7 +68,11 @@ where the server has them) where `state.backend` says: `local` (the
 default: `.flwrs-sql-cdc.json` in its folder), `server` (by the server) or
 `database` (tables of the node's own, with `state.database`); the last two
 move with the scene to another server of a cluster (see [where a node keeps
-its state](../../docs/plugins.md#where-a-node-keeps-its-state)). A new node starts at the log's end, so changes from then on stream.
+its state](../../docs/plugins.md#where-a-node-keeps-its-state)). In a scene that
+several instances run at once it has to be `server`, and the node runs on one of
+them at a time ([sources that remember their
+place](../../docs/hot-and-cool-scenes.md#sources-that-remember-their-place)).
+A new node starts at the log's end, so changes from then on stream.
 The server doesn't keep the log for the node: it purges old files on its
 own schedule (`binlog_expire_logs_seconds`, `expire_logs_days`), and a node
 stopped longer than that can't go on (the server says it can't find the

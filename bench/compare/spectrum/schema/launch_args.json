@@ -1,0 +1,7 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["axis"],
+  "properties": { "axis": { "type": "string", "enum": ["x", "y", "z", "all"], "description": "The axis to analyse. all: the three in one step (the highest kurtosis, the distances added up)." } }
+}

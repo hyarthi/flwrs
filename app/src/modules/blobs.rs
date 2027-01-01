@@ -813,6 +813,32 @@ impl flwrs_types::value::BlobIo for BlockingIo {
     }
 }
 
+/// No store: refuses, and remembers that it was asked. Tells whether a
+/// conversion needs the store at all, without waiting for it.
+#[derive(Default)]
+pub(crate) struct NoIo(std::sync::atomic::AtomicBool);
+
+impl NoIo {
+    /// Whether a blob was to be read or written: the result is an error then.
+    pub(crate) fn asked(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn refuse<T>(&self) -> Result<T, String> {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        Err("needs the blob store".into())
+    }
+}
+
+impl flwrs_types::value::BlobIo for NoIo {
+    fn fetch(&self, _: &BlobRef) -> Result<Vec<u8>, String> {
+        self.refuse()
+    }
+    fn put(&self, _: Vec<u8>, _: &str) -> Result<BlobRef, String> {
+        self.refuse()
+    }
+}
+
 fn sha256(data: &[u8]) -> Vec<u8> {
     aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data)
         .as_ref()

@@ -5,6 +5,7 @@
 use crate::engine::{Engine, Outcome};
 use flwrs_plugin::plugin::core::{InboundEvent, InitializeRequest};
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, TransformError};
+use flwrs_plugin::plugin::slots::Slots;
 use flwrs_plugin::schema::payload::{PluginPayload, SchemaDefinition};
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
 use flwrs_plugin::transform::local_sink::LocalSink;
@@ -35,6 +36,9 @@ impl Transform for Kv {
             .with_in_schema(self.input.clone().into())
             .with_out_schema(self.output.clone().into());
         Ok(match &self.node {
+            // Kept on the server, its keys follow the slots of a node that
+            // several instances run (`SLOTS`); nothing is kept here.
+            Some(node) if node.keeps_slots() => node.attach(request).with_slots(Slots::new()),
             Some(node) => node.attach(request),
             None => request,
         })
@@ -54,8 +58,9 @@ impl Transform for Kv {
             .as_ref()
             .map(|m| m.event_id.clone())
             .unwrap_or_default();
+        let slot = event.slot;
         let payload = Value::from_payload(&event.payload);
-        let run = || self.engine.process(payload, &event_id);
+        let run = || self.engine.process_in(payload, &event_id, slot);
         let outcome = match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
             Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(run),
             _ => run(),

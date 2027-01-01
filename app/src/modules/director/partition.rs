@@ -15,6 +15,7 @@
 //! forwarding itself is `forward.rs` (cluster mode).
 
 use super::catch::Catchers;
+use super::queue::store::Fencing;
 use super::queue::{DropReason, NodeQueue, Pushed};
 use crate::modules::catch::{Failure, Kind as FailureKind};
 use crate::modules::hub::slots::SceneSlots;
@@ -39,6 +40,9 @@ const TAKEOVER_WAIT: Duration = Duration::from_secs(10);
 /// their queues before the handover counts what's left there.
 const ROUTING_GRACE: Duration = Duration::from_millis(100);
 
+/// Before a new queue's fences are raised again after its store failed.
+const CLAIM_RETRY: Duration = Duration::from_secs(1);
+
 /// A running partitioned scene's slots.
 pub(crate) struct Partition {
     /// Itself, for work it starts in the background.
@@ -57,6 +61,9 @@ pub(crate) struct Partition {
     leased: Option<watch::Receiver<Arc<OwnedSlots>>>,
     /// The scene's queues and plugins' links, for handovers.
     members: Mutex<Members>,
+    /// Held while slots are taken over and while queues join: each queue's
+    /// fences are raised for every slot, whichever comes first.
+    taking: tokio::sync::Mutex<()>,
     /// Slots being handed over now, for the status.
     handing_over: Mutex<Vec<SlotRange>>,
     /// Slot ranges handed over, and how many of those waited past their
@@ -80,6 +87,10 @@ pub(crate) struct Partition {
 #[derive(Default)]
 struct Members {
     queues: Vec<Arc<NodeQueue>>,
+    /// Queues kept under another scene id (a push tunnel sink's, for
+    /// sources on other instances): their slots move with the scene's. They
+    /// are fed by the scene's own, so they're drained after them.
+    fed: Vec<(String, Arc<NodeQueue>)>,
     links: Vec<LinkSender>,
     drain_timeout: Option<Duration>,
 }
@@ -122,6 +133,7 @@ impl Partition {
             routing,
             leased: leased.clone(),
             members: Mutex::new(Members::default()),
+            taking: tokio::sync::Mutex::new(()),
             handing_over: Mutex::new(vec![]),
             handovers: AtomicU64::new(0),
             handover_timeouts: AtomicU64::new(0),
@@ -182,7 +194,11 @@ impl Partition {
         let queued = {
             let members = self.members.lock();
             let mut queued: HashMap<u32, u64> = HashMap::new();
-            for q in &members.queues {
+            for q in members
+                .queues
+                .iter()
+                .chain(members.fed.iter().map(|(_, q)| q))
+            {
                 for (slot, n) in q.tally().counts() {
                     *queued.entry(slot).or_default() += n;
                 }
@@ -235,54 +251,123 @@ impl Partition {
         }
     }
 
-    /// The scene's queues and links now (after each load), and its own
-    /// drain timeout.
+    /// The scene's queues and links now (after each load; new queues have
+    /// [`join`](Self::join)ed before), and its own drain timeout.
     pub(crate) fn set_members(
         &self,
         queues: Vec<Arc<NodeQueue>>,
         links: Vec<LinkSender>,
         drain_timeout: Option<Duration>,
     ) {
-        let new: Vec<Arc<NodeQueue>> = {
-            let members = self.members.lock();
-            queues
-                .iter()
-                .filter(|q| !members.queues.iter().any(|m| Arc::ptr_eq(m, q)))
-                .cloned()
-                .collect()
+        let mut members = self.members.lock();
+        members.queues = queues;
+        members.links = links;
+        members.drain_timeout = drain_timeout;
+    }
+
+    /// Queues of the scene that events are about to reach: from now on they
+    /// follow its slots. Returns once their stores' fences stand at the held
+    /// slots' epochs, so their first event isn't refused.
+    pub(crate) async fn join(&self, queues: impl IntoIterator<Item = Arc<NodeQueue>>) {
+        let new = {
+            let _taking = self.taking.lock().await;
+            let new: Vec<(String, Arc<NodeQueue>)> = {
+                let mut members = self.members.lock();
+                let new: Vec<_> = queues
+                    .into_iter()
+                    .filter(|q| !members.queues.iter().any(|m| Arc::ptr_eq(m, q)))
+                    .collect();
+                members.queues.extend(new.iter().cloned());
+                new.into_iter()
+                    .map(|q| (self.scene_id.clone(), q))
+                    .collect()
+            };
+            self.claim_held(&new).await;
+            new
         };
+        self.adopt_held(new);
+    }
+
+    /// [`join`](Self::join) for a queue under another scene id (see
+    /// [`Members::fed`]).
+    #[cfg(feature = "cluster")]
+    pub(crate) async fn add_fed(&self, scene: String, queue: Arc<NodeQueue>) {
+        let new = vec![(scene, queue)];
+        {
+            let _taking = self.taking.lock().await;
+            self.members.lock().fed.extend(new.iter().cloned());
+            self.claim_held(&new).await;
+        }
+        self.adopt_held(new);
+    }
+
+    /// Raises the fences of `new` queues to the epochs of the slots held
+    /// here (cluster mode). Call it holding `taking`: slots taken later are
+    /// claimed for them too. One whose store doesn't answer is tried again
+    /// in the background (its writes are refused meanwhile).
+    async fn claim_held(&self, new: &[(String, Arc<NodeQueue>)]) {
         if self.spread() {
-            for queue in &new {
+            for (_, queue) in new {
                 queue.track_slots(self.layout.slots);
             }
         }
-        *self.members.lock() = Members {
-            queues,
-            links,
-            drain_timeout,
-        };
-        // New queues (opened fenced by the slots held then) take over what
-        // the slots' previous hosts left of them. In the background: their
-        // rows come after the events already queued.
-        let held = self.slots.held();
-        if self.spread() && !new.is_empty() && !held.epochs.is_empty() {
-            let slots: Vec<(i32, i64)> = held
-                .epochs
-                .iter()
-                .map(|(slot, epoch)| {
-                    (
-                        i32::try_from(*slot).unwrap_or(i32::MAX),
-                        i64::try_from(*epoch).unwrap_or(i64::MAX),
-                    )
-                })
-                .collect();
-            let partition = self.weak.clone();
+        if self.leased.is_none() {
+            return;
+        }
+        let slots = Fencing::Held(self.slots.clone()).held();
+        if slots.is_empty() {
+            return;
+        }
+        for (scene, queue) in new {
+            let Err(err) = queue.claim_slots(scene, &slots).await else {
+                continue;
+            };
+            log::warn!(
+                "[{}] couldn't claim the slots held here for a new queue (it tries again): {err}",
+                self.scene_id
+            );
+            let (partition, scene, queue) =
+                (self.weak.clone(), scene.clone(), Arc::downgrade(queue));
             tokio::spawn(async move {
-                if let Some(p) = partition.upgrade() {
-                    p.adopt(&new, &slots, "held here").await;
+                loop {
+                    tokio::time::sleep(CLAIM_RETRY).await;
+                    let (Some(p), Some(queue)) = (partition.upgrade(), queue.upgrade()) else {
+                        return;
+                    };
+                    let _taking = p.taking.lock().await;
+                    let slots = Fencing::Held(p.slots.clone()).held();
+                    if slots.is_empty() || queue.claim_slots(&scene, &slots).await.is_ok() {
+                        return;
+                    }
                 }
             });
         }
+    }
+
+    /// It's gone.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn remove_fed(&self, queue: &Arc<NodeQueue>) {
+        self.members
+            .lock()
+            .fed
+            .retain(|(_, q)| !Arc::ptr_eq(q, queue));
+    }
+
+    /// New queues take over what the held slots' previous hosts left of
+    /// them. In the background: their rows come after the events already
+    /// queued.
+    fn adopt_held(&self, new: Vec<(String, Arc<NodeQueue>)>) {
+        let slots = Fencing::Held(self.slots.clone()).held();
+        if !self.spread() || new.is_empty() || slots.is_empty() {
+            return;
+        }
+        let partition = self.weak.clone();
+        let new: Vec<_> = new.into_iter().map(|(_, q)| q).collect();
+        tokio::spawn(async move {
+            if let Some(p) = partition.upgrade() {
+                p.adopt(&new, &slots, "held here").await;
+            }
+        });
     }
 
     /// Waits until `slot` runs here, while its lease is (being taken over);
@@ -371,12 +456,19 @@ impl Partition {
     /// here. A store that refuses leaves the slots unrouted: the next lease
     /// change tries again.
     async fn take(&self, range: SlotRange, epoch: i64) {
+        let _taking = self.taking.lock().await;
         let slots: Vec<(i32, i64)> = (range.from..range.to)
             .map(|slot| (i32::try_from(slot).unwrap_or(i32::MAX), epoch))
             .collect();
-        let queues = self.members.lock().queues.clone();
-        for queue in &queues {
-            if let Err(err) = queue.claim_slots(&self.scene_id, &slots).await {
+        let queues: Vec<(String, Arc<NodeQueue>)> = {
+            let members = self.members.lock();
+            let own = members.queues.iter();
+            own.map(|q| (self.scene_id.clone(), q.clone()))
+                .chain(members.fed.iter().cloned())
+                .collect()
+        };
+        for (scene, queue) in &queues {
+            if let Err(err) = queue.claim_slots(scene, &slots).await {
                 log::warn!(
                     "[{}] couldn't take slots {range} over: {err}",
                     self.scene_id
@@ -390,6 +482,7 @@ impl Partition {
             range.to,
             u64::try_from(epoch).unwrap_or(0),
         );
+        let queues: Vec<_> = queues.into_iter().map(|(_, q)| q).collect();
         self.adopt(&queues, &slots, range).await;
         self.set_routing(range, true);
         log::info!("[{}] slots {range} run here (epoch {epoch})", self.scene_id);
@@ -434,7 +527,11 @@ impl Partition {
         let (queues, links, timeout) = {
             let m = self.members.lock();
             (
-                m.queues.clone(),
+                m.queues
+                    .iter()
+                    .chain(m.fed.iter().map(|(_, q)| q))
+                    .cloned()
+                    .collect::<Vec<_>>(),
                 m.links.clone(),
                 m.drain_timeout
                     .or_else(crate::modules::cluster::drain_timeout)

@@ -34,6 +34,10 @@ pub(crate) struct Keyed {
     pub(crate) slots: SceneSlots,
     link: Mutex<Option<LinkSender>>,
     drain_timeout: Option<Duration>,
+    /// Its partition goes with the node, once that has stopped
+    /// ([`finish`](Self::finish)): a tunnel sink's, which also guards what
+    /// it publishes.
+    with_node: bool,
     task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -46,6 +50,7 @@ impl Keyed {
         partitions: u32,
         queue: Arc<NodeQueue>,
         drain_timeout: Option<Duration>,
+        with_node: bool,
     ) -> Arc<Self> {
         let keyed = Arc::new(Self {
             unit: format!("{scene}/{node}"),
@@ -54,6 +59,7 @@ impl Keyed {
             slots: SceneSlots::new(),
             link: Mutex::new(None),
             drain_timeout,
+            with_node,
             task: Mutex::new(None),
         });
         if let Some(watch) = crate::modules::cluster::partitions_watch() {
@@ -193,6 +199,10 @@ async fn follow(keyed: Weak<Keyed>, mut leased: watch::Receiver<Arc<OwnedSlots>>
                 .map(|p| (*p, ())),
         );
         for (range, ()) in going {
+            if k.with_node {
+                k.slots.release(range.from, range.to);
+                continue;
+            }
             k.hand_over(range).await;
         }
         drop(k);

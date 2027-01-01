@@ -21,7 +21,7 @@ plugin in its environment (`SQL_PASSWORD`), never part of the URL.
 | `max_connections` | Connections kept open at most (4). |
 | `connect_timeout_ms` | 10000. |
 | `statement_timeout_ms` | The longest a statement may run (30000; 0: no limit). A statement that runs longer is cancelled and the event tried again. |
-| `pooler` | `true` when the URL is a pooler's that lends connections per transaction, such as PgBouncer (off). See [poolers](../../docs/cluster.md#sql-nodes-behind-a-pooler). |
+| `pooler` | `true` when the URL is a pooler's that lends connections per transaction, such as PgBouncer (off). See [poolers](../../docs/cluster-deploying.md#sql-nodes-behind-a-pooler). |
 | `application_name` | `flwrs`: what `pg_stat_activity` shows. |
 
 The plugin starts while the database is down; its events are refused as
@@ -39,7 +39,7 @@ PostgreSQL (`SQL_PASSWORD`), never part of the URL.
 | `max_connections` | Connections kept open at most (4). |
 | `connect_timeout_ms` | 10000. |
 | `statement_timeout_ms` | The longest a statement may take (30000; 0: no limit). MariaDB stops any statement past it (`max_statement_time`); MySQL stops only `SELECT`s (`max_execution_time`). |
-| `pooler` | `true` when the URL is ProxySQL's (off). See [poolers](../../docs/cluster.md#sql-nodes-behind-a-pooler). |
+| `pooler` | `true` when the URL is ProxySQL's (off). See [poolers](../../docs/cluster-deploying.md#sql-nodes-behind-a-pooler). |
 
 The plugin's sessions run in UTC (`time_zone = '+00:00'`): `DATETIME` and
 `TIMESTAMP` columns come as DATETIME, taken as UTC, and datetimes go in as

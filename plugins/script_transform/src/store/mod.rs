@@ -7,7 +7,9 @@
 //! event id are committed at once; a redelivered input is answered from the
 //! outbox without running the script (`host::process_once`). State changes
 //! are exactly once; outputs at least once (the redelivered outputs are the
-//! stored ones).
+//! stored ones). An input whose script neither read nor changed the state is
+//! the exception: nothing is committed for it, and a redelivery runs the
+//! script again.
 //!
 //! [`Store`] is backend-neutral: it keeps the input's changes ([`Writes`]),
 //! checks keys and values, encodes them, and turns TTLs into expiry times.
@@ -35,6 +37,7 @@ use flwrs_plugin::schema::payload::{FieldValue, PluginPayload};
 use flwrs_types::value::{self, Value};
 use prost::Message;
 use serde::Deserialize;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -231,6 +234,8 @@ pub trait StateBackend: Send {
 pub struct Store {
     backend: Box<dyn StateBackend>,
     settings: StateSettings,
+    /// Whether anything was read or changed since [`start_input`](Self::start_input).
+    used: Cell<bool>,
 }
 
 impl Store {
@@ -273,12 +278,28 @@ impl Store {
             return Err(problem);
         }
         backend.init()?;
-        Ok(Self { backend, settings })
+        Ok(Self {
+            backend,
+            settings,
+            used: Cell::new(false),
+        })
+    }
+
+    /// A new input: [`used`](Self::used) starts over.
+    pub fn start_input(&self) {
+        self.used.set(false);
+    }
+
+    /// Whether the current input read or changed the state. One that did
+    /// neither has nothing to commit: running it again is harmless.
+    pub fn used(&self) -> bool {
+        self.used.get()
     }
 
     /// A key's value: this input's change if it made one, else the stored one
     /// (unless expired).
     pub fn get(&self, writes: &Writes, key: &str) -> Result<Option<Value>, String> {
+        self.used.set(true);
         let bytes = match writes.get(key) {
             Some(Some(stored)) => Some(stored.bytes.clone()),
             Some(None) => None,
@@ -291,6 +312,7 @@ impl Store {
     /// `limit` (at most 10 000 for the `server` and `database` backends):
     /// e.g. timers indexed by a zero-padded time.
     pub fn scan(&self, from: &str, to: &str, limit: usize) -> Result<Vec<(String, Value)>, String> {
+        self.used.set(true);
         self.backend
             .scan(from, to, limit, now_ms())?
             .into_iter()
@@ -307,6 +329,7 @@ impl Store {
         value: Value,
         ttl_ms: Option<i64>,
     ) -> Result<(), String> {
+        self.used.set(true);
         check_key(key)?;
         let bytes = value::into_field_value(value).encode_to_vec();
         if bytes.len() > self.settings.max_value_bytes {
@@ -325,6 +348,7 @@ impl Store {
 
     /// Records a `delete` in this input's changes.
     pub fn remove(&self, writes: &mut Writes, key: &str) -> Result<(), String> {
+        self.used.set(true);
         check_key(key)?;
         writes.changes.insert(key.to_string(), None);
         Ok(())

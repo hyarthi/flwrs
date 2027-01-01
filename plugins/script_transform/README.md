@@ -35,6 +35,8 @@ end
 - **Libraries:** `string`, `table`, `math`, `utf8`, `json` (`encode` / `decode`), `time.now()` (epoch ms) and `log.info(…)` / `log.warn(…)` (to the plugin's log, at most 20 lines per 10 s). There's no file, network or OS access, and globals can't be assigned: nothing carries over between events except through the state.
 - `types/script.d.lua` describes all of this for editors (lua-language-server).
 
+**Heavy maths** belongs in a plugin of its own ([how to write one](../../docs/writing-a-plugin.md)). In [our comparison](../../docs/comparison.md#footprint), a Fourier transform and 500 comparisons per message ran 27 times faster in a small Rust plugin.
+
 ## Exactly-once state
 
 The hub delivers an event again if it wasn't acknowledged (a crash, a lost connection), with the same `event_id`. Running the script again would apply its `store`s twice. So for each event:
@@ -44,6 +46,8 @@ The hub delivers an event again if it wasn't acknowledged (a crash, a lost conne
 3. the outputs are sent and the event is acknowledged.
 
 A redelivered event whose id is in the last `applied_window` commits gets the stored outputs again, without running the script. So state changes happen exactly once, and outputs at least once (a consumer may see the same outputs twice). A script that fails changes nothing.
+
+An event whose script used no state (no `load`, `store` or `delete` ran) is the exception: nothing is committed for it, which makes such scripts a good deal faster. If it's delivered again, the script runs again.
 
 **Space.** `state.max_file_bytes` caps the state file on disk (with its write-ahead log). The redelivery records are kept in partitions (tables of the same file, so a commit stays atomic): a partition is retired whole once it's outside `applied_window`, and the oldest ones also go when the file reaches 90 % of the limit (the window in which a redelivery is recognized gets shorter). The file gives the freed space back to the OS. The node's own keys are never dropped: when they alone fill the file, events that would add data fail (`on_error` decides what happens to them) until the script deletes keys; `max_keys` and `max_bytes` limit them too.
 
@@ -55,12 +59,12 @@ Measured with `cargo trellis bench plugins/script_transform` (`benches/`) on an 
 
 | Scenario | Events/s | p50 / p99 latency | CPU | RSS |
 |---|---|---|---|---|
-| Stateless script, max load | ~15 500 | 1.0 / 3.0 ms | ~63 % | ~12 MiB |
-| `load` + `store` per event, max load | ~11 900 | 1.3 / 3.6 ms | ~58 % | ~12 MiB |
+| Stateless script, max load | ~28 600 | 0.55 / 0.75 ms | ~63 % | ~11 MiB |
+| `load` + `store` per event, max load | ~9 500 | 1.7 / 3.4 ms | ~59 % | ~13 MiB |
 | The same, `sync = full` | ~9 700 | 1.7 / 3.5 ms | ~47 % | ~12 MiB |
 | `load` + `store`, steady 1 000/s | 1 000 | 0.15 / 3.1 ms | ~5 % | ~10 MiB |
 
-The steady-rate row was remeasured with trellis 0.0.5's pacing (latency from when the harness woke for each send); its p99 varied between runs (0.3–6 ms), like the harness's own calibration on that machine. Binary 6.9 MB, package 3.0 MB (Lua 5.4 and SQLite are compiled in). Every event commits to `state.db` (the outbox), so storage speed matters: macOS doesn't flush to the device on each `fsync` by default, so `sync = full` costs more on Linux with a slow SD card than shown here.
+The first two rows were measured with 0.1.0, the others with earlier versions. The steady-rate row was remeasured with trellis 0.0.5's pacing (latency from when the harness woke for each send); its p99 varied between runs (0.3–6 ms), like the harness's own calibration on that machine. Binary 6.9 MB, package 3.0 MB (Lua 5.4 and SQLite are compiled in). Every event that uses the state commits to `state.db` (the outbox), so storage speed matters: macOS doesn't flush to the device on each `fsync` by default, so `sync = full` costs more on Linux with a slow SD card than shown here.
 
 ## Tests
 

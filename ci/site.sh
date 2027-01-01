@@ -1,12 +1,13 @@
 #!/bin/sh
 # Puts the project's site (GitHub Pages) together from its parts. A deployment
 # replaces the whole site, so every part has to be in it each time.
-#   site.sh <new folder> [<the chart repository's folder>]
+#   site.sh <new folder> <the documentation's folder> [<the chart repository's folder>]
 # The parts: the start page (site/) and the Helm chart repository, both at the
-# root (the charts' address is in users' Helm set-ups: it can't move). Another
-# part goes into a folder of its own: `part <its files> <folder>`.
+# root (the charts' address is in users' Helm set-ups: it can't move), and the
+# documentation (`ci/docs.py build`) in docs/. Another part goes into a folder
+# of its own: `part <its files> <folder>`.
 set -eu
-to=$1 charts=${2:-}
+to=$1 docs=$2 charts=${3:-}
 root=$(cd "$(dirname "$0")/.." && pwd)
 mkdir "$to"
 
@@ -25,4 +26,6 @@ part() {
 }
 
 part "$root/site"
+cp "$root/flwrs-logo.svg" "$to/"
+part "$docs" docs
 if [ -n "$charts" ]; then part "$charts"; fi

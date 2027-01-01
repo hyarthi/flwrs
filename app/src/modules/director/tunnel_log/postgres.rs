@@ -1,16 +1,18 @@
 //! Tunnel logs in a Postgres store, in `[director] tunnel_schema`: a
 //! registry `tunnels` (store, broadcast id, the last seq, the bytes kept,
-//! the writer's epoch) and per tunnel two tables of its own,
+//! the writer's epoch; `tunnel_slots`: those of a partitioned sink's slots
+//! but 0) and per tunnel two tables of its own,
 //! `tunnel_<tag>` (the events) and `tunnel_<tag>_readers` (positions), so
 //! trimming one tunnel (deletes, vacuum) leaves the others alone.
 
-use super::{LogFigures, Read, ReaderRow, TunnelLog, TunnelLogBackend, fenced, tag};
+use super::{LogFigures, Read, ReaderRow, TunnelLog, TunnelLogBackend, fenced, raised, tag};
 use crate::modules::director::queue::codec::encode_header;
 use crate::modules::hub::wire::DataEvent;
 use crate::modules::tunnel::StartFrom;
 use async_trait::async_trait;
 use flwrs_core::postgres::{GenericClient, Pool};
 use flwrs_core::store::{PostgresStore, StoreError};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 
@@ -24,6 +26,13 @@ CREATE TABLE IF NOT EXISTS ~.tunnels (
     writer_epoch BIGINT      NOT NULL DEFAULT 0,
     create_time  TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (store, broadcast_id)
+);
+CREATE TABLE IF NOT EXISTS ~.tunnel_slots (
+    store        TEXT    NOT NULL,
+    broadcast_id TEXT    NOT NULL,
+    slot         INTEGER NOT NULL,
+    epoch        BIGINT  NOT NULL,
+    PRIMARY KEY (store, broadcast_id, slot)
 );
 ";
 
@@ -148,12 +157,14 @@ impl TunnelLogBackend for PostgresLogs {
         ))
         .await
         .map_err(pg)?;
-        tx.execute(
-            "DELETE FROM ~.tunnels WHERE store = $1 AND broadcast_id = $2",
-            &[&self.name, &broadcast_id],
-        )
-        .await
-        .map_err(pg)?;
+        for table in ["tunnel_slots", "tunnels"] {
+            tx.execute(
+                &format!("DELETE FROM ~.{table} WHERE store = $1 AND broadcast_id = $2"),
+                &[&self.name, &broadcast_id],
+            )
+            .await
+            .map_err(pg)?;
+        }
         tx.commit().await.map_err(pg)
     }
 }
@@ -191,6 +202,44 @@ impl PostgresLog {
         .map_err(pg)?
         .ok_or(StoreError::NotFound)?
         .get(0))
+    }
+
+    /// Appends `events` after seq `last`, in `tx` (which holds the registry
+    /// row's lock); the new last seq.
+    async fn insert(
+        &self,
+        tx: &impl GenericClient,
+        events: &[(DataEvent, usize)],
+        time: i64,
+        last: i64,
+    ) -> Result<i64, StoreError> {
+        let n = i64::try_from(events.len()).unwrap_or(i64::MAX);
+        let seqs: Vec<i64> = (last + 1..=last + n).collect();
+        let times = vec![time; events.len()];
+        let sizes: Vec<i64> = events
+            .iter()
+            .map(|(_, s)| i64::try_from(*s).unwrap_or(i64::MAX))
+            .collect();
+        let headers: Vec<Vec<u8>> = events.iter().map(|(e, _)| encode_header(e)).collect();
+        let bodies: Vec<&[u8]> = events.iter().map(|(e, _)| &e.body[..]).collect();
+        tx.execute(
+            &format!(
+                "INSERT INTO {} (seq, append_time, size, header, event) \
+                 SELECT * FROM unnest($1::bigint[], $2::bigint[], $3::bigint[], $4::bytea[], $5::bytea[])",
+                self.events
+            ),
+            &[&seqs, &times, &sizes, &headers, &bodies],
+        )
+        .await
+        .map_err(pg)?;
+        let bytes: i64 = sizes.iter().sum();
+        tx.execute(
+            "UPDATE ~.tunnels SET last_seq = $3, bytes = bytes + $4 WHERE store = $1 AND broadcast_id = $2",
+            &[&self.store, &self.broadcast_id, &(last + n), &bytes],
+        )
+        .await
+        .map_err(pg)?;
+        Ok(last + n)
     }
 }
 
@@ -239,39 +288,64 @@ impl TunnelLog for PostgresLog {
         {
             return Err(fenced("tunnel log", f, Some(epoch)));
         }
-        let n = i64::try_from(events.len()).unwrap_or(i64::MAX);
-        let seqs: Vec<i64> = (last + 1..=last + n).collect();
-        let times = vec![time; events.len()];
-        let sizes: Vec<i64> = events
-            .iter()
-            .map(|(_, s)| i64::try_from(*s).unwrap_or(i64::MAX))
-            .collect();
-        let headers: Vec<Vec<u8>> = events.iter().map(|(e, _)| encode_header(e)).collect();
-        let bodies: Vec<&[u8]> = events.iter().map(|(e, _)| &e.body[..]).collect();
-        tx.execute(
-            &format!(
-                "INSERT INTO {} (seq, append_time, size, header, event) \
-                 SELECT * FROM unnest($1::bigint[], $2::bigint[], $3::bigint[], $4::bytea[], $5::bytea[])",
-                self.events
-            ),
-            &[&seqs, &times, &sizes, &headers, &bodies],
-        )
-        .await
-        .map_err(pg)?;
-        let bytes: i64 = sizes.iter().sum();
-        tx.execute(
-            "UPDATE ~.tunnels SET last_seq = $3, bytes = bytes + $4 WHERE store = $1 AND broadcast_id = $2",
-            &[&self.store, &self.broadcast_id, &(last + n), &bytes],
-        )
-        .await
-        .map_err(pg)?;
+        let last = self.insert(&tx, events, time, last).await?;
         tx.commit().await.map_err(pg)?;
-        Ok(last + n)
+        Ok(last)
+    }
+
+    async fn append_slots(
+        &self,
+        events: &[(DataEvent, usize)],
+        time: i64,
+        slots: &[(i32, i64)],
+    ) -> Result<i64, StoreError> {
+        let mut client = self.pool.get().await.map_err(pg)?;
+        let tx = client.transaction().await.map_err(pg)?;
+        // The registry row's lock is every writer's: one at a time.
+        let (last, epoch) = self.lock(&tx).await?;
+        let ids: Vec<i32> = slots.iter().map(|(slot, _)| *slot).collect();
+        let mut now: HashMap<i32, i64> = tx
+            .query(
+                "SELECT slot, epoch FROM ~.tunnel_slots \
+                 WHERE store = $1 AND broadcast_id = $2 AND slot = ANY($3)",
+                &[&self.store, &self.broadcast_id, &ids],
+            )
+            .await
+            .map_err(pg)?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        now.insert(0, epoch);
+        for (slot, epoch) in raised(slots, &now)? {
+            if slot == 0 {
+                tx.execute(
+                    "UPDATE ~.tunnels SET writer_epoch = $3 WHERE store = $1 AND broadcast_id = $2",
+                    &[&self.store, &self.broadcast_id, &epoch],
+                )
+                .await
+                .map_err(pg)?;
+            } else {
+                tx.execute(
+                    "INSERT INTO ~.tunnel_slots (store, broadcast_id, slot, epoch) \
+                     VALUES ($1, $2, $3, $4) \
+                     ON CONFLICT (store, broadcast_id, slot) DO UPDATE SET epoch = EXCLUDED.epoch",
+                    &[&self.store, &self.broadcast_id, &slot, &epoch],
+                )
+                .await
+                .map_err(pg)?;
+            }
+        }
+        let last = self.insert(&tx, events, time, last).await?;
+        tx.commit().await.map_err(pg)?;
+        Ok(last)
     }
 
     async fn read(&self, after: i64, limit: usize, max_bytes: u64) -> Result<Read, StoreError> {
         let client = self.pool.get().await.map_err(pg)?;
         let limit = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+        // Before the rows: one appended in between is then found, or read
+        // next time, never taken for a gap.
+        let last = self.last_seq(&client).await?;
         let raw: Vec<(i64, i64, Vec<u8>, Vec<u8>)> = client
             .query(
                 &format!(
@@ -285,7 +359,6 @@ impl TunnelLog for PostgresLog {
             .iter()
             .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
             .collect();
-        let last = self.last_seq(&client).await?;
         Ok(super::sqlite::read_of(raw, after, last, max_bytes))
     }
 
@@ -480,6 +553,8 @@ mod tests {
         a.init().await.unwrap();
         b.init().await.unwrap();
         super::super::conformance::run(&a, &b).await;
+        super::super::conformance::check_reading_while_appending(&a, &b).await;
+        super::super::conformance::check_writers(&a).await;
         // Another store in the same schema: its own tunnels.
         let other = PostgresLogs::new("other", store, &schema);
         other.open("x").await.unwrap();

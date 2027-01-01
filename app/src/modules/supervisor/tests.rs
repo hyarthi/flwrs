@@ -164,6 +164,7 @@ impl Env {
             tracer: None,
             filter_key: Default::default(),
             replicated: false,
+            needs_slots: false,
             blob_fallback: false,
         }
     }

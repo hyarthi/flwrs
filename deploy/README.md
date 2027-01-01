@@ -1,7 +1,7 @@
 # Deployment examples
 
 Starting points for running flwrs, to adapt rather than apply as they are.
-How the pieces fit, and what a cluster needs: [docs/cluster.md](../docs/cluster.md#deploying).
+How the pieces fit, and what a cluster needs: [docs/cluster.md](../docs/cluster-deploying.md).
 
 - [`helm/flwrs/`](helm/flwrs/): the Helm chart: one server, or a cluster
   (`helm repo add flwrs https://hyarthi.github.io/flwrs`). For Kubernetes,

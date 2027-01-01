@@ -3,6 +3,7 @@
 use crate::engine::{Engine, Output, Ticket};
 use flwrs_plugin::plugin::core::InitializeRequest;
 use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, SourceError};
+use flwrs_plugin::plugin::slots::Slots;
 use flwrs_plugin::plugin::trace::SpanKind;
 use flwrs_plugin::schema::payload::{PluginPayload, field_value::Value};
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
@@ -59,6 +60,9 @@ impl Source for SqlCdc {
             .with_version(VERSION.to_string())
             .with_out_schema(self.engine.out_schema().clone().into());
         Ok(match &self.node {
+            // Its place is fenced by slot 0 (`SLOTS`): the instance holding
+            // that is the one running the node.
+            Some(node) if node.keeps_slots() => node.attach(request).with_slots(Slots::new()),
             Some(node) => node.attach(request),
             None => request,
         })

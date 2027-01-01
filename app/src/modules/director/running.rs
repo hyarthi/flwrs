@@ -288,6 +288,14 @@ struct NodeKey {
     /// The node's uploaded files (name, content hash): a new one means new
     /// files in its `config/`.
     uploads: Vec<(String, String)>,
+    /// It runs on several instances at once: its plugin is told
+    /// ([`SPREAD_ENV`]), a remote one's hub expects it so.
+    spread: bool,
+    /// A cool scene's node that runs alone: the epoch of the lease it runs under
+    /// (another epoch is another run of it: what it writes is fenced by it).
+    lease: Option<i64>,
+    /// A tunnel sink on several hosts: the layout its slots come from.
+    layout: Option<crate::modules::slots::Layout>,
 }
 
 /// A node of a checked graph.
@@ -300,6 +308,10 @@ struct PlannedNode {
     kind: QueueKind,
     /// Spill and durable queues: the store they keep events in.
     store: Option<String>,
+    /// A cool scene's push tunnel sink: the store of its queues for sources
+    /// on other instances (durable there, as its own queue outlives the
+    /// instance too).
+    outbound_store: Option<String>,
     /// The node's inject presets (not part of its key).
     inject: Vec<Preset>,
     /// A tunnel node: what it is.
@@ -312,6 +324,9 @@ struct PlannedNode {
     partition_key: Arc<crate::modules::slots::KeySource>,
     /// Several hosts: only on the host of slot 0.
     one_host: bool,
+    /// A cool scene's node that runs on one instance at a time, under a
+    /// lease of its own ([`crate::modules::cool::runs_alone`]).
+    alone: bool,
     /// Several hosts, each emitting its slots' share: the key's paths, for
     /// the plugin's slot claims (empty: it emits everything).
     filter_key: crate::modules::slots::Filter,
@@ -329,6 +344,8 @@ struct PlannedNode {
 
 /// A scene's graph, checked and ready to run.
 struct Plan {
+    /// Every node of the scene, those not run here too.
+    all: HashSet<String>,
     nodes: Vec<PlannedNode>,
     edges: Vec<Edge>,
     /// Compiled once per load, never per event. Edges without one pass
@@ -546,6 +563,9 @@ impl Plan {
                 // A cool scene's node: one queue its replicas share.
                 let kind = if cool && spec.plugin_type != PluginType::Source && !subscription {
                     QueueKind::Shared
+                } else if cool && tunnel.is_some() {
+                    // A cool scene's events outlive the instances they're on.
+                    QueueKind::Durable
                 } else {
                     kind
                 };
@@ -591,6 +611,9 @@ impl Plan {
                     when_full: queue.as_ref().map(|q| q.when_full),
                     kind: queue.is_some().then_some(kind),
                     store: store.clone(),
+                    spread: false, // set below
+                    lease: None,   // `cool_here`
+                    layout: None,  // set below
                     uploads: node
                         .uploads
                         .iter()
@@ -608,18 +631,55 @@ impl Plan {
                         .map(|m| m.filter_keys())
                         .unwrap_or_default(),
                 );
-                // A cool scene's remote node with replicas on other
-                // instances: a second plugin is sent to one of those.
-                spec.replicated = cool
-                    && matches!(spec.launch, Launch::Remote { .. })
-                    && crate::modules::cool::Replicas::of(
+                // On other instances too: a cool scene's replicas, a
+                // partitioned scene's hosts. A remote node's second plugin
+                // is sent to one of those.
+                let alone = cool
+                    && crate::modules::cool::runs_alone(
+                        &node.node_type,
+                        &node.plugin_id,
+                        plugin.parsed_manifest().as_ref(),
+                        &node.config.launch_args,
+                    );
+                let spread = if alone {
+                    false // one replica, under its own lease
+                } else if cool {
+                    crate::modules::cool::Replicas::of(
                         node.config.replicas,
                         snapshot.scene.defaults.replicas,
                     )
-                    .count()
-                        > 1;
+                    .most()
+                        > 1
+                } else {
+                    spread_scene && !run.one_host
+                };
+                spec.replicated = spread && matches!(spec.launch, Launch::Remote { .. });
+                let key = NodeKey {
+                    spread: spread && !matches!(spec.launch, Launch::Builtin),
+                    layout: (spread && tunnel.as_ref().is_some_and(|t| t.sink)).then(|| {
+                        crate::modules::slots::Layout::of(
+                            snapshot.scene.defaults.partitioning.as_ref(),
+                        )
+                    }),
+                    ..key
+                };
                 let delivery = (kind == QueueKind::Shared)
                     .then(|| node.config.delivery.clone().unwrap_or_default());
+                // A tunnel sink's one replica reads its queue under its lease.
+                let delivery = match &tunnel {
+                    Some(_) => delivery.map(|_| crate::modules::cool::Delivery::single()),
+                    None => delivery,
+                };
+                let outbound_store = (cool && tunnel.as_ref().is_some_and(|t| t.sink))
+                    .then(|| {
+                        effective_store(
+                            QueueKind::Durable,
+                            &spec.queue,
+                            &snapshot.scene.defaults,
+                            &ctx.spill.stores,
+                        )
+                    })
+                    .flatten();
                 let delivery_key = match &delivery {
                     Some(crate::modules::cool::Delivery::Keyed(k)) => {
                         let key = k.as_partition().key_source();
@@ -659,14 +719,16 @@ impl Plan {
                     dedup,
                     delivery,
                     delivery_key,
+                    outbound_store,
                     partition_key: Arc::new(partition.key_source()),
                     one_host: run.one_host,
+                    alone,
                     filter_key: if run.filter {
                         partition.filter()
                     } else {
                         Default::default()
                     },
-                    spread: false,
+                    spread,
                     declared: declared.remove(&spec.node_id).unwrap_or_default(),
                     spec,
                     key,
@@ -691,8 +753,11 @@ impl Plan {
         // this server doesn't have).
         let unknown: Vec<String> = nodes
             .iter()
-            .filter_map(|n| {
-                let store = n.store.as_deref()?;
+            .flat_map(|n| {
+                let stores = n.store.iter().chain(&n.outbound_store);
+                stores.map(move |store| (n, store.as_str()))
+            })
+            .filter_map(|(n, store)| {
                 ctx.spill
                     .stores
                     .get(store)
@@ -725,6 +790,7 @@ impl Plan {
             })
             .collect();
         Ok(Self {
+            all: snapshot.nodes.iter().map(|n| n.id.clone()).collect(),
             nodes,
             edges: snapshot.edges.clone(),
             mappings,
@@ -750,12 +816,24 @@ impl Plan {
             return self;
         }
         let here = crate::modules::cluster::cool_nodes_here(scene_id);
-        let (keep, gone): (Vec<PlannedNode>, Vec<PlannedNode>) = self
-            .nodes
-            .into_iter()
-            .partition(|n| n.catch.is_some() || here.contains(&n.spec.node_id));
+        let (keep, gone): (Vec<PlannedNode>, Vec<PlannedNode>) =
+            self.nodes
+                .into_iter()
+                .partition(|n| match here.get(&n.spec.node_id) {
+                    // (0: placed before it was one that runs alone, so without
+                    // its lease yet.)
+                    Some(epoch) => !n.alone || n.tunnel.is_some() || *epoch > 0,
+                    None => n.catch.is_some(),
+                });
         self.nodes = keep;
-        self.elsewhere = gone.into_iter().filter(|n| n.queue.is_some()).collect();
+        for node in self.nodes.iter_mut().filter(|n| n.alone) {
+            node.key.lease = here.get(&node.spec.node_id).copied();
+        }
+        // (A tunnel source's queue is its own, wherever it runs.)
+        self.elsewhere = gone
+            .into_iter()
+            .filter(|n| n.queue.is_some() && n.kind == QueueKind::Shared)
+            .collect();
         self
     }
 
@@ -769,7 +847,6 @@ impl Plan {
             self.nodes.retain(|n| !n.one_host);
         }
         for node in &mut self.nodes {
-            node.spread = spread && !node.one_host;
             if !spread {
                 // One host reads everything: nothing to filter.
                 node.filter_key = Default::default();
@@ -1030,6 +1107,20 @@ impl std::fmt::Display for ReloadSummary {
     }
 }
 
+/// A node's own unit, as its lease and its queue are named.
+fn node_unit(scene_id: &str, node_id: &str) -> String {
+    format!("{scene_id}/{node_id}")
+}
+
+/// The epoch a tunnel node writes under: its own lease's in a cool scene,
+/// else its scene's.
+fn tunnel_fence(planned: &PlannedNode) -> Option<i64> {
+    planned
+        .key
+        .lease
+        .or_else(|| crate::modules::cluster::fence(&planned.spec.scene_id))
+}
+
 /// A new inbound queue. Each queue has its own spool file, since a
 /// replaced node's old queue may still be closing. With `adopt` (a fresh
 /// start), a durable queue takes over the node's existing files.
@@ -1045,6 +1136,24 @@ fn new_queue(
     adopt: bool,
 ) -> Option<Arc<NodeQueue>> {
     let cluster = crate::modules::cluster::enabled();
+    if let Some(epoch) = planned.key.lease
+        && planned.kind == QueueKind::Durable
+    {
+        // A cool scene's tunnel source: its queue is fenced by its own
+        // lease, so it's kept under a unit of its own (a scene's fence is
+        // one for all its queues), and it takes over what the source left
+        // where it ran before.
+        let id = QueueId {
+            scene: node_unit(scene_id, &planned.spec.node_id),
+            node: planned.spec.node_id.clone(),
+            fence: Some(Fencing::Epoch(epoch)),
+            owner: crate::modules::cluster::instance_id().map(str::to_string),
+            spread: false,
+        };
+        let queue = new_queue_as(planned, id, ctx, true)?;
+        queue.set_dedup(planned.dedup.clone());
+        return Some(queue);
+    }
     let id = QueueId {
         scene: scene_id.to_string(),
         node: planned.spec.node_id.clone(),
@@ -1142,6 +1251,14 @@ fn launch(
     let mut spec = planned.spec.clone();
     spec.slots = Some(slots.clone());
     spec.filter_key = planned.filter_key.clone();
+    let shares_state = planned.spread
+        || planned.alone
+        || matches!(
+            planned.delivery,
+            Some(crate::modules::cool::Delivery::Keyed(_))
+        );
+    spec.needs_slots = planned.filter_key != Default::default()
+        || (shares_state && spec.state == Some(flwrs_plugin::package::StateKind::Server));
     if planned.spread
         && let Launch::Local(local) = &mut spec.launch
     {
@@ -1170,6 +1287,13 @@ fn launch(
     let spec = &spec;
     let (tx, rx) = mpsc::channel(OUTPUT_CAPACITY);
     let handle = supervise(spec.clone(), &ctx.hub, tx);
+    // A tunnel sink on several hosts: their slots.
+    #[cfg(feature = "cluster")]
+    let sharing = routes
+        .partition
+        .as_ref()
+        .filter(|_| planned.key.layout.is_some())
+        .map(|p| p.scene.clone());
     let (routes_tx, routes_rx) = watch::channel(routes);
     let dropped_hops = Arc::new(AtomicU64::new(0));
     let mapping_errors = Arc::new(AtomicU64::new(0));
@@ -1228,7 +1352,7 @@ fn launch(
     // A tunnel source's subscription ends with it (or pauses for a
     // drain-move).
     let (pause, paused) = watch::channel(false);
-    let fence = crate::modules::cluster::fence(&spec.scene_id);
+    let fence = tunnel_fence(planned);
     let log_reader = tunnel
         .as_ref()
         .filter(|t| !t.sink())
@@ -1278,6 +1402,7 @@ fn launch(
                         queue: queue.clone(),
                         logs: ctx.tunnel_logs.clone(),
                         fence,
+                        slots: planned.key.layout.map(|_| slots.clone()),
                         published: t.published.clone(),
                         last_seq: t.last_seq.clone(),
                         stop: stop.clone(),
@@ -1297,8 +1422,15 @@ fn launch(
                     };
                     #[cfg(feature = "cluster")]
                     if let Some(outbound) = t.outbound.clone() {
-                        let manager =
-                            outbound_manager(planned, ctx, t, outbound, &tracer, stop.clone());
+                        let manager = outbound_manager(
+                            planned,
+                            ctx,
+                            t,
+                            outbound,
+                            &tracer,
+                            sharing.clone(),
+                            stop.clone(),
+                        );
                         tokio::spawn(async move {
                             tokio::join!(publish(publisher), super::tunnel_remote::manage(manager));
                         })
@@ -1390,11 +1522,24 @@ fn outbound_manager(
     t: &TunnelNode,
     outbound: super::tunnel_remote::Outbound,
     tracer: &Arc<NodeTracer>,
+    partition: Option<Arc<Partition>>,
     stop: CancellationToken,
 ) -> super::tunnel_remote::Manager {
     use super::tunnel_remote::{queue_node, queue_scene};
     let (scene, node) = (planned.spec.scene_id.clone(), planned.spec.node_id.clone());
-    let fence = crate::modules::cluster::fence(&scene).map(Fencing::Epoch);
+    // On several hosts each event's row is under its slot's epoch.
+    let fence = match &partition {
+        Some(p) => Some(Fencing::Held(p.slots.clone())),
+        None => tunnel_fence(planned).map(Fencing::Epoch),
+    };
+    let spread = partition.is_some();
+    let mut planned = planned.clone();
+    if let Some(store) = planned.outbound_store.take() {
+        planned.kind = QueueKind::Durable;
+        planned.store = Some(store);
+        planned.delivery = None;
+    }
+    let planned = &planned;
     let make_queue: super::tunnel_remote::MakeQueue = {
         let tracer = tracer.clone();
         let (planned, ctx, scene, node, fence) = (
@@ -1410,7 +1555,7 @@ fn outbound_manager(
                 node: queue_node(key),
                 fence: fence.clone(),
                 owner: crate::modules::cluster::instance_id().map(str::to_string),
-                spread: false,
+                spread,
             };
             let queue = new_queue_as(&planned, id, &ctx, adopt).expect("a sink has a queue");
             queue.trace_as(tracer.forwarding(&queue_node(key)));
@@ -1435,6 +1580,7 @@ fn outbound_manager(
         make_queue,
         store,
         fence,
+        partition,
         stop,
     }
 }
@@ -1787,6 +1933,33 @@ impl RunningScene {
     async fn apply(&mut self, plan: Plan, ctx: &Context, fresh: bool) -> ReloadSummary {
         let mut old: HashMap<String, RunningNode> =
             self.nodes.drain(..).map(|n| (n.id.clone(), n)).collect();
+        // A cool scene's tunnel source whose lease went (or came back at
+        // another epoch) stops first: its queue belongs to that lease, and
+        // the next run, here or elsewhere, takes over what's in it.
+        let leases_gone: Vec<String> = old
+            .values()
+            .filter(|n| n.key.lease.is_some())
+            .filter(|n| {
+                let next = plan.nodes.iter().find(|p| p.spec.node_id == n.id);
+                next.is_none_or(|p| p.key.lease.is_none())
+            })
+            .map(|n| n.id.clone())
+            .collect();
+        let ended: Vec<String> = old
+            .values()
+            .filter(|n| n.key.lease.is_some() && n.plugin_type == PluginType::Source)
+            .filter(|n| {
+                let next = plan.nodes.iter().find(|p| p.spec.node_id == n.id);
+                next.is_none_or(|p| p.key.lease != n.key.lease)
+            })
+            .map(|n| n.id.clone())
+            .collect();
+        for id in ended {
+            if let Some(node) = old.remove(&id) {
+                let deleted = !plan.all.contains(&id);
+                stop_nodes(vec![node], deleted, true).await;
+            }
+        }
         let mut summary = ReloadSummary::default();
         let mut kept: HashMap<String, RunningNode> = HashMap::new();
         for planned in &plan.nodes {
@@ -1904,6 +2077,7 @@ impl RunningScene {
                         k.partitions,
                         queue.clone(),
                         self.drain_timeout,
+                        planned.key.lease.is_some(),
                     )
                 }
             };
@@ -1912,7 +2086,11 @@ impl RunningScene {
         finishing.extend(was_keyed.into_values());
         // Other hosts' events for this one's slots go into these queues.
         match &self.partition {
-            Some(p) => super::partition::register(p, &queues, &self.catchers),
+            Some(p) => {
+                // Before anything can reach them.
+                p.join(queues.values().cloned()).await;
+                super::partition::register(p, &queues, &self.catchers);
+            }
             None => super::partition::unregister(&self.scene_id),
         }
         let partition = self.partition.clone();
@@ -1937,9 +2115,19 @@ impl RunningScene {
             .collect();
         let start = |planned: &PlannedNode, started: &mut HashMap<String, RunningNode>| {
             let id = planned.spec.node_id.clone();
+            // A source that runs alone: its one slot, held at its lease's
+            // epoch for as long as it runs (another epoch is a restart).
+            let own = planned.key.lease.filter(|_| planned.tunnel.is_none());
+            let own = own.map(|epoch| {
+                let slots = SceneSlots::new();
+                slots.claim(1, 0, 1, u64::try_from(epoch).unwrap_or(0));
+                slots
+            });
             let node = launch(
                 planned,
-                keyed_slots.get(&id).unwrap_or(&scene_slots),
+                own.as_ref()
+                    .or_else(|| keyed_slots.get(&id))
+                    .unwrap_or(&scene_slots),
                 queues.get(&id).cloned(),
                 plan.routes(&id, &queues, partition.as_ref()),
                 ctx,
@@ -1966,9 +2154,25 @@ impl RunningScene {
             .filter(|n| !plan.nodes.iter().any(|p| p.spec.node_id == n.id))
             .filter_map(|n| n.node_dir.clone())
             .collect();
-        stop_nodes(old.into_values().collect(), true, false).await;
+        // A remote node that goes on elsewhere (a cool scene's replica that
+        // moved, a one-host node whose slot did): its plugin isn't told to
+        // stop, so it reconnects and follows the node.
+        let (moved, gone): (Vec<_>, Vec<_>) = old.into_values().partition(|n| {
+            n.remote
+                && plan.all.contains(&n.id)
+                && !plan.nodes.iter().any(|p| p.spec.node_id == n.id)
+        });
+        stop_nodes(moved, true, true).await;
+        stop_nodes(gone, true, false).await;
         for gone in finishing {
             gone.finish();
+        }
+        // Stopped: their next holders may have their leases.
+        for id in leases_gone {
+            crate::modules::cluster::slots_released(
+                &node_unit(&self.scene_id, &id),
+                crate::modules::slots::SlotRange { from: 0, to: 1 },
+            );
         }
         for dir in removed_dirs {
             remove_node_dir(dir).await;
@@ -2790,10 +2994,15 @@ async fn route_event(
                 let input =
                     decoded.get_or_insert_with(|| event.payload().map_err(|e| e.to_string()));
                 let mapped = match input {
-                    // References to turn into bytes (or back): on a blocking
-                    // thread, where the store can be waited on.
+                    // References to turn into bytes (or back) need a
+                    // blocking thread, where the store can be waited on. Few
+                    // events have any (a schema only says they may), and the
+                    // detour costs more than most mappings: tried here first.
                     Ok(input) if mapping.uses_blobs() => {
+                        let probe = crate::modules::blobs::NoIo::default();
+                        let tried = mapping.apply_with_blobs(input, Some(&meta), &probe);
                         match crate::modules::blobs::BlockingIo::new() {
+                            _ if !probe.asked() => tried,
                             Some(io) => {
                                 let (mapping, input, meta) =
                                     (mapping.clone(), input.clone(), meta.clone());

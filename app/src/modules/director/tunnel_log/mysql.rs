@@ -5,7 +5,7 @@
 //! after they're dropped: a crash between leaves a row whose tables `open`
 //! makes again, never tables no row names.
 
-use super::{LogFigures, Read, ReaderRow, TunnelLog, TunnelLogBackend, fenced, tag};
+use super::{LogFigures, Read, ReaderRow, TunnelLog, TunnelLogBackend, fenced, raised, tag};
 use crate::modules::director::queue::codec::encode_header;
 use crate::modules::hub::wire::DataEvent;
 use crate::modules::tunnel::StartFrom;
@@ -14,6 +14,7 @@ use flwrs_core::mysql::Pool;
 use flwrs_core::mysql::Queryable;
 use flwrs_core::mysql::mysql_async::Value;
 use flwrs_core::store::{MysqlStore, StoreError};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 
@@ -27,6 +28,16 @@ CREATE TABLE IF NOT EXISTS ~.tunnels (
     writer_epoch BIGINT       NOT NULL DEFAULT 0,
     create_time  DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     PRIMARY KEY (store, broadcast_id)
+) ENGINE = InnoDB
+";
+
+const SLOTS: &str = "
+CREATE TABLE IF NOT EXISTS ~.tunnel_slots (
+    store        VARCHAR(191) NOT NULL,
+    broadcast_id VARCHAR(191) NOT NULL,
+    slot         INT          NOT NULL,
+    epoch        BIGINT       NOT NULL,
+    PRIMARY KEY (store, broadcast_id, slot)
 ) ENGINE = InnoDB
 ";
 
@@ -57,6 +68,7 @@ impl MysqlLogs {
                 let pool = flwrs_core::mysql::open(&self.store, &self.database).await?;
                 let mut c = pool.get().await?;
                 c.query_drop(REGISTRY).await?;
+                c.query_drop(SLOTS).await?;
                 Ok::<_, StoreError>(pool)
             })
             .await
@@ -136,11 +148,13 @@ impl TunnelLogBackend for MysqlLogs {
             "DROP TABLE IF EXISTS ~.tunnel_{tag}, ~.tunnel_{tag}_readers"
         ))
         .await?;
-        c.exec_drop(
-            "DELETE FROM ~.tunnels WHERE store = ? AND broadcast_id = ?",
-            (&self.name, broadcast_id),
-        )
-        .await?;
+        for table in ["tunnel_slots", "tunnels"] {
+            c.exec_drop(
+                format!("DELETE FROM ~.{table} WHERE store = ? AND broadcast_id = ?"),
+                (&self.name, broadcast_id),
+            )
+            .await?;
+        }
         Ok(())
     }
 }
@@ -163,6 +177,58 @@ impl MysqlLog {
         )
         .await?
         .ok_or(StoreError::NotFound)
+    }
+
+    /// Appends `events` after seq `last`, in `tx` (which holds the registry
+    /// row's lock); the new last seq.
+    async fn insert(
+        &self,
+        tx: &mut impl Queryable,
+        events: &[(DataEvent, usize)],
+        time: i64,
+        last: i64,
+    ) -> Result<i64, StoreError> {
+        let mut seq = last;
+        let mut total = 0i64;
+        let mut rows = events.iter().peekable();
+        while rows.peek().is_some() {
+            let (mut values, mut params, mut bytes) = (vec![], Vec::<Value>::new(), 0usize);
+            while let Some((event, size)) = rows.peek() {
+                let header = encode_header(event);
+                let len = header.len() + event.body.len();
+                if !values.is_empty() && bytes + len > INSERT_BYTES {
+                    break;
+                }
+                bytes += len;
+                seq += 1;
+                let size = i64::try_from(*size).unwrap_or(i64::MAX);
+                total += size;
+                values.push("(?, ?, ?, ?, ?)");
+                params.extend([
+                    Value::from(seq),
+                    Value::from(time),
+                    Value::from(size),
+                    Value::from(header),
+                    Value::from(&event.body[..]),
+                ]);
+                rows.next();
+            }
+            tx.exec_drop(
+                format!(
+                    "INSERT INTO {} (seq, append_time, size, header, event) VALUES {}",
+                    self.events,
+                    values.join(", ")
+                ),
+                params,
+            )
+            .await?;
+        }
+        tx.exec_drop(
+            "UPDATE ~.tunnels SET last_seq = ?, bytes = bytes + ? WHERE store = ? AND broadcast_id = ?",
+            (seq, total, &self.store, &self.broadcast_id),
+        )
+        .await?;
+        Ok(seq)
     }
 }
 
@@ -221,46 +287,61 @@ impl TunnelLog for MysqlLog {
         {
             return Err(fenced("tunnel log", f, Some(epoch)));
         }
-        let mut seq = last;
-        let mut total = 0i64;
-        let mut rows = events.iter().peekable();
-        while rows.peek().is_some() {
-            let (mut values, mut params, mut bytes) = (vec![], Vec::<Value>::new(), 0usize);
-            while let Some((event, size)) = rows.peek() {
-                let header = encode_header(event);
-                let len = header.len() + event.body.len();
-                if !values.is_empty() && bytes + len > INSERT_BYTES {
-                    break;
-                }
-                bytes += len;
-                seq += 1;
-                let size = i64::try_from(*size).unwrap_or(i64::MAX);
-                total += size;
-                values.push("(?, ?, ?, ?, ?)");
-                params.extend([
-                    Value::from(seq),
-                    Value::from(time),
-                    Value::from(size),
-                    Value::from(header),
-                    Value::from(&event.body[..]),
-                ]);
-                rows.next();
-            }
-            tx.exec_drop(
-                format!(
-                    "INSERT INTO {} (seq, append_time, size, header, event) VALUES {}",
-                    self.events,
-                    values.join(", ")
-                ),
-                params,
+        let seq = self.insert(&mut tx, events, time, last).await?;
+        tx.commit().await?;
+        Ok(seq)
+    }
+
+    async fn append_slots(
+        &self,
+        events: &[(DataEvent, usize)],
+        time: i64,
+        slots: &[(i32, i64)],
+    ) -> Result<i64, StoreError> {
+        // The registry row's lock is every writer's: one at a time.
+        let mut c = self.pool.get().await?;
+        let mut tx = flwrs_core::mysql::begin(&mut c).await?;
+        let (last, epoch): (i64, i64) = tx
+            .exec_first(
+                "SELECT last_seq, writer_epoch FROM ~.tunnels WHERE store = ? AND broadcast_id = ? FOR UPDATE",
+                (&self.store, &self.broadcast_id),
             )
-            .await?;
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let mut now: HashMap<i32, i64> = HashMap::from([(0, epoch)]);
+        let others: Vec<i32> = slots.iter().map(|(s, _)| *s).filter(|s| *s != 0).collect();
+        if !others.is_empty() {
+            let mut params = vec![Value::from(&self.store), Value::from(&self.broadcast_id)];
+            params.extend(others.iter().map(|s| Value::from(*s)));
+            let rows: Vec<(i32, i64)> = tx
+                .exec(
+                    format!(
+                        "SELECT slot, epoch FROM ~.tunnel_slots \
+                         WHERE store = ? AND broadcast_id = ? AND slot IN ({})",
+                        vec!["?"; others.len()].join(", ")
+                    ),
+                    params,
+                )
+                .await?;
+            now.extend(rows);
         }
-        tx.exec_drop(
-            "UPDATE ~.tunnels SET last_seq = ?, bytes = bytes + ? WHERE store = ? AND broadcast_id = ?",
-            (seq, total, &self.store, &self.broadcast_id),
-        )
-        .await?;
+        for (slot, epoch) in raised(slots, &now)? {
+            if slot == 0 {
+                tx.exec_drop(
+                    "UPDATE ~.tunnels SET writer_epoch = ? WHERE store = ? AND broadcast_id = ?",
+                    (epoch, &self.store, &self.broadcast_id),
+                )
+                .await?;
+            } else {
+                tx.exec_drop(
+                    "INSERT INTO ~.tunnel_slots (store, broadcast_id, slot, epoch) \
+                     VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE epoch = VALUES(epoch)",
+                    (&self.store, &self.broadcast_id, slot, epoch),
+                )
+                .await?;
+            }
+        }
+        let seq = self.insert(&mut tx, events, time, last).await?;
         tx.commit().await?;
         Ok(seq)
     }
@@ -268,6 +349,9 @@ impl TunnelLog for MysqlLog {
     async fn read(&self, after: i64, limit: usize, max_bytes: u64) -> Result<Read, StoreError> {
         let mut c = self.pool.get().await?;
         let limit = u64::try_from(limit.max(1)).unwrap_or(u64::MAX);
+        // Before the rows: one appended in between is then found, or read
+        // next time, never taken for a gap.
+        let last = self.last_seq(&mut c).await?;
         let raw: Vec<(i64, i64, Vec<u8>, Vec<u8>)> = c
             .exec(
                 format!(
@@ -277,7 +361,6 @@ impl TunnelLog for MysqlLog {
                 (after, limit),
             )
             .await?;
-        let last = self.last_seq(&mut c).await?;
         Ok(super::sqlite::read_of(raw, after, last, max_bytes))
     }
 
@@ -463,6 +546,8 @@ mod tests {
             a.init().await.unwrap();
             b.init().await.unwrap();
             super::super::conformance::run(&a, &b).await;
+            super::super::conformance::check_reading_while_appending(&a, &b).await;
+            super::super::conformance::check_writers(&a).await;
             let other = MysqlLogs::new("other", store, &database);
             other.open("x").await.unwrap();
             assert_eq!(other.tunnels().await.unwrap(), ["x"], "{var}");

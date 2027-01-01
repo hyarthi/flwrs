@@ -1,0 +1,276 @@
+{"tool": "flwrs", "flow": "chain", "phase": "idle", "memory_mb": 88, "cores": 0.003, "processes": 22}
+{"tool": "flwrs", "flow": "chain", "phase": "rate:100", "memory_mb": 95, "cores": 0.235, "sent": 1499, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 2.72, "p99_ms": 3.92}
+{"tool": "flwrs", "flow": "chain", "phase": "rate:1000", "memory_mb": 96, "cores": 1.163, "sent": 19999, "missing": 0, "wrong": 0, "rate": 1000, "p50_ms": 1.56, "p99_ms": 2.15}
+{"tool": "flwrs", "flow": "chain", "phase": "max:256", "memory_mb": 99, "cores": 2.819, "sent": 92114, "missing": 0, "wrong": 0, "rate": 7647, "p50_ms": 32.05, "p99_ms": 61.29}
+{"tool": "flwrs", "flow": "chain", "phase": "max:1000", "memory_mb": 102, "cores": 2.842, "sent": 94388, "missing": 0, "wrong": 0, "rate": 7699, "p50_ms": 123.33, "p99_ms": 202.26}
+{"tool": "flwrs", "flow": "chain", "phase": "max:4000", "memory_mb": 106, "cores": 2.835, "sent": 100224, "missing": 0, "wrong": 0, "rate": 7621, "p50_ms": 485.16, "p99_ms": 590.72}
+{"tool": "flwrs", "flow": "chain", "phase": "idle", "memory_mb": 88, "cores": 0.003, "processes": 22}
+{"tool": "flwrs", "flow": "chain", "phase": "rate:100", "memory_mb": 95, "cores": 0.22, "sent": 1499, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 2.74, "p99_ms": 3.75}
+{"tool": "flwrs", "flow": "chain", "phase": "rate:1000", "memory_mb": 96, "cores": 1.127, "sent": 19999, "missing": 0, "wrong": 0, "rate": 1000, "p50_ms": 1.53, "p99_ms": 2.29}
+{"tool": "flwrs", "flow": "chain", "phase": "max:256", "memory_mb": 98, "cores": 2.827, "sent": 91149, "missing": 0, "wrong": 0, "rate": 7527, "p50_ms": 27.11, "p99_ms": 63.4}
+{"tool": "flwrs", "flow": "chain", "phase": "max:1000", "memory_mb": 101, "cores": 2.833, "sent": 99981, "missing": 0, "wrong": 0, "rate": 8233, "p50_ms": 115.04, "p99_ms": 167.27}
+{"tool": "flwrs", "flow": "chain", "phase": "max:4000", "memory_mb": 105, "cores": 2.837, "sent": 102035, "missing": 0, "wrong": 0, "rate": 7820, "p50_ms": 481.52, "p99_ms": 566.01}
+{"tool": "flwrs", "flow": "one", "phase": "idle", "memory_mb": 66, "cores": 0.001, "processes": 4}
+{"tool": "flwrs", "flow": "one", "phase": "rate:100", "memory_mb": 67, "cores": 0.067, "sent": 1499, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 1.13, "p99_ms": 2.01}
+{"tool": "flwrs", "flow": "one", "phase": "rate:1000", "memory_mb": 67, "cores": 0.252, "sent": 19999, "missing": 0, "wrong": 0, "rate": 1000, "p50_ms": 0.44, "p99_ms": 1.21}
+{"tool": "flwrs", "flow": "one", "phase": "max:256", "memory_mb": 67, "cores": 1.745, "sent": 561900, "missing": 0, "wrong": 0, "rate": 46709, "p50_ms": 5.21, "p99_ms": 8.85}
+{"tool": "flwrs", "flow": "one", "phase": "max:1000", "memory_mb": 67, "cores": 1.77, "sent": 570143, "missing": 0, "wrong": 0, "rate": 47435, "p50_ms": 20.41, "p99_ms": 38.2}
+{"tool": "flwrs", "flow": "one", "phase": "max:4000", "memory_mb": 67, "cores": 1.718, "sent": 567522, "missing": 0, "wrong": 0, "rate": 46121, "p50_ms": 82.47, "p99_ms": 217.33}
+{"tool": "flwrs", "flow": "one", "phase": "idle", "memory_mb": 66, "cores": 0.001, "processes": 4}
+{"tool": "flwrs", "flow": "one", "phase": "rate:100", "memory_mb": 67, "cores": 0.065, "sent": 1499, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 1.14, "p99_ms": 2.68}
+{"tool": "flwrs", "flow": "one", "phase": "rate:1000", "memory_mb": 67, "cores": 0.278, "sent": 19999, "missing": 0, "wrong": 0, "rate": 1000, "p50_ms": 0.48, "p99_ms": 1.18}
+{"tool": "flwrs", "flow": "one", "phase": "max:256", "memory_mb": 67, "cores": 1.783, "sent": 574176, "missing": 0, "wrong": 0, "rate": 47831, "p50_ms": 5.2, "p99_ms": 7.53}
+{"tool": "flwrs", "flow": "one", "phase": "max:1000", "memory_mb": 67, "cores": 1.773, "sent": 563393, "missing": 0, "wrong": 0, "rate": 47195, "p50_ms": 20.54, "p99_ms": 37.91}
+{"tool": "flwrs", "flow": "one", "phase": "max:4000", "memory_mb": 67, "cores": 1.794, "sent": 566788, "missing": 0, "wrong": 0, "rate": 46242, "p50_ms": 82.08, "p99_ms": 144.49}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 1, "phase": "idle", "memory_mb": 85, "cores": 0.002, "processes": 7}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 1, "phase": "rate:10", "memory_mb": 86, "cores": 0.037, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 4.69, "p99_ms": 6.74}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 1, "phase": "max:4", "memory_mb": 87, "cores": 1.416, "sent": 16127, "missing": 0, "wrong": 0, "rate": 1364, "p50_ms": 2.86, "p99_ms": 3.54}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 1, "phase": "max:16", "memory_mb": 88, "cores": 1.435, "sent": 16436, "missing": 0, "wrong": 0, "rate": 1367, "p50_ms": 11.56, "p99_ms": 12.68}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 1, "phase": "max:64", "memory_mb": 91, "cores": 1.415, "sent": 16377, "missing": 0, "wrong": 0, "rate": 1347, "p50_ms": 46.7, "p99_ms": 80.7}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 1, "phase": null, "memory_mb": 91, "cores": 0.072, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 1.19, "p99_ms": 2.58}}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 1, "phase": "rate:10", "memory_mb": 91, "cores": 0.089, "sent": 119, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 4.1, "p99_ms": 7.07, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.78, "p99_ms": 1.77}}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 1, "phase": "max:16", "memory_mb": 91, "cores": 1.45, "sent": 16297, "missing": 0, "wrong": 0, "rate": 1360, "p50_ms": 11.69, "p99_ms": 13.19, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.26, "p99_ms": 0.69}}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 1, "phase": "idle", "memory_mb": 85, "cores": 0.002, "processes": 7}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 1, "phase": "rate:10", "memory_mb": 86, "cores": 0.041, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 5.64, "p99_ms": 7.6}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 1, "phase": "max:4", "memory_mb": 87, "cores": 1.418, "sent": 16574, "missing": 0, "wrong": 0, "rate": 1378, "p50_ms": 2.85, "p99_ms": 3.15}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 1, "phase": "max:16", "memory_mb": 88, "cores": 1.424, "sent": 16618, "missing": 0, "wrong": 0, "rate": 1383, "p50_ms": 11.52, "p99_ms": 12.07}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 1, "phase": "max:64", "memory_mb": 91, "cores": 1.407, "sent": 16601, "missing": 0, "wrong": 0, "rate": 1372, "p50_ms": 46.49, "p99_ms": 46.9}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 1, "phase": null, "memory_mb": 92, "cores": 0.072, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 1.22, "p99_ms": 3.36}}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 1, "phase": "rate:10", "memory_mb": 92, "cores": 0.098, "sent": 119, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 4.68, "p99_ms": 5.95, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.87, "p99_ms": 2.65}}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 1, "phase": "max:16", "memory_mb": 92, "cores": 1.438, "sent": 16478, "missing": 0, "wrong": 0, "rate": 1370, "p50_ms": 11.64, "p99_ms": 12.18, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.24, "p99_ms": 0.59}}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 2, "phase": "idle", "memory_mb": 85, "cores": 0.002, "processes": 7}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 2, "phase": "rate:10", "memory_mb": 86, "cores": 0.043, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 5.83, "p99_ms": 8.84}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 2, "phase": "max:4", "memory_mb": 87, "cores": 2.446, "sent": 27522, "missing": 0, "wrong": 0, "rate": 2296, "p50_ms": 1.61, "p99_ms": 2.58}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 2, "phase": "max:16", "memory_mb": 89, "cores": 2.685, "sent": 30182, "missing": 0, "wrong": 0, "rate": 2508, "p50_ms": 6.23, "p99_ms": 7.76}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 2, "phase": "max:64", "memory_mb": 91, "cores": 2.689, "sent": 30995, "missing": 0, "wrong": 0, "rate": 2559, "p50_ms": 24.34, "p99_ms": 30.55}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 2, "phase": null, "memory_mb": 91, "cores": 0.075, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 1.18, "p99_ms": 2.94}}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 2, "phase": "rate:10", "memory_mb": 91, "cores": 0.104, "sent": 119, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 4.94, "p99_ms": 7.48, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.99, "p99_ms": 2.91}}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 2, "phase": "max:16", "memory_mb": 91, "cores": 2.6, "sent": 29257, "missing": 0, "wrong": 0, "rate": 2449, "p50_ms": 6.4, "p99_ms": 7.96, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.39, "p99_ms": 1.44}}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 3, "phase": "idle", "memory_mb": 85, "cores": 0.002, "processes": 7}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 3, "phase": "rate:10", "memory_mb": 86, "cores": 0.041, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 5.7, "p99_ms": 12.09}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 3, "phase": "max:4", "memory_mb": 88, "cores": 2.482, "sent": 27745, "missing": 0, "wrong": 0, "rate": 2319, "p50_ms": 1.62, "p99_ms": 2.57}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 3, "phase": "max:16", "memory_mb": 89, "cores": 2.981, "sent": 32709, "missing": 0, "wrong": 0, "rate": 2700, "p50_ms": 5.23, "p99_ms": 14.82}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 3, "phase": "max:64", "memory_mb": 92, "cores": 2.987, "sent": 33940, "missing": 0, "wrong": 0, "rate": 2821, "p50_ms": 21.25, "p99_ms": 30.77}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 3, "phase": null, "memory_mb": 92, "cores": 0.079, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 1.18, "p99_ms": 2.96}}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 3, "phase": "rate:10", "memory_mb": 92, "cores": 0.092, "sent": 119, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 4.57, "p99_ms": 6.92, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.89, "p99_ms": 2.68}}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 3, "phase": "max:16", "memory_mb": 92, "cores": 2.983, "sent": 32897, "missing": 0, "wrong": 0, "rate": 2755, "p50_ms": 5.28, "p99_ms": 12.46, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.73, "p99_ms": 7.05}}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 2, "phase": "idle", "memory_mb": 85, "cores": 0.001, "processes": 7}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 2, "phase": "rate:10", "memory_mb": 86, "cores": 0.039, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 5.21, "p99_ms": 6.29}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 2, "phase": "max:4", "memory_mb": 87, "cores": 2.478, "sent": 28037, "missing": 0, "wrong": 0, "rate": 2344, "p50_ms": 1.58, "p99_ms": 2.5}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 2, "phase": "max:16", "memory_mb": 89, "cores": 2.677, "sent": 30460, "missing": 0, "wrong": 0, "rate": 2529, "p50_ms": 6.18, "p99_ms": 8.29}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 2, "phase": "max:64", "memory_mb": 91, "cores": 2.69, "sent": 31340, "missing": 0, "wrong": 0, "rate": 2608, "p50_ms": 24.18, "p99_ms": 28.89}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 2, "phase": null, "memory_mb": 91, "cores": 0.061, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 1.09, "p99_ms": 1.78}}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 2, "phase": "rate:10", "memory_mb": 91, "cores": 0.093, "sent": 119, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 4.99, "p99_ms": 6.25, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.9, "p99_ms": 1.67}}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 2, "phase": "max:16", "memory_mb": 90, "cores": 2.62, "sent": 29670, "missing": 0, "wrong": 0, "rate": 2476, "p50_ms": 6.32, "p99_ms": 8.01, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.38, "p99_ms": 1.63}}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 3, "phase": "idle", "memory_mb": 86, "cores": 0.002, "processes": 7}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 3, "phase": "rate:10", "memory_mb": 86, "cores": 0.038, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 5.12, "p99_ms": 6.1}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 3, "phase": "max:4", "memory_mb": 88, "cores": 2.52, "sent": 28253, "missing": 0, "wrong": 0, "rate": 2363, "p50_ms": 1.6, "p99_ms": 2.49}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 3, "phase": "max:16", "memory_mb": 89, "cores": 2.984, "sent": 33272, "missing": 0, "wrong": 0, "rate": 2760, "p50_ms": 5.01, "p99_ms": 16.24}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 3, "phase": "max:64", "memory_mb": 92, "cores": 2.989, "sent": 33917, "missing": 0, "wrong": 0, "rate": 2823, "p50_ms": 21.24, "p99_ms": 30.95}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 3, "phase": null, "memory_mb": 92, "cores": 0.062, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.78, "p99_ms": 65.18}}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 3, "phase": "rate:10", "memory_mb": 92, "cores": 0.086, "sent": 119, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 3.81, "p99_ms": 50.52, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.7, "p99_ms": 11.59}}
+{"tool": "flwrs", "flow": "analysis-single", "threads": 3, "phase": "max:16", "memory_mb": 91, "cores": 2.951, "sent": 33021, "missing": 0, "wrong": 0, "rate": 2747, "p50_ms": 5.36, "p99_ms": 11.97, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.66, "p99_ms": 8.35}}
+{"tool": "flwrs", "flow": "analysis", "phase": "idle", "memory_mb": 97, "cores": 0.006, "processes": 10}
+{"tool": "flwrs", "flow": "analysis", "phase": "rate:10", "memory_mb": 99, "cores": 0.073, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 6.08, "p99_ms": 7.07}
+{"tool": "flwrs", "flow": "analysis", "phase": "max:4", "memory_mb": 103, "cores": 2.949, "sent": 18199, "missing": 0, "wrong": 0, "rate": 1525, "p50_ms": 2.32, "p99_ms": 6.71}
+{"tool": "flwrs", "flow": "analysis", "phase": "max:16", "memory_mb": 105, "cores": 2.978, "sent": 17591, "missing": 0, "wrong": 0, "rate": 1476, "p50_ms": 8.31, "p99_ms": 35.44}
+{"tool": "flwrs", "flow": "analysis", "phase": "max:64", "memory_mb": 107, "cores": 3.004, "sent": 18455, "missing": 0, "wrong": 0, "rate": 1521, "p50_ms": 34.26, "p99_ms": 66.0}
+{"tool": "flwrs", "flow": "analysis", "phase": null, "memory_mb": 107, "cores": 0.08, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 1.24, "p99_ms": 3.44}}
+{"tool": "flwrs", "flow": "analysis", "phase": "rate:10", "memory_mb": 107, "cores": 0.108, "sent": 119, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 3.39, "p99_ms": 15.9, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.43, "p99_ms": 1.68}}
+{"tool": "flwrs", "flow": "analysis", "phase": "max:16", "memory_mb": 107, "cores": 2.996, "sent": 17696, "missing": 0, "wrong": 0, "rate": 1473, "p50_ms": 8.47, "p99_ms": 34.89, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.77, "p99_ms": 18.07}}
+{"tool": "flwrs", "flow": "analysis", "phase": "idle", "memory_mb": 98, "cores": 0.006, "processes": 10}
+{"tool": "flwrs", "flow": "analysis", "phase": "rate:10", "memory_mb": 99, "cores": 0.075, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 6.33, "p99_ms": 18.36}
+{"tool": "flwrs", "flow": "analysis", "phase": "max:4", "memory_mb": 103, "cores": 2.917, "sent": 17669, "missing": 0, "wrong": 0, "rate": 1465, "p50_ms": 2.37, "p99_ms": 7.08}
+{"tool": "flwrs", "flow": "analysis", "phase": "max:16", "memory_mb": 105, "cores": 2.998, "sent": 17691, "missing": 0, "wrong": 0, "rate": 1495, "p50_ms": 8.19, "p99_ms": 35.65}
+{"tool": "flwrs", "flow": "analysis", "phase": "max:64", "memory_mb": 107, "cores": 2.996, "sent": 18048, "missing": 0, "wrong": 0, "rate": 1482, "p50_ms": 36.0, "p99_ms": 70.02}
+{"tool": "flwrs", "flow": "analysis", "phase": null, "memory_mb": 108, "cores": 0.04, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.45, "p99_ms": 1.49}}
+{"tool": "flwrs", "flow": "analysis", "phase": "rate:10", "memory_mb": 108, "cores": 0.105, "sent": 119, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 4.79, "p99_ms": 18.79, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.67, "p99_ms": 2.83}}
+{"tool": "flwrs", "flow": "analysis", "phase": "max:16", "memory_mb": 107, "cores": 2.996, "sent": 17745, "missing": 0, "wrong": 0, "rate": 1474, "p50_ms": 8.41, "p99_ms": 34.9, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.75, "p99_ms": 16.78}}
+{"tool": "flwrs-lua", "flow": "analysis", "phase": "idle", "memory_mb": 97, "cores": 0.006, "processes": 10}
+{"tool": "flwrs-lua", "flow": "analysis", "phase": "rate:10", "memory_mb": 99, "cores": 0.745, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 27.21, "p99_ms": 28.86}
+{"tool": "flwrs-lua", "flow": "analysis", "phase": "max:4", "memory_mb": 101, "cores": 2.93, "sent": 612, "missing": 0, "wrong": 0, "rate": 50, "p50_ms": 78.73, "p99_ms": 84.51}
+{"tool": "flwrs-lua", "flow": "analysis", "phase": "max:16", "memory_mb": 102, "cores": 2.955, "sent": 612, "missing": 0, "wrong": 0, "rate": 48, "p50_ms": 322.07, "p99_ms": 333.57}
+{"tool": "flwrs-lua", "flow": "analysis", "phase": "max:64", "memory_mb": 106, "cores": 3.0, "sent": 647, "missing": 0, "wrong": 0, "rate": 41, "p50_ms": 1329.83, "p99_ms": 1354.28}
+{"tool": "flwrs-lua", "flow": "analysis", "phase": null, "memory_mb": 106, "cores": 0.073, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 1.14, "p99_ms": 1.87}}
+{"tool": "flwrs-lua", "flow": "analysis", "phase": "rate:10", "memory_mb": 106, "cores": 0.726, "sent": 119, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 25.96, "p99_ms": 29.25, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.24, "p99_ms": 0.63}}
+{"tool": "flwrs-lua", "flow": "analysis", "phase": "max:16", "memory_mb": 106, "cores": 2.985, "sent": 589, "missing": 0, "wrong": 0, "rate": 46, "p50_ms": 327.46, "p99_ms": 364.69, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.38, "p99_ms": 4.61}}
+{"tool": "flwrs-lua", "flow": "analysis", "phase": "idle", "memory_mb": 96, "cores": 0.007, "processes": 10}
+{"tool": "flwrs-lua", "flow": "analysis", "phase": "rate:10", "memory_mb": 99, "cores": 0.745, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 26.82, "p99_ms": 28.3}
+{"tool": "flwrs-lua", "flow": "analysis", "phase": "max:4", "memory_mb": 100, "cores": 3.0, "sent": 634, "missing": 0, "wrong": 0, "rate": 52, "p50_ms": 76.01, "p99_ms": 85.1}
+{"tool": "flwrs-lua", "flow": "analysis", "phase": "max:16", "memory_mb": 102, "cores": 2.997, "sent": 634, "missing": 0, "wrong": 0, "rate": 49, "p50_ms": 311.79, "p99_ms": 373.19}
+{"tool": "flwrs-lua", "flow": "analysis", "phase": "max:64", "memory_mb": 106, "cores": 3.0, "sent": 677, "missing": 0, "wrong": 0, "rate": 44, "p50_ms": 1258.7, "p99_ms": 1342.91}
+{"tool": "flwrs-lua", "flow": "analysis", "phase": null, "memory_mb": 106, "cores": 0.078, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 1.23, "p99_ms": 3.29}}
+{"tool": "flwrs-lua", "flow": "analysis", "phase": "rate:10", "memory_mb": 106, "cores": 0.738, "sent": 119, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 25.85, "p99_ms": 32.45, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.25, "p99_ms": 0.93}}
+{"tool": "flwrs-lua", "flow": "analysis", "phase": "max:16", "memory_mb": 107, "cores": 3.003, "sent": 601, "missing": 0, "wrong": 0, "rate": 46, "p50_ms": 319.75, "p99_ms": 521.34, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.41, "p99_ms": 4.69}}
+{"tool": "nodered", "flow": "one", "phase": "idle", "memory_mb": 108, "cores": 0.0}
+{"tool": "nodered", "flow": "one", "phase": "rate:100", "memory_mb": 110, "cores": 0.102, "sent": 1499, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 10.42, "p99_ms": 11.14}
+{"tool": "nodered", "flow": "one", "phase": "rate:1000", "memory_mb": 117, "cores": 0.288, "sent": 19999, "missing": 0, "wrong": 0, "rate": 1000, "p50_ms": 1.04, "p99_ms": 2.06}
+{"tool": "nodered", "flow": "one", "phase": "max:256", "memory_mb": 149, "cores": 0.319, "sent": 119545, "missing": 0, "wrong": 0, "rate": 10073, "p50_ms": 7.28, "p99_ms": 56.74}
+{"tool": "nodered", "flow": "one", "phase": "max:1000", "memory_mb": 158, "cores": 1.016, "sent": 568150, "missing": 0, "wrong": 0, "rate": 47197, "p50_ms": 17.0, "p99_ms": 39.43}
+{"tool": "nodered", "flow": "one", "phase": "max:4000", "memory_mb": 191, "cores": 1.061, "sent": 532565, "missing": 0, "wrong": 0, "rate": 43826, "p50_ms": 86.13, "p99_ms": 123.01}
+{"tool": "nodered", "flow": "chain", "phase": "idle", "memory_mb": 111, "cores": 0.0}
+{"tool": "nodered", "flow": "chain", "phase": "rate:100", "memory_mb": 118, "cores": 0.17, "sent": 1499, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 10.34, "p99_ms": 11.16}
+{"tool": "nodered", "flow": "chain", "phase": "rate:1000", "memory_mb": 147, "cores": 0.459, "sent": 19999, "missing": 0, "wrong": 0, "rate": 1000, "p50_ms": 0.96, "p99_ms": 2.4}
+{"tool": "nodered", "flow": "chain", "phase": "max:256", "memory_mb": 154, "cores": 0.746, "sent": 65820, "missing": 0, "wrong": 0, "rate": 5461, "p50_ms": 46.61, "p99_ms": 48.84}
+{"tool": "nodered", "flow": "chain", "phase": "max:1000", "memory_mb": 158, "cores": 1.002, "sent": 89230, "missing": 0, "wrong": 0, "rate": 7321, "p50_ms": 131.01, "p99_ms": 160.45}
+{"tool": "nodered", "flow": "chain", "phase": "max:4000", "memory_mb": 192, "cores": 1.032, "sent": 92118, "missing": 0, "wrong": 0, "rate": 7123, "p50_ms": 531.1, "p99_ms": 582.7}
+{"tool": "ekuiper", "flow": "one", "phase": "idle", "memory_mb": 48, "cores": 0.0}
+{"tool": "ekuiper", "flow": "one", "phase": "rate:100", "memory_mb": 50, "cores": 0.05, "sent": 1499, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.83, "p99_ms": 1.2}
+{"tool": "ekuiper", "flow": "one", "phase": "rate:1000", "memory_mb": 52, "cores": 0.244, "sent": 19999, "missing": 0, "wrong": 0, "rate": 1000, "p50_ms": 0.38, "p99_ms": 0.62}
+{"tool": "ekuiper", "flow": "one", "phase": "max:256", "memory_mb": 52, "cores": 0.675, "sent": 164051, "missing": 0, "wrong": 0, "rate": 13637, "p50_ms": 18.52, "p99_ms": 23.23}
+{"tool": "ekuiper", "flow": "one", "phase": "max:1000", "memory_mb": 52, "cores": 0.678, "sent": 165248, "missing": 0, "wrong": 0, "rate": 13639, "p50_ms": 72.02, "p99_ms": 87.03}
+{"tool": "ekuiper", "flow": "one", "phase": "max:4000", "memory_mb": 52, "cores": 0.686, "sent": 167977, "missing": 2976, "wrong": 0, "rate": 13624, "p50_ms": 73.74, "p99_ms": 91.42}
+{"tool": "ekuiper", "flow": "chain", "phase": "idle", "memory_mb": 50, "cores": 0.0}
+{"tool": "ekuiper", "flow": "chain", "phase": "rate:100", "memory_mb": 55, "cores": 0.122, "sent": 1499, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 1.43, "p99_ms": 2.89}
+{"tool": "ekuiper", "flow": "chain", "phase": "rate:1000", "memory_mb": 55, "cores": 0.482, "sent": 19999, "missing": 0, "wrong": 0, "rate": 1000, "p50_ms": 0.58, "p99_ms": 2.2}
+{"tool": "ekuiper", "flow": "chain", "phase": "max:256", "memory_mb": 56, "cores": 1.41, "sent": 124535, "missing": 0, "wrong": 0, "rate": 10670, "p50_ms": 23.57, "p99_ms": 30.04}
+{"tool": "ekuiper", "flow": "chain", "phase": "max:1000", "memory_mb": 57, "cores": 1.422, "sent": 128992, "missing": 0, "wrong": 0, "rate": 10608, "p50_ms": 92.13, "p99_ms": 117.08}
+{"tool": "ekuiper", "flow": "chain", "phase": "max:4000", "memory_mb": 57, "cores": 1.446, "sent": 131477, "missing": 2976, "wrong": 0, "rate": 10710, "p50_ms": 93.5, "p99_ms": 115.58}
+{"tool": "n8n", "flow": "one", "phase": "idle", "memory_mb": 510, "cores": 0.047}
+{"tool": "n8n", "flow": "one", "phase": "rate:10", "memory_mb": 518, "cores": 0.254, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 16.6, "p99_ms": 24.77}
+{"tool": "n8n", "flow": "one", "phase": "rate:100", "memory_mb": 641, "cores": 0.884, "sent": 1999, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 5.54, "p99_ms": 10.25}
+{"tool": "n8n", "flow": "one", "phase": "max:16", "memory_mb": 720, "cores": 1.129, "sent": 2148, "missing": 0, "wrong": 0, "rate": 141, "p50_ms": 110.4, "p99_ms": 153.43}
+{"tool": "n8n", "flow": "one", "phase": "max:64", "memory_mb": 755, "cores": 1.128, "sent": 2230, "missing": 0, "wrong": 0, "rate": 140, "p50_ms": 438.57, "p99_ms": 516.68}
+{"tool": "n8n", "flow": "chain", "phase": "idle", "memory_mb": 515, "cores": 0.048}
+{"tool": "n8n", "flow": "chain", "phase": "rate:10", "memory_mb": 550, "cores": 0.31, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 19.96, "p99_ms": 23.87}
+{"tool": "n8n", "flow": "chain", "phase": "rate:100", "memory_mb": 944, "cores": 1.313, "sent": 1999, "missing": 0, "wrong": 0, "rate": 76, "p50_ms": 2863.24, "p99_ms": 3741.53}
+{"tool": "n8n", "flow": "chain", "phase": "max:16", "memory_mb": 783, "cores": 1.181, "sent": 1304, "missing": 0, "wrong": 0, "rate": 84, "p50_ms": 183.41, "p99_ms": 249.98}
+{"tool": "n8n", "flow": "chain", "phase": "max:64", "memory_mb": 851, "cores": 1.204, "sent": 1344, "missing": 0, "wrong": 0, "rate": 80, "p50_ms": 735.71, "p99_ms": 826.97}
+{"tool": "n8n", "flow": "chain", "phase": "idle", "memory_mb": 509, "cores": 0.052}
+{"tool": "n8n", "flow": "chain", "phase": "rate:10", "memory_mb": 546, "cores": 0.32, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 20.35, "p99_ms": 24.85}
+{"tool": "n8n", "flow": "chain", "phase": "rate:100", "memory_mb": 1016, "cores": 1.31, "sent": 1999, "missing": 0, "wrong": 0, "rate": 71, "p50_ms": 3560.03, "p99_ms": 4551.57}
+{"tool": "n8n", "flow": "chain", "phase": "max:16", "memory_mb": 776, "cores": 1.187, "sent": 1262, "missing": 0, "wrong": 0, "rate": 82, "p50_ms": 188.26, "p99_ms": 254.24}
+{"tool": "n8n", "flow": "chain", "phase": "max:64", "memory_mb": 840, "cores": 1.198, "sent": 1301, "missing": 0, "wrong": 0, "rate": 76, "p50_ms": 762.2, "p99_ms": 873.79}
+{"tool": "n8n", "flow": "one", "phase": "idle", "memory_mb": 513, "cores": 0.044}
+{"tool": "n8n", "flow": "one", "phase": "rate:10", "memory_mb": 536, "cores": 0.257, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 16.57, "p99_ms": 21.18}
+{"tool": "n8n", "flow": "one", "phase": "rate:100", "memory_mb": 684, "cores": 0.938, "sent": 1999, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 5.8, "p99_ms": 53.75}
+{"tool": "n8n", "flow": "one", "phase": "max:16", "memory_mb": 717, "cores": 1.121, "sent": 2068, "missing": 0, "wrong": 0, "rate": 135, "p50_ms": 114.75, "p99_ms": 164.42}
+{"tool": "n8n", "flow": "one", "phase": "max:64", "memory_mb": 825, "cores": 1.158, "sent": 2114, "missing": 0, "wrong": 0, "rate": 131, "p50_ms": 456.11, "p99_ms": 592.93}
+{"tool": "ekuiper", "flow": "chain", "phase": "idle", "memory_mb": 50, "cores": 0.0}
+{"tool": "ekuiper", "flow": "chain", "phase": "rate:100", "memory_mb": 55, "cores": 0.123, "sent": 1499, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 1.51, "p99_ms": 2.46}
+{"tool": "ekuiper", "flow": "chain", "phase": "rate:1000", "memory_mb": 55, "cores": 0.442, "sent": 19999, "missing": 0, "wrong": 0, "rate": 1000, "p50_ms": 0.5, "p99_ms": 43.33}
+{"tool": "ekuiper", "flow": "chain", "phase": "max:256", "memory_mb": 56, "cores": 1.096, "sent": 73960, "missing": 0, "wrong": 0, "rate": 6743, "p50_ms": 31.35, "p99_ms": 116.8}
+{"tool": "ekuiper", "flow": "chain", "phase": "max:1000", "memory_mb": 56, "cores": 1.418, "sent": 124785, "missing": 0, "wrong": 0, "rate": 10512, "p50_ms": 92.56, "p99_ms": 116.28}
+{"tool": "ekuiper", "flow": "chain", "phase": "max:4000", "memory_mb": 56, "cores": 1.442, "sent": 130052, "missing": 2976, "wrong": 0, "rate": 10575, "p50_ms": 94.64, "p99_ms": 118.27}
+{"tool": "ekuiper", "flow": "one", "phase": "idle", "memory_mb": 48, "cores": 0.0}
+{"tool": "ekuiper", "flow": "one", "phase": "rate:100", "memory_mb": 50, "cores": 0.061, "sent": 1499, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 0.95, "p99_ms": 2.86}
+{"tool": "ekuiper", "flow": "one", "phase": "rate:1000", "memory_mb": 51, "cores": 0.257, "sent": 19999, "missing": 0, "wrong": 0, "rate": 1000, "p50_ms": 0.4, "p99_ms": 0.82}
+{"tool": "ekuiper", "flow": "one", "phase": "max:256", "memory_mb": 52, "cores": 0.678, "sent": 165048, "missing": 0, "wrong": 0, "rate": 13751, "p50_ms": 18.34, "p99_ms": 23.61}
+{"tool": "ekuiper", "flow": "one", "phase": "max:1000", "memory_mb": 52, "cores": 0.684, "sent": 166041, "missing": 0, "wrong": 0, "rate": 13667, "p50_ms": 71.4, "p99_ms": 92.66}
+{"tool": "ekuiper", "flow": "one", "phase": "max:4000", "memory_mb": 52, "cores": 0.694, "sent": 169676, "missing": 2976, "wrong": 0, "rate": 13795, "p50_ms": 72.79, "p99_ms": 88.58}
+{"tool": "nodered", "flow": "chain", "phase": "idle", "memory_mb": 110, "cores": 0.022}
+{"tool": "nodered", "flow": "chain", "phase": "rate:100", "memory_mb": 118, "cores": 0.177, "sent": 1499, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 10.42, "p99_ms": 11.19}
+{"tool": "nodered", "flow": "chain", "phase": "rate:1000", "memory_mb": 148, "cores": 0.533, "sent": 19999, "missing": 0, "wrong": 0, "rate": 1000, "p50_ms": 1.42, "p99_ms": 3.4}
+{"tool": "nodered", "flow": "chain", "phase": "max:256", "memory_mb": 154, "cores": 0.769, "sent": 67380, "missing": 0, "wrong": 0, "rate": 5603, "p50_ms": 45.34, "p99_ms": 46.76}
+{"tool": "nodered", "flow": "chain", "phase": "max:1000", "memory_mb": 158, "cores": 0.987, "sent": 86786, "missing": 0, "wrong": 0, "rate": 7109, "p50_ms": 134.77, "p99_ms": 175.82}
+{"tool": "nodered", "flow": "chain", "phase": "max:4000", "memory_mb": 190, "cores": 1.031, "sent": 89215, "missing": 0, "wrong": 0, "rate": 6799, "p50_ms": 542.65, "p99_ms": 598.14}
+{"tool": "nodered", "flow": "one", "phase": "idle", "memory_mb": 108, "cores": 0.0}
+{"tool": "nodered", "flow": "one", "phase": "rate:100", "memory_mb": 110, "cores": 0.109, "sent": 1499, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 10.46, "p99_ms": 11.27}
+{"tool": "nodered", "flow": "one", "phase": "rate:1000", "memory_mb": 117, "cores": 0.281, "sent": 19999, "missing": 0, "wrong": 0, "rate": 1000, "p50_ms": 1.13, "p99_ms": 1.87}
+{"tool": "nodered", "flow": "one", "phase": "max:256", "memory_mb": 147, "cores": 0.332, "sent": 122370, "missing": 0, "wrong": 0, "rate": 10215, "p50_ms": 7.21, "p99_ms": 51.61}
+{"tool": "nodered", "flow": "one", "phase": "max:1000", "memory_mb": 157, "cores": 1.019, "sent": 560502, "missing": 0, "wrong": 0, "rate": 46277, "p50_ms": 21.86, "p99_ms": 40.35}
+{"tool": "nodered", "flow": "one", "phase": "max:4000", "memory_mb": 192, "cores": 1.07, "sent": 533854, "missing": 0, "wrong": 0, "rate": 44056, "p50_ms": 85.62, "p99_ms": 117.72}
+{"tool": "nodered", "flow": "analysis", "phase": "idle", "memory_mb": 116, "cores": 0.009, "processes": 2}
+{"tool": "nodered", "flow": "analysis", "phase": "rate:10", "memory_mb": 121, "cores": 0.139, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 44.33, "p99_ms": 46.6}
+{"tool": "nodered", "flow": "analysis", "phase": "max:4", "memory_mb": 134, "cores": 0.41, "sent": 1116, "missing": 0, "wrong": 0, "rate": 92, "p50_ms": 42.72, "p99_ms": 46.02}
+{"tool": "nodered", "flow": "analysis", "phase": "max:16", "memory_mb": 155, "cores": 0.974, "sent": 3694, "missing": 0, "wrong": 0, "rate": 303, "p50_ms": 49.22, "p99_ms": 97.83}
+{"tool": "nodered", "flow": "analysis", "phase": "max:64", "memory_mb": 163, "cores": 0.904, "sent": 3337, "missing": 0, "wrong": 0, "rate": 269, "p50_ms": 240.03, "p99_ms": 253.66}
+{"tool": "nodered", "flow": "analysis", "phase": null, "memory_mb": 164, "cores": 0.07, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 10.48, "p99_ms": 11.46}}
+{"tool": "nodered", "flow": "analysis", "phase": "rate:10", "memory_mb": 164, "cores": 0.143, "sent": 119, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 13.98, "p99_ms": 24.37, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 10.26, "p99_ms": 20.31}}
+{"tool": "nodered", "flow": "analysis", "phase": "max:16", "memory_mb": 165, "cores": 0.857, "sent": 3217, "missing": 0, "wrong": 0, "rate": 265, "p50_ms": 59.89, "p99_ms": 60.46, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 20.8, "p99_ms": 50.7}}
+{"tool": "n8n", "flow": "analysis", "phase": "idle", "memory_mb": 470, "cores": 0.125, "processes": 3}
+{"tool": "n8n", "flow": "analysis", "phase": "rate:10", "memory_mb": 646, "cores": 1.488, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 281.76, "p99_ms": 413.75}
+{"tool": "n8n", "flow": "analysis", "phase": "max:4", "memory_mb": 628, "cores": 1.409, "sent": 120, "missing": 0, "wrong": 0, "rate": 9, "p50_ms": 405.04, "p99_ms": 459.33}
+{"tool": "n8n", "flow": "analysis", "phase": "max:16", "memory_mb": 652, "cores": 1.39, "sent": 128, "missing": 0, "wrong": 0, "rate": 9, "p50_ms": 1575.4, "p99_ms": 1638.25}
+{"tool": "n8n", "flow": "analysis", "phase": "max:64", "memory_mb": 705, "cores": 1.416, "sent": 131, "missing": 0, "wrong": 0, "rate": 0, "p50_ms": 6278.52, "p99_ms": 6358.2}
+{"tool": "n8n", "flow": "analysis", "phase": null, "memory_mb": 571, "cores": 1.025, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 6.06, "p99_ms": 27.77}}
+{"tool": "n8n", "flow": "analysis", "phase": "rate:10", "memory_mb": 676, "cores": 2.414, "sent": 119, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 216.4, "p99_ms": 309.58, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 11.44, "p99_ms": 117.71}}
+{"tool": "n8n", "flow": "analysis", "phase": "max:16", "memory_mb": 765, "cores": 2.292, "sent": 128, "missing": 0, "wrong": 0, "rate": 9, "p50_ms": 1565.96, "p99_ms": 1651.81, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 15.34, "p99_ms": 221.34}}
+{"tool": "n8n", "flow": "analysis", "phase": "idle", "memory_mb": 509, "cores": 0.048, "processes": 3}
+{"tool": "n8n", "flow": "analysis", "phase": "rate:10", "memory_mb": 632, "cores": 1.46, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 169.03, "p99_ms": 290.33}
+{"tool": "n8n", "flow": "analysis", "phase": "max:4", "memory_mb": 643, "cores": 1.369, "sent": 120, "missing": 0, "wrong": 0, "rate": 9, "p50_ms": 398.06, "p99_ms": 408.86}
+{"tool": "n8n", "flow": "analysis", "phase": "max:16", "memory_mb": 654, "cores": 1.367, "sent": 128, "missing": 0, "wrong": 0, "rate": 9, "p50_ms": 1555.37, "p99_ms": 1565.53}
+{"tool": "n8n", "flow": "analysis", "phase": "max:64", "memory_mb": 719, "cores": 1.38, "sent": 131, "missing": 0, "wrong": 0, "rate": 0, "p50_ms": 6233.79, "p99_ms": 6253.86}
+{"tool": "n8n", "flow": "analysis", "phase": null, "memory_mb": 552, "cores": 0.996, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 5.91, "p99_ms": 14.8}}
+{"tool": "n8n", "flow": "analysis", "phase": "rate:10", "memory_mb": 670, "cores": 2.361, "sent": 119, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 164.56, "p99_ms": 336.58, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 8.34, "p99_ms": 95.06}}
+{"tool": "n8n", "flow": "analysis", "phase": "max:16", "memory_mb": 667, "cores": 2.43, "sent": 133, "missing": 0, "wrong": 0, "rate": 9, "p50_ms": 1504.56, "p99_ms": 1619.84, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 17.92, "p99_ms": 216.56}}
+{"tool": "nodered", "flow": "analysis", "phase": "idle", "memory_mb": 115, "cores": 0.0, "processes": 2}
+{"tool": "nodered", "flow": "analysis", "phase": "rate:10", "memory_mb": 120, "cores": 0.135, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 44.21, "p99_ms": 45.65}
+{"tool": "nodered", "flow": "analysis", "phase": "max:4", "memory_mb": 134, "cores": 0.403, "sent": 1069, "missing": 0, "wrong": 0, "rate": 88, "p50_ms": 43.9, "p99_ms": 50.97}
+{"tool": "nodered", "flow": "analysis", "phase": "max:16", "memory_mb": 153, "cores": 0.982, "sent": 3707, "missing": 0, "wrong": 0, "rate": 308, "p50_ms": 49.46, "p99_ms": 97.82}
+{"tool": "nodered", "flow": "analysis", "phase": "max:64", "memory_mb": 158, "cores": 0.882, "sent": 3267, "missing": 0, "wrong": 0, "rate": 255, "p50_ms": 244.04, "p99_ms": 281.48}
+{"tool": "nodered", "flow": "analysis", "phase": null, "memory_mb": 159, "cores": 0.093, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 10.61, "p99_ms": 11.61}}
+{"tool": "nodered", "flow": "analysis", "phase": "rate:10", "memory_mb": 159, "cores": 0.142, "sent": 119, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 15.96, "p99_ms": 23.91, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 10.32, "p99_ms": 11.28}}
+{"tool": "nodered", "flow": "analysis", "phase": "max:16", "memory_mb": 159, "cores": 0.854, "sent": 3217, "missing": 0, "wrong": 0, "rate": 265, "p50_ms": 59.92, "p99_ms": 60.88, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 29.69, "p99_ms": 50.72}}
+{"tool": "nodered", "flow": "analysis-single", "phase": "idle", "memory_mb": 110, "cores": 0.0, "processes": 2}
+{"tool": "nodered", "flow": "analysis-single", "phase": "rate:10", "memory_mb": 113, "cores": 0.109, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 42.69, "p99_ms": 43.75}
+{"tool": "nodered", "flow": "analysis-single", "phase": "max:4", "memory_mb": 114, "cores": 0.375, "sent": 1112, "missing": 0, "wrong": 0, "rate": 92, "p50_ms": 43.22, "p99_ms": 46.44}
+{"tool": "nodered", "flow": "analysis-single", "phase": "max:16", "memory_mb": 123, "cores": 0.628, "sent": 2565, "missing": 0, "wrong": 0, "rate": 211, "p50_ms": 87.34, "p99_ms": 90.72}
+{"tool": "nodered", "flow": "analysis-single", "phase": "max:64", "memory_mb": 132, "cores": 0.89, "sent": 3602, "missing": 0, "wrong": 0, "rate": 291, "p50_ms": 221.2, "p99_ms": 232.4}
+{"tool": "nodered", "flow": "analysis-single", "phase": null, "memory_mb": 137, "cores": 0.079, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 10.47, "p99_ms": 11.32}}
+{"tool": "nodered", "flow": "analysis-single", "phase": "rate:10", "memory_mb": 138, "cores": 0.147, "sent": 119, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 14.65, "p99_ms": 15.25, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 10.29, "p99_ms": 11.18}}
+{"tool": "nodered", "flow": "analysis-single", "phase": "max:16", "memory_mb": 150, "cores": 1.036, "sent": 4161, "missing": 0, "wrong": 0, "rate": 345, "p50_ms": 49.74, "p99_ms": 50.51, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 40.12, "p99_ms": 50.64}}
+{"tool": "n8n", "flow": "analysis-single", "phase": "idle", "memory_mb": 508, "cores": 0.048, "processes": 3}
+{"tool": "n8n", "flow": "analysis-single", "phase": "rate:10", "memory_mb": 558, "cores": 0.631, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 43.34, "p99_ms": 51.35}
+{"tool": "n8n", "flow": "analysis-single", "phase": "max:4", "memory_mb": 648, "cores": 1.582, "sent": 361, "missing": 0, "wrong": 0, "rate": 30, "p50_ms": 132.89, "p99_ms": 139.49}
+{"tool": "n8n", "flow": "analysis-single", "phase": "max:16", "memory_mb": 641, "cores": 1.529, "sent": 372, "missing": 0, "wrong": 0, "rate": 28, "p50_ms": 553.76, "p99_ms": 608.88}
+{"tool": "n8n", "flow": "analysis-single", "phase": "max:64", "memory_mb": 642, "cores": 1.511, "sent": 425, "missing": 0, "wrong": 0, "rate": 24, "p50_ms": 2080.79, "p99_ms": 2166.39}
+{"tool": "n8n", "flow": "analysis-single", "phase": null, "memory_mb": 570, "cores": 1.003, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 5.85, "p99_ms": 32.18}}
+{"tool": "n8n", "flow": "analysis-single", "phase": "rate:10", "memory_mb": 584, "cores": 1.657, "sent": 119, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 45.21, "p99_ms": 100.67, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 6.73, "p99_ms": 57.05}}
+{"tool": "n8n", "flow": "analysis-single", "phase": "max:16", "memory_mb": 673, "cores": 2.606, "sent": 371, "missing": 0, "wrong": 0, "rate": 28, "p50_ms": 530.99, "p99_ms": 610.74, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 193.18, "p99_ms": 336.8}}
+{"tool": "nifi", "flow": "one", "phase": "idle", "memory_mb": 1177, "cores": 0.123, "processes": 4}
+{"tool": "nifi", "flow": "one", "phase": "rate:100", "memory_mb": 1231, "cores": 0.423, "sent": 1499, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 11.3, "p99_ms": 20.73}
+{"tool": "nifi", "flow": "one", "phase": "rate:1000", "memory_mb": 1297, "cores": 0.644, "sent": 19999, "missing": 0, "wrong": 0, "rate": 999, "p50_ms": 11.99, "p99_ms": 21.26}
+{"tool": "nifi", "flow": "one", "phase": "max:256", "memory_mb": 1317, "cores": 1.081, "sent": 99921, "missing": 0, "wrong": 0, "rate": 8327, "p50_ms": 29.81, "p99_ms": 75.83}
+{"tool": "nifi", "flow": "one", "phase": "max:1000", "memory_mb": 1318, "cores": 1.012, "sent": 101105, "missing": 0, "wrong": 0, "rate": 8239, "p50_ms": 116.99, "p99_ms": 184.59}
+{"tool": "nifi", "flow": "one", "phase": "max:4000", "memory_mb": 1322, "cores": 0.978, "sent": 105885, "missing": 0, "wrong": 0, "rate": 8069, "p50_ms": 466.8, "p99_ms": 533.71}
+{"tool": "nifi", "flow": "chain", "phase": "idle", "memory_mb": 1174, "cores": 0.114, "processes": 4}
+{"tool": "nifi", "flow": "chain", "phase": "rate:100", "memory_mb": 1306, "cores": 0.807, "sent": 1499, "missing": 0, "wrong": 0, "rate": 99, "p50_ms": 126.68, "p99_ms": 177.13}
+{"tool": "nifi", "flow": "chain", "phase": "rate:1000", "memory_mb": 1326, "cores": 1.086, "sent": 19999, "missing": 0, "wrong": 0, "rate": 991, "p50_ms": 131.53, "p99_ms": 191.23}
+{"tool": "nifi", "flow": "chain", "phase": "max:256", "memory_mb": 1331, "cores": 0.671, "sent": 21701, "missing": 0, "wrong": 0, "rate": 1811, "p50_ms": 138.24, "p99_ms": 188.25}
+{"tool": "nifi", "flow": "chain", "phase": "max:1000", "memory_mb": 1348, "cores": 1.943, "sent": 46513, "missing": 0, "wrong": 0, "rate": 2944, "p50_ms": 208.15, "p99_ms": 1287.62}
+{"tool": "nifi", "flow": "chain", "phase": "max:4000", "memory_mb": 1351, "cores": 1.778, "sent": 59073, "missing": 0, "wrong": 0, "rate": 4405, "p50_ms": 688.08, "p99_ms": 1605.77}
+{"tool": "nifi", "flow": "analysis-single", "phase": "idle", "memory_mb": 1245, "cores": 0.148, "processes": 4}
+{"tool": "nifi", "flow": "analysis-single", "phase": "rate:10", "memory_mb": 1323, "cores": 0.318, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 15.91, "p99_ms": 41.31}
+{"tool": "nifi", "flow": "analysis-single", "phase": "max:4", "memory_mb": 1339, "cores": 1.153, "sent": 3760, "missing": 0, "wrong": 0, "rate": 320, "p50_ms": 11.3, "p99_ms": 22.55}
+{"tool": "nifi", "flow": "analysis-single", "phase": "max:16", "memory_mb": 1343, "cores": 1.842, "sent": 13959, "missing": 0, "wrong": 0, "rate": 1178, "p50_ms": 13.68, "p99_ms": 23.96}
+{"tool": "nifi", "flow": "analysis-single", "phase": "max:64", "memory_mb": 1364, "cores": 2.937, "sent": 19383, "missing": 0, "wrong": 0, "rate": 1573, "p50_ms": 34.41, "p99_ms": 154.38}
+{"tool": "nifi", "flow": "analysis-single", "phase": null, "memory_mb": 1368, "cores": 0.44, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 11.43, "p99_ms": 24.02}}
+{"tool": "nifi", "flow": "analysis-single", "phase": "rate:10", "memory_mb": 1368, "cores": 0.324, "sent": 119, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 11.75, "p99_ms": 22.64, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 11.38, "p99_ms": 21.12}}
+{"tool": "nifi", "flow": "analysis-single", "phase": "max:16", "memory_mb": 1369, "cores": 1.903, "sent": 13356, "missing": 0, "wrong": 0, "rate": 1093, "p50_ms": 14.34, "p99_ms": 26.93, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 11.85, "p99_ms": 24.52}}
+{"tool": "nifi", "flow": "one", "phase": "idle", "memory_mb": 1171, "cores": 0.122, "processes": 4}
+{"tool": "nifi", "flow": "one", "phase": "rate:100", "memory_mb": 1231, "cores": 0.422, "sent": 1499, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 11.11, "p99_ms": 30.69}
+{"tool": "nifi", "flow": "one", "phase": "rate:1000", "memory_mb": 1287, "cores": 0.683, "sent": 19999, "missing": 0, "wrong": 0, "rate": 999, "p50_ms": 12.19, "p99_ms": 21.94}
+{"tool": "nifi", "flow": "one", "phase": "max:256", "memory_mb": 1305, "cores": 1.102, "sent": 94733, "missing": 0, "wrong": 0, "rate": 8190, "p50_ms": 29.5, "p99_ms": 76.13}
+{"tool": "nifi", "flow": "one", "phase": "max:1000", "memory_mb": 1308, "cores": 1.038, "sent": 93034, "missing": 0, "wrong": 0, "rate": 7761, "p50_ms": 123.77, "p99_ms": 203.94}
+{"tool": "nifi", "flow": "one", "phase": "max:4000", "memory_mb": 1310, "cores": 1.007, "sent": 98704, "missing": 0, "wrong": 0, "rate": 7507, "p50_ms": 496.52, "p99_ms": 586.65}
+{"tool": "nifi", "flow": "chain", "phase": "idle", "memory_mb": 1185, "cores": 0.164, "processes": 4}
+{"tool": "nifi", "flow": "chain", "phase": "rate:100", "memory_mb": 1303, "cores": 0.817, "sent": 1499, "missing": 0, "wrong": 0, "rate": 99, "p50_ms": 131.39, "p99_ms": 180.96}
+{"tool": "nifi", "flow": "chain", "phase": "rate:1000", "memory_mb": 1324, "cores": 1.114, "sent": 19999, "missing": 0, "wrong": 0, "rate": 991, "p50_ms": 122.61, "p99_ms": 398.8}
+{"tool": "nifi", "flow": "chain", "phase": "max:256", "memory_mb": 1329, "cores": 0.703, "sent": 22657, "missing": 0, "wrong": 0, "rate": 1842, "p50_ms": 136.86, "p99_ms": 187.88}
+{"tool": "nifi", "flow": "chain", "phase": "max:1000", "memory_mb": 1351, "cores": 1.821, "sent": 68994, "missing": 0, "wrong": 0, "rate": 5800, "p50_ms": 160.85, "p99_ms": 300.44}
+{"tool": "nifi", "flow": "chain", "phase": "max:4000", "memory_mb": 1353, "cores": 1.544, "sent": 81297, "missing": 0, "wrong": 0, "rate": 5869, "p50_ms": 613.37, "p99_ms": 841.55}
+{"tool": "nifi", "flow": "analysis-single", "phase": "idle", "memory_mb": 1244, "cores": 0.161, "processes": 4}
+{"tool": "nifi", "flow": "analysis-single", "phase": "rate:10", "memory_mb": 1327, "cores": 0.334, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 16.86, "p99_ms": 27.27}
+{"tool": "nifi", "flow": "analysis-single", "phase": "max:4", "memory_mb": 1339, "cores": 0.932, "sent": 3794, "missing": 0, "wrong": 0, "rate": 312, "p50_ms": 11.12, "p99_ms": 22.02}
+{"tool": "nifi", "flow": "analysis-single", "phase": "max:16", "memory_mb": 1340, "cores": 1.878, "sent": 14485, "missing": 0, "wrong": 0, "rate": 1214, "p50_ms": 13.45, "p99_ms": 23.68}
+{"tool": "nifi", "flow": "analysis-single", "phase": "max:64", "memory_mb": 1364, "cores": 2.984, "sent": 25327, "missing": 0, "wrong": 0, "rate": 2145, "p50_ms": 28.26, "p99_ms": 60.95}
+{"tool": "nifi", "flow": "analysis-single", "phase": null, "memory_mb": 1368, "cores": 0.42, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 11.49, "p99_ms": 22.34}}
+{"tool": "nifi", "flow": "analysis-single", "phase": "rate:10", "memory_mb": 1369, "cores": 0.307, "sent": 119, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 13.63, "p99_ms": 36.15, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 11.48, "p99_ms": 21.63}}
+{"tool": "nifi", "flow": "analysis-single", "phase": "max:16", "memory_mb": 1369, "cores": 1.856, "sent": 14768, "missing": 0, "wrong": 0, "rate": 1233, "p50_ms": 13.37, "p99_ms": 23.2, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 11.43, "p99_ms": 19.71}}
+{"tool": "n8n", "flow": "analysis-single", "phase": "idle", "memory_mb": 508, "cores": 0.052, "processes": 3}
+{"tool": "n8n", "flow": "analysis-single", "phase": "rate:10", "memory_mb": 536, "cores": 0.646, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 44.88, "p99_ms": 53.35}
+{"tool": "n8n", "flow": "analysis-single", "phase": "max:4", "memory_mb": 642, "cores": 1.561, "sent": 324, "missing": 0, "wrong": 0, "rate": 26, "p50_ms": 137.38, "p99_ms": 192.2}
+{"tool": "n8n", "flow": "analysis-single", "phase": "max:16", "memory_mb": 647, "cores": 1.499, "sent": 356, "missing": 0, "wrong": 0, "rate": 28, "p50_ms": 536.35, "p99_ms": 612.63}
+{"tool": "n8n", "flow": "analysis-single", "phase": "max:64", "memory_mb": 647, "cores": 1.479, "sent": 417, "missing": 0, "wrong": 0, "rate": 23, "p50_ms": 2130.28, "p99_ms": 2204.22}
+{"tool": "n8n", "flow": "analysis-single", "phase": null, "memory_mb": 546, "cores": 0.992, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 6.14, "p99_ms": 31.95}}
+{"tool": "n8n", "flow": "analysis-single", "phase": "rate:10", "memory_mb": 578, "cores": 1.602, "sent": 119, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 47.21, "p99_ms": 65.31, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 7.02, "p99_ms": 21.75}}
+{"tool": "n8n", "flow": "analysis-single", "phase": "max:16", "memory_mb": 665, "cores": 2.597, "sent": 369, "missing": 0, "wrong": 0, "rate": 28, "p50_ms": 532.23, "p99_ms": 624.87, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 148.77, "p99_ms": 271.44}}
+{"tool": "nodered", "flow": "analysis-single", "phase": "idle", "memory_mb": 110, "cores": 0.0, "processes": 2}
+{"tool": "nodered", "flow": "analysis-single", "phase": "rate:10", "memory_mb": 113, "cores": 0.111, "sent": 149, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 42.94, "p99_ms": 43.59}
+{"tool": "nodered", "flow": "analysis-single", "phase": "max:4", "memory_mb": 114, "cores": 0.367, "sent": 1060, "missing": 0, "wrong": 0, "rate": 88, "p50_ms": 45.21, "p99_ms": 51.02}
+{"tool": "nodered", "flow": "analysis-single", "phase": "max:16", "memory_mb": 126, "cores": 0.623, "sent": 2431, "missing": 0, "wrong": 0, "rate": 200, "p50_ms": 88.83, "p99_ms": 96.09}
+{"tool": "nodered", "flow": "analysis-single", "phase": "max:64", "memory_mb": 137, "cores": 0.885, "sent": 3606, "missing": 0, "wrong": 0, "rate": 292, "p50_ms": 221.8, "p99_ms": 240.94}
+{"tool": "nodered", "flow": "analysis-single", "phase": null, "memory_mb": 139, "cores": 0.076, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 10.5, "p99_ms": 11.22}}
+{"tool": "nodered", "flow": "analysis-single", "phase": "rate:10", "memory_mb": 140, "cores": 0.15, "sent": 119, "missing": 0, "wrong": 0, "rate": 10, "p50_ms": 17.54, "p99_ms": 18.99, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 10.33, "p99_ms": 11.26}}
+{"tool": "nodered", "flow": "analysis-single", "phase": "max:16", "memory_mb": 144, "cores": 1.046, "sent": 4165, "missing": 0, "wrong": 0, "rate": 345, "p50_ms": 49.66, "p99_ms": 50.57, "beside": {"sent": 1199, "missing": 0, "wrong": 0, "rate": 100, "p50_ms": 40.18, "p99_ms": 50.61}}

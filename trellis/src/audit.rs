@@ -521,6 +521,9 @@ async fn data_events(
     port: u16,
 ) -> CaseResultInner {
     let (mut conn, _, negotiated) = f.accepted().await?;
+    if stimulus.is_some() {
+        conn.settled().await?;
+    }
     // Like a hub: an initial grant, and a credit back for each event routed.
     let mut granted: u64 = if negotiated.credits { 3 } else { u64::MAX };
     if negotiated.credits {
@@ -685,6 +688,9 @@ async fn credit_bytes(
         .contains(&(Capability::CreditBytes as i32));
     if !offered || !negotiated.credits {
         return Ok(Outcome::Pass); // nothing to break
+    }
+    if stimulus.is_some() {
+        conn.settled().await?;
     }
     // Plenty of event credit: only bytes hold it back.
     conn.writer

@@ -80,6 +80,45 @@
     "existingSecret": {
       "type": "string"
     },
+    "secretsStore": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "driver": {
+          "type": "string",
+          "minLength": 1
+        },
+        "secretProviderClass": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "parameters": {
+          "type": "object"
+        },
+        "volumeAttributes": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "keys": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "secret-key",
+              "admin-token",
+              "cluster-secret",
+              "metrics-token"
+            ]
+          }
+        }
+      }
+    },
     "persistence": {
       "type": "object",
       "additionalProperties": false,

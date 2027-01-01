@@ -1071,6 +1071,41 @@ mod tests {
         assert_eq!(out.fields[1], input.fields[1]);
     }
 
+    /// A target that takes blobs (as the MQTT sink's `payload_blob`): the
+    /// store is asked for only by an event that has something to convert.
+    #[test]
+    fn the_blob_store_is_only_asked_when_a_value_needs_it() {
+        use crate::modules::blobs::NoIo;
+        let target = parse_json(
+            r#"{"fields": [{"key": "payload", "type": "BYTES"}, {"key": "payload_blob", "type": "BLOB_REF"}]}"#,
+        )
+        .unwrap();
+        let mapping = |rules| {
+            compile(
+                &spec(json!({"mode": "replace", "rules": rules})),
+                Schemas {
+                    source: None,
+                    target: Some(&target),
+                },
+            )
+            .unwrap()
+        };
+        let input = PluginPayload {
+            fields: vec![field("body", Pb::Bytes(b"hi".to_vec()))],
+        };
+        let plain = mapping(json!([{"target": "payload", "source": "body"}]));
+        assert!(plain.uses_blobs(), "the schema has a blob field");
+        let io = NoIo::default();
+        let out = plain.apply_with_blobs(&input, None, &io).unwrap().unwrap();
+        assert!(!io.asked());
+        assert_eq!(out, plain.apply(&input, None).unwrap().unwrap());
+        // Bytes for the blob field: a new blob.
+        let blob = mapping(json!([{"target": "payload_blob", "source": "body"}]));
+        let io = NoIo::default();
+        assert!(blob.apply_with_blobs(&input, None, &io).is_err());
+        assert!(io.asked());
+    }
+
     fn spec(json: serde_json::Value) -> MappingSpec {
         MappingSpec::parse(&json).unwrap().unwrap()
     }

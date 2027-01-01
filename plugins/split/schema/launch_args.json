@@ -131,7 +131,7 @@
       "properties": {
         "applied_window": {
           "default": 10000,
-          "description": "How many recent events' outputs are kept, to answer a redelivery without running the script again.",
+          "description": "How many recent events' outputs are kept, to answer a redelivery without running the script again (events that used no state aren't recorded).",
           "minimum": 1,
           "type": "integer"
         },

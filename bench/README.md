@@ -8,6 +8,38 @@ laptop, a server) compare like for like. The tool is trellis
 (`flwrs-trellis suite`, [trellis/README.md](../trellis/README.md#suite)); this
 folder holds the scenarios, the machines and the results.
 
+## Results so far
+
+Every event goes out from the load machine through a source, the hub and a sink, and comes back to it, so latency is end to end on one clock, network included.
+
+### Raspberry Pi 3 Model B+
+
+The machine (4 × Cortex-A53 at 1.4 GHz, 1 GB, Debian 13, SD card), wired to the load machine, flwrs `c67f4f1`. The figures are from the run with the CPU governor set to `performance`:
+
+| What | Events/s at most | Latency p50 / p99 |
+|---|---:|---|
+| The hub alone: WebSocket source → sink, 100 B (`hub.s`) | 1,837 | 1.7 / 7.4 ms at 1,000/s; 1.9 / 2.5 ms at 100/s |
+| 4 scenes, 20 plugin processes, 4 KB fan-out (`hub.l`) | 585 | 3.3 / 4.3 ms at 100/s |
+| Sinks: MQTT, WebSocket push, HTTP push (SSE), 100 B | 3,195 / 3,282 / 3,251 | 1.8 / 4.9 ms at 1,000/s (MQTT) |
+| WebSocket sink, 1 KB, 16 at once (`ws_sink.m`) | 3,977 | 1.9 / 5.3 ms at 1,000/s |
+| HTTP sink, 1 KB, 64 requests at once (`http_sink.m`) | 2,170 | 2.4 / 3.1 ms at 100/s |
+| Sources: WebSocket, MQTT, HTTP (1 connection), 100 B | 1,815 / 1,739 / 532 | 1.9–2.3 / 2.6–3.2 ms at 100/s |
+| Lua script transform, state committed per event (`script_transform.s`) | 410 | 4.0 / 198 ms at 100/s |
+| Durable queue (`queue.s`) | 531 | 20 / 76 ms at 100/s |
+| Vision: pose model on a looped clip (`cv_source.s`) | 2.8 frames/s | all 4 cores busy |
+
+- **Footprint:** idle, the server takes 33–37 MB of memory and each plugin process 4–18 MB (`hub.l`'s 20 processes take 102 MB together), at about 0% CPU. The server binary (edge build) is 40 MB, and the server answers within 0.5 s of starting. No events were lost below saturation.
+- **Storage:** the script transform's and the durable queue's p99 latencies come from SQLite's fsync on the SD card, the cost of exactly-once state and durability there.
+- **Temperature:** sustained full-load phases reached 70–74 °C and set the Pi's soft temperature-limit flag, but the clock stayed at 1.4 GHz throughout.
+- **CPU governor:** an earlier run with the default `ondemand` governor reached the same throughput (within a few percent, run to run). Pinning `performance` lowered p99 latency at 100 events/s by about 10–20%. Results record the governor, so compare runs with the same one.
+
+Runs (each with per-scenario JSON, `summary.csv` and a Markdown report):
+
+- [pi3, governor `performance`](results/pi3/20261205-112828-c67f4f1/report.md)
+- [pi3, governor `ondemand`](results/pi3/20261204-192842-c67f4f1/report.md)
+
+## Running the suite
+
 ```sh
 cargo trellis-release suite build  --target pi3          # the server (edge flavour) + every plugin, for the target's platform
 cargo trellis-release suite deploy --target pi3          # copy them over, install the plugins
@@ -58,6 +90,10 @@ installed there.
    network, and on a Pi temperature, clock and throttling. The server's
    per-node counters (emitted, received, dropped, queue stats) are read at the
    start and end of each measured part.
+
+## Next to other tools
+
+[compare/](https://github.com/hyarthi/flwrs/tree/main/bench/compare) runs the same workflows in flwrs, Node-RED, eKuiper, n8n and NiFi, apart from this suite: [its README](compare/README.md).
 
 ## Scenarios
 
@@ -134,7 +170,7 @@ server on the load machine itself (a quick check; the two then compete for
 the CPU, so don't compare it with real targets). Use a cable between the
 machines: WiFi's jitter ends up in the latencies.
 
-## Results
+## What results hold
 
 `results/<target>/<date>-<flwrs commit>/`:
 

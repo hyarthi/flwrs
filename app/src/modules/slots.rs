@@ -505,17 +505,12 @@ pub(crate) struct Run {
 /// A source running on every host that its plugin doesn't say splits its
 /// input (manifest `partitioning`), nor filters: each host may read the
 /// same events (the scene's check warns).
-pub(crate) fn may_read_twice(
-    node_type: &str,
-    plugin_id: &str,
-    run: Run,
-    declared: Option<flwrs_plugin::package::Partitioning>,
-) -> bool {
+pub(crate) fn may_read_twice(node_type: &str, plugin_id: &str, run: Run, shares: bool) -> bool {
     node_type == "SOURCE"
         && plugin_id != crate::modules::catch::CATCH
         && !run.one_host
         && !run.filter
-        && declared != Some(flwrs_plugin::package::Partitioning::EveryHost)
+        && !shares
 }
 
 /// `filter_keys`: the key kinds its plugin can filter by (manifest
@@ -1012,7 +1007,7 @@ mod tests {
                     d,
                     &[flwrs_plugin::package::FilterKey::Fields],
                 ),
-                d,
+                d == Some(P::EveryHost),
             )
         };
         assert!(twice(&part(&[], Some(RunOn::EveryHost)), None));

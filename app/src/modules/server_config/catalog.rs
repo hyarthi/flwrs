@@ -174,6 +174,16 @@ fn blobs_extra(value: Option<&toml::Value>) -> Vec<String> {
     config.problems()
 }
 
+fn plugins_extra(value: Option<&toml::Value>) -> Vec<String> {
+    let Some(Ok(config)) = value.map(|v| {
+        v.clone()
+            .try_into::<crate::modules::plugin::config::PluginsConfig>()
+    }) else {
+        return vec![]; // absent, or reported by `parse`
+    };
+    config.resolve_admin_token(None).err().into_iter().collect()
+}
+
 fn auth_extra(value: Option<&toml::Value>) -> Vec<String> {
     let config: crate::modules::auth::config::AuthConfig = match value {
         None => return vec![],
@@ -207,6 +217,22 @@ fn telemetry_extra(value: Option<&toml::Value>) -> Vec<String> {
         && !(0.0..=1.0).contains(&rate)
     {
         problems.push("traces.sample_rate: must be from 0 to 1".into());
+    }
+    for (at, headers, files) in [
+        config
+            .otlp
+            .as_ref()
+            .map(|o| ("otlp", &o.headers, &o.header_files)),
+        config
+            .traces
+            .as_ref()
+            .map(|t| ("traces", &t.headers, &t.header_files)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let (_, wrong) = crate::modules::telemetry::config::with_files(headers, files);
+        problems.extend(wrong.into_iter().map(|p| format!("{at}.header_files: {p}")));
     }
     if let Some(Err(problem)) = config.prometheus.as_ref().map(|p| p.resolve()) {
         problems.push(format!("prometheus: {problem}"));
@@ -449,9 +475,15 @@ pub(crate) fn sections() -> &'static [Section] {
                 summary: "The plugin registry: folder, uploads (locked here), limits, configurators.",
                 schema: schema::<plugin::config::PluginsConfig>,
                 parse: parse::<plugin::config::PluginsConfig>,
-                extra: none,
+                extra: plugins_extra,
                 secrets: &["/admin_token"],
-                locked: &["/admin_token", "/allow_upload", "/dir", "/install_dir"],
+                locked: &[
+                    "/admin_token",
+                    "/admin_token_file",
+                    "/allow_upload",
+                    "/dir",
+                    "/install_dir",
+                ],
             },
             Section {
                 key: "capabilities",

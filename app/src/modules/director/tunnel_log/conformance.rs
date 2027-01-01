@@ -165,3 +165,81 @@ pub(crate) async fn run(a: &dyn TunnelLogBackend, b: &dyn TunnelLogBackend) {
     assert!(again.readers().await.unwrap().is_empty());
     b.drop_tunnel(&id).await.unwrap();
 }
+
+/// Events appended while they're read are all read, none taken for a gap:
+/// every backend. `a` and `b` share the store; initialized.
+pub(crate) async fn check_reading_while_appending(
+    a: &dyn TunnelLogBackend,
+    b: &dyn TunnelLogBackend,
+) {
+    const EVENTS: i64 = 300;
+    let id = format!("busy-{}", ulid::Ulid::generate());
+    let (writer, reader) = (a.open(&id).await.unwrap(), b.open(&id).await.unwrap());
+    let append = async {
+        for _ in 0..EVENTS {
+            writer.append(&[event(1)], now_ms(), None).await.unwrap();
+        }
+    };
+    let read = async {
+        let mut position = 0;
+        while position < EVENTS {
+            let read = reader.read(position, 10, u64::MAX).await.unwrap();
+            assert_eq!(read.skipped, 0, "after {position}");
+            for row in &read.rows {
+                assert_eq!(row.seq, position + 1);
+                position = row.seq;
+            }
+            assert!(read.last_seq >= position);
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(append, read)
+    })
+    .await
+    .expect("everything appended is read");
+    drop((writer, reader));
+    a.drop_tunnel(&id).await.unwrap();
+}
+
+/// Several writers (a partitioned scene's hosts), each with its slots:
+/// every database backend. `b`: initialized.
+#[cfg_attr(
+    not(any(feature = "postgres", feature = "mysql")),
+    allow(dead_code, reason = "several writers: cluster mode's stores only")
+)]
+pub(crate) async fn check_writers(b: &dyn TunnelLogBackend) {
+    let id = format!("writers-{}", ulid::Ulid::generate());
+    let fenced = |r: Result<i64, StoreError>| matches!(r, Err(StoreError::Fenced(_)));
+    let (one, two) = (b.open(&id).await.unwrap(), b.open(&id).await.unwrap());
+    let now = now_ms();
+    // The only host of a scene that isn't partitioned yet.
+    one.claim_writer(Some(4)).await.unwrap();
+    assert_eq!(one.append(&[event(1)], now, Some(4)).await.unwrap(), 1);
+    // Two hosts, their slots' epochs apart; one numbering.
+    let a = [(0, 5), (1, 5)];
+    assert_eq!(two.append_slots(&[event(2)], now, &a).await.unwrap(), 2);
+    let b2 = [(2, 1), (3, 1)];
+    assert_eq!(one.append_slots(&[event(3)], now, &b2).await.unwrap(), 3);
+    assert_eq!(two.append_slots(&[event(4)], now, &a).await.unwrap(), 4);
+    // The former only host is fenced out by slot 0's.
+    assert!(fenced(one.append(&[event(9)], now, Some(4)).await));
+    // Slot 2 moves: its previous host can't append it any more, nothing of
+    // such a batch is kept, and it goes on with what it still holds.
+    let moved = [(2, 2)];
+    assert_eq!(two.append_slots(&[event(5)], now, &moved).await.unwrap(), 5);
+    assert!(fenced(one.append_slots(&[event(9)], now, &b2).await));
+    let left = [(3, 1)];
+    assert_eq!(one.append_slots(&[event(6)], now, &left).await.unwrap(), 6);
+    assert!(fenced(one.append_slots(&[event(9)], now, &[(7, 0)]).await));
+    let read = one.read(0, 10, u64::MAX).await.unwrap();
+    assert_eq!(bodies(&read), ["e1", "e2", "e3", "e4", "e5", "e6"]);
+    // Whole again: above slot 0's epoch.
+    two.claim_writer(Some(6)).await.unwrap();
+    assert_eq!(two.append(&[event(7)], now, Some(6)).await.unwrap(), 7);
+    drop((one, two));
+    b.drop_tunnel(&id).await.unwrap();
+    // Made again, it starts over: its slots' epochs went too.
+    let log = b.open(&id).await.unwrap();
+    assert_eq!(log.append_slots(&[event(1)], now, &left).await.unwrap(), 1);
+    b.drop_tunnel(&id).await.unwrap();
+}

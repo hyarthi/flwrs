@@ -8,6 +8,7 @@
   "executable": "bin/flwrs-serial-source",
   "launch_args_schema": "schema/launch_args.json",
   "launch_args_style": "flags",
+  "runtime_defaults": { "threads": 1 },
   "threads": { "via": "arg", "name": "threads" },
   "payload_schemas": {
     "out": { "from_launch_args": "/out_schema", "default": "schema/out.raw.json" }
