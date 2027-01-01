@@ -7,11 +7,12 @@ use flwrs_plugin::plugin::frame::{
 };
 use flwrs_plugin::schema::payload::PluginPayload;
 use flwrs_plugin::schema::protocol::{
-    Event, EventMetadata, FrameHeader, Initialize, InitializeResponse, Release, Reserve,
+    Event, EventMetadata, FrameHeader, Initialize, InitializeResponse, Ping, Release, Reserve,
     ReserveResult, Resource, Span, SpanContext, Spans, TraceControl,
     capability::Enum as Capability, msg_code::Enum as MsgCode, span_kind,
 };
 use prost::Message;
+use std::collections::VecDeque;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -386,6 +387,7 @@ impl Conn {
         Self {
             reader: ConnReader {
                 stream: reader,
+                early: VecDeque::new(),
                 writer: writer.clone(),
                 grants: false,
                 reserved: vec![],
@@ -401,6 +403,30 @@ impl Conn {
             },
         }
     }
+
+    /// Waits until the plugin has taken what was sent to it so far (its
+    /// acceptance): it answers a PING only after that. A stimulus before it
+    /// may find a server that still refuses requests, not being connected yet.
+    pub(crate) async fn settled(&mut self) -> Result<(), String> {
+        const NONCE: u64 = 0x5e77_1ed0;
+        const WAIT: Duration = Duration::from_secs(10);
+        self.writer.send(&Ping { nonce: NONCE }).await?;
+        let mut early = VecDeque::new();
+        let pong = async {
+            loop {
+                match self.reader.read().await? {
+                    Some(frame) if frame.code() == MsgCode::Pong => return Ok(()),
+                    Some(frame) => early.push_back(frame),
+                    None => return Err("the plugin closed the connection".to_string()),
+                }
+            }
+        };
+        tokio::time::timeout(WAIT, pong)
+            .await
+            .unwrap_or_else(|_| Err(format!("no PONG within {} s", WAIT.as_secs())))?;
+        self.reader.early = early;
+        Ok(())
+    }
 }
 
 /// The reading half. With `RESERVATIONS` enabled it answers the plugin's
@@ -408,6 +434,8 @@ impl Conn {
 /// never reach a case, test or benchmark.
 pub(crate) struct ConnReader {
     stream: OwnedReadHalf,
+    /// Frames that came while waiting for a PONG ([`Conn::settled`]), read first.
+    early: VecDeque<Frame>,
     /// Shared with the writer, for the grants.
     writer: Arc<Mutex<OwnedWriteHalf>>,
     grants: bool,
@@ -544,6 +572,9 @@ impl ConnReader {
     /// The next frame, however long it takes; `None` if the plugin closed
     /// the connection.
     pub(crate) async fn read(&mut self) -> Result<Option<Frame>, String> {
+        if let Some(frame) = self.early.pop_front() {
+            return Ok(Some(frame));
+        }
         loop {
             let frame = read_frame(&mut self.stream)
                 .await
