@@ -4,7 +4,7 @@ What changed in each version of `flwrs-trellis`. From 0.1.0 on, minor and patch 
 
 ## 0.1.0
 
-Keeps every program's executable permission in packages built on Windows; until then `retarget` and `merge` could miss it, and helper programs beside the executable lost it on Linux and macOS. It needs `flwrs-plugin` 0.1.0. It speaks plugin protocol version 2.
+Keeps every program's executable permission in packages built on Windows; until then `retarget` and `merge` could miss it, and helper programs beside the executable lost it on Linux and macOS. A stimulus fires only once the plugin has taken its acceptance (it answers a `PING` sent after it), in audits, tests and benchmarks, so a server that refuses requests until then doesn't lose the one it gets. It needs `flwrs-plugin` 0.1.0. It speaks plugin protocol version 2.
 
 ## 0.0.15
 

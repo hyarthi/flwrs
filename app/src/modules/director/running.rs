@@ -2421,14 +2421,47 @@ impl RunningScene {
                 pause.send_replace(true);
             }
         }
-        // Their counters as they were, shown stopped.
+        // They go on being shown, as stopped.
         let mut reports = self.reports_of(&sources);
         for report in &mut reports {
             report.status.state = NodeState::Stopped;
             report.usage = None;
         }
+        let totals: Vec<_> = sources
+            .iter()
+            .map(|n| {
+                [
+                    &n.emitted,
+                    &n.emitted_bytes,
+                    &n.injected,
+                    &n.dropped_hops,
+                    &n.mapping_errors,
+                ]
+                .map(Arc::clone)
+            })
+            .collect();
         // Remote sources reconnect and follow the scene.
         stop_nodes(sources, false, true).await;
+        // What they sent while stopping went on, so it counts.
+        for (report, totals) in reports.iter_mut().zip(totals) {
+            let [
+                emitted,
+                emitted_bytes,
+                injected,
+                dropped_hops,
+                mapping_errors,
+            ] = totals.map(|total| total.load(Ordering::Relaxed));
+            report.dropped_hops = dropped_hops;
+            report.mapping_errors = mapping_errors;
+            report.counters = NodeCounters {
+                emitted,
+                emitted_bytes,
+                injected,
+                dropped: dropped_hops, // (they have no queue)
+                mapping_errors,
+                ..report.counters.clone()
+            };
+        }
         self.drained_sources = reports;
     }
 
