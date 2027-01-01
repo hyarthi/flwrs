@@ -189,7 +189,7 @@ struct Owner {
     replicas_seen: Replicas,
 }
 
-type Replicas = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
+type Replicas = std::collections::BTreeMap<String, std::collections::BTreeMap<String, i64>>;
 
 impl Owner {
     async fn new(
@@ -737,6 +737,11 @@ fn garbage(
             .is_some_and(|(owner, live)| !live.contains(owner))
             && (!q.durable || q.empty)
     };
+    // A cool scene's tunnel source keeps its queue under its own unit,
+    // `<scene>/<node>`: its scene's.
+    fn scene_of(scene: &str) -> &str {
+        scene.split_once('/').map_or(scene, |(scene, _)| scene)
+    }
     // A push sink's queues for subscribers elsewhere (cluster mode) go
     // with their sink or their subscriber, and count as their sink scene's.
     let outbound = |scene: &str, node: &str| -> Option<(bool, String)> {
@@ -756,12 +761,14 @@ fn garbage(
         .queues
         .into_iter()
         .filter(|q| match outbound(&q.scene, &q.node) {
-            Some((is_live, sink_scene)) => !is_live || (!q.durable && !held.contains(&sink_scene)),
+            Some((is_live, sink_scene)) => {
+                !is_live || (!q.durable && !held.contains(&sink_scene)) || gone(q)
+            }
             None => {
                 !live
-                    .get(&q.scene)
+                    .get(scene_of(&q.scene))
                     .is_some_and(|nodes| nodes.contains(&q.node))
-                    || (!q.durable && !held.contains(&q.scene))
+                    || (!q.durable && !held.contains(scene_of(&q.scene)))
                     || gone(q)
             }
         })
@@ -773,7 +780,7 @@ fn garbage(
             let scene = scene
                 .strip_prefix(OUTBOUND_PREFIX)
                 .and_then(|s| s.split_once('/'))
-                .map_or(scene.as_str(), |(sink_scene, _)| sink_scene);
+                .map_or_else(|| scene_of(scene), |(sink_scene, _)| sink_scene);
             !live.contains_key(scene)
         })
         .collect();
@@ -1233,6 +1240,21 @@ async fn purge_stored(
     let mut purged = 0;
     let fence = fence.map(super::queue::store::Fencing::Epoch);
     for store in engine.ctx.spill.stores.all() {
+        // A cool scene's tunnel sources keep theirs under units of their
+        // own (`<scene>/<node>`).
+        let units = match &fence {
+            Some(_) => units_of(&**store, scene_id, node_id).await,
+            None => Default::default(),
+        };
+        for (unit, node) in units {
+            match store.drop_stored(&unit, Some(&node), fence.clone()).await {
+                Ok(n) => purged += n,
+                Err(err) => log::warn!(
+                    "Director: couldn't drop the stored queue of [{unit}] in store {}: {err}",
+                    store.name()
+                ),
+            }
+        }
         match store.drop_stored(scene_id, node_id, fence.clone()).await {
             Ok(n) => purged += n,
             Err(err @ StoreError::Fenced(_)) => {
@@ -1255,6 +1277,36 @@ async fn purge_stored(
         }
     }
     Ok(purged)
+}
+
+/// The queues a store keeps under a node's own unit (`<scene>/<node>`) for
+/// `scene_id` (or one node of it): (unit, node).
+async fn units_of(
+    store: &dyn QueueBackend,
+    scene_id: &str,
+    node_id: Option<&str>,
+) -> std::collections::BTreeSet<(String, String)> {
+    let stored = match store.stored().await {
+        Ok(stored) => stored,
+        Err(err) => {
+            log::warn!(
+                "Director: couldn't list the queues of store {}: {err}",
+                store.name()
+            );
+            return Default::default();
+        }
+    };
+    stored
+        .queues
+        .into_iter()
+        .filter(|q| {
+            q.scene
+                .split_once('/')
+                .is_some_and(|(scene, _)| scene == scene_id)
+                && node_id.is_none_or(|n| n == q.node)
+        })
+        .map(|q| (q.scene, q.node))
+        .collect()
 }
 
 /// A node has failed for good. A critical one stops the scene (`FAILED`,
@@ -1542,7 +1594,10 @@ async fn read(
 ) -> Result<SceneSnapshot, Result<(), DirectorError>> {
     errors.clear();
     match engine.scenes.snapshot(scene_id).await {
-        Ok(snapshot) if snapshot.scene.enabled && !crate::modules::cluster::owns(scene_id) => {
+        Ok(snapshot)
+            if snapshot.scene.enabled
+                && !crate::modules::cluster::runs(scene_id, snapshot.scene.defaults.is_cool()) =>
+        {
             let Some(mut scene) = running.take() else {
                 return Err(Ok(()));
             };

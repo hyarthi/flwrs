@@ -1,0 +1,9 @@
+{ "fields": [
+  { "key": "device", "type": "STRING" },
+  { "key": "t", "type": "I64" },
+  { "key": "v", "type": "I64" },
+  { "key": "rms", "type": "F64" },
+  { "key": "kurtosis", "type": "F64" },
+  { "key": "nearest", "type": "I64" },
+  { "key": "distance", "type": "F64" }
+] }

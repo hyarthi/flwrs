@@ -24,12 +24,17 @@ use std::time::Duration;
 pub const OUTBOX_WINDOW: u64 = 1_000_000;
 
 pub struct NodeKv {
+    base: Arc<NodeStore>,
+    /// `base`, or its view of the current batch's slot.
     store: Arc<NodeStore>,
 }
 
 impl NodeKv {
     pub fn new(store: Arc<NodeStore>) -> Self {
-        Self { store }
+        Self {
+            base: store.clone(),
+            store,
+        }
     }
 }
 
@@ -213,6 +218,13 @@ impl KvBackend for NodeKv {
                 "the node's state is owned at epoch {theirs} now"
             ))),
         }
+    }
+
+    fn set_slot(&mut self, slot: Option<u32>) {
+        self.store = match slot {
+            Some(slot) => Arc::new(self.base.in_slot(slot)),
+            None => self.base.clone(),
+        };
     }
 
     fn health(&mut self) -> Result<(), KvError> {

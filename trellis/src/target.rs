@@ -75,7 +75,7 @@ impl Target {
     /// its setting): then the fake hub enables `STATE`.
     pub fn keeps_state_on_server(&self) -> bool {
         self.manifest.state.as_ref().is_some_and(|s| {
-            s.kind_for(&self.launch_args) == flwrs_plugin::package::StateKind::Server
+            s.kind_for(&self.launch_args) == Some(flwrs_plugin::package::StateKind::Server)
         })
     }
 

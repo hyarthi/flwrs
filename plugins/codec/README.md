@@ -53,6 +53,10 @@ flwrs payloads are typed, so a decoded record gets the fields its node declares,
 
 Fields a record has but the schema doesn't declare are dropped; declared fields it lacks are null.
 
+## Several events at once
+
+A node works on one event at a time. With `runtime.threads` set to more (the node's *Threads* setting), it works on that many at once, and its outputs still come in the order of the events. It pays off once an event takes about 0.1 ms of computing or more (large documents), or waits for a schema registry. Cheaper events are handled faster one at a time, by up to a third. Leave cores free for the workflows next to it.
+
 ## Example
 
 An MQTT source delivers CSV batches; each row should be an event, with the topic:

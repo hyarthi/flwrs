@@ -40,6 +40,10 @@ Every step has an `op`, an `input` and an `output`:
 
 **Parts** (`message`, `aad`): a list of `{"field": "…"}` (a dot path, or `.`) and `{"text": "…"}`, joined into one byte string. A missing field fails the step: a signed message must be whole.
 
+## Several events at once
+
+A node works on one event at a time. With `runtime.threads` set to more (the node's *Threads* setting), it works on that many at once, and its outputs still come in the order of the events. It pays off once an event takes about 0.1 ms of computing or more: on an Apple M2, four at once compressed 4 KB texts with gzip 2 times as fast, and 128 KB ones 3.7 times. Cheaper events are handled faster one at a time, by up to a third. Leave cores free for the workflows next to it.
+
 ## Blobs
 
 Any step's input (and a `message`'s, `aad`'s or `signature`'s field) may be a BLOB_REF: its bytes are read from the server's blob store when a step reads it, once per event however many steps read it. With `binary_as: blob`, every byte result (a hash or signature with `encoding: bytes`, a ciphertext, compressed data, what `decrypt`, `decompress` and `decode` give without `as_text`) is declared BLOB_REF, and so is the default input field `data`. The steps keep their results as bytes while they run, so a later step reads an earlier one's without a round trip; each BLOB_REF output field becomes a new blob when the event is done, typed by what made it (`application/gzip`, `application/zstd`, …, else `application/octet-stream`). A field declared BLOB_REF that arrives as bytes (an unmapped edge from a producer of bytes) is taken, and sent on as a new blob.

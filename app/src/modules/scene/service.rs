@@ -502,8 +502,18 @@ fn cool_notes(
         }
         return (problems, warnings);
     }
-    let replicas =
-        crate::modules::cool::Replicas::of(node.config.replicas, defaults.replicas).count();
+    let manifest = plugin.parsed_manifest();
+    let alone = crate::modules::cool::runs_alone(
+        &node.node_type,
+        &node.plugin_id,
+        manifest.as_ref(),
+        &node.config.launch_args,
+    );
+    let replicas = if alone {
+        1
+    } else {
+        crate::modules::cool::Replicas::of(node.config.replicas, defaults.replicas).count()
+    };
     if node.plugin_id == crate::modules::catch::CATCH {
         if node.config.replicas.is_some() {
             warnings.push(
@@ -515,7 +525,15 @@ fn cool_notes(
         return (problems, warnings);
     }
     if crate::modules::tunnel::is_tunnel(&node.plugin_id) {
-        problems.push("a tunnel node can't be in a cool scene yet".into());
+        // One instance runs it at a time, under a lease of its own.
+        if node.config.replicas.is_some() || node.config.delivery.is_some() {
+            warnings.push(
+                "config.replicas and config.delivery: a tunnel node runs on one instance at a \
+                 time: ignored"
+                    .into(),
+            );
+        }
+        return (problems, warnings);
     }
     if node
         .config
@@ -531,14 +549,27 @@ fn cool_notes(
     if node.node_type == "SOURCE" && node.config.delivery.is_some() {
         problems.push("config.delivery: a source has no input to share".into());
     }
-    let manifest = plugin.parsed_manifest();
-    if let Some(manifest) = &manifest
+    if alone && node.config.replicas.is_some_and(|r| r.most() > 1) {
+        warnings.push(
+            "config.replicas: a source that keeps its place on the server runs on one instance \
+             at a time: ignored"
+                .into(),
+        );
+    }
+    if !alone
+        && let Some(manifest) = &manifest
         && let Some(kind) = manifest
             .state
             .as_ref()
-            .map(|s| s.kind_for(&node.config.launch_args))
+            .and_then(|s| s.kind_for(&node.config.launch_args))
+        && kind != flwrs_plugin::package::StateKind::Shared
     {
         match &delivery {
+            _ if node.node_type == "SOURCE" => problems.push(format!(
+                "it keeps how far it has read ({}): in a cool scene that must be on the server, \
+                 so that it goes on from there on another instance",
+                kind.as_str()
+            )),
             crate::modules::cool::Delivery::Keyed(_) => {
                 if let Some(p) = spread_state_problem(manifest, &node.config.launch_args) {
                     problems.push(p);
@@ -552,12 +583,16 @@ fn cool_notes(
             )),
         }
     }
-    let shares = manifest.as_ref().and_then(|m| m.partitioning)
-        == Some(flwrs_plugin::package::Partitioning::EveryHost);
+    let shares = manifest
+        .as_ref()
+        .is_some_and(|m| m.shares_input(&node.config.launch_args));
+    if node.node_type == "SOURCE" && replicas > 1 && shares {
+        warnings.extend(remote_share_warning(node));
+    }
     if node.node_type == "SOURCE" && replicas > 1 && !shares {
         problems.push(format!(
             "config.replicas: {replicas}, but its plugin doesn't share its input between \
-             instances (manifest `partitioning`: every_host), so each replica would read the \
+             instances (manifest `partitioning`, `shares_input`), so each replica would read the \
              same events"
         ));
     }
@@ -589,12 +624,24 @@ fn cool_notes(
     (problems, warnings)
 }
 
+/// A remote source that several instances run: the server starts none of its
+/// plugins, so it can't tell them to share their input.
+fn remote_share_warning(node: &Node) -> Option<String> {
+    (node.config.launch == crate::modules::node_config::LaunchMode::Remote).then(|| {
+        "a remote source on several instances: set up its plugins so that each takes its own \
+         share of the input (e.g. a shared subscription); the server can't do it for them"
+            .to_string()
+    })
+}
+
 pub(crate) fn spread_state_problem(
     manifest: &flwrs_plugin::package::Manifest,
     launch_args: &Value,
 ) -> Option<String> {
     use flwrs_plugin::package::StateKind;
-    match manifest.state.as_ref()?.kind_for(launch_args) {
+    match manifest.state.as_ref()?.kind_for(launch_args)? {
+        // Any number of instances may use it at once.
+        StateKind::Shared => None,
         StateKind::Server if manifest.slots => None,
         StateKind::Server => Some(
             "it keeps state on the server, but its plugin doesn't split it by slots (manifest \
@@ -1354,14 +1401,32 @@ impl Service {
             let needs = self
                 .needs_in(conn, store, scene_id, groups, Some(&node.id))
                 .await?;
-            let replicas =
-                crate::modules::cool::Replicas::of(node.config.replicas, defaults.replicas);
+            // A node that runs alone has one owner: one replica, whose
+            // lease is its one partition's.
+            let manifest = match self.plugins.get(&node.plugin_id).await {
+                Ok(plugin) => plugin.parsed_manifest(),
+                Err(_) => None, // the check lists it
+            };
+            let single = crate::modules::cool::runs_alone(
+                &node.node_type,
+                &node.plugin_id,
+                manifest.as_ref(),
+                &node.config.launch_args,
+            );
+            let replicas = if single {
+                Default::default()
+            } else {
+                crate::modules::cool::Replicas::of(node.config.replicas, defaults.replicas)
+            };
             out.push(placement::NodeNeeds {
                 node_id: node.id.clone(),
                 replicas: replicas.count(),
                 max_replicas: replicas.most(),
                 target_backlog: replicas.target_backlog,
-                partitions: if node.node_type == "SOURCE" {
+                single,
+                partitions: if single {
+                    Some(1)
+                } else if node.node_type == "SOURCE" {
                     None
                 } else {
                     node.config.delivery.as_ref().and_then(|d| d.partitions())
@@ -1429,7 +1494,7 @@ impl Service {
                 Some(decl)
                     if node.config.launch == crate::modules::node_config::LaunchMode::Local
                         && decl.kind_for(&node.config.launch_args)
-                            == flwrs_plugin::package::StateKind::Local =>
+                            == Some(flwrs_plugin::package::StateKind::Local) =>
                 {
                     State::Local {
                         lossless_drain: decl.lossless_drain,
@@ -1791,7 +1856,7 @@ impl Service {
                 && node.config.launch == crate::modules::node_config::LaunchMode::Local
                 && let Some(state) = plugin.parsed_manifest().and_then(|m| m.state.clone())
                 && state.kind_for(&node.config.launch_args)
-                    == flwrs_plugin::package::StateKind::Local
+                    == Some(flwrs_plugin::package::StateKind::Local)
             {
                 let choice = match &state.setting {
                     Some(setting) => format!(
@@ -2517,9 +2582,7 @@ impl Service {
                 spill_default,
                 cyclic.contains(node.id.as_str()),
             );
-            let subscription = node.plugin_id == crate::modules::catch::CATCH
-                || crate::modules::tunnel::is_tunnel(&node.plugin_id);
-            let kind = if cool && !subscription {
+            let kind = if cool && node.plugin_id != crate::modules::catch::CATCH {
                 QueueKind::Shared
             } else {
                 kind
@@ -2583,23 +2646,11 @@ impl Service {
         if !spread {
             return (problems, warnings);
         }
-        if node.config.launch == crate::modules::node_config::LaunchMode::Remote {
-            problems.push(
-                "a remote node can't be in a scene that several instances run at once (it \
-                 connects to one of them)"
-                    .into(),
-            );
-        }
         if let Some(problem) = plugin
             .parsed_manifest()
             .and_then(|m| spread_state_problem(&m, &node.config.launch_args))
         {
             problems.push(problem);
-        }
-        if node.plugin_id == crate::modules::tunnel::SINK {
-            problems.push(
-                "a tunnel sink can't be in a scene that several instances run at once yet".into(),
-            );
         }
         let (declared, _) = crate::modules::reservations::declared(
             &rules.spec,
@@ -2651,10 +2702,36 @@ impl Service {
                     .to_string()
             });
         }
-        if crate::modules::slots::may_read_twice(&node.node_type, &node.plugin_id, run, declared) {
+        let shares = manifest
+            .as_ref()
+            .is_some_and(|m| m.shares_input(&node.config.launch_args));
+        if shares && !run.one_host {
+            warnings.extend(remote_share_warning(node));
+        }
+        // Its place is kept once, by the host of slot 0.
+        if node.node_type == "SOURCE"
+            && !run.one_host
+            && !shares
+            && declared != Some(flwrs_plugin::package::Partitioning::Filtered)
+            && let Some(m) = &manifest
+            && let Some(state) = &m.state
+            && state.kind_for(&node.config.launch_args)
+                == Some(flwrs_plugin::package::StateKind::Server)
+        {
+            problems.push(
+                "config.partition.run: every host, but it keeps one place on the server that it \
+                 has read up to, which only one instance can use"
+                    .into(),
+            );
+        } else if crate::modules::slots::may_read_twice(
+            &node.node_type,
+            &node.plugin_id,
+            run,
+            shares,
+        ) {
             warnings.push(
                 "config.partition.run: every host, but its plugin doesn't say each instance gets \
-                 its own share of the input (manifest `partitioning`): every instance may read \
+                 its own share of the input (manifest `partitioning`, `shares_input`): every instance may read \
                  the same events"
                     .into(),
             );
@@ -4724,6 +4801,40 @@ pub(crate) mod tests {
                 .warnings
                 .iter()
                 .any(|w| w.contains("isn't partitioned"))
+        );
+    }
+
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn remote_nodes_may_be_on_several_hosts() {
+        let f = fixture().await;
+        let scene = f.scene().await;
+        let input = SceneInput {
+            name: scene.name.clone(),
+            defaults: crate::modules::node_config::SceneDefaults {
+                partitioning: Some(
+                    serde_json::from_value(json!({"slots": 8, "hosts": {"min": 1, "max": 2}}))
+                        .unwrap(),
+                ),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        f.service.update_scene(&scene.id, &input).await.unwrap();
+        let remote = |id: &str| json!({"launch": "remote", "remote_id": id, "token": "0123456789abcdef0123"});
+        f.node(&scene.id, "test-sink", remote("sink")).await;
+        f.node(&scene.id, "test-source", remote("source")).await;
+        let check = f.service.check(&scene.id).await.unwrap();
+        // (The fixture's plugins have no files.)
+        let problems = check.problems.iter();
+        let ours: Vec<_> = problems
+            .filter(|p| !p.contains("files are missing"))
+            .collect();
+        assert!(ours.is_empty(), "{ours:?}");
+        // The source runs on one host: nothing to share.
+        assert!(
+            !check.warnings.iter().any(|w| w.contains("a remote source")),
+            "{check:?}"
         );
     }
 

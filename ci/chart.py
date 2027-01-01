@@ -2,7 +2,7 @@
 """Tries the Helm chart, and the example without Helm, on a throwaway
 Kubernetes cluster (kind).
 
-    ci/chart.py <folder with the release artefacts> [single] [cluster] [example]
+    ci/chart.py <folder with the release artefacts> [single] [vault] [cluster] [example]
 
 Needs kind, kubectl, helm, and docker or podman with the images image.sh made
 (flwrs:<version>-single and -cluster); the folder is for its plugin packages.
@@ -11,6 +11,8 @@ KEEP=1 leaves the kind cluster (flwrs-chart) for a look: `kind export kubeconfig
 
 single: installed as it comes, tested, a plugin uploaded and a scene run; an
 upgrade keeps the key, and the scene survives its pod.
+vault: one server whose keys come from a vault (HashiCorp's, in its dev mode)
+through the Secrets Store CSI driver, without a Kubernetes Secret.
 cluster: three instances on a Postgres of its own; plugins uploaded once; a
 scene goes on elsewhere when its pod is deleted, and through a rolling upgrade.
 example: the same with deploy/kubernetes/ (kubectl apply -k), its placeholders
@@ -92,6 +94,18 @@ spec:
           readinessProbe: { tcpSocket: { port: 7070 }, periodSeconds: 1 }
           volumeMounts: [{ name: data, mountPath: /data }]
       volumes: [{ name: data, emptyDir: {} }]
+"""
+
+# For the vault's case: the CSI driver, and a vault with its provider.
+CSI_DRIVER = ("https://kubernetes-sigs.github.io/secrets-store-csi-driver/charts", "1.6.2")
+VAULT = ("https://helm.releases.hashicorp.com", "0.35.0")
+VAULT_SETUP = """
+vault kv put secret/flwrs {values}
+vault auth enable kubernetes
+vault write auth/kubernetes/config kubernetes_host=https://kubernetes.default.svc
+echo 'path "secret/data/flwrs" {{ capabilities = ["read"] }}' | vault policy write flwrs -
+vault write auth/kubernetes/role/flwrs policies=flwrs audience=vault \\
+    bound_service_account_names={account} bound_service_account_namespaces=default
 """
 
 
@@ -226,6 +240,50 @@ def single(image, packages):
         api.close()
     helm("uninstall", "one", "--wait")
     print("ok   one server", flush=True)
+
+
+def open_vault(account, **values):
+    """Installs the CSI driver and a vault (in its dev mode) with these secrets,
+    for pods of the service account; what a secretsStore needs to mount them."""
+    for name, (repository, version), setting in [
+        ("secrets-store-csi-driver", CSI_DRIVER, "linux.enabled=true"),
+        ("vault", VAULT, "server.dev.enabled=true,injector.enabled=false,csi.enabled=true"),
+    ]:
+        helm("upgrade", "--install", name, name, "--repo", repository, "--version", version,
+             "--wait", "--timeout", "5m", "--set", setting)
+    values = {name.replace("_", "-"): value for name, value in values.items()}
+    pairs = " ".join(f"{name}={value}" for name, value in values.items())
+    kubectl("exec", "vault-0", "--", "sh", "-ec", VAULT_SETUP.format(values=pairs, account=account))
+    return {"provider": "vault", "parameters": {
+        "roleName": "flwrs", "audience": "vault", "vaultAddress": "http://vault.default:8200",
+        "objects": [{"objectName": name, "secretPath": "secret/data/flwrs", "secretKey": name} for name in values],
+    }}
+
+
+def vault(image, packages):
+    key, token = "vaulted-secret-key", "vaulted-admin-token"
+    store = open_vault("vaulted-flwrs", secret_key=key, admin_token=token)
+    values = {
+        "image": {"repository": image[0], "tag": f"{image[1]}-single"},
+        "secretsStore": {"enabled": True, **store},
+    }
+    with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+        json.dump(values, f)
+        f.flush()
+        install("vaulted", "-f", f.name)
+    helm("test", "vaulted")
+    ours = kubectl("get", "secrets", "-l", "app.kubernetes.io/instance=vaulted,app.kubernetes.io/name=flwrs", "-o", "name")
+    assert not ours.strip(), f"the chart made a Secret: {ours}"
+    api = Forward("service/vaulted-flwrs", key, token)
+    try:
+        api.until("the API", lambda: api.call("GET", "/health/ready"))
+        # Uploads need the admin token.
+        upload(api, packages)
+        flowing(api, *scene_of(api))
+    finally:
+        api.close()
+    helm("uninstall", "vaulted", "--wait")
+    print("ok   one server with its keys from a vault", flush=True)
 
 
 def goes_on(api, name, packages, upgrade):
@@ -367,7 +425,7 @@ def example(image, packages):
 
 def main():
     dist = pathlib.Path(sys.argv[1])
-    what = sys.argv[2:] or ["single", "cluster", "example"]
+    what = sys.argv[2:] or ["single", "vault", "cluster", "example"]
     [bundle] = dist.glob(f"flwrs-single-[0-9]*-linux-{ARCH}.tar.gz")
     version = re.fullmatch(r"flwrs-single-(.+)-linux-\w+?\.tar\.gz", bundle.name)[1].removesuffix("-linux")
     repository = "localhost/flwrs" if ENGINE == "podman" else "docker.io/library/flwrs"
@@ -377,7 +435,7 @@ def main():
     try:
         run("kind", "create", "cluster", "--name", NAME, "--wait", "180s")
         packages = packages_of(dist, "linux", ARCH, tmp)
-        cases = {"single": (single, "single"), "cluster": (cluster, "cluster"), "example": (example, "cluster")}
+        cases = {"single": (single, "single"), "vault": (vault, "single"), "cluster": (cluster, "cluster"), "example": (example, "cluster")}
         for flavour in sorted({cases[name][1] for name in what}):
             load(f"{local}:{version}-{flavour}")
         for name in what:

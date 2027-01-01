@@ -1,0 +1,17 @@
+# The benchmark's analysis step as a flwrs plugin. Not a member of the
+# repository's workspace: it's only for bench/compare.
+[package]
+name = "flwrs-compare-spectrum"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+flwrs-plugin = { path = "../../../plugin", features = ["cli"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

@@ -2,12 +2,52 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width">
-<title>flwrs</title>
-<style>body { font: 16px/1.5 system-ui, sans-serif; max-width: 44rem; margin: 3rem auto; padding: 0 1rem; color-scheme: light dark }</style>
-<h1>flwrs</h1>
-<p>A server for pluggable data flows. <a href="https://github.com/hyarthi/flwrs">The project on GitHub</a></p>
-<h2>Helm charts</h2>
+<title>flwrs: event workflows from ready-made plugins</title>
+<meta name="description" content="A lightweight, open source server for event workflows built from plugins, from a Raspberry Pi to a cluster.">
+<link rel="icon" href="flwrs-logo.svg">
+<style>
+  :root { color-scheme: light dark; --line: light-dark(#ddd, #3a3a3a); --soft: light-dark(#f6f6f4, #222); --link: light-dark(#0b62b8, #7db8f5) }
+  body { font: 17px/1.6 system-ui, sans-serif; max-width: 52rem; margin: 0 auto; padding: 3rem 1.25rem }
+  a { color: var(--link) }
+  header { display: flex; gap: 1.5rem; align-items: center }
+  h1 { margin: 0; font-size: 2.4rem; line-height: 1.1 }
+  header p { margin: .4rem 0 0; font-size: 1.15rem }
+  h2 { margin-top: 2.5rem; font-size: 1.3rem }
+  .buttons { display: flex; flex-wrap: wrap; gap: .75rem; margin: 2rem 0 }
+  .buttons a { padding: .55rem 1.1rem; border: 1px solid var(--line); border-radius: .5rem; text-decoration: none }
+  .buttons a:first-child { background: light-dark(#0b62b8, #7db8f5); color: light-dark(#fff, #111); border-color: transparent }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr)); gap: 1rem; padding: 0; list-style: none }
+  .cards li { background: var(--soft); border-radius: .5rem; padding: 1rem }
+  pre { background: var(--soft); border-radius: .5rem; padding: 1rem; overflow-x: auto; font-size: .9rem }
+</style>
+<header>
+  <img src="flwrs-logo.svg" alt="" width="96" height="96">
+  <div>
+    <h1>flwrs</h1>
+    <p>Event workflows from ready-made plugins, from a Raspberry Pi to a cluster.</p>
+  </div>
+</header>
+<p class="buttons">
+  <a href="docs/overview.html#quickstart">Quickstart</a>
+  <a href="docs/">Documentation</a>
+  <a href="https://github.com/hyarthi/flwrs/releases">Downloads</a>
+  <a href="https://github.com/hyarthi/flwrs">GitHub</a>
+</p>
+<p>Draw a workflow in the browser, connect devices, brokers, databases, files, web services and cameras, and flwrs keeps it running. One lightweight server, free and open source under Apache 2.0.</p>
+<ul class="cards">
+  <li><b><a href="docs/plugins.html">Plugins</a></b><br>HTTP, MQTT, Kafka, NATS, SQL, files, serial devices, vision and more.</li>
+  <li><b><a href="docs/writing-a-plugin.html">Write your own</a></b><br>In any language: from an empty folder to a plugin in a workflow.</li>
+  <li><b><a href="docs/cluster.html">Clusters</a></b><br>Several servers as one, with failover and durable queues.</li>
+  <li><b><a href="docs/comparison.html">How it compares</a></b><br>Next to Node-RED, n8n, NiFi, eKuiper and MediaPipe.</li>
+</ul>
+<h2>With a container</h2>
+<pre>docker run -d --name flwrs --init -p 8080:8080 -v flwrs:/data \
+  -e FLWRS_SECRET_KEY="$(openssl rand -hex 32 | tee flwrs.key)" \
+  -e FLWRS_ADMIN_TOKEN="$(openssl rand -hex 32 | tee flwrs-admin.token)" \
+  hyarthi/flwrs</pre>
+<p>Log in at http://localhost:8080/ with the key in <code>flwrs.key</code>. The images come without plugins: <a href="docs/container.html">flwrs in a container</a>.</p>
+<h2>On Kubernetes</h2>
 <pre>helm repo add flwrs https://hyarthi.github.io/flwrs
 helm install flwrs flwrs/flwrs</pre>
-<p><a href="https://github.com/hyarthi/flwrs/blob/main/deploy/helm/flwrs/README.md">flwrs</a>, one server or a cluster · <a href="https://github.com/hyarthi/flwrs/blob/main/deploy/helm/flwrs-operator/README.md">flwrs-operator</a>, clusters, scenes and plugins as resources</p>
+<p><a href="docs/helm-chart.html">The flwrs chart</a>, one server or a cluster · <a href="docs/operator.html">The operator</a>, clusters, scenes and plugins as resources</p>
 </html>

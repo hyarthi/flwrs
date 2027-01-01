@@ -64,6 +64,14 @@ impl Engine {
         self.kv.describe()
     }
 
+    /// [`process`](Self::process) for an event of `slot` (a keyed node's
+    /// partition, a partitioned scene's slot): the server's store is asked
+    /// in that slot.
+    pub fn process_in(&mut self, payload: Value, event_id: &str, slot: Option<u32>) -> Outcome {
+        self.kv.set_slot(slot);
+        self.process(payload, event_id)
+    }
+
     pub fn process(&mut self, payload: Value, event_id: &str) -> Outcome {
         let (steps, stopped) = match self.steps(&payload, event_id) {
             Ok(steps) => (steps, None),

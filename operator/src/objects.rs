@@ -2,7 +2,7 @@
 //! spec alone, so it can be tested without a cluster. The same set-up as the
 //! Helm chart's cluster (`deploy/helm/flwrs`).
 
-use crate::crd::{FlwrsCluster, ServiceOptions};
+use crate::crd::{FlwrsCluster, SecretProviderClass, ServiceOptions};
 use k8s_openapi::api::apps::v1::StatefulSet;
 use k8s_openapi::api::core::v1::{ConfigMap, Secret, Service};
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
@@ -13,8 +13,13 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 const IMAGE: &str = "docker.io/hyarthi/flwrs";
+/// Where the pods have the keys the operator made up, the Secret the spec
+/// names, and the vault's files. Apart, so that no name clashes.
+const KEYS_DIR: &str = "/etc/flwrs/keys";
 const SECRETS_DIR: &str = "/etc/flwrs/secrets";
-/// The keys the operator makes up, in the Secret `<name>-keys`.
+const STORE_DIR: &str = "/etc/flwrs/secrets-store";
+/// The keys the operator makes up, in the Secret `<name>-keys`, unless they
+/// come from a vault.
 pub const KEYS: [&str; 4] = [
     "secret-key",
     "admin-token",
@@ -26,6 +31,8 @@ pub const KEYS: [&str; 4] = [
 #[derive(Debug)]
 pub struct Objects {
     pub config: ConfigMap,
+    /// The vault's, when the spec describes one.
+    pub provider_class: Option<SecretProviderClass>,
     pub services: Vec<Service>,
     pub budget: PodDisruptionBudget,
     pub set: StatefulSet,
@@ -59,6 +66,22 @@ fn metadata(cluster: &FlwrsCluster, name: &str) -> Value {
     })
 }
 
+/// Whether one of the operator's keys comes from the vault.
+fn in_store(cluster: &FlwrsCluster, key: &str) -> bool {
+    let store = cluster.spec.secrets_store.as_ref();
+    store.is_some_and(|s| s.keys.iter().any(|k| k.name() == key))
+}
+
+/// The file the pods have one of the operator's keys in.
+fn key_file(cluster: &FlwrsCluster, key: &str) -> String {
+    let dir = if in_store(cluster, key) {
+        STORE_DIR
+    } else {
+        KEYS_DIR
+    };
+    format!("{dir}/{key}")
+}
+
 /// The Secret with the keys `old` doesn't have yet made up. `None`: it has
 /// them all.
 pub fn keys(cluster: &FlwrsCluster, old: Option<&Secret>) -> Option<Secret> {
@@ -69,7 +92,7 @@ pub fn keys(cluster: &FlwrsCluster, old: Option<&Secret>) -> Option<Secret> {
     };
     let missing: BTreeMap<&str, String> = KEYS
         .into_iter()
-        .filter(|key| !has(key))
+        .filter(|key| !has(key) && !in_store(cluster, key))
         .map(|key| (key, random()))
         .collect();
     (!missing.is_empty()).then(|| {
@@ -93,7 +116,10 @@ fn random() -> String {
 pub fn config(cluster: &FlwrsCluster) -> Result<String, Vec<String>> {
     let spec = &cluster.spec;
     let mut config = json!({
-        "http": { "host": "0.0.0.0", "port": 8080 },
+        "http": {
+            "host": "0.0.0.0", "port": 8080,
+            "auth": { "secret_key_file": key_file(cluster, "secret-key") },
+        },
         "logging": {
             "format": "PLAIN", "level": "INFO",
             "sinks": [{ "sink_type": "CONSOLE" }],
@@ -102,6 +128,7 @@ pub fn config(cluster: &FlwrsCluster) -> Result<String, Vec<String>> {
         "plugins": {
             "dir": "/data/plugins", "state_dir": "/data/state",
             "install_dir": "/opt/flwrs/plugins", "allow_upload": true,
+            "admin_token_file": key_file(cluster, "admin-token"),
         },
         "director": {
             "spool_dir": "/data/scenes", "nodes_dir": "/data/nodes", "files_dir": "/data/files",
@@ -111,13 +138,14 @@ pub fn config(cluster: &FlwrsCluster) -> Result<String, Vec<String>> {
         "cluster": {
             "enabled": true,
             "labels_file": "/etc/flwrs/podinfo/labels",
+            "secret_file": key_file(cluster, "cluster-secret"),
             "internal": { "host": "0.0.0.0", "port": 7402 },
             "remote_plugins": { "redirect": false },
         },
     });
     if spec.metrics {
         config["telemetry"] =
-            json!({ "prometheus": { "token_file": format!("{SECRETS_DIR}/metrics-token") } });
+            json!({ "prometheus": { "token_file": key_file(cluster, "metrics-token") } });
     }
     merge(&mut config, &Value::Object(spec.config.clone()));
 
@@ -142,16 +170,37 @@ pub fn config(cluster: &FlwrsCluster) -> Result<String, Vec<String>> {
     if text("/cluster/files/type").is_none() {
         problems.push("config.cluster.files is needed: a file store every instance shares".into());
     }
-    // The ports and paths the pods are made for.
+    // The ports and paths the pods are made for, and the keys the operator
+    // itself reaches the cluster with.
     for (at, fixed) in [
         ("/http/port", json!(8080)),
         ("/hub/port", json!(7400)),
         ("/cluster/internal/port", json!(7402)),
         ("/cluster/enabled", json!(true)),
+        (
+            "/http/auth/secret_key_file",
+            json!(key_file(cluster, "secret-key")),
+        ),
+        (
+            "/plugins/admin_token_file",
+            json!(key_file(cluster, "admin-token")),
+        ),
     ] {
         if config.pointer(at) != Some(&fixed) {
             let key = at[1..].replace('/', ".");
             problems.push(format!("config.{key} is the operator's: leave it out"));
+        }
+    }
+    for (at, key) in [
+        ("/http/auth/secret_key", "secret-key"),
+        ("/plugins/admin_token", "admin-token"),
+    ] {
+        if config.pointer(at).is_some() {
+            problems.push(format!(
+                "config.{} is the operator's: leave it out, and put a key of your own in the Secret {} ({key})",
+                at[1..].replace('/', "."),
+                keys_name(cluster),
+            ));
         }
     }
     if config.pointer("/cluster/instance_id").is_some() {
@@ -164,6 +213,56 @@ pub fn config(cluster: &FlwrsCluster) -> Result<String, Vec<String>> {
     Ok(format!(
         "# Made by flwrs-operator from the FlwrsCluster.\n{text}"
     ))
+}
+
+/// The SecretProviderClass the spec describes, if the operator is to make
+/// one. `Err`: what `secretsStore` lacks.
+fn provider_class(cluster: &FlwrsCluster) -> Result<Option<SecretProviderClass>, Vec<String>> {
+    let Some(store) = &cluster.spec.secrets_store else {
+        return Ok(None);
+    };
+    let ways = [
+        store.secret_provider_class.is_some(),
+        store.provider.is_some(),
+        !store.volume_attributes.is_empty(),
+    ];
+    let mut problems = vec![];
+    if ways.into_iter().filter(|way| *way).count() != 1 {
+        problems.push(
+            "secretsStore needs one of secretProviderClass (yours), provider (with parameters: the operator makes one) and volumeAttributes (another CSI driver)".into(),
+        );
+    }
+    if store.provider.is_none() && !store.parameters.is_empty() {
+        problems.push("secretsStore.parameters go with secretsStore.provider".into());
+    }
+    let mut parameters = BTreeMap::new();
+    for (name, value) in &store.parameters {
+        // Every parameter is text to the providers, lists and maps as YAML.
+        let text = match value {
+            Value::Null => continue,
+            Value::String(text) => text.clone(),
+            Value::Array(_) | Value::Object(_) => match yaml_serde::to_string(value) {
+                Ok(text) => text,
+                Err(e) => {
+                    problems.push(format!("secretsStore.parameters.{name}: {e}"));
+                    continue;
+                }
+            },
+            other => other.to_string(),
+        };
+        parameters.insert(name.clone(), text);
+    }
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+    Ok(store.provider.as_ref().map(|provider| {
+        typed(json!({
+            "apiVersion": "secrets-store.csi.x-k8s.io/v1",
+            "kind": "SecretProviderClass",
+            "metadata": metadata(cluster, &cluster.name_any()),
+            "spec": { "provider": provider, "parameters": parameters },
+        }))
+    }))
 }
 
 /// `over` into `base`: objects key by key, anything else replaced, `null`
@@ -218,7 +317,16 @@ fn typed<T: DeserializeOwned>(value: Value) -> T {
 /// `secrets`: a digest of the Secrets the pods use.
 pub fn objects(cluster: &FlwrsCluster, secrets: &str) -> Result<Objects, Vec<String>> {
     let name = cluster.name_any();
-    let config = config(cluster)?;
+    let (config, provider_class) = match (config(cluster), provider_class(cluster)) {
+        (Ok(config), Ok(class)) => (config, class),
+        (config, class) => {
+            let problems = [config.err(), class.err()];
+            return Err(problems.into_iter().flatten().flatten().collect());
+        }
+    };
+    // Other parameters are other secrets, or other versions of them.
+    let store = json!(cluster.spec.secrets_store).to_string();
+    let digest = sha256([config.as_str(), secrets, &store]);
     let internal = format!("{name}-internal");
     let service = |name: &str, options: &ServiceOptions, port: Value| -> Service {
         let mut metadata = metadata(cluster, name);
@@ -265,13 +373,14 @@ pub fn objects(cluster: &FlwrsCluster, secrets: &str) -> Result<Objects, Vec<Str
         ));
     }
     Ok(Objects {
-        set: stateful_set(cluster, &internal, &sha256([config.as_str(), secrets])),
+        set: stateful_set(cluster, &internal, &digest),
         config: typed(json!({
             "apiVersion": "v1",
             "kind": "ConfigMap",
             "metadata": metadata(cluster, &name),
             "data": { "config.toml": config },
         })),
+        provider_class,
         services,
         budget: typed(json!({
             "apiVersion": "policy/v1",
@@ -300,7 +409,6 @@ fn stateful_set(cluster: &FlwrsCluster, internal: &str, digest: &str) -> Statefu
     let mut annotations = pod.annotations.clone();
     annotations.insert(format!("{}/config", crate::crd::GROUP), digest.into());
 
-    let key = |var: &str, key: &str| json!({ "name": var, "valueFrom": { "secretKeyRef": { "name": keys_name(cluster), "key": key } } });
     let field = |var: &str, path: &str| json!({ "name": var, "valueFrom": { "fieldRef": { "apiVersion": "v1", "fieldPath": path } } });
     // What an instance may use, for placing scenes by load. A limit that
     // isn't set reads as the node's allocatable amount.
@@ -310,9 +418,6 @@ fn stateful_set(cluster: &FlwrsCluster, internal: &str, digest: &str) -> Statefu
         } } })
     };
     let mut env = vec![
-        key("FLWRS_SECRET_KEY", "secret-key"),
-        key("FLWRS_ADMIN_TOKEN", "admin-token"),
-        key("FLWRS_CLUSTER_SECRET", "cluster-secret"),
         field("FLWRS_INSTANCE_ID", "metadata.name"),
         field("FLWRS_CLUSTER_ADVERTISE", "status.podIP"),
         resource("FLWRS_CPU_REQUEST_MILLICORES", "requests.cpu", "1m"),
@@ -322,30 +427,47 @@ fn stateful_set(cluster: &FlwrsCluster, internal: &str, digest: &str) -> Statefu
     ];
     env.extend(pod.env.iter().map(|e| json!(e)));
 
-    let mut secrets = vec![json!({ "secret": {
-        "name": keys_name(cluster),
-        "items": [{ "key": "metrics-token", "path": "metrics-token" }],
-    } })];
-    if let Some(name) = &spec.secret_name {
-        secrets.push(json!({ "secret": { "name": name } }));
-    }
     let mut volumes = vec![
         json!({ "name": "config", "configMap": { "name": cluster.name_any() } }),
-        json!({ "name": "secrets", "projected": { "defaultMode": 0o440, "sources": secrets } }),
+        json!({ "name": "keys", "secret": { "secretName": keys_name(cluster), "defaultMode": 0o440 } }),
         // The pod's labels, kept up to date by Kubernetes ([cluster] labels_file).
         json!({ "name": "podinfo", "downwardAPI": { "items": [
             { "path": "labels", "fieldRef": { "apiVersion": "v1", "fieldPath": "metadata.labels" } },
         ] } }),
         json!({ "name": "tmp", "emptyDir": {} }),
     ];
+    if let Some(name) = &spec.secret_name {
+        volumes.push(
+            json!({ "name": "secrets", "secret": { "secretName": name, "defaultMode": 0o440 } }),
+        );
+    }
+    if let Some(store) = &spec.secrets_store {
+        let mut attributes = store.volume_attributes.clone();
+        if attributes.is_empty() {
+            let class = store.secret_provider_class.clone();
+            attributes.insert(
+                "secretProviderClass".into(),
+                class.unwrap_or_else(|| cluster.name_any()),
+            );
+        }
+        volumes.push(json!({ "name": "secrets-store", "csi": {
+            "driver": store.driver, "readOnly": true, "volumeAttributes": attributes,
+        } }));
+    }
     volumes.extend(pod.volumes.iter().map(|v| json!(v)));
     let mut mounts = vec![
         json!({ "name": "config", "mountPath": "/etc/flwrs/config.toml", "subPath": "config.toml", "readOnly": true }),
-        json!({ "name": "secrets", "mountPath": SECRETS_DIR, "readOnly": true }),
+        json!({ "name": "keys", "mountPath": KEYS_DIR, "readOnly": true }),
         json!({ "name": "podinfo", "mountPath": "/etc/flwrs/podinfo", "readOnly": true }),
         json!({ "name": "data", "mountPath": "/data" }),
         json!({ "name": "tmp", "mountPath": "/tmp" }),
     ];
+    if spec.secret_name.is_some() {
+        mounts.push(json!({ "name": "secrets", "mountPath": SECRETS_DIR, "readOnly": true }));
+    }
+    if spec.secrets_store.is_some() {
+        mounts.push(json!({ "name": "secrets-store", "mountPath": STORE_DIR, "readOnly": true }));
+    }
     mounts.extend(pod.volume_mounts.iter().map(|m| json!(m)));
 
     let affinity = pod.affinity.as_ref().map_or_else(
@@ -474,7 +596,11 @@ pub mod tests {
         assert_eq!(pg["max_connections"].as_integer(), Some(20));
         assert_eq!(
             parsed["telemetry"]["prometheus"]["token_file"].as_str(),
-            Some("/etc/flwrs/secrets/metrics-token")
+            Some("/etc/flwrs/keys/metrics-token")
+        );
+        assert_eq!(
+            parsed["http"]["auth"]["secret_key_file"].as_str(),
+            Some("/etc/flwrs/keys/secret-key")
         );
     }
 
@@ -489,10 +615,17 @@ pub mod tests {
         }
         let other = problems(json!({ "config": {
             "db": { "main": { "store": "nope" } },
-            "http": { "port": 80 },
+            "http": { "port": 80, "auth": { "secret_key": "mine" } },
+            "plugins": { "admin_token_file": "/mine" },
             "cluster": { "instance_id": "me" },
         } }));
-        for part in ["\"nope\"", "config.http.port", "instance_id"] {
+        for part in [
+            "\"nope\"",
+            "config.http.port",
+            "instance_id",
+            "config.http.auth.secret_key ",
+            "config.plugins.admin_token_file",
+        ] {
             assert!(other.contains(part), "{other}");
         }
     }
@@ -515,6 +648,97 @@ pub mod tests {
         stored.data.as_mut().unwrap().remove("metrics-token");
         let more = keys(&c, Some(&stored)).unwrap().string_data.unwrap();
         assert_eq!(more.keys().collect::<Vec<_>>(), ["metrics-token"]);
+    }
+
+    #[test]
+    fn secrets_may_come_from_a_vault() {
+        let with = |store: Value| {
+            let c = cluster(json!({ "metrics": true }));
+            let mut spec = json!(c.spec);
+            spec["secretsStore"] = store;
+            cluster(spec)
+        };
+        let volume = |o: &Objects| {
+            let pod = o.set.spec.clone().unwrap().template.spec.unwrap();
+            let mounts = pod.containers[0].volume_mounts.clone().unwrap();
+            let mount = mounts.iter().find(|m| m.name == "secrets-store").unwrap();
+            assert_eq!(mount.mount_path, "/etc/flwrs/secrets-store");
+            let mut volumes = pod.volumes.unwrap().into_iter();
+            volumes
+                .find(|v| v.name == "secrets-store")
+                .unwrap()
+                .csi
+                .unwrap()
+        };
+
+        // One the operator makes, with a key of its own there.
+        let vault = json!({
+            "provider": "vault", "keys": ["cluster-secret"],
+            "parameters": {
+                "roleName": "flwrs", "usePodIdentity": true, "left": null,
+                "objects": [{ "objectName": "cluster-secret", "secretPath": "a/b" }],
+            },
+        });
+        let c = with(vault.clone());
+        let o = objects(&c, "s").unwrap();
+        let class = o.provider_class.as_ref().unwrap();
+        assert_eq!(class.metadata.name.as_deref(), Some("demo"));
+        assert_eq!(class.metadata.owner_references.as_ref().unwrap().len(), 1);
+        assert_eq!(class.spec.provider.as_deref(), Some("vault"));
+        let p = &class.spec.parameters;
+        assert_eq!((p.len(), p["roleName"].as_str()), (3, "flwrs"));
+        assert_eq!(p["usePodIdentity"], "true");
+        let listed: Value = yaml_serde::from_str(&p["objects"]).unwrap();
+        assert_eq!(listed, vault["parameters"]["objects"]);
+        let csi = volume(&o);
+        assert_eq!(csi.driver, "secrets-store.csi.k8s.io");
+        assert_eq!(
+            csi.volume_attributes.unwrap()["secretProviderClass"],
+            "demo"
+        );
+        let parsed: toml::Table = config(&c).unwrap().parse().unwrap();
+        let file = |v: &toml::Value| v.as_str().unwrap().to_string();
+        assert_eq!(
+            file(&parsed["cluster"]["secret_file"]),
+            "/etc/flwrs/secrets-store/cluster-secret"
+        );
+        assert_eq!(
+            file(&parsed["telemetry"]["prometheus"]["token_file"]),
+            "/etc/flwrs/keys/metrics-token"
+        );
+        // That one isn't made up.
+        let made = keys(&c, None).unwrap().string_data.unwrap();
+        assert_eq!(made.len(), 3);
+        assert!(!made.contains_key("cluster-secret"));
+        // Another version of a secret restarts the pods.
+        let mut other = vault;
+        other["parameters"]["objects"][0]["secretPath"] = json!("a/c");
+        assert_ne!(objects(&with(other), "s").unwrap().set, o.set);
+
+        // One of the user's, and a driver that takes none.
+        let o = objects(&with(json!({ "secretProviderClass": "mine" })), "s").unwrap();
+        assert!(o.provider_class.is_none());
+        let attributes = volume(&o).volume_attributes.unwrap();
+        assert_eq!(attributes["secretProviderClass"], "mine");
+        let own = json!({ "driver": "csi.example.com", "volumeAttributes": { "a": "b" } });
+        let csi = volume(&objects(&with(own), "s").unwrap());
+        assert_eq!(csi.volume_attributes.unwrap().len(), 1);
+        assert_eq!(csi.driver, "csi.example.com");
+
+        for (wrong, part) in [
+            (json!({}), "needs one of"),
+            (
+                json!({ "provider": "aws", "secretProviderClass": "mine" }),
+                "needs one of",
+            ),
+            (
+                json!({ "secretProviderClass": "mine", "parameters": { "a": "b" } }),
+                "go with",
+            ),
+        ] {
+            let problems = objects(&with(wrong), "s").unwrap_err().join("; ");
+            assert!(problems.contains(part), "{problems}");
+        }
     }
 
     #[test]

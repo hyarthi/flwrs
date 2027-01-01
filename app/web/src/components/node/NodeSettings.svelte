@@ -952,7 +952,7 @@
       </details>
     {/if}
 
-    {#if cool}
+    {#if cool && !isTunnel(node.plugin_id)}
       <details class="section" open={!!(replicaForm.min || replicaForm.max || replicaForm.target) || deliveryType !== 'shared'}>
         <summary><ChevronRight size={14} strokeWidth={2} />Replicas</summary>
         <div class="fields">

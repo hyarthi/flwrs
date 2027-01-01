@@ -194,10 +194,10 @@ mod package_tests {
         // Core and JetStream nodes keep nothing in the node folder (their
         // place is on the NATS server), so a drained node moves losing
         // nothing; a kv / object watch on `local` starts over by `start`.
-        assert_eq!(
-            json("manifest.json")["state"],
-            flwrs_plugin_kit::state::node::manifest_state(true)
-        );
+        let mut state = flwrs_plugin_kit::state::node::manifest_state(true);
+        // Only the watches keep any.
+        state["when"] = serde_json::json!({"setting": "/mode", "values": ["kv", "object"]});
+        assert_eq!(json("manifest.json")["state"], state);
     }
 
     #[test]

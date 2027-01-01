@@ -3,15 +3,17 @@
 mod common;
 
 /// The plugins the tests package.
-const PLUGINS: [&str; 11] = [
+const PLUGINS: [&str; 13] = [
     "crypto",
     "debug_sink",
     "http_push_sink",
     "http_sink",
     "http_source",
+    "kv",
     "mqtt_sink",
     "mqtt_source",
     "script_transform",
+    "sql_cdc",
     "sql_sink",
     "sql_source",
     "ticker",

@@ -19,7 +19,11 @@
 //! Fencing (cluster mode) as for queues: the sink's appends go under its
 //! scene lease's epoch ([`TunnelLog::claim_writer`]), a reader's position
 //! under its own scene's ([`TunnelLog::open_reader`]); a higher epoch
-//! claimed since refuses them ([`StoreError::Fenced`]).
+//! claimed since refuses them ([`StoreError::Fenced`]). A sink in a
+//! partitioned scene runs on every host, each appending its slots' events
+//! ([`TunnelLog::append_slots`]): the log keeps an epoch per slot, slot 0's
+//! being the single writer's (a scene that isn't partitioned has one slot,
+//! 0), so a scene that turns partitioned fences its former only host.
 
 #[cfg(test)]
 pub(crate) mod conformance;
@@ -127,6 +131,17 @@ pub(crate) trait TunnelLog: Send + Sync {
         events: &[(DataEvent, usize)],
         time: i64,
         fence: Fence,
+    ) -> Result<i64, StoreError>;
+
+    /// [`append`](Self::append) by one of several writers: under `slots`,
+    /// those of the events with the epoch each is held at here. Each slot's
+    /// epoch is raised to it; refused, with nothing appended, if one has a
+    /// higher one.
+    async fn append_slots(
+        &self,
+        events: &[(DataEvent, usize)],
+        time: i64,
+        slots: &[(i32, i64)],
     ) -> Result<i64, StoreError>;
 
     /// Up to `limit` events after `after`, stopping once they pass
@@ -402,6 +417,33 @@ pub(crate) fn fenced(what: &str, fence: i64, now: Option<i64>) -> StoreError {
         Some(now) => format!("{what}: claimed under epoch {now}, this write's is {fence}"),
         None => format!("{what}: epoch {fence} can't claim it"),
     })
+}
+
+/// The slots whose epoch `append_slots` raises: those of `mine` above what
+/// the log has (`now`); refused if the log has a higher one.
+#[cfg_attr(
+    not(any(feature = "postgres", feature = "mysql")),
+    allow(dead_code, reason = "several writers: cluster mode's stores only")
+)]
+pub(crate) fn raised(
+    mine: &[(i32, i64)],
+    now: &HashMap<i32, i64>,
+) -> Result<Vec<(i32, i64)>, StoreError> {
+    let mut out = vec![];
+    for (slot, epoch) in mine {
+        let had = now.get(slot).copied().unwrap_or(0);
+        if *epoch < 1 || had > *epoch {
+            return Err(fenced(
+                &format!("tunnel log, slot {slot}"),
+                *epoch,
+                Some(had),
+            ));
+        }
+        if had < *epoch {
+            out.push((*slot, *epoch));
+        }
+    }
+    Ok(out)
 }
 
 /// How many of `rows` (by size) fit `max_bytes`; at least one.

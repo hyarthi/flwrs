@@ -1209,4 +1209,22 @@ pub(crate) async fn check_slots(a: &dyn QueueBackend, b: &dyn QueueBackend) {
     qa.store.close(false).await;
     qb.store.close(false).await;
     a.remove_scene("spread").await;
+
+    // A queue opened before its slots are held: refused until its fences
+    // are raised, taken from then on.
+    let late = SceneSlots::new();
+    let id = QueueId {
+        scene: "late".into(),
+        ..queue("a", &late)
+    };
+    let q = a.open(&id, Durability::Durable, true).await.unwrap();
+    late.claim(4, 0, 2, 1);
+    let first = event(1, 1);
+    fenced(
+        q.store.append(&[(&first, 10)]).await.map(drop),
+        "a fence not raised yet",
+    );
+    a.claim_slots("late", &[(0, 1), (1, 1)]).await.unwrap();
+    q.store.append(&[(&first, 10)]).await.unwrap();
+    q.store.close(true).await;
 }

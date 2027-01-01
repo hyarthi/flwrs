@@ -181,12 +181,19 @@ pub(crate) fn kept(resource: &str, prefix: &str, keep: &std::collections::HashSe
 /// the overlapping rows' highest, kept when they're all this incarnation's
 /// live ones (it goes on holding those slots, so nothing of its own is
 /// fenced), else + 1 (above every epoch those slots had).
+///
+/// A scene that turns cool or hot is fenced by other leases from then on:
+/// its nodes' own, or its slots'. Taken above the highest of those, too; a
+/// lease still held from before the turn has been overtaken by them, and is
+/// taken anew. `floor`: for a node's lease, its scene's ([`unit_floor`]);
+/// for a scene's, its nodes' are among `rows`.
 pub(crate) fn plan_slots(
     scene: &str,
     rows: &[SlotLeaseRow],
     want: SlotRange,
     id: &str,
     incarnation: &str,
+    floor: i64,
 ) -> SlotsPlan {
     let overlapping: Vec<(&SlotLeaseRow, SlotRange)> = rows
         .iter()
@@ -201,14 +208,24 @@ pub(crate) fn plan_slots(
     if overlapping.iter().any(|(r, _)| r.live && !mine(r)) {
         return SlotsPlan::Refused;
     }
+    let nodes = format!("{scene}/");
+    let floor = rows
+        .iter()
+        .filter(|r| lease_slots(&r.resource).is_some_and(|(s, _)| s.starts_with(&nodes)))
+        .map(|r| r.epoch)
+        .fold(floor, i64::max);
+    let top = overlapping.iter().map(|(r, _)| r.epoch).max().unwrap_or(0);
+    let overtaken = floor > top;
     if let [(r, range)] = overlapping.as_slice()
         && *range == want
         && mine(r)
+        && !overtaken
     {
         return SlotsPlan::Renew;
     }
-    let going_on = !overlapping.is_empty() && overlapping.iter().all(|(r, _)| mine(r));
-    let top = overlapping.iter().map(|(r, _)| r.epoch).max().unwrap_or(0);
+    let going_on =
+        !overtaken && !overlapping.is_empty() && overlapping.iter().all(|(r, _)| mine(r));
+    let top = top.max(floor);
     let mut copies = vec![];
     let mut deletes = vec![];
     for (r, range) in &overlapping {
@@ -223,6 +240,22 @@ pub(crate) fn plan_slots(
         epoch: if going_on { top } else { top + 1 },
         fresh: !going_on,
     }
+}
+
+/// Where a node's lease (a partition unit's) finds the epochs it goes above
+/// ([`plan_slots`]): the scene, and the prefix of its leases.
+pub(crate) fn unit_floor(unit: &str) -> Option<(&str, String)> {
+    unit_node(unit).map(|(scene, _)| (scene, scene_leases(scene)))
+}
+
+/// The highest epoch of `scene`'s own slot leases among `rows` (resource,
+/// epoch), leaving its nodes' out.
+pub(crate) fn floor_of(scene: &str, rows: &[(String, i64)]) -> i64 {
+    rows.iter()
+        .filter(|(r, _)| lease_slots(r).is_some_and(|(s, _)| s == scene))
+        .map(|(_, epoch)| *epoch)
+        .max()
+        .unwrap_or(0)
 }
 
 /// The scenes in a status report being written: what changed since the
@@ -759,7 +792,10 @@ pub(crate) trait Backbone: Send + Sync {
             .holders(&scene_leases(scene))
             .await?
             .into_iter()
-            .find(|(r, _)| lease_slots(r).is_some_and(|(_, range)| range.contains(slot)))
+            // The prefix is also the scene's nodes' with leases of their own.
+            .find(|(r, _)| {
+                lease_slots(r).is_some_and(|(of, range)| of == scene && range.contains(slot))
+            })
             .map(|(_, h)| h))
     }
 
@@ -1390,7 +1426,7 @@ pub(crate) mod tests {
         let b = Some(("b", "b1"));
         // Nothing there: a fresh range at epoch 1.
         assert_eq!(
-            plan_slots("s", &[], slots(0, 4), "a", "a1"),
+            plan_slots("s", &[], slots(0, 4), "a", "a1", 0),
             SlotsPlan::Take {
                 copies: vec![],
                 deletes: vec![],
@@ -1402,12 +1438,12 @@ pub(crate) mod tests {
         // what's left of it kept as it was.
         let theirs = [lease_row("0-8", b, 5, true)];
         assert_eq!(
-            plan_slots("s", &theirs, slots(4, 8), "a", "a1"),
+            plan_slots("s", &theirs, slots(4, 8), "a", "a1", 0),
             SlotsPlan::Refused
         );
         let expired = [lease_row("0-8", b, 5, false)];
         assert_eq!(
-            plan_slots("s", &expired, slots(4, 8), "a", "a1"),
+            plan_slots("s", &expired, slots(4, 8), "a", "a1", 0),
             SlotsPlan::Take {
                 copies: vec![("scene/s/0-8".into(), "scene/s/0-4".into())],
                 deletes: vec!["scene/s/0-8".into()],
@@ -1419,11 +1455,11 @@ pub(crate) mod tests {
         // same epoch, the rest split off.
         let own = [lease_row("0-8", a, 3, true)];
         assert_eq!(
-            plan_slots("s", &own, slots(0, 8), "a", "a1"),
+            plan_slots("s", &own, slots(0, 8), "a", "a1", 0),
             SlotsPlan::Renew
         );
         assert_eq!(
-            plan_slots("s", &own, slots(2, 4), "a", "a1"),
+            plan_slots("s", &own, slots(2, 4), "a", "a1", 0),
             SlotsPlan::Take {
                 copies: vec![
                     ("scene/s/0-8".into(), "scene/s/0-2".into()),
@@ -1436,7 +1472,7 @@ pub(crate) mod tests {
         );
         // Another incarnation of the same instance doesn't count as its own.
         assert_eq!(
-            plan_slots("s", &own, slots(0, 8), "a", "a2"),
+            plan_slots("s", &own, slots(0, 8), "a", "a2", 0),
             SlotsPlan::Refused
         );
         // Its own and free slots together: above both.
@@ -1445,7 +1481,7 @@ pub(crate) mod tests {
             lease_row("4-8", None, 7, false),
         ];
         assert_eq!(
-            plan_slots("s", &mixed, slots(0, 8), "a", "a1"),
+            plan_slots("s", &mixed, slots(0, 8), "a", "a1", 0),
             SlotsPlan::Take {
                 copies: vec![],
                 deletes: vec!["scene/s/0-4".into(), "scene/s/4-8".into()],
@@ -1465,9 +1501,48 @@ pub(crate) mod tests {
             },
         ];
         assert!(matches!(
-            plan_slots("s", &other, slots(0, 8), "a", "a1"),
+            plan_slots("s", &other, slots(0, 8), "a", "a1", 0),
             SlotsPlan::Take { epoch: 1, .. }
         ));
+        // Its nodes' own leases don't overlap its slots, but it goes on
+        // above their epochs (it was cool before).
+        let nodes = [SlotLeaseRow {
+            resource: "scene/s/n1/0-1".into(),
+            ..lease_row("0-1", b, 9, true)
+        }];
+        assert!(matches!(
+            plan_slots("s", &nodes, slots(0, 8), "a", "a1", 0),
+            SlotsPlan::Take { epoch: 10, .. }
+        ));
+        // Still held from before they were taken: taken anew above them.
+        let both = [lease_row("0-8", a, 4, true), nodes[0].clone()];
+        assert!(matches!(
+            plan_slots("s", &both, slots(0, 8), "a", "a1", 0),
+            SlotsPlan::Take {
+                epoch: 10,
+                fresh: true,
+                ..
+            }
+        ));
+        // A node's likewise above its scene's; not one taken since.
+        let own = [lease_row("0-8", a, 4, true)];
+        assert!(matches!(
+            plan_slots("s", &own, slots(0, 8), "a", "a1", 5),
+            SlotsPlan::Take {
+                epoch: 6,
+                fresh: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            plan_slots("s", &own, slots(0, 8), "a", "a1", 3),
+            SlotsPlan::Renew
+        );
+        let rows = [
+            ("scene/s/0-1".to_string(), 3),
+            ("scene/s/n/0-1".to_string(), 9),
+        ];
+        assert_eq!(floor_of("s", &rows), 3);
         assert!(kept(
             "scene/s/0-1",
             "scene/",
@@ -1551,6 +1626,19 @@ pub(crate) mod tests {
                 "{label}"
             );
             assert_eq!(b.last_epoch_under("scene/none/").await.unwrap(), None);
+            // A node's own lease goes above its scene's epochs, and isn't
+            // taken for one of the scene's slots.
+            let top = b.last_epoch_under("scene/s/").await.unwrap().unwrap();
+            let node = b
+                .acquire_slots("s/n1", slots(0, 1), "b", "b1", long)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(node.epoch, top + 1, "{label}");
+            let holder = b.slot_holder("s/n1", 0).await.unwrap().map(|h| h.owner);
+            assert_eq!(holder, Some("b".into()), "{label}");
+            let holder = b.slot_holder("s", 0).await.unwrap().map(|h| h.owner);
+            assert_ne!(holder, Some("b".into()), "{label}");
             // The slot map goes with the assignment.
             let ga = b
                 .acquire("cluster/assigner", "a", "a1", long)

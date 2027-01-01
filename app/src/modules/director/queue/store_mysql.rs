@@ -384,15 +384,31 @@ impl Place {
 
     /// A per-queue table made before rows carried their slot gets the
     /// column (every row then in slot 0, as such a queue's were).
-    async fn ensure_slot(&self, c: &mut Conn) -> Result<(), StoreError> {
-        if self.per_queue && !has_column(c, &self.table_name(), "slot").await? {
-            c.query_drop(format!(
+    ///
+    /// `false`: its table isn't there. A queue is registered before its
+    /// table is made and until after it's dropped, so another instance may
+    /// be halfway: nothing is in it.
+    async fn ensure_slot(&self, c: &mut Conn) -> Result<bool, StoreError> {
+        if !self.per_queue || has_column(c, &self.table_name(), "slot").await? {
+            return Ok(true);
+        }
+        if !has_column(c, &self.table_name(), "seq").await? {
+            return Ok(false);
+        }
+        let added = c
+            .query_drop(format!(
                 "ALTER TABLE {} ADD COLUMN slot INT NOT NULL DEFAULT 0",
                 self.table()
             ))
-            .await?;
+            .await;
+        match added {
+            Ok(()) => Ok(true),
+            // Made, or altered, by another instance meanwhile.
+            Err(err) => match has_column(c, &self.table_name(), "slot").await? {
+                true => Ok(true),
+                false => Err(err.into()),
+            },
         }
-        Ok(())
     }
 
     /// Makes its table (per-queue layout), if it isn't there.
@@ -600,7 +616,7 @@ impl QueueBackend for MysqlQueues {
                     return Err(StoreError::Unavailable(format!(
                         "store \"{}\": can't create the node queues' tables in database {} ({err}); \
                          with [director] queue_tables = \"shared\", an administrator can create them \
-                         beforehand (see the README)",
+                         beforehand (see docs/storage.md)",
                         self.name, self.database
                     )));
                 }
@@ -810,8 +826,10 @@ impl QueueBackend for MysqlQueues {
         place.ensure_slot(&mut c).await?;
         let (columns, prefix) = place.insert();
         for other in &merge {
-            other.ensure_slot(&mut c).await?;
-            let n = other.count(&mut c).await.unwrap_or(0);
+            let n = match other.ensure_slot(&mut c).await? {
+                true => other.count(&mut c).await?,
+                false => 0,
+            };
             if n > 0 {
                 let first = take_seqs(&mut c, n).await?;
                 c.exec_drop(
@@ -1169,7 +1187,8 @@ impl MysqlQueue {
         if checked.is_err() {
             let mut off = self.fenced_off.lock();
             for pair in slots {
-                if !now.contains(pair) {
+                // (Not one that's just not raised yet.)
+                if now.iter().any(|(s, e)| *s == pair.0 && *e > pair.1) {
                     off.insert(*pair);
                 }
             }
@@ -1403,7 +1422,9 @@ impl QueueStore for MysqlQueue {
         let (columns, prefix) = self.place.insert();
         let mut adopted = Adopted::default();
         for other in &others {
-            other.ensure_slot(&mut c).await?;
+            if !other.ensure_slot(&mut c).await? {
+                continue;
+            }
             let filter = format!("{} AND slot IN ({in_slots})", other.scope());
             let counts: Vec<(i32, i64, i64)> = c
                 .exec(
@@ -1773,13 +1794,13 @@ mod tests {
             }
             let database = fresh_database(var);
             let user = format!("u_{}", &database[5..]);
-            // The README's script, as it's written there, run by an
+            // The script in docs/storage.md, as it's written there, run by an
             // administrator for a user that may only use the tables.
-            let readme = include_str!("../../../../../README.md");
-            let start = readme
+            let page = include_str!("../../../../../docs/storage.md");
+            let start = page
                 .find("CREATE DATABASE flwrs_queues")
-                .expect("the README's script");
-            let script = &readme[start..start + readme[start..].find("```").unwrap()];
+                .expect("the script in docs/storage.md");
+            let script = &page[start..start + page[start..].find("```").unwrap()];
             let mut admin = flwrs_core::mysql::mysql_async::Conn::new(
                 flwrs_core::mysql::mysql_async::Opts::from_url(&store.url).unwrap(),
             )

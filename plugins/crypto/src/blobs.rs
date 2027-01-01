@@ -14,6 +14,7 @@ pub trait BlobStore {
 /// The hub's blob store, from a transform's synchronous `process_event`:
 /// each call waits in place (`block_in_place`), so the runtime needs at
 /// least two threads.
+#[derive(Clone)]
 pub struct Hub(pub Blobs);
 
 fn block<F: std::future::Future>(f: F) -> F::Output {

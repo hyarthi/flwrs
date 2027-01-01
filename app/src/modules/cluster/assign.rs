@@ -1512,6 +1512,7 @@ fn place_cool<'a>(
             node_id: node.node_id.clone(),
             instances,
             partitions,
+            single: node.single,
         });
     }
     (out, (!problems.is_empty()).then(|| problems.join("; ")))
@@ -2532,6 +2533,7 @@ mod tests {
                         max_replicas: *r,
                         target_backlog: None,
                         partitions: None,
+                        single: false,
                         needs: scene(id, 1),
                     })
                     .collect(),

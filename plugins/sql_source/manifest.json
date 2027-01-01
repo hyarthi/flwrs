@@ -37,6 +37,7 @@
     "default": "local"
   },
   "runtime_defaults": {
+    "threads": 1,
     "is_critical_path": false
   },
   "ui": {

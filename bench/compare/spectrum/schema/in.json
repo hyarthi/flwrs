@@ -1,0 +1,8 @@
+{ "fields": [
+  { "key": "device", "type": "STRING" },
+  { "key": "t", "type": "I64" },
+  { "key": "v", "type": "I64" },
+  { "key": "x", "type": "PACKED_I32" },
+  { "key": "y", "type": "PACKED_I32" },
+  { "key": "z", "type": "PACKED_I32" }
+] }

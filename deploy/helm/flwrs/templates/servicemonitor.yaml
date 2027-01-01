@@ -1,6 +1,7 @@
 {{- with .Values.metrics }}
 {{- if .serviceMonitor.enabled }}
 {{- if not .enabled }}{{ fail "metrics.serviceMonitor.enabled needs metrics.enabled" }}{{ end }}
+{{- if not (has "metrics-token" (include "flwrs.secretKeys" $ | fromJsonArray)) }}{{ fail "metrics.serviceMonitor reads the token from a Secret: take metrics-token out of secretsStore.keys" }}{{ end }}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:

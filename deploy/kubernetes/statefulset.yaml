@@ -33,12 +33,6 @@ spec:
         - name: flwrs
           image: flwrs
           env:
-            # Uploading plugins needs it (the web UI asks), besides the key.
-            - name: FLWRS_ADMIN_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: flwrs-secrets
-                  key: admin-token
             - name: FLWRS_INSTANCE_ID
               valueFrom:
                 fieldRef:
@@ -130,6 +124,9 @@ spec:
         - name: config
           configMap:
             name: flwrs-config
+        # From a vault, without a Secret: a CSI volume here instead, its files
+        # named as secret.yaml's keys, and a service account it knows
+        # (docs/cluster-deploying.md, "Secrets from a vault").
         - name: secrets
           secret:
             secretName: flwrs-secrets

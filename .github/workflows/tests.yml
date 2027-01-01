@@ -32,6 +32,8 @@ jobs:
       - uses: ./.github/actions/setup
         with: { cache: lint }
       - run: python3 ci/run.py cargo fmt --all --check
+      # Links in the documentation (pages.yml makes the site from it).
+      - run: python3 ci/run.py python3 ci/docs.py check
       - name: Web UI
         working-directory: app/web
         run: python3 ../../ci/run.py bash -c 'npm ci && npm run check && npm test'
@@ -42,6 +44,7 @@ jobs:
           chart=deploy/helm/flwrs
           python3 ci/run.py helm lint --strict "$chart"
           python3 ci/run.py helm lint --strict "$chart" -f "$chart/ci/cluster-values.yaml"
+          python3 ci/run.py helm lint --strict "$chart" -f "$chart/ci/secrets-store-values.yaml"
           python3 ci/run.py helm lint --strict deploy/helm/flwrs-operator
           python3 ci/run.py helm lint --strict deploy/helm/flwrs-operator --set watchNamespace=flwrs
 

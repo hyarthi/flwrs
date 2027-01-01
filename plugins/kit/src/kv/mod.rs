@@ -155,6 +155,13 @@ pub trait KvBackend: Send {
         steps: &[Step],
     ) -> Result<Vec<StepResult>, KvError>;
 
+    /// The slot the next batches are about (a node that several instances
+    /// run, each its slots' share). Only the server's store keeps slots
+    /// apart; the others ignore it.
+    fn set_slot(&mut self, slot: Option<u32>) {
+        let _ = slot;
+    }
+
     /// The store can be reached (the pre-flight check).
     fn health(&mut self) -> Result<(), KvError>;
 }

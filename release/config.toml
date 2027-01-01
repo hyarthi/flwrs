@@ -1,7 +1,7 @@
 # flwrs server configuration (the release bundles' starting point).
 # Run from this folder: ./flwrs-app   (Windows: flwrs-app.exe)
 # Everything the server writes goes under ./data/. All settings and their
-# defaults: https://github.com/hyarthi/flwrs#running-the-server
+# defaults: https://hyarthi.github.io/flwrs/docs/configuration.html
 
 [http]
 host = "127.0.0.1"   # loopback only; set "0.0.0.0" (with a secret key below) to reach it from other machines

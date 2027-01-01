@@ -1,5 +1,5 @@
 //! SQLite (`.db`), one database per partition, with a small documented
-//! schema (README.md, *Telemetry*) that Grafana (the SQLite data source),
+//! schema (docs/operations.md, *Metrics*) that Grafana (the SQLite data source),
 //! Datasette, DuckDB's `sqlite` scanner or any SQL client can read:
 //!
 //! - `series`: one row per metric and label set (`metric`, `type` =
@@ -24,7 +24,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 
-/// The schema, as documented in README.md.
+/// The schema, as documented in docs/operations.md.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,

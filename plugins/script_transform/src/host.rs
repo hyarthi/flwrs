@@ -24,6 +24,10 @@ pub type SharedState = Arc<Mutex<State>>;
 /// the outputs with its changes in `writes`, and both are committed at once.
 /// If another delivery committed the event meanwhile, its outputs stand and
 /// this one's changes are dropped. An error leaves the state as it was.
+///
+/// An input that neither read nor changed the state commits nothing (a
+/// commit per event would be most of a stateless script's cost): its
+/// redelivery runs `run` again.
 pub fn process_once(
     state: &SharedState,
     event_id: Option<&str>,
@@ -35,11 +39,16 @@ pub fn process_once(
         log::debug!("event {id} was already applied: sending its outputs again");
         return Ok(outputs);
     }
-    state.lock().writes.clear();
+    {
+        let mut guard = state.lock();
+        guard.writes.clear();
+        guard.store.start_input();
+    }
     let result = trace::span("run script").run_sync(run);
     let mut guard = state.lock();
     let State { store, writes } = &mut *guard;
     let committed = match result {
+        Ok(outputs) if !store.used() => Ok(outputs),
         Ok(outputs) => match store.commit(writes, event_id, &outputs) {
             Ok(()) => Ok(outputs),
             Err(CommitError::AlreadyApplied) => {
@@ -238,6 +247,34 @@ mod tests {
         );
         assert_eq!(count(&state), Some(flwrs_types::value::Value::I64(1)));
         assert_eq!(deliver(&state, "e2").unwrap(), [payload(2)]);
+    }
+
+    #[test]
+    fn an_input_that_leaves_the_state_alone_isnt_recorded() {
+        let state = shared();
+        for run in 1..=2 {
+            let outputs = process_once(&state, Some("e1"), || Ok(vec![payload(run)])).unwrap();
+            assert_eq!(outputs, [payload(run)], "delivery {run} ran");
+        }
+        assert_eq!(state.lock().store.applied("e1").unwrap(), None);
+    }
+
+    /// What it read may have changed by the time of a redelivery.
+    #[test]
+    fn an_input_that_only_reads_the_state_is_recorded() {
+        let state = shared();
+        let read = |id: &str| {
+            process_once(&state, Some(id), || {
+                let guard = state.lock();
+                let n = guard.store.get(&guard.writes, "n")?;
+                Ok(vec![payload(n.is_some() as i64)])
+            })
+            .unwrap()
+        };
+        assert_eq!(read("e1"), [payload(0)]);
+        deliver(&state, "e2").unwrap();
+        assert_eq!(read("e1"), [payload(0)], "the stored outputs");
+        assert_eq!(read("e3"), [payload(1)]);
     }
 
     #[test]

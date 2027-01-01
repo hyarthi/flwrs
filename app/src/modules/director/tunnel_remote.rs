@@ -8,7 +8,8 @@
 //! here right now (those that do get it in their subscription queue as on a
 //! single server). A **sender** per outbound queue takes its events to the
 //! subscriber wherever it runs: into its subscription queue when it runs
-//! here, else to the instance holding its scene's lease, over the internal
+//! here, else to the instance holding its scene's lease (a cool scene's: the
+//! node's own), over the internal
 //! channel (purpose `tunnel`: one connection per peer, shared by every
 //! sender to it, opened when first needed and closed after [`LINK_IDLE`]
 //! idle), which stores them in the source's subscription queue before it
@@ -23,7 +24,8 @@
 //!
 //! Outbound queues live under a scene id of their own,
 //! `~<sink scene>/<sink node>`, with node ids `<source scene>/<source
-//! node>`, written under the sink scene's lease epoch; a durable one is
+//! node>`, written under the sink scene's lease epoch (a cool scene's: the
+//! sink's own, and always durable); a durable one is
 //! adopted by the sink's next start, wherever that is.
 
 use super::queue::store::{Fence, QueueBackend};
@@ -90,12 +92,31 @@ struct Entry {
 }
 
 /// A push sink's outbound queues (cluster mode). Cheap to clone.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Outbound {
     entries: Arc<Mutex<BTreeMap<SubscriberKey, Entry>>>,
+    /// Whether its subscribers have been looked up.
+    known: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Default for Outbound {
+    fn default() -> Self {
+        Self {
+            entries: Default::default(),
+            known: Arc::new(tokio::sync::watch::channel(false).0),
+        }
+    }
 }
 
 impl Outbound {
+    /// Waits until its subscribers have been looked up once: what's
+    /// published before would reach none of those elsewhere (a sink that
+    /// just moved here, or another host of a partitioned scene).
+    pub(crate) async fn known(&self) {
+        let mut known = self.known.subscribe();
+        let _ = known.wait_for(|k| *k).await;
+    }
+
     /// Every subscriber's queue.
     pub(crate) fn queues(&self) -> Vec<(SubscriberKey, Arc<NodeQueue>)> {
         self.entries
@@ -156,6 +177,9 @@ pub(super) struct Manager {
     /// memory queues).
     pub store: Option<(Arc<dyn QueueBackend>, bool)>,
     pub fence: Fence,
+    /// A sink on several hosts (a partitioned scene): each host keeps queues
+    /// of its own for its slots' events, which move with the slots.
+    pub partition: Option<Arc<super::partition::Partition>>,
     pub stop: CancellationToken,
 }
 
@@ -200,9 +224,12 @@ pub(super) async fn manage(m: Manager) {
                 prepare(&m, &wanted).await;
             }
             update(&m, &wanted).await;
+            m.outbound.known.send_replace(true);
         }
         tokio::select! {
             _ = m.stop.cancelled() => break,
+            // Nothing is published before they're known.
+            _ = tokio::time::sleep(RETRY_DELAY), if first => {}
             _ = changes.changed() => {}
             _ = async {
                 match placement.as_mut() {
@@ -214,6 +241,7 @@ pub(super) async fn manage(m: Manager) {
     }
     let entries = std::mem::take(&mut *m.outbound.entries.lock());
     for (_, entry) in entries {
+        leave(&m, &entry);
         finish(entry, false).await;
     }
 }
@@ -221,6 +249,9 @@ pub(super) async fn manage(m: Manager) {
 /// Before the first queues open: what an earlier run left of subscribers
 /// that aren't any more goes (durable ones that are adopt theirs).
 async fn prepare(m: &Manager, wanted: &HashSet<SubscriberKey>) {
+    if m.partition.is_some() {
+        return; // other hosts may have queues there now
+    }
     let Some((store, durable)) = &m.store else {
         return;
     };
@@ -259,10 +290,15 @@ async fn update(m: &Manager, wanted: &HashSet<SubscriberKey>) {
                 m.tag
             );
         }
+        leave(m, &entry);
         finish(entry, true).await;
     }
     for key in new {
         let queue = (m.make_queue)(&key, true);
+        if let Some(p) = &m.partition {
+            p.add_fed(queue_scene(&m.sink_scene, &m.sink_node), queue.clone())
+                .await;
+        }
         let (stop, sent, instance) = (
             CancellationToken::new(),
             Arc::new(AtomicU64::new(0)),
@@ -288,6 +324,12 @@ async fn update(m: &Manager, wanted: &HashSet<SubscriberKey>) {
                 task,
             },
         );
+    }
+}
+
+fn leave(m: &Manager, entry: &Entry) {
+    if let Some(p) = &m.partition {
+        p.remove_fed(&entry.queue);
     }
 }
 
@@ -344,7 +386,7 @@ async fn send(s: Sender) {
             } => Next::Answer(answer),
             _ = recheck.tick(), if !waiting.is_empty() => {
                 let moved = match &sending_to {
-                    Some(to) => crate::modules::cluster::scene_peer(&s.key.0)
+                    Some(to) => crate::modules::cluster::tunnel_peer(&s.key.0, &s.key.1)
                         .await
                         .is_none_or(|now| now.instance_id != to.instance_id),
                     None => false,
@@ -410,10 +452,12 @@ async fn send(s: Sender) {
                     Some(peer) => Target::There(peer.clone()),
                     None => match s.tunnels.local(&s.broadcast_id, &s.key) {
                         Some(queue) => Target::Here(queue),
-                        None => match crate::modules::cluster::scene_peer(&s.key.0).await {
-                            Some(peer) => Target::There(peer),
-                            None => Target::Nowhere,
-                        },
+                        None => {
+                            match crate::modules::cluster::tunnel_peer(&s.key.0, &s.key.1).await {
+                                Some(peer) => Target::There(peer),
+                                None => Target::Nowhere,
+                            }
+                        }
                     },
                 };
                 match target {

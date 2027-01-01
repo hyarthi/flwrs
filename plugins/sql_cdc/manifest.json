@@ -4,6 +4,7 @@
   "name": "SQL changes",
   "version": "0.1.0",
   "type": "SOURCE",
+  "slots": true,
   "description": "Streams a PostgreSQL, MySQL or MariaDB database's changes (logical replication, the binary log): rows inserted, updated and deleted, and tables truncated, as events, each sent at least once.",
   "executable": "bin/flwrs-sql-cdc",
   "launch_args_schema": "schema/launch_args.json",
@@ -34,6 +35,7 @@
     "default": "local"
   },
   "runtime_defaults": {
+    "threads": 1,
     "is_critical_path": false
   },
   "ui": {

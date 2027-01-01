@@ -30,7 +30,8 @@ use crate::plugin::core::{InboundEvent, InputRef};
 use crate::plugin::credits::{Acquire, Credits, Grant};
 use crate::plugin::event_log::EventLog;
 use crate::plugin::frame::{
-    Frame, FrameError, SeqCounter, WireMessage, encode_frame, encode_message, read_frame,
+    Frame, FrameError, READ_BUFFER, SeqCounter, WRITE_BATCH, WireMessage, encode_frame,
+    encode_message, read_frame,
 };
 use crate::plugin::live::LiveFeedPublisher;
 use crate::plugin::reservations::Reservations;
@@ -43,15 +44,16 @@ use crate::schema::protocol::{
     LiveFeedControl, Nack, Ping, Pong, Redirect, Shutdown, capability::Enum as Capability,
     msg_code::Enum as MsgCode, plugin_type::Enum as PluginType,
 };
+use bytes::BytesMut;
 use prost::Message;
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 pub(crate) type BoxedReader = Box<dyn AsyncRead + Send + Unpin>;
@@ -59,6 +61,12 @@ pub(crate) type BoxedWriter = Box<dyn AsyncWrite + Send + Unpin>;
 
 /// A silent hub is given up on after this many heartbeat intervals.
 const MISSED_HEARTBEATS: u32 = 3;
+
+/// Frames sent this soon after a write wait for others to go with them, until
+/// the sending task gives way: under load that's many per write.
+const WRITE_GAP: Duration = Duration::from_micros(50);
+/// How long a connection being closed may take over its last messages.
+const LAST_WRITE: Duration = Duration::from_secs(1);
 
 /// Redirects followed in a row without being accepted; past this, the next
 /// connection goes to the configured hub after a backoff delay.
@@ -95,6 +103,12 @@ pub(crate) type Confirmation = Result<(), crate::plugin::core::Unconfirmed>;
 struct Conn {
     id: u64,
     writer: BoxedWriter,
+    /// Frames not written yet (see [`Conn::write`]).
+    unwritten: BytesMut,
+    /// When something was last written.
+    write_time: Option<Instant>,
+    /// Told when something was left in `unwritten`; its task writes it.
+    dirty: Arc<Notify>,
     /// Seqs for outgoing EVENTs.
     seqs: SeqCounter,
     /// The hub enabled ACKS on this connection.
@@ -122,8 +136,49 @@ struct Conn {
 }
 
 impl Conn {
+    /// Writes `frame`: at once if the last write was a while ago, else
+    /// together with others right after it. Under load, many small frames
+    /// then take one write; an event on its own never waits.
     async fn write(&mut self, frame: &[u8]) -> io::Result<()> {
-        self.writer.write_all(frame).await?;
+        let now = Instant::now();
+        let busy = self.write_time.is_some_and(|t| now - t < WRITE_GAP);
+        if self.unwritten.is_empty() && !busy {
+            self.write_time = Some(now);
+            self.writer.write_all(frame).await?;
+            return self.writer.flush().await;
+        }
+        self.unwritten.extend_from_slice(frame);
+        if !busy || self.unwritten.len() >= WRITE_BATCH {
+            return self.write_out().await;
+        }
+        self.dirty.notify_one();
+        Ok(())
+    }
+
+    /// Adds `frame` to what the next [`Conn::write`] writes, for a frame
+    /// another one follows at once.
+    async fn hold(&mut self, frame: &[u8]) -> io::Result<()> {
+        if frame.len() >= WRITE_BATCH {
+            return self.write(frame).await;
+        }
+        self.unwritten.extend_from_slice(frame);
+        if self.unwritten.len() >= WRITE_BATCH {
+            return self.write_out().await;
+        }
+        Ok(())
+    }
+
+    /// Writes what's left. Cut off, it goes on where it stopped.
+    async fn write_out(&mut self) -> io::Result<()> {
+        if self.unwritten.is_empty() {
+            return Ok(());
+        }
+        self.write_time = Some(Instant::now());
+        while !self.unwritten.is_empty() {
+            if self.writer.write_buf(&mut self.unwritten).await? == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+        }
         self.writer.flush().await
     }
 }
@@ -139,6 +194,7 @@ pub(crate) struct HubClient {
     // checks the stage under the lock can't write to a newer connection
     // before its `Initialize`.
     conn: Mutex<Option<Conn>>,
+    dirty: Arc<Notify>,
     stage: watch::Sender<Stage>,
     /// Credit for sending events, handed out in order (see `credits`).
     credits: Credits,
@@ -192,6 +248,7 @@ impl HubClient {
             plugin_type,
             connector,
             conn: Mutex::new(None),
+            dirty: Arc::default(),
             stage: watch::Sender::new(Stage::Down),
             credits: Credits::default(),
             next_id: AtomicU64::new(1),
@@ -314,13 +371,13 @@ impl HubClient {
         let (reader, writer): (BoxedReader, BoxedWriter) = match &self.connector {
             Connector::Plain => {
                 let (r, w) = stream.into_split();
-                (Box::new(r), Box::new(w))
+                (buffered(r), Box::new(w))
             }
             #[cfg(feature = "tls")]
             Connector::Tls(tls) => {
                 let stream = tls.connect(stream, Some(host)).await?;
                 let (r, w) = tokio::io::split(stream);
-                (Box::new(r), Box::new(w))
+                (buffered(r), Box::new(w))
             }
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -332,6 +389,9 @@ impl HubClient {
         *conn = Some(Conn {
             id,
             writer,
+            unwritten: BytesMut::new(),
+            write_time: None,
+            dirty: self.dirty.clone(),
             seqs: SeqCounter::new(),
             acks: false,
             live_feed: false,
@@ -393,10 +453,11 @@ impl HubClient {
         if conn_id.is_some_and(|id| id != conn.id) {
             return Err(not_connected());
         }
-        if !wanted(conn) {
-            return Ok(());
-        }
-        let result = conn.write(frame).await;
+        let result = if wanted(conn) {
+            conn.write(frame).await
+        } else {
+            conn.write_out().await
+        };
         if result.is_err() {
             self.drop_conn(&mut guard);
         }
@@ -450,6 +511,8 @@ impl HubClient {
             match self.credits.try_acquire(conn, size) {
                 Acquire::Granted(grant) => return Ok(grant),
                 Acquire::Wait(rx) => {
+                    // The hub may be waiting for what's held back here.
+                    self.write_out().await;
                     let mut stage = self.stage.subscribe();
                     tokio::select! {
                         grant = rx => match grant {
@@ -462,6 +525,36 @@ impl HubClient {
                 }
             }
         }
+    }
+
+    /// Writes what the last sends left, whenever told to: other tasks have
+    /// had their turn by then, so what they sent goes along.
+    pub(crate) async fn write_rest(self: Arc<Self>) {
+        loop {
+            self.dirty.notified().await;
+            self.write_out().await;
+        }
+    }
+
+    pub(crate) async fn write_out(&self) {
+        let mut guard = self.conn.lock().await;
+        if let Some(conn) = guard.as_mut()
+            && conn.write_out().await.is_err()
+        {
+            self.drop_conn(&mut guard);
+        }
+    }
+
+    /// [`Self::send_event`] of an input's output: it's written with the
+    /// answer that follows ([`Self::ack`]).
+    pub(crate) async fn send_output(
+        &self,
+        payload: PluginPayload,
+        input: InputRef,
+    ) -> io::Result<()> {
+        self.send_event_in(payload, Some(input), None, &Origin::default(), false, true)
+            .await
+            .map(|_| ())
     }
 
     /// Sends a data event: waits for credit if the hub uses credits (in
@@ -488,6 +581,19 @@ impl HubClient {
         slot: Option<u32>,
         origin: &Origin,
         confirm: bool,
+    ) -> io::Result<(u64, Option<oneshot::Receiver<Confirmation>>)> {
+        self.send_event_in(payload, input, slot, origin, confirm, false)
+            .await
+    }
+
+    async fn send_event_in(
+        &self,
+        payload: PluginPayload,
+        input: Option<InputRef>,
+        slot: Option<u32>,
+        origin: &Origin,
+        confirm: bool,
+        more: bool,
     ) -> io::Result<(u64, Option<oneshot::Receiver<Confirmation>>)> {
         let body = Event {
             payload: Some(payload),
@@ -550,7 +656,12 @@ impl HubClient {
                     .filter(|_| conn.tracing && input_seq == 0),
                 ..Default::default()
             };
-            let result = conn.write(&encode_frame(&header, &body)).await;
+            let frame = encode_frame(&header, &body);
+            let result = if more {
+                conn.hold(&frame).await
+            } else {
+                conn.write(&frame).await
+            };
             if let Err(err) = result {
                 self.drop_conn(&mut guard);
                 return Err(err);
@@ -974,6 +1085,10 @@ impl HubClient {
             .as_ref()
             .is_some_and(|c| id.is_none_or(|id| c.id == id))
         {
+            // The last messages (an `Exit`) still go out.
+            if let Some(conn) = guard.as_mut() {
+                let _ = tokio::time::timeout(LAST_WRITE, conn.write_out()).await;
+            }
             self.drop_conn(&mut guard);
         }
     }
@@ -1003,6 +1118,11 @@ impl HubClient {
         let nonce = self.next_nonce.fetch_add(1, Ordering::Relaxed);
         self.send(&Ping { nonce }, Stage::Ready).await
     }
+}
+
+/// `reader`, read in larger steps than a frame's parts ([`READ_BUFFER`]).
+fn buffered(reader: impl AsyncRead + Send + Unpin + 'static) -> BoxedReader {
+    Box::new(tokio::io::BufReader::with_capacity(READ_BUFFER, reader))
 }
 
 fn fail_confirms(confirms: HashMap<u64, oneshot::Sender<Confirmation>>) {

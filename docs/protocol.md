@@ -1,6 +1,6 @@
 # flwrs plugin protocol, version 2
 
-Status: **draft for review**. Feedback welcome, especially on the open questions at the end.
+Status: **stable**. Version 2 is what flwrs has spoken since its first official release, 0.1.0. It grows by optional capabilities and new fields, which older plugins and servers can ignore ([versioning](#15-versioning-and-compatibility)). Feedback and ideas are welcome in [Discussions](https://github.com/hyarthi/flwrs/discussions).
 
 [flwrs](https://github.com/hyarthi/flwrs) runs workflows ("scenes") made of plugins: **sources** produce events, **transforms** change them, **sinks** consume them. Every plugin is a separate process, written in any language. It talks to the flwrs server (the **hub**) over one TCP connection, using the framing and messages described here.
 
@@ -24,11 +24,16 @@ Contents:
 14. [Security](#14-security)
 15. [Versioning and compatibility](#15-versioning-and-compatibility)
 16. [Writing a minimal plugin](#16-writing-a-minimal-plugin)
-17. [Open questions](#17-open-questions)
+17. [Possible extensions](#17-possible-extensions)
 18. [Live feed](#18-live-feed-capability-live_feed)
 19. [Event log](#19-event-log-capability-event_log)
 20. [Reservations](#20-reservations-capability-reservations)
 21. [Redirects](#21-redirects-capability-redirect)
+22. [State](#22-state-capability-state)
+23. [Fencing a plugin's own store](#23-fencing-a-plugins-own-store)
+24. [Slots](#24-slots-capability-slots)
+25. [Blobs](#25-blobs-capability-blob_ref)
+26. [Distributed tracing](#26-distributed-tracing-capability-tracing)
 
 The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
@@ -39,7 +44,7 @@ The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 - **The hub doesn't decode what it routes.** Routing metadata is in a small fixed header, so the hub can route, queue and forward event bodies as opaque bytes. It decodes a body only when an edge maps its fields.
 - **Bounded everything.** Frame sizes, queues and in-flight events all have limits, and a slow consumer slows its producers down instead of filling memory.
 
-Out of scope here: how scenes are configured, and how the hub queues events internally. Those are server features, described in the [README](../README.md).
+Out of scope here: how scenes are configured, and how the hub queues events internally. Those are server features: see [Scenes](scenes.md) and [Event delivery](delivery.md).
 
 ## 2. Terms
 
@@ -99,6 +104,11 @@ Example: a `Ping` with nonce 1.
 08 0b         FrameHeader { code: PING (11) }
 08 01         Ping { nonce: 1 }
 ```
+
+Frames don't line up with reads: TCP is a stream, so one read may bring part of a frame, or several (the hub writes frames that are waiting together). Two habits make a plugin much cheaper to run under load:
+
+- **Read through a buffer** (16 KiB, say). Reading a frame's lengths, header and body straight from the socket takes several system calls per event.
+- **Write what's ready together:** a transform's output with the acknowledgement that follows it, or events that are already waiting. Never hold a frame back to wait for more.
 
 ### 4.1 Frame header
 
@@ -529,9 +539,9 @@ What every plugin MUST do:
 
 That's a few dozen lines in most languages: see the demo plugins in [`examples/plugins/`](../examples/plugins) (Python, Go, TypeScript, Java). Add `ACKS` for at-least-once delivery, and `CREDITS` to control your own backpressure.
 
-## 17. Open questions
+## 17. Possible extensions
 
-Feedback is especially welcome on these:
+Not part of the protocol, but considered for later. Opinions are welcome:
 
 1. **Acks from the hub to producers** mean "routed". Is that the right point, or should there be an option for "delivered to (and acked by) every consumer", end to end?
 2. **Batching and compression** are reserved in `flags` but not specified. Is per-frame compression worth it for the expected event sizes, or is batching (several events per frame) the better first step?
@@ -673,7 +683,7 @@ With epoch 0 it fences nothing (and raises nothing). A plugin that reconnects wi
 
 ## 24. Slots (capability `SLOTS`)
 
-In a cluster, a **partitioned scene** can run on several servers at once, each handling a share of its events: every event belongs to a slot (its trace's `partition_hash` modulo the scene's slot count, [section 7.2](#72-metadata)), and each slot is handled by one server at a time. A plugin that keeps state per key, on the server ([section 22](#22-state-capability-state)), offers `SLOTS`, so the hub can tell it which slots are its own here and fence its state by slot: when a slot moves to another server, its keys' state moves with it, and the previous server can't write it any more. A plugin offers `SLOTS` for nodes keeping their state on the server, when its manifest says it splits state by slots (`slots`, [plugin specification](plugin-spec.md#23-state)), and a source that reads a shared input (a table, a folder) offers it to emit only its share when several servers run it ("Filtering" below); the hub enables it for any scene (one that isn't partitioned has one slot, 0, held at its owner's epoch). Without it, the plugin sees nothing of this: slots are the hub's business, events simply arrive, and its state is fenced by node.
+In a cluster, a **partitioned scene** can run on several servers at once, each handling a share of its events: every event belongs to a slot (its trace's `partition_hash` modulo the scene's slot count, [section 7.2](#72-metadata)), and each slot is handled by one server at a time. A plugin that keeps state per key, on the server ([section 22](#22-state-capability-state)), offers `SLOTS`, so the hub can tell it which slots are its own here and fence its state by slot: when a slot moves to another server, its keys' state moves with it, and the previous server can't write it any more. A plugin offers `SLOTS` for nodes keeping their state on the server, when its manifest says it splits state by slots (`slots`, [plugin specification](plugin-spec.md#23-state)), and a source that reads a shared input (a table, a folder) offers it to emit only its share when several servers run it ("Filtering" below); the hub enables it for any scene (one that isn't partitioned has one slot, 0, held at its owner's epoch). Without it, the plugin sees nothing of this: slots are the hub's business, events simply arrive, and its state is fenced by node. Offering `SLOTS` is optional, but the hub refuses a plugin without it for a node that has to know its slots: one that keeps state on the server in such a scene, or a source that is to read only its share. Remote plugins may be in such a scene too: each server expects one of its own, with the same `--id`.
 
 **Claims.** Right after `InitializeResponse`, and before any event, the hub sends a `SlotClaim` (`slots`: the scene's slot count; `ranges`: `SlotRange { from, to }`, `to` excluded; `epoch`; `key`, below): the plugin handles these slots here from now on. Claims add up: a slot stays the plugin's until a `SlotRelease` names it. A new connection starts from nothing, and the hub claims what it holds again. A slot's epoch rises each time it moves between servers.
 

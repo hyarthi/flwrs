@@ -4,6 +4,11 @@ use crate::plugin::slots::{Claim, SlotRange};
 use crate::schema::payload::PluginPayload;
 use crate::schema::protocol::log_level::Enum as LogLevel;
 use crate::transform::local_sink::LocalSink;
+use std::sync::Arc;
+
+/// Handles one event, on any thread ([`Transform::handler`]).
+pub type Handler =
+    Arc<dyn Fn(InboundEvent) -> Result<Vec<PluginPayload>, TransformError> + Send + Sync>;
 
 /// A plugin that turns incoming events into outgoing ones.
 pub trait Transform {
@@ -43,6 +48,16 @@ pub trait Transform {
     #[allow(async_fn_in_trait)]
     async fn release_slots(&mut self, ranges: &[SlotRange]) {
         let _ = ranges;
+    }
+
+    /// For a transform whose events have nothing to do with each other: what
+    /// handles one, in place of [`Self::process_event`], on several threads at
+    /// once (`TransformRunnerConfig::max_concurrent`). Outputs still go out in
+    /// the order of their inputs. Handing an event to another thread has its
+    /// price: it pays off from about 0.1 ms of work each. Asked for once, after `initialize`. The
+    /// default, `None`: one event at a time.
+    fn handler(&self) -> Option<Handler> {
+        None
     }
 
     /// Processes one event and returns its outputs: none (to filter it out),

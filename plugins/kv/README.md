@@ -27,6 +27,12 @@ a node's keys live on one cluster slot. A SQLite file is reserved by its
 node, and the `server` and `database` stores keep each node's keys apart
 (see [where a node keeps its state](../../docs/plugins.md#where-a-node-keeps-its-state)).
 
+**On several instances of a cluster:** with `redis`, the node may run on any
+number of them at once. With `server`, it may too, if its events are split by
+a key that decides the kv key: see [state split by
+key](../../docs/hot-and-cool-scenes.md#state-split-by-key). `sqlite` and
+`database` need a node that runs on one.
+
 ## Steps
 
 `steps`, in order; each sees what the ones before it did. Every step has a

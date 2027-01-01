@@ -44,7 +44,7 @@ The images come without plugins. Get them from the [release](https://github.com/
 
 The server runs as user 10001, and works with a read-only root file system (give it a `/tmp`) and without capabilities. The health check asks `/api/health/ready`. Plugins are the server's child processes; `--init` cleans up after ones that die leaving processes of their own. In a container, a plugin sees only the devices and folders you pass in (`--device`, `-v`).
 
-For Kubernetes: [deploying](https://github.com/hyarthi/flwrs/blob/main/docs/cluster.md#deploying).
+For Kubernetes: [deploying](https://github.com/hyarthi/flwrs/blob/main/docs/cluster-deploying.md).
 
 ## Verify
 

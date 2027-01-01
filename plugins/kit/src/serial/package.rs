@@ -77,7 +77,7 @@ pub fn remote_definition_follows(dir: &Path, id: &str, name: &str) {
     let mut local = read_json(dir, "manifest.json");
     let mut remote = read_json(dir, "manifest.remote.json");
     let obj = local.as_object_mut().unwrap();
-    for key in ["executable", "threads"] {
+    for key in ["executable", "threads", "runtime_defaults"] {
         obj.remove(key);
     }
     obj["configurator"]

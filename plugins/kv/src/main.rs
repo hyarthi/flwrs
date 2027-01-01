@@ -163,7 +163,7 @@ mod package_tests {
         assert_eq!(
             json("manifest.json")["state"],
             json!({"setting": "/backend/type", "default": "local", "values": {
-                "sqlite": "local", "redis": "durable", "server": "server", "database": "durable"}})
+                "sqlite": "local", "redis": "shared", "server": "server", "database": "durable"}})
         );
     }
 

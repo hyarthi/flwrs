@@ -75,13 +75,19 @@ pub struct FlwrsClusterSpec {
     /// A Secret whose keys become files in /etc/flwrs/secrets, for the
     /// config's password_file and the like. Changing it restarts the instances.
     pub secret_name: Option<String>,
+    /// Secrets from a vault, mounted by a CSI driver the Kubernetes cluster
+    /// has: files in /etc/flwrs/secrets-store, for the config's password_file
+    /// and the like, without a Secret. The pods' service account
+    /// (pod.serviceAccountName) is who asks for them.
+    pub secrets_store: Option<SecretsStore>,
     /// Each instance's volume: its caches and node folders.
     #[serde(default)]
     pub storage: Storage,
     /// Scenes are placed by what instances request.
     #[serde(default = "default_resources")]
     pub resources: core::ResourceRequirements,
-    /// GET /metrics, with the token in the Secret <name>-keys (metrics-token).
+    /// GET /metrics, with the token in the Secret <name>-keys (metrics-token)
+    /// or the vault (secretsStore.keys).
     #[serde(default)]
     pub metrics: bool,
     /// The API's and web UI's Service.
@@ -116,6 +122,75 @@ fn any_object(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         "type": "object",
         "x-kubernetes-preserve-unknown-fields": true
     })
+}
+
+/// A CSI volume with secrets: one of `secretProviderClass`, `provider` and
+/// `volumeAttributes`.
+#[derive(Serialize, Deserialize, Clone, Debug, JsonSchema)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct SecretsStore {
+    /// On GKE with its Secret Manager add-on: secrets-store-gke.csi.k8s.io.
+    pub driver: String,
+    /// A SecretProviderClass of yours, in this namespace.
+    pub secret_provider_class: Option<String>,
+    /// The operator makes one, for this provider: aws, gke, azure, vault, …
+    pub provider: Option<String>,
+    /// The provider's own parameters. A list or an object is passed on as
+    /// YAML text, as the providers expect objects and secrets.
+    #[schemars(schema_with = "any_object")]
+    pub parameters: Map<String, Value>,
+    /// Another CSI driver, that takes no SecretProviderClass: what it needs.
+    pub volume_attributes: BTreeMap<String, String>,
+    /// Which of the operator's keys are files there too, by these names,
+    /// instead of in the Secret <name>-keys. The other two stay there: the
+    /// operator itself needs them.
+    pub keys: Vec<StoreKey>,
+}
+
+impl Default for SecretsStore {
+    fn default() -> Self {
+        Self {
+            driver: "secrets-store.csi.k8s.io".into(),
+            secret_provider_class: None,
+            provider: None,
+            parameters: Map::new(),
+            volume_attributes: BTreeMap::new(),
+            keys: vec![],
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum StoreKey {
+    ClusterSecret,
+    MetricsToken,
+}
+
+impl StoreKey {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ClusterSecret => "cluster-secret",
+            Self::MetricsToken => "metrics-token",
+        }
+    }
+}
+
+/// The Secrets Store CSI driver's resource (its definition isn't ours), as
+/// far as the operator writes it.
+#[derive(CustomResource, Serialize, Deserialize, Clone, Debug)]
+#[kube(
+    group = "secrets-store.csi.x-k8s.io",
+    version = "v1",
+    kind = "SecretProviderClass",
+    plural = "secretproviderclasses",
+    namespaced,
+    schema = "disabled"
+)]
+pub struct SecretProviderClassSpec {
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub parameters: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, JsonSchema)]

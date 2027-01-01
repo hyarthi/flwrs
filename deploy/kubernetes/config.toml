@@ -43,7 +43,8 @@ port = 7400
 [plugins]
 dir = "/data/plugins"
 install_dir = "/opt/flwrs/plugins"   # packages of an image of your own, installed at start
-allow_upload = true                  # with the admin token (FLWRS_ADMIN_TOKEN, from the Secret)
+allow_upload = true                  # with the admin token
+admin_token_file = "/etc/flwrs/secrets/admin-token"
 
 [capabilities]
 probes_dir = "/opt/flwrs/probes"
@@ -69,7 +70,7 @@ type = "s3"
 provider = "aws"
 region = "eu-central-1"
 bucket = "flwrs-files"
-# The pod's IAM role instead (docs/cluster.md, "The file store without a key"):
+# The pod's IAM role instead (docs/cluster-deploying.md, "The file store without a key"):
 # auth = "identity" in place of the two lines below.
 access_key_id = "AKIA…"
 secret_file = "/etc/flwrs/secrets/files-secret"

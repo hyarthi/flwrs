@@ -23,6 +23,9 @@ spec:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
         checksum/secrets: {{ toJson .Values.secrets | sha256sum }}
+        {{- if .Values.secretsStore.enabled }}
+        checksum/secrets-store: {{ toJson .Values.secretsStore | sha256sum }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -73,23 +76,9 @@ spec:
         - name: flwrs
           image: {{ include "flwrs.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if or $cluster .Values.extraEnv }}
           env:
-            - name: FLWRS_SECRET_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "flwrs.secretName" . }}
-                  key: secret-key
-            - name: FLWRS_ADMIN_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "flwrs.secretName" . }}
-                  key: admin-token
             {{- if $cluster }}
-            - name: FLWRS_CLUSTER_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "flwrs.secretName" . }}
-                  key: cluster-secret
             - name: FLWRS_INSTANCE_ID
               valueFrom:
                 fieldRef:
@@ -127,6 +116,7 @@ spec:
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          {{- end }}
           ports:
             - name: http
               containerPort: 8080
@@ -165,9 +155,7 @@ spec:
               mountPath: /etc/flwrs/config.toml
               subPath: config.toml
               readOnly: true
-            - name: secrets
-              mountPath: /etc/flwrs/secrets
-              readOnly: true
+            {{- include "flwrs.secretMounts" . | trim | nindent 12 }}
             {{- if $cluster }}
             - name: podinfo
               mountPath: /etc/flwrs/podinfo
@@ -184,10 +172,7 @@ spec:
         - name: config
           configMap:
             name: {{ include "flwrs.fullname" . }}
-        - name: secrets
-          secret:
-            secretName: {{ include "flwrs.secretName" . }}
-            defaultMode: 0440
+        {{- include "flwrs.secretVolumes" . | trim | nindent 8 }}
         {{- if $cluster }}
         # The pod's labels, kept up to date by Kubernetes ([cluster] labels_file).
         - name: podinfo

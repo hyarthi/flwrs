@@ -42,7 +42,7 @@ secrets:
   files-secret: …
 ```
 
-On EKS, GKE and AKS the file store needs no key: `auth: identity` instead of `access_key_id` and `secret_file` (S3), with the role in `serviceAccount.annotations` ([how](https://github.com/hyarthi/flwrs/blob/main/docs/cluster.md#the-file-store-without-a-key)).
+On EKS, GKE and AKS the file store needs no key: `auth: identity` instead of `access_key_id` and `secret_file` (S3), with the role in `serviceAccount.annotations` ([how](https://github.com/hyarthi/flwrs/blob/main/docs/cluster-deploying.md#the-file-store-without-a-key)).
 
 How clusters work, what the database must allow, and sizing: [clusters](https://github.com/hyarthi/flwrs/blob/main/docs/cluster.md).
 
@@ -54,7 +54,37 @@ How clusters work, what the database must allow, and sizing: [clusters](https://
 - **`config`** is the server's [config file](https://github.com/hyarthi/flwrs/blob/main/docs/configuration.md) as YAML, merged over what the chart sets (listeners, folders under `/data`, cluster mode). A change restarts the pods.
 - **`metrics.enabled`** turns `/metrics` on. Each pod answers for itself, so scrape the pods, with the `metrics-token` as a bearer token; `metrics.serviceMonitor.enabled` tells the Prometheus Operator to.
 - **`secrets`** become files in `/etc/flwrs/secrets`, to name in `config`. The web UI's key (`secret-key`), the token plugin uploads need (`admin-token`) and a cluster's shared secret (`cluster-secret`) are made up at the first install unless you set them, and with `metrics.enabled` a token for Prometheus (`metrics-token`). **With `helm template`, Argo CD or Flux's dry runs they'd change each time: set them, or use `existingSecret`**, a Secret of your own with those keys.
+- **`secretsStore`** mounts secrets from a vault instead, [below](#secrets-from-a-vault).
 - Every value: [`values.yaml`](https://github.com/hyarthi/flwrs/blob/main/deploy/helm/flwrs/values.yaml).
+
+## Secrets from a vault
+
+With a [Secrets Store CSI driver](https://secrets-store-csi-driver.sigs.k8s.io/) in your Kubernetes cluster, the pods can mount their secrets straight from AWS Secrets Manager, Google Secret Manager, Azure Key Vault or HashiCorp Vault, and nothing is kept in a Kubernetes Secret. Put `secret-key` and `admin-token` (and `cluster-secret` for a cluster) in the vault, with the passwords your `config` needs, and say how to get them:
+
+```yaml
+secretsStore:
+  enabled: true
+  provider: aws
+  parameters:
+    usePodIdentity: true
+    objects:
+      - { objectName: flwrs/secret-key, objectType: secretsmanager, objectAlias: secret-key }
+      - { objectName: flwrs/admin-token, objectType: secretsmanager, objectAlias: admin-token }
+      - { objectName: flwrs/postgres-password, objectType: secretsmanager, objectAlias: postgres-password }
+config:
+  stores:
+    pg:
+      password_file: /etc/flwrs/secrets-store/postgres-password
+```
+
+Each secret is a file in `/etc/flwrs/secrets-store`, under the name you give it there. The chart makes the `SecretProviderClass`; to use one of yours, name it in `secretProviderClass` instead of `provider`.
+
+[Google, Azure, HashiCorp Vault, and what each needs set up](https://github.com/hyarthi/flwrs/blob/main/docs/cluster-deploying.md#secrets-from-a-vault).
+
+- **Some from the vault, some not:** `secretsStore.keys` lists which of the chart's own keys the vault has (by default all three). The others, and what's in `secrets`, stay in the Secret, in `/etc/flwrs/secrets`. With `keys: []`, only your own passwords come from the vault.
+- **A changed secret** is read at the next start: `kubectl rollout restart statefulset/flwrs`, even where the driver updates the files of running pods.
+- **`metrics-token`** can be in the vault too (add it to `keys`), but not with `metrics.serviceMonitor`: the Prometheus Operator reads it from a Secret.
+- **Other tools that write Kubernetes Secrets** (External Secrets, Sealed Secrets, …) work with `existingSecret`.
 
 ## Plugins
 

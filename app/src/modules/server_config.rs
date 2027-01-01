@@ -538,6 +538,7 @@ mod tests {
             let problems: Vec<_> = check(&text)
                 .into_iter()
                 .filter(|p| !p.message.starts_with("secret_key_file "))
+                .filter(|p| !p.message.starts_with("admin_token_file "))
                 .filter(|p| !p.message.contains("[cluster] secret_file "))
                 .filter(|p| !p.message.contains("[cluster.files] secret_file "))
                 // The pods give these (their name and IP).

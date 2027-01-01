@@ -406,6 +406,14 @@ pub(crate) fn owns(scene_id: &str) -> bool {
     true
 }
 
+/// [`owns`], for the scene as it's now read: only a cool scene (`cool`) runs
+/// on an instance without a lease on it, as its replicas. One that was cool
+/// until now waits for its lease: it runs on one instance (or each slot on
+/// one), and the instances that had replicas would all start it.
+pub(crate) fn runs(scene_id: &str, cool: bool) -> bool {
+    owns(scene_id) && (cool || fence(scene_id) != Some(0))
+}
+
 /// The epoch queues of `scene_id` are written under: the lease this
 /// instance holds on it (0 when it holds none, which every store refuses);
 /// `None` with cluster mode off (nothing fenced).
@@ -582,7 +590,7 @@ pub(crate) async fn nudge_replicas(scene_id: &str, node_id: &str) {
 /// runs here, once).
 pub(crate) fn replicas_watch() -> Option<
     tokio::sync::watch::Receiver<
-        std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, i64>>,
     >,
 > {
     #[cfg(feature = "cluster")]
@@ -603,8 +611,9 @@ pub(crate) fn partitions_watch()
     None
 }
 
-/// A cool scene's nodes with a replica here (none off cluster mode).
-pub(crate) fn cool_nodes_here(scene_id: &str) -> std::collections::BTreeSet<String> {
+/// A cool scene's nodes with a replica here (none off cluster mode), each
+/// with the epoch of its own lease (a tunnel node's; 0 for the others).
+pub(crate) fn cool_nodes_here(scene_id: &str) -> std::collections::BTreeMap<String, i64> {
     #[cfg(feature = "cluster")]
     if let Some(rt) = RUNTIME.get() {
         return rt
@@ -723,6 +732,39 @@ pub(crate) async fn scene_peer(scene_id: &str) -> Option<forward::Peer> {
         Ok(Ok(None)) => rt.assignment_of(scene_id).and_then(|a| a.instance_id)?,
         Ok(Err(err)) => {
             log::debug!("Cluster mode: who runs scene {scene_id}? {err}");
+            return None;
+        }
+        Err(_) => return None,
+    };
+    if &owner == me {
+        return None;
+    }
+    peer_of(rt, &owner)
+}
+
+/// The other instance running a tunnel node: a cool scene's node has a lease
+/// of its own (its holder, else where it's assigned), any other its scene's
+/// ([`scene_peer`]). `None` as for a scene.
+#[cfg(feature = "cluster")]
+pub(crate) async fn tunnel_peer(scene_id: &str, node_id: &str) -> Option<forward::Peer> {
+    let rt = RUNTIME.get()?;
+    let Some(a) = rt.assignment_of(scene_id).filter(|a| a.is_cool()) else {
+        return scene_peer(scene_id).await;
+    };
+    let me = &rt.settings().instance_id;
+    let unit = backbone::partition_unit(scene_id, node_id);
+    if rt.partitions().borrow().contains_key(&unit) {
+        return None;
+    }
+    let holder = tokio::time::timeout(PEER_LOOKUP, rt.backbone().slot_holder(&unit, 0)).await;
+    let owner = match holder {
+        Ok(Ok(Some(holder))) => holder.owner,
+        Ok(Ok(None)) => {
+            let node = a.replicas.into_iter().find(|r| r.node_id == node_id)?;
+            node.instances.into_iter().next()?
+        }
+        Ok(Err(err)) => {
+            log::debug!("Cluster mode: who runs node {unit}? {err}");
             return None;
         }
         Err(_) => return None,
@@ -2966,6 +3008,7 @@ mod tests {
                 node_id: node.into(),
                 instances: (0..n).map(|i| format!("i{i}")).collect(),
                 partitions: vec![],
+                single: false,
             }],
             ..Default::default()
         };

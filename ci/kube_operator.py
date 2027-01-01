@@ -16,7 +16,8 @@ left alone; deleted, everything but the volumes goes. A Scene waits for its
 cluster, its plugins and its Secret, runs, follows its changes, can't be changed
 by others, and goes with its resource. A Plugin waits for its cluster and its
 package in a bucket (versitygw), follows the package under running scenes, and
-goes once none uses it. An upgrade of the chart upgrades the
+goes once none uses it. The passwords move from a Secret to a vault (HashiCorp's,
+through the Secrets Store CSI driver). An upgrade of the chart upgrades the
 resource definitions; uninstalled, it leaves them, and can be installed again,
 for one namespace too.
 """
@@ -37,7 +38,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "release
 from smoke import free_port  # noqa: E402
 
 from chart import (
-    ARCH, CONTEXT, ENGINE, NAME, POSTGRES, ROOT, Forward, flowing, helm, kubectl, load, packages_of, run, scene_of, secret, upload,
+    ARCH, CONTEXT, ENGINE, NAME, POSTGRES, ROOT, Forward, flowing, helm, kubectl, load, open_vault, packages_of, run, scene_of, secret, upload,
 )
 
 CLUSTER = "flwrscluster/demo"
@@ -281,8 +282,25 @@ def check(version, image, old_image, packages, port, operator):
 
         operator.upgrade()
 
-        spec["config"]["director"]["max_hops"] = 20
+        # A vault without the CSI driver: refused, and nothing is touched. Taken
+        # back, or the operator would try it again once the driver is there.
+        spec["secretsStore"] = {"provider": "vault", "parameters": {}}
+        refused = apply()
+        kubectl("wait", f"--for=jsonpath={{.status.conditions[0].observedGeneration}}={refused}", CLUSTER, "--timeout=60s")
+        kubectl("wait", "--for=jsonpath={.status.conditions[0].reason}=Error", CLUSTER, "--timeout=60s")
+        assert "CSI driver" in kubectl("get", CLUSTER, "-o", "jsonpath={.status.conditions[0].message}")
+        del spec["secretsStore"]
         ready(apply())
+        # Another setting, and the passwords from a vault instead of the Secret
+        # (the instances' own secret too: the same, since they change over one
+        # at a time).
+        spec["config"]["director"]["max_hops"] = 20
+        store = open_vault("default", postgres_password="flwrs", cluster_secret=secret("demo-keys", "cluster-secret"))
+        spec["secretsStore"] = {**store, "keys": ["cluster-secret"]}
+        del spec["secretName"]
+        spec["config"]["stores"]["pg"]["password_file"] = "/etc/flwrs/secrets-store/postgres-password"
+        ready(apply())
+        kubectl("delete", "secret", "demo-files")
         api.again()
         assert api.call("GET", "/server/info")["max_hops"] == 20
         flowing(api, scene, sink)

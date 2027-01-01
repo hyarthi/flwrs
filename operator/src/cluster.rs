@@ -1,7 +1,7 @@
 //! Keeps a `FlwrsCluster`'s objects as its spec says, and its status as they
 //! are.
 
-use crate::crd::{ClusterStatus, FlwrsCluster};
+use crate::crd::{ClusterStatus, FlwrsCluster, SecretProviderClass};
 use crate::objects;
 use futures_util::StreamExt;
 use k8s_openapi::api::apps::v1::StatefulSet;
@@ -30,6 +30,10 @@ pub enum Error {
     Kube(#[from] kube::Error),
     #[error("{0} {1} is there already and isn't this cluster's")]
     Foreign(String, String),
+    #[error(
+        "secretsStore.provider: this Kubernetes cluster has no SecretProviderClass resources; install the Secrets Store CSI driver (or your cloud's add-on)"
+    )]
+    NoSecretsStore,
 }
 
 /// The resources of a kind, everywhere or in the one namespace watched.
@@ -170,6 +174,22 @@ async fn apply(cluster: &FlwrsCluster, client: &Client) -> Result<Applied, Error
             return Ok(Applied::Refused(problems, set.map(Box::new)));
         }
     };
+    // First: without it, the config would name files the pods don't have.
+    match &wanted.provider_class {
+        Some(class) => match put(cluster, client, class).await {
+            Err(Error::Kube(kube::Error::Api(e))) if e.code == 404 => {
+                return Err(Error::NoSecretsStore);
+            }
+            done => drop(done?),
+        },
+        // One from before. Without the right to look (roles of the user's own,
+        // from before this was there), the operator hasn't made one.
+        None => match drop_owned::<SecretProviderClass>(cluster, client, &cluster.name_any()).await
+        {
+            Err(Error::Kube(kube::Error::Api(e))) if e.code == 403 => {}
+            done => done?,
+        },
+    }
     put(cluster, client, &wanted.config).await?;
     for service in &wanted.services {
         put(cluster, client, service).await?;

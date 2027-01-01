@@ -2,6 +2,7 @@
 //! behaviour tests in `tests/trellis/`, against the binaries cargo built for
 //! this test (the configurator writes the payload schemas).
 
+use flwrs_trellis::testing::TestFile;
 use flwrs_trellis::{Audit, Outcome, Target, Tester};
 use std::path::Path;
 
@@ -43,13 +44,18 @@ async fn behaves() {
     files.sort();
     assert_eq!(files.len(), 3);
     for path in files {
-        let mut tester = Tester::new(target());
-        let result = tester.run_file(&path).await;
-        assert_eq!(
-            result.outcome,
-            Outcome::Pass,
-            "{}",
-            flwrs_trellis::testing::report(std::slice::from_ref(&result))
-        );
+        // One event at a time, and several at once.
+        for threads in ["1", "4"] {
+            let mut tester = Tester::new(target());
+            let mut file = TestFile::read(&path).unwrap();
+            file.args.extend(["--threads".into(), threads.into()]);
+            let result = tester.run(&file).await;
+            assert_eq!(
+                result.outcome,
+                Outcome::Pass,
+                "{}",
+                flwrs_trellis::testing::report(std::slice::from_ref(&result))
+            );
+        }
     }
 }

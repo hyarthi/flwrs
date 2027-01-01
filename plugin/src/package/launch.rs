@@ -1766,6 +1766,7 @@ mod tests {
             state: None,
             slots: false,
             partitioning: None,
+            shares_input: None,
             filter_keys: None,
             extensions: Default::default(),
         }

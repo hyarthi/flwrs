@@ -1,8 +1,11 @@
-# The project's site, https://hyarthi.github.io/flwrs: a start page and the
-# Helm chart repository, put together by ci/site.sh. Every deployment replaces
+# The project's site, https://hyarthi.github.io/flwrs: a start page, the
+# documentation and the Helm chart repository, put together by ci/site.sh. Every
+# deployment replaces
 # the whole site, so whatever changes a part of it calls this workflow, which
 # collects all of them; by hand on main for a change to the start page. It
-# takes the parts from where they're kept, never from the caller's commit.
+# takes the parts from where they're kept, never from the caller's commit: the
+# documentation is the latest release's, so that it fits what people run (main's
+# while there's no release).
 #
 # Needs Settings → Pages → Source "GitHub Actions", and an environment
 # `github-pages` that allows the branch main and tags v* (a release's charts
@@ -50,10 +53,41 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.charts.outputs.ref
         with: { ref: gh-pages, path: charts }
+      - name: The latest release
+        id: release
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          ref=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '[.[] | select((.draft or .prerelease) | not) | .tag_name | select(startswith("v"))][0] // "main"')
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: "${{ steps.release.outputs.ref }}", path: docs-source }
+      - name: Documentation
+        env:
+          REF: ${{ steps.release.outputs.ref }}
+          MDBOOK_VERSION: 0.5.4
+          MDBOOK_SHA256: 3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7
+          MERMAID_VERSION: 13.0.0
+          MERMAID_SHA256: b53f1c4cf2da9c6c17fc1f09c47e5468a53df95b946bf971de53fcd675e0400f
+        run: |
+          tools=$RUNNER_TEMP/docs-tools
+          mkdir "$tools"
+          curl -fsSL --retry 3 -o "$tools/mdbook.tar.gz" \
+            "https://github.com/rust-lang/mdBook/releases/download/v$MDBOOK_VERSION/mdbook-v$MDBOOK_VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL --retry 3 -o "$tools/mermaid.tgz" \
+            "https://registry.npmjs.org/mermaid/-/mermaid-$MERMAID_VERSION.tgz"
+          sha256sum -c - <<EOF
+          $MDBOOK_SHA256  $tools/mdbook.tar.gz
+          $MERMAID_SHA256  $tools/mermaid.tgz
+          EOF
+          tar -xzf "$tools/mdbook.tar.gz" -C "$tools" mdbook
+          tar -xzf "$tools/mermaid.tgz" -C "$tools" package/dist/mermaid.min.js
+          export MDBOOK=$tools/mdbook MERMAID=$tools/package/dist/mermaid.min.js
+          python3 docs-source/ci/docs.py build _docs --ref "$REF"
       - name: Put together
         env:
           CHARTS: ${{ steps.charts.outputs.ref && 'charts' }}
-        run: ci/site.sh _site $CHARTS
+        run: ci/site.sh _site _docs $CHARTS
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with: { path: _site }
       - id: deploy

@@ -1,6 +1,6 @@
 # Plugins
 
-The plugins that come with flwrs, and the node types built into the server. Each plugin lives in its own folder under [`plugins/`](../plugins), with a README covering its settings, its payloads and how it behaves; package one with `cargo trellis package plugins/<folder>` and upload the ZIP (see the [README](../README.md#plugin-packages)).
+The plugins that come with flwrs, and the node types built into the server. Each plugin lives in its own folder under [`plugins/`](../plugins), with a README covering its settings, its payloads and how it behaves; package one with `cargo trellis package plugins/<folder>` and upload the ZIP (see the [README](running.md#installing-plugins)).
 
 In the web UI's scene editor, the palette lists every installed plugin by its first category. Press `/` on the canvas to search it by name, id or category.
 
@@ -89,4 +89,4 @@ Any node with an output can also be sent test events (**inject**), once or on a 
 
 ## Other languages
 
-[`examples/plugins/`](../examples/plugins) has minimal, unsupported demo plugins (HTTP sinks in Python, Go, TypeScript and Java). Writing your own: see the [README](../README.md#writing-a-plugin), the [plugin protocol](protocol.md) and the [plugin specification](plugin-spec.md).
+[`examples/plugins/`](../examples/plugins) has minimal, unsupported demo plugins (HTTP sinks in Python, Go, TypeScript and Java). Writing your own: see [Writing a plugin](writing-a-plugin.md), the [plugin protocol](protocol.md) and the [plugin specification](plugin-spec.md).

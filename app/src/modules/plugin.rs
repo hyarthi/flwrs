@@ -22,7 +22,14 @@ static SERVICE: OnceCell<Service> = OnceCell::const_new();
 pub(crate) async fn init(director: DirectorHandle) -> &'static Service {
     SERVICE
         .get_or_init(|| async {
-            let config = config::PluginsConfig::read();
+            let env = std::env::var(config::ADMIN_TOKEN_ENV).ok();
+            let config = match config::PluginsConfig::read().resolve_admin_token(env) {
+                Ok(config) => config,
+                Err(problem) => {
+                    log::error!("[plugins]: {problem}");
+                    std::process::exit(1);
+                }
+            };
             crate::modules::shared_packages::set_plugins_dir(&config.dir);
             let service = Service::new(main_db().await, config, director);
             if let Err(e) = service.prepare_dirs().await {

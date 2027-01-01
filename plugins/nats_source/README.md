@@ -104,14 +104,17 @@ record. Data that doesn't decode goes by the codec's `on_error`.
 
 ## On several instances
 
-The node runs on one instance (manifest `partitioning: one_host`). Set it to run on
-every host (the node's *Runs on*) and each instance runs a copy:
+In a partitioned scene the node runs on one instance (manifest `partitioning:
+one_host`). Set it to run on every host (the node's *Runs on*), or give it several
+replicas in a cool scene, and each instance runs a copy:
 
 - core: they join one queue group (`flwrs-<node id>` unless `queue_group` is set),
   so each message goes to one of them;
 - jetstream: they share the durable consumer (an ephemeral one is refused), so each
   message goes to one of them;
-- kv and object watches can't be shared: such a node refuses to start there.
+- kv and object watches can't be shared: every host is refused for them. In a
+  partitioned or a cool scene they run on one instance at a time, with
+  `state.backend: server`, so that the next one goes on from their place.
 
 ## Pre-flight check
 

@@ -1,0 +1,14 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Question or idea
+    url: https://github.com/hyarthi/flwrs/discussions
+    about: Ask how to do something, or talk an idea through.
+  - name: Chat
+    url: https://discord.gg/ZfpreDMgAn
+    about: The flwrs server on Discord.
+  - name: Security problem
+    url: https://github.com/hyarthi/flwrs/security/advisories/new
+    about: Please report vulnerabilities privately, not as an issue.
+  - name: Documentation
+    url: https://hyarthi.github.io/flwrs/docs/
+    about: The answer may already be there.

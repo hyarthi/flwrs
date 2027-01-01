@@ -24,8 +24,9 @@ cluster:
 # The server's config file (config.toml), as YAML: merged over what the chart
 # sets itself. Every key:
 # https://github.com/hyarthi/flwrs/blob/main/docs/configuration.md
-# Passwords don't belong here: put them in `secrets` (or `existingSecret`) and
-# name the file, e.g. password_file: /etc/flwrs/secrets/postgres-password
+# Passwords don't belong here: put them in `secrets` (or `existingSecret`, or
+# `secretsStore`) and name the file, e.g.
+# password_file: /etc/flwrs/secrets/postgres-password
 config: {}
   # stores:
   #   pg:
@@ -60,6 +61,29 @@ secrets: {}
   # files-secret: …
 # A Secret of your own instead, with those keys (cluster-secret in a cluster only).
 existingSecret: ""
+
+# Secrets from a vault instead (AWS Secrets Manager, Google Secret Manager,
+# Azure Key Vault, HashiCorp Vault, …), mounted by a CSI driver that your
+# Kubernetes cluster has: they never become a Kubernetes Secret. Each is a file
+# in /etc/flwrs/secrets-store, to name in `config`. Examples per cloud: the README.
+secretsStore:
+  enabled: false
+  # On GKE with its Secret Manager add-on: secrets-store-gke.csi.k8s.io
+  driver: secrets-store.csi.k8s.io
+  # A SecretProviderClass of yours, in the release's namespace…
+  secretProviderClass: ""
+  # …or the chart makes one: aws, gke, gcp, azure, vault, …, and the
+  # provider's own parameters. A list (or map) is passed on as YAML text, as
+  # the providers expect `objects` and `secrets`.
+  provider: ""
+  parameters: {}
+  # Another CSI driver, that takes no SecretProviderClass: what it needs.
+  volumeAttributes: {}
+  # Which of the chart's own keys are files there too, by these names. The
+  # others stay in the Secret (made up if need be); with all of them here and
+  # nothing in `secrets`, there's no Secret at all. `metrics-token` can be one,
+  # but not with metrics.serviceMonitor, which reads a Secret.
+  keys: [secret-key, admin-token, cluster-secret]
 
 # /data: a single server's database, queues, plugins and files. In a cluster,
 # each instance's caches and node folders.

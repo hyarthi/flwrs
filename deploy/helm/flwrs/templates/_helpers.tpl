@@ -22,6 +22,72 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- .Values.existingSecret | default (include "flwrs.fullname" .) -}}
 {{- end -}}
 
+{{/* The keys the chart itself needs, and where each is: in the vault
+     (secretsStore.keys) or in the Secret. As JSON lists, for fromJsonArray. */}}
+{{- define "flwrs.ownKeys" -}}
+{{- $keys := list "secret-key" "admin-token" -}}
+{{- if .Values.cluster.enabled }}{{ $keys = append $keys "cluster-secret" }}{{ end -}}
+{{- if .Values.metrics.enabled }}{{ $keys = append $keys "metrics-token" }}{{ end -}}
+{{- toJson $keys -}}
+{{- end -}}
+
+{{- define "flwrs.secretKeys" -}}
+{{- $keys := list -}}
+{{- range $key := include "flwrs.ownKeys" . | fromJsonArray -}}
+{{- if not (and $.Values.secretsStore.enabled (has $key $.Values.secretsStore.keys)) }}{{ $keys = append $keys $key }}{{ end -}}
+{{- end -}}
+{{- toJson $keys -}}
+{{- end -}}
+
+{{/* The file one of the chart's own keys is in. */}}
+{{- define "flwrs.keyFile" -}}
+{{- $root := index . 0 -}}
+{{- $key := index . 1 -}}
+{{- $inSecret := has $key (include "flwrs.secretKeys" $root | fromJsonArray) -}}
+{{- printf "/etc/flwrs/%s/%s" (ternary "secrets" "secrets-store" $inSecret) $key -}}
+{{- end -}}
+
+{{/* Whether the pods have a Secret at all: "true" or "". */}}
+{{- define "flwrs.hasSecret" -}}
+{{- if or .Values.existingSecret .Values.secrets (include "flwrs.secretKeys" . | fromJsonArray) -}}true{{- end -}}
+{{- end -}}
+
+{{- define "flwrs.secretVolumes" -}}
+{{- if include "flwrs.hasSecret" . }}
+- name: secrets
+  secret:
+    secretName: {{ include "flwrs.secretName" . }}
+    defaultMode: 0440
+{{- end }}
+{{- with .Values.secretsStore }}
+{{- if .enabled }}
+- name: secrets-store
+  csi:
+    driver: {{ .driver }}
+    readOnly: true
+    volumeAttributes:
+      {{- if .volumeAttributes }}
+      {{- toYaml .volumeAttributes | nindent 6 }}
+      {{- else }}
+      secretProviderClass: {{ .secretProviderClass | default (include "flwrs.fullname" $) }}
+      {{- end }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
+{{- define "flwrs.secretMounts" -}}
+{{- if include "flwrs.hasSecret" . }}
+- name: secrets
+  mountPath: /etc/flwrs/secrets
+  readOnly: true
+{{- end }}
+{{- if .Values.secretsStore.enabled }}
+- name: secrets-store
+  mountPath: /etc/flwrs/secrets-store
+  readOnly: true
+{{- end }}
+{{- end -}}
+
 {{- define "flwrs.serviceAccountName" -}}
 {{- if .Values.serviceAccount.create -}}
 {{- .Values.serviceAccount.name | default (include "flwrs.fullname" .) -}}
@@ -89,6 +155,8 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 http:
   host: 0.0.0.0
   port: 8080
+  auth:
+    secret_key_file: {{ include "flwrs.keyFile" (list . "secret-key") }}
 logging:
   format: PLAIN
   level: INFO
@@ -107,6 +175,7 @@ plugins:
   state_dir: /data/state
   install_dir: /opt/flwrs/plugins
   allow_upload: true
+  admin_token_file: {{ include "flwrs.keyFile" (list . "admin-token") }}
 director:
   spool_dir: /data/scenes
   nodes_dir: /data/nodes
@@ -118,11 +187,12 @@ capabilities:
 {{- if .Values.metrics.enabled }}
 telemetry:
   prometheus:
-    token_file: /etc/flwrs/secrets/metrics-token
+    token_file: {{ include "flwrs.keyFile" (list . "metrics-token") }}
 {{- end }}
 {{- if .Values.cluster.enabled }}
 cluster:
   enabled: true
+  secret_file: {{ include "flwrs.keyFile" (list . "cluster-secret") }}
   labels_file: /etc/flwrs/podinfo/labels
   internal:
     host: 0.0.0.0

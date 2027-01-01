@@ -17,7 +17,7 @@
     "executable": "bin/flwrs-codec-config",
     "fields": ["schemas"]
   },
-  "runtime_defaults": { "is_critical_path": false },
+  "runtime_defaults": { "threads": 1, "is_critical_path": false },
   "ui": {
     "icon": "ui/codec.svg",
     "categories": ["Transform", "Data formats"],

@@ -34,6 +34,8 @@ pub(crate) struct Candidate {
     pub scene_id: String,
     pub node_id: String,
     pub auth: NodeAuth,
+    /// In a partitioned scene: it runs only on the host of slot 0.
+    pub one_host: bool,
 }
 
 /// The remote nodes of a scene, by instance id. Nodes whose credentials
@@ -62,10 +64,27 @@ pub(crate) fn candidates_of(
                     scene_id: n.scene_id.clone(),
                     node_id: n.id.clone(),
                     auth,
+                    one_host: runs_on_one_host(snapshot, n),
                 },
             ))
         })
         .collect()
+}
+
+/// Whether a partitioned scene runs `node` on one host only.
+fn runs_on_one_host(snapshot: &SceneSnapshot, node: &crate::modules::scene::service::Node) -> bool {
+    let manifest = snapshot
+        .plugins
+        .get(&node.plugin_id)
+        .and_then(|p| p.parsed_manifest());
+    crate::modules::slots::run_of(
+        &node.config.partition.clone().unwrap_or_default(),
+        &node.node_type,
+        &node.plugin_id,
+        manifest.as_ref().and_then(|m| m.partitioning),
+        &manifest.map(|m| m.filter_keys()).unwrap_or_default(),
+    )
+    .one_host
 }
 
 /// `host:port` or `[v6]:port` → (host without brackets, port).
@@ -110,10 +129,17 @@ pub(crate) fn connected_of(reports: &[super::backbone::StatusReport]) -> Connect
     out
 }
 
-/// The instances to send a plugin for `c` to: its scene's owner, or for a
-/// cool scene's node its replicas' instances, those without a plugin for it
-/// first (none of those that have one: a second plugin would only replace
-/// it); never this one.
+/// Whether several instances may run the assignment's nodes, each expecting
+/// a remote plugin of its own.
+fn on_several(a: &Assignment) -> bool {
+    a.is_cool() || a.hosts.len() > 1
+}
+
+/// The instances to send a plugin for `c` to: its scene's owner (the host
+/// of slot 0), or for a partitioned scene's node on every host the hosts,
+/// for a cool scene's its replicas' instances; of several, those without a
+/// plugin for it (a second plugin would only replace the first); never this
+/// one.
 fn targets_of<'a>(
     c: &Candidate,
     assignments: &'a [Assignment],
@@ -123,7 +149,7 @@ fn targets_of<'a>(
     let Some(a) = assignments.iter().find(|a| a.scene_id == c.scene_id) else {
         return vec![];
     };
-    if !a.is_cool() {
+    if !on_several(a) || (!a.is_cool() && c.one_host) {
         return a
             .instance_id
             .as_deref()
@@ -132,11 +158,17 @@ fn targets_of<'a>(
             .collect();
     }
     let key = (c.scene_id.clone(), c.node_id.clone());
-    a.replicas
+    let replicas = a
+        .replicas
         .iter()
         .find(|r| r.node_id == c.node_id)
         .into_iter()
-        .flat_map(|r| r.instances.iter().map(String::as_str))
+        .flat_map(|r| r.instances.iter());
+    a.hosts
+        .iter()
+        .map(|h| &h.instance_id)
+        .chain(replicas)
+        .map(String::as_str)
         .filter(|i| *i != self_id)
         .filter(|i| !connected.get(*i).is_some_and(|set| set.contains(&key)))
         .collect()
@@ -331,7 +363,7 @@ impl Redirector for ClusterRedirector {
         let connected = if candidates.iter().any(|c| {
             assignments
                 .iter()
-                .any(|a| a.scene_id == c.scene_id && a.is_cool())
+                .any(|a| a.scene_id == c.scene_id && on_several(a))
         }) {
             self.connected().await
         } else {
@@ -498,6 +530,7 @@ mod tests {
                 token: token.into(),
                 require_tls,
             },
+            one_host: false,
         }
     }
 
@@ -534,9 +567,65 @@ mod tests {
                 node_id: node.into(),
                 instances: instances.iter().map(|i| i.to_string()).collect(),
                 partitions: vec![],
+                single: false,
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_partitioned_scenes_plugins_go_to_hosts_without_one() {
+        let init = init_with("rid", "secret");
+        let row = Assignment {
+            hosts: ["me", "a", "c"]
+                .iter()
+                .enumerate()
+                .map(|(i, id)| crate::modules::slots::HostSlots {
+                    instance_id: id.to_string(),
+                    slots: vec![serde_json::from_value(json!([i, i + 1])).expect("a slot range")],
+                })
+                .collect(),
+            ..assignment("s1", Some("c"))
+        };
+        let on = |one_host: bool, me: &str, busy: &[&str]| {
+            let connected: Connected = busy
+                .iter()
+                .map(|i| {
+                    (
+                        i.to_string(),
+                        BTreeSet::from([("s1".to_string(), "s1-node".to_string())]),
+                    )
+                })
+                .collect();
+            let candidate = Candidate {
+                one_host,
+                ..token("s1", "secret", false)
+            };
+            choose(
+                &[candidate],
+                &init,
+                &PLAIN,
+                std::slice::from_ref(&row),
+                me,
+                &addresses(),
+                &connected,
+            )
+        };
+        // Every host runs the node: one that has no plugin for it yet.
+        assert_eq!(
+            sent(on(false, "me", &["me"])).hubs,
+            [("10.0.0.1".to_string(), 7400)]
+        );
+        assert_eq!(passed(on(false, "me", &["me", "a"])).instance_id, "c");
+        assert!(matches!(
+            on(false, "me", &["me", "a", "c"]),
+            Located::Later(_)
+        ));
+        // Reached through an instance that isn't a host.
+        assert_eq!(passed(on(false, "b", &["me", "a"])).instance_id, "c");
+        // A node on one host only: that of slot 0, whoever is connected.
+        assert_eq!(passed(on(true, "me", &[])).instance_id, "c");
+        assert!(matches!(on(true, "c", &[]), Located::Later(_)));
     }
 
     #[test]

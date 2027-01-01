@@ -9,12 +9,13 @@ use flwrs_plugin::plugin::error::{InitializeError, ShutdownError, TransformError
 use flwrs_plugin::schema::payload::{PluginPayload, SchemaDefinition};
 use flwrs_plugin::schema::protocol::log_level::Enum as LogLevel;
 use flwrs_plugin::transform::local_sink::LocalSink;
-use flwrs_plugin::transform::plugin::Transform;
+use flwrs_plugin::transform::plugin::{Handler, Transform};
+use std::sync::Arc;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct Crypto {
-    pub engine: Engine,
+    pub engine: Arc<Engine>,
     pub input: SchemaDefinition,
     pub output: SchemaDefinition,
     /// The hub's blob store (set in `initialize`).
@@ -46,14 +47,29 @@ impl Transform for Crypto {
     }
 
     fn process_event(&mut self, event: InboundEvent) -> Result<Vec<PluginPayload>, TransformError> {
-        match self.engine.process(&event.payload, &self.blobs) {
-            Outcome::Out(p) => Ok(vec![p]),
-            Outcome::Dropped(why) => {
-                log::warn!("dropped: {why}");
-                Ok(vec![])
-            }
-            Outcome::Refused(why) => Err(TransformError::new(why)),
-            Outcome::Retry(why) => Err(TransformError::retryable(why)),
+        handle(&self.engine, &self.blobs, event)
+    }
+
+    fn handler(&self) -> Option<Handler> {
+        let engine = self.engine.clone();
+        let blobs = self.blobs.clone();
+        Some(Arc::new(move |event| handle(&engine, &blobs, event)))
+    }
+}
+
+/// One event, on its own: several may be handled at once.
+fn handle(
+    engine: &Engine,
+    blobs: &Hub,
+    event: InboundEvent,
+) -> Result<Vec<PluginPayload>, TransformError> {
+    match engine.process(&event.payload, blobs) {
+        Outcome::Out(p) => Ok(vec![p]),
+        Outcome::Dropped(why) => {
+            log::warn!("dropped: {why}");
+            Ok(vec![])
         }
+        Outcome::Refused(why) => Err(TransformError::new(why)),
+        Outcome::Retry(why) => Err(TransformError::retryable(why)),
     }
 }

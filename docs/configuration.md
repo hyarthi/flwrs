@@ -111,7 +111,7 @@ Where data lives is set per feature through named stores. A store called `sqlite
 | `tls` | `"verify_full"` | `verify_full`: TLS, with the server's certificate checked against `ca` (or the public roots) and its name. `disable`: plain TCP (a socket on this machine, or a trusted network). |
 | `ca` | none | CA certificates (PEM) the server's certificate must chain to. |
 | `client_cert`, `client_key` | none | A client certificate (PEM chain) and its key, for servers that ask. |
-| `direct_url` | none | Set it when `url` goes through a pooler (PgBouncer in transaction mode): the Postgres server itself, for the few things that need a session of their own (migrations). Same credentials and TLS settings. See [poolers](cluster.md#poolers). |
+| `direct_url` | none | Set it when `url` goes through a pooler (PgBouncer in transaction mode): the Postgres server itself, for the few things that need a session of their own (migrations). Same credentials and TLS settings. See [poolers](cluster-deploying.md#poolers). |
 | `max_connections` | `20` | The most connections this server opens to the store, shared by every feature using it (the main DB, the queues, …); at least 2. |
 | `connect_timeout_ms` | `10000` | How long to wait for a connection to open. |
 
@@ -125,7 +125,7 @@ Where data lives is set per feature through named stores. A store called `sqlite
 | `tls` | `"verify_full"` | `verify_full`: TLS, with the server's certificate checked against `ca` (or the public roots) and its name. `disable`: plain TCP. |
 | `ca` | none | CA certificates (PEM) the server's certificate must chain to. |
 | `client_cert`, `client_key` | none | A client certificate (PEM chain) and its key, for servers that ask. |
-| `direct_url` | none | Set it when `url` goes through a pooler (ProxySQL): the server itself, for the few things that need a session of their own (migrations, named locks). Same credentials and TLS settings. See [poolers](cluster.md#poolers). |
+| `direct_url` | none | Set it when `url` goes through a pooler (ProxySQL): the server itself, for the few things that need a session of their own (migrations, named locks). Same credentials and TLS settings. See [poolers](cluster-deploying.md#poolers). |
 | `max_connections` | `20` | The most connections this server opens to the store, shared by every feature using it (the main DB, the queues, …); at least 2. |
 | `connect_timeout_ms` | `10000` | How long to wait for a connection to open. |
 
@@ -186,19 +186,19 @@ Cluster mode: several servers sharing a Postgres or MySQL / MariaDB server (the 
 | `instance_id` | none | This instance's id, unique in the cluster: letters, digits, `.`, `_` and `-`, at most 128 characters. `FLWRS_INSTANCE_ID` overrides it (e.g. set from a pod's name). Required in cluster mode; there's no default, since host names aren't reliably unique in containers. An instance whose id another live instance holds waits (not ready) until that one stops, and says so in its log and the cluster's issues. |
 | `secret` | none | The secret instances sign their messages to each other with: 16 bytes or more, the same on every instance. Prefer `secret_file` or `FLWRS_CLUSTER_SECRET`. Required in cluster mode. |
 | `secret_file` | none | A file holding the secret (surrounding whitespace ignored). |
-| `labels` | `{}` | This instance's labels, `name = "value"` (names: letters, digits, `.`, `_`, `-`, `/`; values: letters, digits, `.`, `_`, `-`; at most 63 characters each). Listed with the instance; scenes' `placement` groups require or prefer them ([placement rules](cluster.md#placement-rules)). |
+| `labels` | `{}` | This instance's labels, `name = "value"` (names: letters, digits, `.`, `_`, `-`, `/`; values: letters, digits, `.`, `_`, `-`; at most 63 characters each). Listed with the instance; scenes' `placement` groups require or prefer them ([placement rules](cluster-placement.md#placement-rules)). |
 | `labels_file` | none | A file of more labels, `name="value"` lines (the form Kubernetes' downward API writes a pod's labels or annotations in), over `labels` and under `FLWRS_LABELS`. Read at start and every 5 s after: a change goes out with the instance's capabilities, so its scenes are placed by its new labels. Lines that aren't valid labels (e.g. long annotation values) are skipped with a warning; a missing file adds nothing. |
-| `taints` | `[]` | What this instance takes only from scenes that tolerate it: `[{ key = "gpu", value = "a100", effect = "no_schedule" }]` (`value` optional; `effect` `no_schedule`: only tolerating scenes are placed here, those already here stay; `no_execute`: also moves scenes off that don't tolerate it; `prefer_no_schedule`: taken last). Keys and values as labels'; one taint per key and effect, at most 32. The start value: taints set through the API (`PUT /api/cluster/instances/by-id/{id}/taints`) replace it until dropped ([placement rules](cluster.md#placement-rules)). |
+| `taints` | `[]` | What this instance takes only from scenes that tolerate it: `[{ key = "gpu", value = "a100", effect = "no_schedule" }]` (`value` optional; `effect` `no_schedule`: only tolerating scenes are placed here, those already here stay; `no_execute`: also moves scenes off that don't tolerate it; `prefer_no_schedule`: taken last). Keys and values as labels'; one taint per key and effect, at most 32. The start value: taints set through the API (`PUT /api/cluster/instances/by-id/{id}/taints`) replace it until dropped ([placement rules](cluster-placement.md#placement-rules)). |
 | `lease_ttl` | `"15s"` | How long a lease lasts without a renewal, on the database's clock (at least `3s`): roughly how long a dead instance's work waits to be taken over. Each instance takes its leases as gone a little earlier (a fifth of this, at most 2 s), so it stops before another can start. Also how long one of the server's database sessions may sit idle inside a transaction before the database ends it. |
 | `lease_renew_every` | `"5s"` | How often leases are renewed and the heartbeat written; at most a third of `lease_ttl`. |
 | `check_every` | `"5s"` | How often the cluster's change counter is read, as a backup for change notices that got lost. |
 | `drain_timeout` | `"60s"` | At a graceful stop, how long the instance waits for its scenes to stop (each handed to its next instance as it stops) before it leaves anyway, which frees the rest (at least `1s`). Also how long a drain-move waits for a leaving scene's memory and spill queues to empty, unless the scene sets its own `defaults.drain_timeout` ([cluster docs](cluster.md)). |
-| `assigner` | `"allow"` | Whether this instance may be the assigner, the one that decides where scenes run ([the assigner](cluster.md#how-instances-work-together)): `allow`; `avoid`: only while no other active instance allows it; `never` (a cluster of only such instances places nothing). |
-| `assigner_reserve` | `0.0` | The least share of this instance (0 to 1) that counts as used by the assigner's work while it has that role, so fewer scenes are placed here; the work's measured CPU time counts anyway ([load](cluster.md#load-and-capacity)). |
+| `assigner` | `"allow"` | Whether this instance may be the assigner, the one that decides where scenes run ([the assigner](cluster-how-it-works.md#how-instances-work-together)): `allow`; `avoid`: only while no other active instance allows it; `never` (a cluster of only such instances places nothing). |
+| `assigner_reserve` | `0.0` | The least share of this instance (0 to 1) that counts as used by the assigner's work while it has that role, so fewer scenes are placed here; the work's measured CPU time counts anyway ([load](cluster-placement.md#load-and-capacity)). |
 
 ### `[cluster.internal]`
 
-The channel instances notify each other on: a signed UDP datagram to every member when something changed (a join, a leave, a lease changing hands), so the others re-read the cluster database at once rather than at their next check. Losing notices only delays things until then. On the same port over TCP, instances pass remote plugins' connections through to each other ([remote plugins](cluster.md#remote-plugins)), encrypted with keys derived from the cluster secret.
+The channel instances notify each other on: a signed UDP datagram to every member when something changed (a join, a leave, a lease changing hands), so the others re-read the cluster database at once rather than at their next check. Losing notices only delays things until then. On the same port over TCP, instances pass remote plugins' connections through to each other ([remote plugins](cluster-deploying.md#remote-plugins)), encrypted with keys derived from the cluster secret.
 
 | Key | Default | What it does |
 |---|---|---|
@@ -219,7 +219,7 @@ Remote plugins may connect to any instance. One whose node runs on another insta
 
 ### `[cluster.capacity]`
 
-What this instance may use: the scale its load is measured against when scenes are placed ([load and capacity](cluster.md#load-and-capacity)). Every key is optional; what isn't set is found out, from the first source that knows it:
+What this instance may use: the scale its load is measured against when scenes are placed ([load and capacity](cluster-placement.md#load-and-capacity)). Every key is optional; what isn't set is found out, from the first source that knows it:
 
 1. the orchestrator's requests and limits, passed as env variables: `FLWRS_CPU_REQUEST_MILLICORES`, `FLWRS_CPU_LIMIT_MILLICORES`, `FLWRS_MEMORY_REQUEST_BYTES`, `FLWRS_MEMORY_LIMIT_BYTES` (the Kubernetes example fills them from the downward API);
 2. cgroup quotas on Linux (v2 `cpu.max` / `memory.max`, v1 `cpu.cfs_quota_us` / `memory.limit_in_bytes`; the tightest of the process' cgroup and its parents): limits, as Docker, Podman, systemd's `CPUQuota` / `MemoryMax` and Kubernetes set them;
@@ -241,7 +241,7 @@ The instance logs what it found, and where each figure came from, at start-up.
 
 ### `[cluster.rebalance]`
 
-Moving scenes between instances as their loads drift apart ([rebalancing](cluster.md#rebalancing)). The assigner reads it from its own config, so set it the same on every instance. Every key is optional.
+Moving scenes between instances as their loads drift apart ([rebalancing](cluster-placement.md#rebalancing)). The assigner reads it from its own config, so set it the same on every instance. Every key is optional.
 
 | Key | Default | What it does |
 |---|---|---|
@@ -253,7 +253,7 @@ Moving scenes between instances as their loads drift apart ([rebalancing](cluste
 
 ### `[cluster.autoscale]`
 
-How cool scenes' nodes whose `replicas.max` is above their `min` scale ([autoscaling](cluster.md#autoscaling)). The assigner reads it from its own config, so set it the same on every instance. Every key is optional.
+How cool scenes' nodes whose `replicas.max` is above their `min` scale ([autoscaling](hot-and-cool-scenes.md#autoscaling)). The assigner reads it from its own config, so set it the same on every instance. Every key is optional.
 
 | Key | Default | What it does |
 |---|---|---|
@@ -262,20 +262,20 @@ How cool scenes' nodes whose `replicas.max` is above their `min` scale ([autosca
 
 ### `[cluster.files]`
 
-Where every instance keeps and finds the files uploaded to nodes and, unless `share_packages = false`, the plugin packages (required in cluster mode; [how it works](cluster.md#how-a-cluster-is-laid-out)). A location as the file plugins take it, by `type`, plus a few keys of the server's own. Locked against editing from the web UI, as the rest of `[cluster]`.
+Where every instance keeps and finds the files uploaded to nodes and, unless `share_packages = false`, the plugin packages (required in cluster mode; [how it works](cluster-how-it-works.md#how-a-cluster-is-laid-out)). A location as the file plugins take it, by `type`, plus a few keys of the server's own. Locked against editing from the web UI, as the rest of `[cluster]`.
 
 | Key | Default | What it does |
 |---|---|---|
 | `type` | required | `local` (a folder every instance mounts: NFS, a cloud file share), `s3` (AWS and S3-compatible stores), `gcs`, `azure`. |
 | `root` | | `local`: the folder (relative to the server's working folder). `follow_links` (false): follow symlinks out of it. |
-| `bucket`, `prefix`, `provider`, `region`, `endpoint`, `account_id`, `path_style`, `auth`, `access_key_id`, `conditional_writes` | | `s3`: as the file plugins' S3 location (`provider` aws / r2 / b2 / wasabi / spaces / minio / custom fills in the rest). `auth`: `key` (`access_key_id` and the secret) or `identity` ([the machine's IAM role](cluster.md#the-file-store-without-a-key)); unset: the key if there is one, else what the environment or the machine has. `region` on AWS: `AWS_REGION` unless set, else `us-east-1`. |
+| `bucket`, `prefix`, `provider`, `region`, `endpoint`, `account_id`, `path_style`, `auth`, `access_key_id`, `conditional_writes` | | `s3`: as the file plugins' S3 location (`provider` aws / r2 / b2 / wasabi / spaces / minio / custom fills in the rest). `auth`: `key` (`access_key_id` and the secret) or `identity` ([the machine's IAM role](cluster-deploying.md#the-file-store-without-a-key)); unset: the key if there is one, else what the environment or the machine has. `region` on AWS: `AWS_REGION` unless set, else `us-east-1`. |
 | `bucket`, `prefix`, `endpoint` | | `gcs`: as the file plugins' GCS location. |
 | `account`, `container`, `prefix`, `endpoint`, `auth`, … | | `azure`: as the file plugins' Azure location. |
 | `secret` / `secret_file` | none | S3's secret access key, Azure's account key, SAS token or client secret (`secret_file`: read from a file, trimmed). One or the other. |
 | `credentials_file` | none | `gcs`: a service account's JSON key (none: the machine's identity). |
 | `ca` | none | A PEM file of CAs to trust besides the system's (a private S3 endpoint). |
 | `grace` | `"1h"` | How long a shared file or package version no row names is kept before it's deleted (at least `60s`). |
-| `share_packages` | `true` | Plugin packages are installed into this location, and each instance fetches what it needs ([how](cluster.md#shared-plugin-packages)). `false`: each instance keeps its own installs in `[plugins] dir`, and you install every package on every instance yourself (e.g. the same `[plugins] install_dir` everywhere). Packages already in the location stay there either way. |
+| `share_packages` | `true` | Plugin packages are installed into this location, and each instance fetches what it needs ([how](cluster-how-it-works.md#shared-plugin-packages)). `false`: each instance keeps its own installs in `[plugins] dir`, and you install every package on every instance yourself (e.g. the same `[plugins] install_dir` everywhere). Packages already in the location stay there either way. |
 | `max_upload_cache_bytes` | `10737418240` (10 GiB) | The most disk this instance's copies of uploaded files take (in `[director] files_dir`): copies of files no node has any more go, then the least recently used beyond the limit; never a file a running scene uses or one used in the last ten minutes. `0`: no limit. |
 | `max_package_cache_bytes` | `10737418240` (10 GiB) | The most disk this instance's copies of shared packages take (in `<[plugins] dir>/.shared`): beyond it the least recently used go, never one a running node or a configurator uses. `0`: no limit. |
 
@@ -349,7 +349,7 @@ Runs the enabled scenes: their nodes, queues and routing.
 | `spill_min_free_bytes` | `1073741824` (1 GiB) | File stores: never write when the spool's filesystem would have less free space than this. |
 | `nodes_dir` | `"./nodes"` | Local nodes' folders, their working directories: `<nodes_dir>/<scene-id>/<node-id>/`. Kept until the node or its scene is deleted. |
 | `files_dir` | `"./files"` | Files uploaded to nodes: `<files_dir>/<stem>_<sha256><.ext>`, stored once per name and content, removed once no node has them. |
-| `plugin_threads` | none | Cores each local plugin may use, for nodes that don't say (`runtime.threads`) and plugins whose manifest sets no default. None or `0`: the plugins decide. Keeps cores free for other work on the machine. |
+| `plugin_threads` | none | Cores each local plugin may use, for nodes that don't say (`runtime.threads`) and plugins whose manifest sets no default (most of the plugins that come with flwrs ask for one). None or `0`: the plugins decide. Keeps cores free for other work on the machine. |
 | `preflight_retry` | see below | How a scene waits out retryable pre-flight problems (state `WAITING`) before it starts or fails, whichever limit comes first: `max_attempts` (`10`), `max_wait` (`"5m"`), `initial_delay` (`"1s"`), `max_delay` (`"30s"`). Scenes can override each key in their `defaults`. |
 
 Memory and spill queues lose their events when the server stops; durable queues (`runtime.queue.durable`, or a scene's `defaults.durable`) replay theirs.
@@ -386,7 +386,8 @@ The plugin registry. Installing a plugin installs code this server runs, so chan
 |---|---|---|
 | `dir` | `"./plugins"` | Where packages are installed, `<dir>/<plugin-id>/<version>/`. Locked against editing from the web UI. |
 | `allow_upload` | `false` | Turns on the upload, upgrade and delete endpoints for packages. Locked against editing from the web UI. Remote plugin definitions (which run nothing here) don't need it. |
-| `admin_token` | none | If set, those endpoints also need `X-Flwrs-Admin-Token: <token>`, on top of `[http.auth]`; if not, they accept only loopback clients. `FLWRS_ADMIN_TOKEN` sets it when this key doesn't. A secret, locked against editing from the web UI. |
+| `admin_token` | none | If set, those endpoints also need `X-Flwrs-Admin-Token: <token>`, on top of `[http.auth]`; if not, they accept only loopback clients. A secret, locked against editing from the web UI. Prefer `admin_token_file` or `FLWRS_ADMIN_TOKEN`, so the token needn't sit in this file. |
+| `admin_token_file` | none | A file holding the admin token (surrounding whitespace ignored), instead of `admin_token`. One that can't be read or is empty stops the start. Locked against editing from the web UI. |
 | `max_upload_bytes` | `268435456` (256 MiB) | The largest package ZIP. |
 | `max_unpacked_bytes` | `1073741824` (1 GiB) | The most a package may unpack to. |
 | `max_entries` | `10000` | The most entries in a package. |
@@ -439,6 +440,7 @@ To an OpenTelemetry collector over OTLP/HTTP with protobuf (builds with the `ote
 |---|---|---|
 | `endpoint` | `"http://localhost:4318/v1/metrics"` | The full URL of the metrics endpoint. |
 | `headers` | `{}` | Extra HTTP headers, e.g. `authorization`. Values aren't logged. |
+| `header_files` | `{}` | Headers whose values are in files, for secrets: `{ authorization = "/run/secrets/otlp" }` (the file holds the whole value, e.g. `Bearer …`). Read at start, whitespace around it ignored. One that can't be read is left out, with a warning in the log. |
 | `interval_ms` | `60000` | How often to export. |
 | `timeout_ms` | `10000` | How long an export may take. |
 | `temporality` | `"cumulative"` | `cumulative` (totals since the start: Prometheus-style back-ends) or `delta` (change since the last export: Datadog- or Dynatrace-style ones). |
@@ -455,6 +457,7 @@ Distributed tracing: what happened to single events, as OpenTelemetry spans sent
 | Key | Default | What it does |
 |---|---|---|
 | `endpoint` | `[telemetry.otlp] endpoint` with `/v1/traces` for `/v1/metrics`, else `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`, else `"http://localhost:4318/v1/traces"` | The full URL of the traces endpoint. |
+| `header_files` | `{}` | Headers whose values are in files, as `[telemetry.otlp]`'s, which are sent too when the endpoint is taken from it. |
 | `headers` | `{}` | Extra HTTP headers, over `OTEL_EXPORTER_OTLP_HEADERS` / `…_TRACES_HEADERS`. `[telemetry.otlp]`'s are sent too when the endpoint is taken from it. Values aren't logged. |
 | `timeout_ms` | `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` / `…_TIMEOUT`, else `10000` | How long an export may take. |
 | `sample_rate` | `OTEL_TRACES_SAMPLER` (`always_on`, `always_off`, `traceidratio` with `OTEL_TRACES_SAMPLER_ARG`), else `0.01` | The share of traces recorded, 0 to 1. A scene's `defaults.trace_sample_rate` replaces it for traces starting in that scene. |
@@ -535,7 +538,7 @@ To local files (builds with the `telemetry-file` feature), one entry per format.
 | Variable | What it does |
 |---|---|
 | `FLWRS_SECRET_KEY` | The API's key, when neither `[http.auth] secret_key` nor `secret_key_file` is set. |
-| `FLWRS_ADMIN_TOKEN` | The token plugin changes need, when `[plugins] admin_token` isn't set. |
+| `FLWRS_ADMIN_TOKEN` | The token plugin changes need, when neither `[plugins] admin_token` nor `admin_token_file` is set. |
 | `FLWRS_INSTANCE_ID` | This instance's id in cluster mode, over `[cluster] instance_id` (empty = unset). |
 | `FLWRS_CLUSTER_SECRET` | The cluster secret, when neither `[cluster] secret` nor `secret_file` is set. |
 | `FLWRS_CLUSTER_ADVERTISE` | The host other instances reach this one at, over `[cluster.internal] advertise`. |

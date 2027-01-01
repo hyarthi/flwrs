@@ -49,6 +49,8 @@ pub fn dropped_after(backbone: &Backbone, prefix: &str) -> flwrs_core::testing::
         "state",
         "state_script-transform",
         "state_sql-source",
+        "state_sql-cdc",
+        "state_kv",
         "rows",
     ]
     .map(|n| format!("{prefix}_{n}"));

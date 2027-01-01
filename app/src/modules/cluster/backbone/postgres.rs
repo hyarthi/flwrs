@@ -517,7 +517,22 @@ impl Backbone for PostgresBackbone {
             .collect();
         let resource = slot_lease(scene, range);
         let ttl = ms(ttl);
-        let grant = match plan_slots(scene, &rows, range, id, incarnation) {
+        let floor = match super::unit_floor(scene) {
+            Some((of, prefix)) => {
+                let rows: Vec<(String, i64)> = tx
+                    .query(
+                        "SELECT resource, epoch FROM ~.leases WHERE resource LIKE $1 ESCAPE '!'",
+                        &[&super::like_prefix(&prefix)],
+                    )
+                    .await?
+                    .iter()
+                    .map(|r| (r.get(0), r.get(1)))
+                    .collect();
+                super::floor_of(of, &rows)
+            }
+            None => 0,
+        };
+        let grant = match plan_slots(scene, &rows, range, id, incarnation, floor) {
             SlotsPlan::Refused => return Ok(None),
             SlotsPlan::Renew => {
                 let epoch = rows

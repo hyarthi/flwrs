@@ -190,7 +190,7 @@ pub(crate) struct Runtime {
     slots: watch::Sender<Arc<OwnedSlots>>,
     /// The cool scenes it runs replicas of (in `owned` too) and their
     /// nodes with a replica here.
-    replicas: watch::Sender<BTreeMap<String, BTreeSet<String>>>,
+    replicas: watch::Sender<CoolNodes>,
     /// Keyed nodes' partitions it holds: unit (`<scene>/<node>`) → the
     /// assigned ranges whose leases it holds, with their epochs.
     partitions: watch::Sender<Arc<OwnedSlots>>,
@@ -203,6 +203,11 @@ pub(crate) struct Runtime {
     incompatible: watch::Sender<Option<String>>,
     pub(crate) counters: Counters,
 }
+
+/// Cool scenes' nodes with a replica here: by scene, then node, with the
+/// epoch of the node's lease for one that runs under its own (a tunnel
+/// node: listed only while the lease is held), else 0.
+pub(crate) type CoolNodes = BTreeMap<String, BTreeMap<String, i64>>;
 
 impl Runtime {
     pub(crate) fn new(
@@ -256,7 +261,7 @@ impl Runtime {
 
     /// The cool scenes it runs replicas of, and their nodes here, as they
     /// change.
-    pub(crate) fn replicas(&self) -> watch::Receiver<BTreeMap<String, BTreeSet<String>>> {
+    pub(crate) fn replicas(&self) -> watch::Receiver<CoolNodes> {
         self.replicas.subscribe()
     }
 
@@ -718,6 +723,13 @@ struct Work<'a> {
     /// The cool scenes with replicas here and their nodes, as last read
     /// (no leases: the assignment is the ownership).
     cool: BTreeMap<String, BTreeSet<String>>,
+    /// The nodes that run only under a lease of their own (tunnel nodes),
+    /// as units (`<scene>/<node>`).
+    singles: BTreeSet<String>,
+    /// Ranges assigned here (again) whose leases it still held from before:
+    /// asked for again, as a scene that turned cool and hot meanwhile has
+    /// been fenced above them. Not held until then.
+    again: BTreeMap<String, Vec<SlotRange>>,
     /// Scenes assigned here whose lease it doesn't hold yet, since when.
     waiting: BTreeMap<String, Instant>,
     /// Slot leases of scenes still assigned here whose ranges went
@@ -762,6 +774,8 @@ impl<'a> Work<'a> {
             last_role_check: None,
             assigned: BTreeMap::new(),
             cool: BTreeMap::new(),
+            singles: BTreeSet::new(),
+            again: BTreeMap::new(),
             waiting: BTreeMap::new(),
             surplus: BTreeMap::new(),
             stopping: false,
@@ -1435,8 +1449,16 @@ impl<'a> Work<'a> {
             .map(|a| (a.scene_id.clone(), a.replicas_on(&me)))
             .filter(|(_, nodes)| !nodes.is_empty())
             .collect();
-        if cool != self.cool {
+        let singles: BTreeSet<String> = assignments
+            .iter()
+            .flat_map(|a| {
+                let single = a.replicas.iter().filter(|r| r.single);
+                single.map(|r| super::backbone::partition_unit(&a.scene_id, &r.node_id))
+            })
+            .collect();
+        if cool != self.cool || singles != self.singles {
             self.cool = cool;
+            self.singles = singles;
             self.publish_owned();
         }
         self.rt.assignments.send_if_modified(|had| {
@@ -1445,6 +1467,16 @@ impl<'a> Work<'a> {
             moved
         });
         if assigned != self.assigned {
+            let mut again = std::mem::take(&mut self.again);
+            again.retain(|unit, _| assigned.contains_key(unit));
+            for (unit, want) in &assigned {
+                let back =
+                    !self.assigned.contains_key(unit) && self.leases_of(unit).next().is_some();
+                if back || again.contains_key(unit) {
+                    again.insert(unit.clone(), want.clone());
+                }
+            }
+            self.again = again;
             self.assigned = assigned;
             self.publish_owned();
         }
@@ -1547,7 +1579,10 @@ impl<'a> Work<'a> {
             .assigned
             .iter()
             .flat_map(|(id, ranges)| ranges.iter().map(move |r| (id.clone(), *r)))
-            .filter(|(id, r)| !self.leases.contains_key(&slot_lease(id, *r)))
+            .filter(|(id, r)| {
+                !self.leases.contains_key(&slot_lease(id, *r))
+                    || self.again.get(id).is_some_and(|a| a.contains(r))
+            })
             .collect();
         let now = Instant::now();
         let lacking: BTreeSet<&str> = missing.iter().map(|(id, _)| id.as_str()).collect();
@@ -1588,6 +1623,28 @@ impl<'a> Work<'a> {
                     deadline: self.lease_deadline(),
                 },
             );
+            if let Some(again) = self.again.get_mut(&scene) {
+                again.retain(|r| *r != range);
+                if again.is_empty() {
+                    self.again.remove(&scene);
+                }
+            }
+            // A scene that was cool: its nodes' leases left here are fenced
+            // by this one, and would only be in their next holders' way.
+            let units = format!("{}/", scene);
+            let left: Vec<String> = self
+                .leases
+                .keys()
+                .filter(|r| {
+                    lease_slots(r).is_some_and(|(unit, _)| {
+                        unit.starts_with(&units) && !self.assigned.contains_key(unit)
+                    })
+                })
+                .cloned()
+                .collect();
+            for resource in left {
+                announce = announce.max(self.release_lease(&resource).await);
+            }
             if grant.version.is_some() {
                 log::info!(
                     "Cluster: running scene [{scene}] slots {range} here (epoch {})",
@@ -1710,6 +1767,9 @@ impl<'a> Work<'a> {
     /// lease is split when it's taken), so a scene keeping part of its
     /// slots never looks given up meanwhile.
     fn held_of(&self, unit: &str, want: &[SlotRange]) -> Vec<(SlotRange, i64)> {
+        if self.again.contains_key(unit) {
+            return vec![];
+        }
         let mut out: Vec<(SlotRange, i64)> = self
             .leases_of(unit)
             .flat_map(|(_, held, h)| {
@@ -1768,10 +1828,27 @@ impl<'a> Work<'a> {
         // Cool scenes: owned by their assignment alone (epoch 0: their
         // shared queues aren't fenced; what each replica holds of them is,
         // by its rows' lease tokens).
-        let replicas: BTreeMap<String, BTreeSet<String>> = if self.stopping {
+        // A tunnel node runs only under its own lease, at its epoch.
+        let lease = |scene: &str, node: &str| -> Option<i64> {
+            let unit = super::backbone::partition_unit(scene, node);
+            if !self.singles.contains(&unit) {
+                return Some(0);
+            }
+            let want = self.assigned.get(&unit)?;
+            self.held_of(&unit, want).first().map(|(_, epoch)| *epoch)
+        };
+        let replicas: CoolNodes = if self.stopping {
             BTreeMap::new()
         } else {
-            self.cool.clone()
+            self.cool
+                .iter()
+                .map(|(scene, nodes)| {
+                    let nodes = nodes.iter();
+                    let run = nodes.filter_map(|n| Some((n.clone(), lease(scene, n)?)));
+                    (scene.clone(), run.collect::<BTreeMap<_, _>>())
+                })
+                .filter(|(_, nodes)| !nodes.is_empty())
+                .collect()
         };
         for id in replicas.keys() {
             owned.entry(id.clone()).or_insert(0);

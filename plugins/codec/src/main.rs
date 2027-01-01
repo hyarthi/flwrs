@@ -51,9 +51,10 @@ async fn run(args: Args) -> ExitCode {
         args.bootstrap.id.clone(),
         args.bootstrap.log_level(),
         args.bootstrap.connection(),
-    );
+    )
+    .with_max_concurrent(args.bootstrap.threads.unwrap_or(1));
     let codec = Codec {
-        engine,
+        engine: engine.into(),
         input,
         output,
     };

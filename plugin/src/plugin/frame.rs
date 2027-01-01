@@ -226,6 +226,13 @@ pub async fn write_message<W: AsyncWrite + Unpin, M: WireMessage>(
     writer.flush().await
 }
 
+/// A connection's read buffer: small frames (a header and a small body each)
+/// then take one read together, not several each. Bodies larger than it are
+/// read straight into place.
+pub const READ_BUFFER: usize = 16 * 1024;
+/// Frames waiting to be written go together, up to about this many bytes.
+pub const WRITE_BATCH: usize = 32 * 1024;
+
 /// Reads one frame.
 ///
 /// Returns `Ok(None)` when the peer closed the connection between frames.

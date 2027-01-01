@@ -186,6 +186,9 @@ pub(crate) struct NodeNeeds {
     pub target_backlog: Option<u64>,
     /// A keyed node's partition count (`config.delivery`).
     pub partitions: Option<u32>,
+    /// A tunnel node: one replica, under a lease of its own (its one
+    /// partition's).
+    pub single: bool,
     pub needs: Needs,
 }
 
