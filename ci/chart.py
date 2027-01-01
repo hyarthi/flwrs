@@ -251,6 +251,12 @@ def open_vault(account, **values):
     ]:
         helm("upgrade", "--install", name, name, "--repo", repository, "--version", version,
              "--wait", "--timeout", "5m", "--set", setting)
+    # Helm doesn't wait for the vault (its chart updates it `OnDelete`), nor
+    # for a daemon set whose one pod may be unavailable.
+    kubectl("wait", "--for=create", "pod/vault-0", "--timeout=60s")
+    kubectl("wait", "--for=condition=Ready", "pod/vault-0", "--timeout=180s")
+    for name in ["secrets-store-csi-driver", "vault-csi-provider"]:
+        kubectl("rollout", "status", f"daemonset/{name}", "--timeout=180s")
     values = {name.replace("_", "-"): value for name, value in values.items()}
     pairs = " ".join(f"{name}={value}" for name, value in values.items())
     kubectl("exec", "vault-0", "--", "sh", "-ec", VAULT_SETUP.format(values=pairs, account=account))
