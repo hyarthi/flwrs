@@ -1502,7 +1502,9 @@ async fn a_purge_drops_what_a_stopped_durable_scene_kept() {
     s.f.service.set_enabled(&scene, true).await.unwrap();
     s.director.reload(&scene).await.unwrap();
     let deadline = tokio::time::Instant::now() + WAIT;
-    while queue_of(&s, &scene, &sink).await.disk_len < 3 {
+    // Written, not only waiting to be (`disk_len` counts those too): a queue
+    // closed before it could write them doesn't keep them.
+    while queue_of(&s, &scene, &sink).await.spilled < 3 {
         assert!(tokio::time::Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
