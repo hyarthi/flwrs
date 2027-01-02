@@ -1,0 +1,81 @@
+apiVersion: v1
+entries:
+  flwrs:
+  - annotations:
+      artifacthub.io/category: integration-delivery
+      artifacthub.io/license: Apache-2.0
+    apiVersion: v2
+    appVersion: 0.1.0
+    created: "2027-01-02T06:16:35.95830816Z"
+    description: flwrs runs pluggable workflows (data flows), on one server or a cluster
+      of them
+    digest: 0678b5329b365ab39d46bc6203c55e972eeb616be573fdbe09e4014280328279
+    home: https://github.com/hyarthi/flwrs
+    icon: https://raw.githubusercontent.com/hyarthi/flwrs/main/flwrs-logo.svg
+    keywords:
+    - workflow
+    - automation
+    - dataflow
+    - iot
+    - edge
+    - streaming
+    kubeVersion: '>=1.27.0-0'
+    maintainers:
+    - name: hyarthi
+      url: https://github.com/hyarthi
+    name: flwrs
+    sources:
+    - https://github.com/hyarthi/flwrs
+    type: application
+    urls:
+    - https://hyarthi.github.io/flwrs/flwrs-0.1.0.tgz
+    version: 0.1.0
+  flwrs-operator:
+  - annotations:
+      artifacthub.io/category: integration-delivery
+      artifacthub.io/crds: |
+        - kind: FlwrsCluster
+          version: v1alpha1
+          name: flwrsclusters.flwrs.hyarthi.github.io
+          displayName: flwrs cluster
+          description: Several flwrs instances sharing a database and a file store
+        - kind: Scene
+          version: v1alpha1
+          name: scenes.flwrs.hyarthi.github.io
+          displayName: Scene
+          description: A workflow on a flwrs cluster
+        - kind: Plugin
+          version: v1alpha1
+          name: plugins.flwrs.hyarthi.github.io
+          displayName: Plugin
+          description: A plugin installed on a flwrs cluster from a package in a bucket
+      artifacthub.io/license: Apache-2.0
+      artifacthub.io/operator: "true"
+    apiVersion: v2
+    appVersion: 0.1.0
+    created: "2027-01-02T06:16:35.959891346Z"
+    description: Runs flwrs clusters, and the scenes and plugins on them, from FlwrsCluster,
+      Scene and Plugin resources
+    digest: c9d551c02eea6a51f35314fd8bb50cac307701c24e76bdc078e8aaa5e6f659e8
+    home: https://github.com/hyarthi/flwrs
+    icon: https://raw.githubusercontent.com/hyarthi/flwrs/main/flwrs-logo.svg
+    keywords:
+    - workflow
+    - automation
+    - dataflow
+    - iot
+    - edge
+    - streaming
+    - operator
+    kubeVersion: '>=1.33.0-0'
+    maintainers:
+    - name: hyarthi
+      url: https://github.com/hyarthi
+    name: flwrs-operator
+    sources:
+    - https://github.com/hyarthi/flwrs
+    type: application
+    urls:
+    - https://hyarthi.github.io/flwrs/flwrs-operator-0.1.0.tgz
+    version: 0.1.0
+generated: "2027-01-02T06:16:35.957278725Z"
