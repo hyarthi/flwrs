@@ -1,6 +1,6 @@
 # Tells Artifact Hub who owns the chart repository (served beside its index).
-# repositoryID: given by Artifact Hub once the repository is registered there;
+# repositoryID: given by Artifact Hub when the repository was registered there;
 # with it here, the listing gets its "verified publisher" mark.
-# repositoryID: 00000000-0000-0000-0000-000000000000
+repositoryID: f5cd2ab2-4f73-480a-a46f-45fdc99b6419
 owners:
   - name: hyarthi
