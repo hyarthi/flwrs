@@ -70,7 +70,7 @@ Every artefact carries the licences: flwrs' own, the Rust crates' (`cargo about`
 
 ## Container images
 
-The server without plugins, for amd64 and arm64, on Docker Hub: `hyarthi/flwrs:<version>-<server>`, with `<version>` and `latest` for `single`. `single` and `cluster` are the `linux` bundles on Debian (trixie-slim), `edge` the `nix-musl` one on Alpine. Using them: [`image/README.md`](image/README.md) (also the text for the Docker Hub page); in a cluster: [docs/cluster.md](../docs/cluster-deploying.md). And the Kubernetes operator, `hyarthi/flwrs-operator:<version>` (and `latest`), on Alpine.
+The server without plugins, for amd64 and arm64, on Docker Hub: `hyarthi/flwrs:<version>-<server>`, with `<version>` and `latest` for `single`. `single` and `cluster` are the `linux` bundles on Debian (trixie-slim), `edge` the `nix-musl` one on Alpine. Using them: [`image/README.md`](image/README.md) (also the text for the Docker Hub page); in a cluster: [docs/cluster.md](../docs/cluster-deploying.md). And the Kubernetes operator, `hyarthi/flwrs-operator:<version>` (and `latest`), on Alpine; [`image/operator.md`](image/operator.md) is the text for its Docker Hub page.
 
 `image.sh` makes them from the artefacts, for one architecture, in the machine's own podman or docker (no `RUN` steps, so the other architecture needs no emulation to build), and `smoke_image.py` tries them:
 
